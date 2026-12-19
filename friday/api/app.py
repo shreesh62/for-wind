@@ -37,6 +37,7 @@ from friday.api.routes import (
     tasks as tasks_routes,
     perception as perception_routes,
     websocket as websocket_routes,
+    panel as panel_routes,
 )
 
 
@@ -45,6 +46,7 @@ def create_friday_api(
     memory=None,
     model_router=None,
     api_key: Optional[str] = None,
+    panel=None,
 ) -> FastAPI:
     """Create the FRIDAY FastAPI application.
 
@@ -63,6 +65,7 @@ def create_friday_api(
         model_router=model_router,
         api_key=api_key if api_key is not None else os.getenv("REMOTE_API_KEY", ""),
         start_time=time.time(),
+        panel=panel if panel is not None else panel_routes.PanelState(),
     )
 
     @asynccontextmanager
@@ -113,5 +116,7 @@ def create_friday_api(
     app.include_router(tasks_routes.build_router(ctx, auth))
     app.include_router(perception_routes.build_router(ctx, auth))
     app.include_router(websocket_routes.build_router(ctx))
+    app.include_router(panel_routes.build_router(ctx, auth))
+    app.include_router(panel_routes.build_ui_router())
 
     return app

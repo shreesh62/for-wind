@@ -54,3 +54,28 @@ presets), `store` (folder layout, atomic save, export/import, guest),
 existing ActionGate), `credentials` (broker + keychain backend),
 `fastpath` (common commands bypass heavy planning; complex work
 falls through to the operator).
+
+## Panel, orb and voice (slice 2)
+
+Run the API and open the panel (local-only dev opt-in shown; in
+production set `REMOTE_API_KEY` and the panel sends it as `X-API-Key`):
+
+```bash
+FRIDAY_ALLOW_UNAUTHENTICATED_LOCAL=1 python -m friday.api.server
+# then open http://127.0.0.1:8801/panel
+```
+
+The panel is one page, no build step, no CDN: animated orb
+(idle/listening/thinking/acting/waiting/error/offline), command box
+(fast path first, operator task otherwise), approvals inbox
+(approve once / always allow / deny), the nine broad toggles, preset
+selector, profile essentials, and a 5-step onboarding wizard that
+stores everything into the profile. Approvals granted with "always"
+become standing rules, so Jarvis asks less over time.
+
+Voice (`friday/voice/`): wake word (LiveKit `hey_jarvis`) -> Silero
+VAD -> faster-whisper final decode (language forced from profile) ->
+Kokoro TTS with Piper fallback, half-duplex with barge-in. All
+lazy-loaded, off unless the Voice listening toggle is on, models
+download once during onboarding (free, on-device). Credential API
+returns handles and audit events only; values never leave the broker.

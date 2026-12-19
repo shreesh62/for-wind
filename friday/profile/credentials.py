@@ -143,6 +143,10 @@ class CredentialBroker:
                                      handle.username, toggle))
         return True
 
+    def handles(self) -> List[CredentialHandle]:
+        """Opaque handles only -- safe to show in UI/API. Never values."""
+        return list(self._handles.values())
+
     def delete(self, handle: CredentialHandle) -> bool:
         ok = self._backend.delete(handle.service, handle.username)
         self._handles.pop(handle.id, None)

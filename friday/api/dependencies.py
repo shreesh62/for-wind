@@ -24,6 +24,7 @@ class AppContext:
     api_key: str = ""
     start_time: float = 0.0
     ws_clients: List[WebSocket] = field(default_factory=list)
+    panel: Any = None  # PanelState (slice 2), set by create_friday_api
 
 
 def _unauthenticated_local_allowed() -> bool:

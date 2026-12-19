@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jarvis</title>
+<style>
+  :root{--bg:#0b0e17;--card:#141a2a;--line:#232c45;--text:#eef1ff;
+        --muted:#93a0c2;--accent:#7c6cff;--accent2:#39d0ff;--ok:#2ee6a8;
+        --warn:#ffb454;--err:#ff6473}
+  *{box-sizing:border-box} body{margin:0;background:radial-gradient(1000px 600px at 50% -10%,#1c2450,var(--bg));
+    color:var(--text);font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif}
+  main{max-width:880px;margin:0 auto;padding:28px 18px 60px}
+  header{display:flex;align-items:center;gap:20px}
+  #orb{width:92px;height:92px;flex:0 0 auto}
+  h1{font-size:26px;margin:0} .sub{color:var(--muted);margin:2px 0 0}
+  #state{font-weight:600;color:var(--accent2);text-transform:capitalize}
+  section{background:var(--card);border:1px solid var(--line);
+    border-radius:18px;padding:18px;margin-top:16px}
+  h2{font-size:15px;margin:0 0 12px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  input,select{background:#0d1222;border:1px solid var(--line);color:var(--text);
+    border-radius:12px;padding:11px 13px;font:inherit}
+  #cmd{flex:1;min-width:240px}
+  button{background:linear-gradient(135deg,var(--accent),var(--accent2));
+    border:0;color:white;border-radius:12px;padding:11px 18px;font:inherit;
+    font-weight:600;cursor:pointer}
+  button.ghost{background:#0d1222;border:1px solid var(--line);color:var(--text)}
+  .toggle{display:flex;justify-content:space-between;align-items:center;
+    padding:10px 0;border-bottom:1px solid var(--line)}
+  .toggle:last-child{border-bottom:0}
+  .switch{width:52px;height:30px;border-radius:999px;background:#2a3352;
+    position:relative;cursor:pointer;flex:0 0 auto;transition:.2s}
+  .switch::after{content:"";position:absolute;top:3px;left:3px;width:24px;
+    height:24px;border-radius:50%;background:#cdd6f4;transition:.2s}
+  .switch.on{background:linear-gradient(135deg,var(--accent),var(--accent2))}
+  .switch.on::after{left:25px;background:white}
+  .preset{padding:9px 16px;border-radius:999px}
+  .preset.active{outline:2px solid var(--accent2)}
+  .approval{display:flex;justify-content:space-between;gap:12px;
+    align-items:center;padding:12px 0;border-bottom:1px solid var(--line)}
+  .muted{color:var(--muted)} #log{white-space:pre-wrap;color:var(--muted);
+    max-height:180px;overflow:auto}
+  #wizard{position:fixed;inset:0;background:rgba(5,7,14,.86);
+    display:none;place-items:center;padding:18px;z-index:5}
+  #wizard .box{background:var(--card);border:1px solid var(--line);
+    border-radius:22px;padding:28px;max-width:520px;width:100%}
+  #wizard input,#wizard select{width:100%;margin:8px 0}
+  .dots{color:var(--muted);letter-spacing:.3em}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <canvas id="orb" width="184" height="184" aria-label="Jarvis status orb"></canvas>
+    <div>
+      <h1 id="title">Jarvis</h1>
+      <p class="sub"><span id="state">idle</span> · <span id="who"></span></p>
+    </div>
+  </header>
+
+  <section>
+    <h2>Ask Jarvis</h2>
+    <div class="row">
+      <input id="cmd" placeholder="Open Gmail, research this, organise my downloads…"
+             autocomplete="off">
+      <button id="send">Do it</button>
+    </div>
+    <p id="log"></p>
+  </section>
+
+  <section id="approvalsBox" hidden>
+    <h2>Needs your approval</h2>
+    <div id="approvals"></div>
+  </section>
+
+  <section>
+    <h2>What Jarvis may use</h2>
+    <div class="row" id="presets"></div>
+    <div id="toggles"></div>
+  </section>
+
+  <section>
+    <h2>Profile</h2>
+    <div class="row">
+      <input id="user_name" placeholder="Your name">
+      <input id="assistant_name" placeholder="Assistant name">
+      <input id="wake_phrase" placeholder="Wake phrase">
+      <select id="language">
+        <option value="en">English</option>
+        <option value="hi">Hindi</option>
+        <option value="mr">Marathi</option>
+        <option value="hinglish">Hinglish</option>
+      </select>
+      <button id="saveProfile" class="ghost">Save</button>
+    </div>
+    <p class="muted">Everything personal lives in your profile, never in code.
+       Passwords live in Windows Credential Manager; Jarvis uses them
+       without ever seeing them.</p>
+  </section>
+</main>
+
+<div id="wizard"><div class="box">
+  <p class="dots" id="wdots">● ○ ○ ○ ○</p>
+  <div id="wbody"></div>
+  <div class="row" style="margin-top:16px;justify-content:space-between">
+    <button class="ghost" id="wback">Back</button>
+    <button id="wnext">Continue</button>
+  </div>
+</div></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const key = localStorage.getItem("jarvis_api_key") || "";
+async function api(path, opts = {}) {
+  const r = await fetch(path, {headers: {"Content-Type": "application/json",
+    ...(key ? {"X-API-Key": key} : {})}, ...opts});
+  if (!r.ok) throw new Error(path + " -> " + r.status);
+  return r.json();
+}
+let profile = null, orbState = "idle";
+
+/* --- orb: one canvas, shader-like radial glow, state-driven --- */
+const ctx = $("orb").getContext("2d");
+const COLORS = {idle:["#7c6cff","#39d0ff"], listening:["#2ee6a8","#39d0ff"],
+  thinking:["#7c6cff","#ff6ce0"], acting:["#39d0ff","#2ee6a8"],
+  waiting:["#ffb454","#ff6473"], error:["#ff6473","#ffb454"],
+  offline:["#556","#334"]};
+function drawOrb(t) {
+  const [a, b] = COLORS[orbState] || COLORS.idle;
+  const speed = {idle:.001, listening:.004, thinking:.006, acting:.005,
+                 waiting:.002, error:.008, offline:0}[orbState] ?? .001;
+  const pulse = 1 + Math.sin(t * speed * 6.28) * (orbState === "idle" ? .04 : .1);
+  ctx.clearRect(0, 0, 184, 184);
+  for (let i = 3; i >= 0; i--) {
+    const r = (34 + i * 13) * pulse;
+    const g = ctx.createRadialGradient(92, 92, 4, 92, 92, r);
+    g.addColorStop(0, a); g.addColorStop(1, "transparent");
+    ctx.globalAlpha = i === 0 ? .95 : .16;
+    ctx.fillStyle = i % 2 ? b : g;
+    ctx.beginPath(); ctx.arc(92, 92, r, 0, 6.29); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  requestAnimationFrame(drawOrb);
+}
+requestAnimationFrame(drawOrb);
+
+function setState(s) { orbState = s; $("state").textContent = s; }
+function log(msg) { $("log").textContent = msg; }
+
+async function refresh() {
+  profile = await api("/api/panel/profile");
+  $("title").textContent = profile.assistant_name;
+  $("who").textContent = profile.user_name ? "for " + profile.user_name : "";
+  setState(profile.orb_state);
+  for (const f of ["user_name","assistant_name","wake_phrase","language"])
+    $(f).value = profile[f];
+  $("presets").innerHTML = profile.presets.map(p =>
+    `<button class="preset ghost ${p===profile.autonomy_preset?"active":""}"
+       data-preset="${p}">${p}</button>`).join("");
+  document.querySelectorAll("[data-preset]").forEach(el =>
+    el.onclick = async () => { await api("/api/panel/preset",
+      {method:"POST", body: JSON.stringify({preset: el.dataset.preset})});
+      refresh(); });
+  $("toggles").innerHTML = profile.toggles.map(t =>
+    `<div class="toggle"><span>${t.label}</span>
+     <span class="switch ${t.enabled?"on":""}" data-toggle="${t.key}"
+       role="switch" aria-checked="${t.enabled}"></span></div>`).join("");
+  document.querySelectorAll("[data-toggle]").forEach(el =>
+    el.onclick = async () => {
+      const on = !el.classList.contains("on");
+      await api("/api/panel/toggles/" + el.dataset.toggle,
+        {method:"POST", body: JSON.stringify({enabled: on})});
+      refresh(); });
+  const {approvals} = await api("/api/panel/approvals");
+  $("approvalsBox").hidden = !approvals.length;
+  if (approvals.length) setState("waiting");
+  $("approvals").innerHTML = approvals.map(a =>
+    `<div class="approval"><span><b>${a.action}</b>
+       <span class="muted">${a.detail || a.toggle}</span></span>
+     <span class="row">
+       <button data-decide="once" data-id="${a.id}">Approve once</button>
+       <button class="ghost" data-decide="always" data-id="${a.id}">Always allow</button>
+       <button class="ghost" data-decide="deny" data-id="${a.id}">Deny</button>
+     </span></div>`).join("");
+  document.querySelectorAll("[data-decide]").forEach(el =>
+    el.onclick = async () => {
+      await api(`/api/panel/approvals/${el.dataset.id}/decide`,
+        {method:"POST", body: JSON.stringify({decision: el.dataset.decide})});
+      refresh(); });
+  if (!profile.onboarded) startWizard();
+}
+
+$("send").onclick = async () => {
+  const text = $("cmd").value.trim(); if (!text) return;
+  setState("thinking"); log("Working on: " + text);
+  try {
+    const r = await api("/api/panel/command",
+      {method:"POST", body: JSON.stringify({text})});
+    log(r.path === "fast" ? "Fast path: " + r.routine
+                          : "Operator task queued: " + r.task.id);
+    setState(r.path === "fast" ? "acting" : "thinking");
+    setTimeout(refresh, 1200);
+  } catch (e) { setState("error"); log(String(e)); }
+};
+$("cmd").addEventListener("keydown", e => { if (e.key === "Enter") $("send").click(); });
+$("saveProfile").onclick = async () => {
+  await api("/api/panel/profile", {method:"PUT", body: JSON.stringify({
+    user_name: $("user_name").value, assistant_name: $("assistant_name").value,
+    wake_phrase: $("wake_phrase").value, language: $("language").value})});
+  refresh();
+};
+
+/* --- onboarding wizard: 5 steps, everything stored to profile --- */
+let step = 0;
+const steps = [
+  () => `<h1>Meet your Jarvis</h1><p class="muted">One assistant that uses
+    your laptop like you do. Two minutes to make it yours.</p>`,
+  () => `<h2>You</h2><input id="w_user" placeholder="Your name">
+    <input id="w_assistant" placeholder="Assistant name" value="Jarvis">
+    <input id="w_wake" placeholder="Wake phrase" value="Hey Jarvis">
+    <select id="w_lang"><option value="en">English</option>
+    <option value="hi">Hindi</option><option value="mr">Marathi</option>
+    <option value="hinglish">Hinglish</option></select>`,
+  () => `<h2>How freely may it act?</h2>
+    ${["cautious","balanced","limitless"].map(p =>
+      `<label class="toggle"><span>${p}</span>
+       <input type="radio" name="w_preset" value="${p}"
+         ${p==="balanced"?"checked":""}></label>`).join("")}
+    <p class="muted">Payments always ask first. Change anytime.</p>`,
+  () => `<h2>Voice</h2><p class="muted">Say your wake phrase after setup.
+    Voice models download once, free, and run on this laptop.
+    (Microphone test arrives with the voice slice.)</p>`,
+  () => `<h1>Done</h1><p class="muted">Ask it anything, schedule anything.
+    Approvals you grant once are remembered, so it asks less over time.</p>`,
+];
+function startWizard() { $("wizard").style.display = "grid"; renderStep(); }
+function renderStep() {
+  $("wbody").innerHTML = steps[step]();
+  $("wdots").textContent = steps.map((_, i) => i === step ? "●" : "○").join(" ");
+  $("wback").style.visibility = step ? "visible" : "hidden";
+  $("wnext").textContent = step === steps.length - 1 ? "Start" : "Continue";
+}
+$("wback").onclick = () => { step = Math.max(0, step - 1); renderStep(); };
+$("wnext").onclick = async () => {
+  if (step === 1) await api("/api/panel/profile", {method:"PUT",
+    body: JSON.stringify({user_name: $("w_user").value,
+      assistant_name: $("w_assistant").value, wake_phrase: $("w_wake").value,
+      language: $("w_lang").value})});
+  if (step === 2) await api("/api/panel/preset", {method:"POST",
+    body: JSON.stringify({preset:
+      document.querySelector("input[name=w_preset]:checked").value})});
+  if (step === steps.length - 1) {
+    $("wizard").style.display = "none"; refresh(); return; }
+  step++; renderStep();
+};
+
+refresh().catch(e => { setState("offline"); log("Cannot reach Jarvis API: " + e); });
+setInterval(() => api("/api/panel/orb").then(r => setState(r.state)).catch(() => {}), 4000);
+</script>
+</body>
+</html>
