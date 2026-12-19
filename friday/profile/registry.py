@@ -147,8 +147,86 @@ def core_registry() -> SettingsRegistry:
         SettingSpec("brain.personal_daily_quota", "int", 200,
                     "Personal provider requests per day (free tier)",
                     minimum=1, maximum=100000),
+        # Model router (slice 6): privacy toggles are explicit and
+        # default off; provider keys are secrets and never settings.
+        SettingSpec("router.allow_personal_nvidia", "bool", False,
+                    "Allow personal data to NVIDIA (trial terms, "
+                    "inputs recorded). Default off."),
+        SettingSpec("router.allow_personal_gemini", "bool", False,
+                    "Allow personal data to Gemini free tier (may "
+                    "train on inputs). Default off."),
+        SettingSpec("router.cloudflare_account_id", "str", "",
+                    "Cloudflare account id for Workers AI URL "
+                    "(not a secret; the API token is the key)"),
+        SettingSpec("router.registry_auto_refresh", "bool", True,
+                    "Occasionally refresh model catalogue and "
+                    "auto-migrate retired models"),
         SettingSpec("brain.public_daily_quota", "int", 500,
                     "Public provider requests per day (free tier)",
                     minimum=1, maximum=100000),
+        # Slice 7: self-repair + laptop-off queue + onboarding.
+        # The queue HMAC secret is a broker secret, never a setting.
+        SettingSpec("repair.enabled", "bool", True,
+                    "Let JARVIS diagnose and test-gate fixes to "
+                    "its own code"),
+        SettingSpec("repair.require_approval_consequential", "bool",
+                    True,
+                    "Ask before promoting consequential self-"
+                    "repair patches (safety/credentials/deletions)"),
+        SettingSpec("repair.max_attempts_per_error", "int", 3,
+                    "Self-repair attempts per error before asking "
+                    "you", minimum=1, maximum=10),
+        SettingSpec("cloud.queue_url", "str", "",
+                    "Your Cloudflare Worker queue URL "
+                    "(workers.dev); empty = laptop-off queue off"),
+        SettingSpec("onboarding.voice_models_consented", "bool",
+                    False,
+                    "You agreed to download the on-device voice "
+                    "models during onboarding"),
+        # New requirements (interfaces slice 7, full build 8/9):
+        SettingSpec("memory.import_enabled", "bool", False,
+                    "Import memory exports (ChatGPT/Gemini/Muse/"
+                    "Claude) you pick, on-device only"),
+        SettingSpec("people.learning_enabled", "bool", False,
+                    "Learn who your people are and what was said, "
+                    "from messaging apps you enable; local only"),
+        SettingSpec("background.virtual_desktop_enabled", "bool",
+                    False,
+                    "Place JARVIS windows on a dedicated virtual "
+                    "desktop you created"),
+        # Slice 8: big-AI escalation, memory import/brain, lanes.
+        SettingSpec("escalation.enabled", "bool", True,
+                    "Ask a big AI (ChatGPT/Claude/Gemini/Muse in "
+                    "Chrome) only when own models realistically "
+                    "cannot do the task"),
+        SettingSpec("escalation.allow_personal_context", "bool",
+                    False,
+                    "Allow personal context in the minimal packet "
+                    "sent to a big AI (secrets never sent)"),
+        SettingSpec("escalation.deadline_seconds", "int", 600,
+                    "Total deadline across the big-AI fallback chain",
+                    minimum=60, maximum=3600),
+        SettingSpec("people.gui_observation_risk_accepted", "bool",
+                    False,
+                    "Accept WhatsApp/Instagram GUI observation risk "
+                    "(seen receipts, account terms). Default off: "
+                    "export-first import is the safe path"),
+        SettingSpec("people.observation_mode", "choice",
+                    "preview_only",
+                    "GUI observation mode if risk accepted",
+                    choices=["preview_only", "open_changed"]),
+        SettingSpec("memory.domain_instagram", "bool", False,
+                    "Remember Instagram knowledge (export/GUI only)"),
+        SettingSpec("memory.domain_whatsapp", "bool", False,
+                    "Remember WhatsApp knowledge (export/GUI only)"),
+        SettingSpec("memory.domain_gmail", "bool", False,
+                    "Remember Gmail knowledge (export/GUI only, "
+                    "never a connector)"),
+        SettingSpec("background.dedicated_chrome_enabled", "bool",
+                    False,
+                    "Use a dedicated JARVIS Chrome profile for "
+                    "background work"),
+        SettingSpec("hardening.offline_drill_enabled", "bool", True,
+                    "Periodically verify what still works offline"),
     ])
     return reg

@@ -1,0 +1,23 @@
+# JARVIS laptop-off queue — Wrangler template (slice 7).
+# TEMPLATE ONLY: replace the REPLACE_ME values after creating the
+# free Cloudflare account + D1 database (steps in README.md).
+# NEVER put secrets in this file. The HMAC queue secret is set with:
+#   wrangler secret put JARVIS_QUEUE_SECRET
+name = "jarvis-queue"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "jarvis-queue"
+database_id = "REPLACE_ME_WITH_D1_DATABASE_ID"
+
+# Prepare/expire sweep while the laptop is off. Free plan allows a
+# small number of cron triggers; one is all this needs.
+[triggers]
+crons = ["*/15 * * * *"]
+
+[vars]
+# Non-secret config only.
+JARVIS_QUEUE_VERSION = "1"

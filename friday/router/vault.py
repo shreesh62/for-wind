@@ -1,0 +1,309 @@
+"""Panel paste-key flow + test probe (slice 6).
+
+The user pastes a provider key once in Settings. It goes straight
+to the credential broker -> OS keychain (Windows Credential
+Manager/DPAPI via keyring). The router only ever holds an opaque
+handle. The key value is:
+
+- never returned by any API here (status is saved/tested/green/red),
+- never logged, never in profile.toml, registry, prompts, memory
+  or exports,
+- never visible to the LLM (the brain sees provider+model names),
+- injected only inside the broker sink while building the auth
+  header for that provider's own endpoint.
+
+Governance is a broad toggle (default ``system_control``): thinking
+providers are part of system operation; turning that toggle off
+stops cloud key use. Local providers need no key.
+
+Test probe (the green/red dot): format hint -> models list ->
+1-token chat on the role winner -> tool-call check -> latency
+sample. Plain-English result: working / key rejected / account
+not verified yet / model retired (lifecycle will switch) /
+rate limited / unreachable. A listed model is not proof of access
+(NVIDIA lists models a key cannot call), so the probe makes a real
+tiny call. Probes use synthetic public prompts only.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional
+
+from friday.profile.credentials import CredentialBroker, CredentialHandle
+from friday.router.adapter import OpenAIAdapter, Transport, redact
+from friday.router.providers import ProviderRegistry, Role
+
+SERVICE_PREFIX = "provider:"
+USERNAME = "api_key"
+DEFAULT_TOGGLE = "system_control"
+
+_PROBE_TOOL = [{
+    "type": "function",
+    "function": {
+        "name": "ping",
+        "description": "Reply with a ping.",
+        "parameters": {"type": "object",
+                       "properties": {"ok": {"type": "boolean"}},
+                       "required": ["ok"]},
+    },
+}]
+
+
+@dataclass
+class KeyStatus:
+    provider: str
+    saved: bool = False
+    state: str = "no_key"     # no_key|saved|green|red|local
+    detail: str = ""
+    checked_at: float = 0.0
+    latency_s: Optional[float] = None
+    models_seen: int = 0
+    tool_call_ok: Optional[bool] = None
+    format_warning: str = ""
+
+    def to_dict(self) -> dict:
+        # Deliberately no value, no masked tail: "Saved" is enough.
+        return {"provider": self.provider, "saved": self.saved,
+                "state": self.state, "detail": self.detail,
+                "checked_at": self.checked_at,
+                "latency_s": self.latency_s,
+                "models_seen": self.models_seen,
+                "tool_call_ok": self.tool_call_ok,
+                "format_warning": self.format_warning}
+
+
+class KeyVault:
+    def __init__(self, registry: ProviderRegistry,
+                 broker: CredentialBroker,
+                 transport: Transport,
+                 *, toggle: str = DEFAULT_TOGGLE) -> None:
+        self.registry = registry
+        self.broker = broker
+        self.transport = transport
+        self.toggle = toggle
+        self._handles: Dict[str, CredentialHandle] = {}
+        self._status: Dict[str, KeyStatus] = {}
+        for spec in registry.all():
+            if not spec.needs_key:
+                self._status[spec.id] = KeyStatus(
+                    spec.id, saved=False, state="local",
+                    detail="local model, no key needed")
+
+    # -- storage -------------------------------------------------------
+    def store_key(self, provider_id: str, secret: str) -> KeyStatus:
+        spec = self.registry.get(provider_id)
+        if not spec.needs_key:
+            raise ValueError(f"{provider_id} is local and needs no key")
+        secret = (secret or "").strip()
+        if not secret:
+            raise ValueError("key must not be empty")
+        handle = self.broker.store(
+            SERVICE_PREFIX + provider_id, USERNAME, secret)
+        self._handles[provider_id] = handle
+        status = KeyStatus(provider_id, saved=True, state="saved",
+                           detail="saved to OS keychain; run Test")
+        if spec.key_hint and not secret.startswith(spec.key_hint):
+            status.format_warning = (
+                f"key does not start with {spec.key_hint!r} as "
+                "expected for this provider; saved anyway, Test "
+                "will tell")
+        self._status[provider_id] = status
+        return status
+
+    def attach_existing(self, provider_id: str) -> None:
+        """Re-attach to a keychain entry from a previous session
+        without reading its value."""
+        self._handles[provider_id] = self.broker.handle_for(
+            SERVICE_PREFIX + provider_id, USERNAME)
+        self._status[provider_id] = KeyStatus(
+            provider_id, saved=True, state="saved",
+            detail="saved in OS keychain")
+
+    def delete_key(self, provider_id: str) -> bool:
+        handle = self._handles.pop(provider_id, None)
+        if handle is None:
+            handle = self.broker.handle_for(
+                SERVICE_PREFIX + provider_id, USERNAME)
+        ok = self.broker.delete(handle)
+        self._status[provider_id] = KeyStatus(provider_id)
+        return ok
+
+    def has_key(self, provider_id: str) -> bool:
+        spec = self.registry.get(provider_id)
+        if not spec.needs_key:
+            return True
+        return provider_id in self._handles
+
+    def status(self, provider_id: str) -> KeyStatus:
+        self.registry.get(provider_id)  # validate
+        return self._status.get(provider_id, KeyStatus(provider_id))
+
+    def statuses(self) -> List[dict]:
+        return [self.status(p.id).to_dict()
+                for p in self.registry.all()]
+
+    # -- header injection (the only place a value is touched) ---------
+    def headers_fn(self, provider_id: str) -> Callable[[], Dict[str, str]]:
+        spec = self.registry.get(provider_id)
+
+        def build() -> Dict[str, str]:
+            if not spec.needs_key or spec.auth == "none-local":
+                return {}
+            handle = self._handles.get(provider_id)
+            if handle is None:
+                return {}
+            headers: Dict[str, str] = {}
+
+            def sink(secret: str) -> None:
+                if spec.auth == "x-api-key":
+                    headers["x-api-key"] = secret
+                elif spec.auth == "query":
+                    headers["x-api-key"] = secret  # query handled by
+                    # adapter URL in real deployments; header form is
+                    # accepted by the providers we seed
+                else:
+                    headers["Authorization"] = f"Bearer {secret}"
+
+            allowed = self.broker.inject(handle, toggle=self.toggle,
+                                         sink=sink)
+            if not allowed:
+                return {}
+            return headers
+
+        return build
+
+    def adapter(self, provider_id: str) -> OpenAIAdapter:
+        spec = self.registry.get(provider_id)
+        return OpenAIAdapter(spec, self.registry.base_url(provider_id),
+                             self.transport,
+                             self.headers_fn(provider_id))
+
+    # -- test probe ------------------------------------------------------
+    def test_key(self, provider_id: str,
+                 *, now: Optional[float] = None) -> KeyStatus:
+        spec = self.registry.get(provider_id)
+        now = time.time() if now is None else now
+        if not spec.needs_key:
+            status = KeyStatus(provider_id, state="local",
+                               detail="local model, no key needed",
+                               checked_at=now)
+            self._status[provider_id] = status
+            return status
+        if provider_id not in self._handles:
+            status = KeyStatus(provider_id, state="no_key",
+                               detail="no key saved yet",
+                               checked_at=now)
+            self._status[provider_id] = status
+            return status
+        adapter = self.adapter(provider_id)
+        status = KeyStatus(provider_id, saved=True, checked_at=now)
+        previous = self._status.get(provider_id)
+        if previous:
+            status.format_warning = previous.format_warning
+
+        started = time.monotonic()
+        models_resp = adapter.list_models()
+        if models_resp.status in (401, 403):
+            return self._finish(status, "red",
+                                "key rejected by provider; check the "
+                                "key or account verification")
+        if models_resp.status == 429:
+            return self._finish(status, "red",
+                                "rate limited right now; key may be "
+                                "fine, try again shortly")
+        if models_resp.status == 0:
+            return self._finish(status, "red",
+                                "provider unreachable (offline or "
+                                "endpoint down)")
+        if models_resp.status != 200:
+            return self._finish(
+                status, "red",
+                f"models list failed (HTTP {models_resp.status})")
+        ids = _model_ids(models_resp.body)
+        status.models_seen = len(ids)
+
+        winner = _probe_model(spec, ids)
+        if winner is None:
+            return self._finish(status, "red",
+                                "no usable model in catalogue yet")
+        chat = adapter.chat(
+            winner,
+            [{"role": "user", "content": "Reply with: ok"}],
+            role=Role.CLASSIFIER, max_tokens=1, timeout_s=15.0)
+        status.latency_s = round(time.monotonic() - started, 3)
+        if chat.status in (401, 403):
+            return self._finish(status, "red",
+                                "key rejected on chat; account may "
+                                "not be verified yet")
+        if chat.status == 404:
+            return self._finish(
+                status, "red",
+                "model listed but not served to this key yet "
+                "(account verification pending); lifecycle will "
+                "keep checking")
+        if chat.status == 410:
+            return self._finish(
+                status, "red",
+                "probe model retired by provider; lifecycle will "
+                "switch to a successor")
+        if chat.status == 429:
+            return self._finish(status, "red",
+                                "rate limited; key works, quota "
+                                "window is full")
+        if not chat.ok:
+            return self._finish(
+                status, "red",
+                redact(f"chat probe failed (HTTP {chat.status}): "
+                       f"{chat.detail}"))
+        # Tool-call check: can it emit a valid tool call?
+        tool = adapter.chat(
+            winner,
+            [{"role": "user",
+              "content": "Call ping with ok=true."}],
+            role=Role.CLASSIFIER, tools=_PROBE_TOOL,
+            tool_choice={"type": "function",
+                         "function": {"name": "ping"}},
+            max_tokens=64, timeout_s=15.0)
+        status.tool_call_ok = bool(tool.tool_calls
+                                   and tool.tool_json_valid)
+        roles = ", ".join(sorted({r.value for m in spec.models
+                                  for r in m.roles}))
+        return self._finish(
+            status, "green",
+            f"working; probe model {winner}; roles: {roles}"
+            + ("" if status.tool_call_ok
+               else "; tool calls not confirmed"))
+
+    def _finish(self, status: KeyStatus, state: str,
+                detail: str) -> KeyStatus:
+        status.state = state
+        status.detail = redact(detail)
+        self._status[status.provider] = status
+        return status
+
+
+def _model_ids(body: Any) -> List[str]:
+    if not isinstance(body, dict):
+        return []
+    data = body.get("data") or body.get("models") or []
+    ids = []
+    for row in data:
+        if isinstance(row, dict) and row.get("id"):
+            ids.append(str(row["id"]))
+        elif isinstance(row, str):
+            ids.append(row)
+    return ids
+
+
+def _probe_model(spec, catalogue_ids: List[str]) -> Optional[str]:
+    """Prefer a seed classifier/executor model that the catalogue
+    also lists; fall back to any seed, then any catalogue id."""
+    for role in (Role.CLASSIFIER, Role.EXECUTOR, Role.PLANNER):
+        for model in spec.models_for(role):
+            if not catalogue_ids or model.id in catalogue_ids:
+                return model.id
+    if spec.models:
+        return spec.models[0].id
+    return catalogue_ids[0] if catalogue_ids else None

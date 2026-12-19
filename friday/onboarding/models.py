@@ -1,0 +1,242 @@
+"""Voice model download-onboarding (slice 7).
+
+One voice path (plan v3): LiveKit hey_jarvis wake, Silero VAD,
+faster-whisper STT, Kokoro TTS. Models download once, only with
+explicit user consent in onboarding, into the profile/shared Models
+folder. Downloads are resumable, disk-space checked, size capped,
+and checksum-verified when a verified hash is pinned.
+
+Honesty rule: hashes we could not verify against the upstream
+release in this environment are marked hash_verified=False and the
+downloader refuses them unless the caller explicitly passes
+allow_unverified=True (onboarding shows that warning). No invented
+hashes, ever.
+"""
+from __future__ import annotations
+
+import hashlib
+import shutil
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Callable, Dict, List, Optional
+
+_CHUNK = 256 * 1024
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    id: str
+    role: str                  # wake|vad|stt|tts
+    filename: str
+    url: str
+    licence: str
+    approx_bytes: int
+    sha256: Optional[str] = None
+    hash_verified: bool = False
+    pinned: bool = False
+    source: str = ""
+    note: str = ""
+
+    def to_dict(self) -> dict:
+        return {"id": self.id, "role": self.role,
+                "filename": self.filename, "url": self.url,
+                "licence": self.licence,
+                "approx_bytes": self.approx_bytes,
+                "sha256": self.sha256,
+                "hash_verified": self.hash_verified,
+                "pinned": self.pinned, "source": self.source,
+                "note": self.note}
+
+
+# Licence check (2026-12-20 research + slice 2): LiveKit WakeWord
+# Apache-2.0 (repo LICENSE badge; hey_jarvis.onnx in releases, ~7MB);
+# Silero VAD MIT (code+weights); faster-whisper MIT, Whisper weights
+# MIT; Kokoro-82M Apache-2.0 code+weights. URLs below are the
+# documented upstream locations; release-asset hashes were NOT
+# verifiable offline in the build VM, so they stay unverified until
+# pinned from a real download on the PC (see docs).
+MANIFEST: List[ModelSpec] = [
+    ModelSpec(
+        id="hey_jarvis", role="wake", filename="hey_jarvis.onnx",
+        url="https://github.com/livekit/livekit-wakeword/releases/"
+            "latest/download/hey_jarvis.onnx",
+        licence="Apache-2.0", approx_bytes=7_000_000,
+        source="github.com/livekit/livekit-wakeword",
+        note="latest-release URL documented upstream; pin to a "
+             "versioned release + hash after first PC download"),
+    ModelSpec(
+        id="silero_vad", role="vad", filename="silero_vad.onnx",
+        url="https://github.com/snakers4/silero-vad/raw/master/"
+            "src/silero_vad/data/silero_vad.onnx",
+        licence="MIT", approx_bytes=2_300_000,
+        source="github.com/snakers4/silero-vad",
+        note="master-branch raw file; pin to a tag/commit + hash "
+             "after first PC download"),
+    ModelSpec(
+        id="faster_whisper_small", role="stt",
+        filename="faster-whisper-small/model.bin",
+        url="https://huggingface.co/Systran/faster-whisper-small/"
+            "resolve/main/model.bin",
+        licence="MIT (code and Whisper weights)",
+        approx_bytes=480_000_000,
+        source="huggingface.co/Systran/faster-whisper-small",
+        note="multi-file model: config.json/tokenizer/vocabulary "
+             "download with the same consent step; tier sized to "
+             "hardware, small is the default"),
+    ModelSpec(
+        id="kokoro_82m", role="tts", filename="kokoro-v1_0.pth",
+        url="https://huggingface.co/hexgrad/Kokoro-82M/resolve/main/"
+            "kokoro-v1_0.pth",
+        licence="Apache-2.0 (code and weights)",
+        approx_bytes=330_000_000,
+        source="huggingface.co/hexgrad/Kokoro-82M",
+        note="voices pack downloads alongside; bm_george/hm_omega "
+             "are the chosen voices"),
+]
+
+
+def manifest_view() -> dict:
+    return {"models": [m.to_dict() for m in MANIFEST],
+            "total_approx_bytes": sum(m.approx_bytes for m in MANIFEST),
+            "unverified_hashes": [m.id for m in MANIFEST
+                                  if not m.hash_verified]}
+
+
+class DownloadError(RuntimeError):
+    pass
+
+
+@dataclass
+class DownloadResult:
+    status: str     # installed|already_present|needs_consent|
+    #                 unverified_hash|disk_full|checksum_failed|
+    #                 interrupted|error
+    detail: str = ""
+    path: str = ""
+    bytes_downloaded: int = 0
+
+
+def _default_opener(url: str, headers: Dict[str, str]):
+    req = urllib.request.Request(url, headers=headers)
+    resp = urllib.request.urlopen(req, timeout=60)  # noqa: S310 https
+    return resp.status, dict(resp.headers), resp
+
+
+class ModelDownloader:
+    """opener(url, headers) -> (status, headers, byte-iterator).
+    Injected in tests; production is urllib HTTPS with Range resume.
+    """
+
+    def __init__(self, models_dir: Path, *,
+                 opener: Callable = _default_opener,
+                 free_space: Optional[Callable[[Path], int]] = None,
+                 max_bytes: int = 2_000_000_000) -> None:
+        self.dir = Path(models_dir)
+        self.opener = opener
+        self.free_space = free_space or (
+            lambda p: shutil.disk_usage(
+                p if p.exists() else p.parent).free)
+        self.max_bytes = max_bytes
+
+    def installed(self, spec: ModelSpec) -> bool:
+        return (self.dir / spec.filename).is_file()
+
+    def download(self, spec: ModelSpec, *, consent: bool,
+                 allow_unverified: bool = False) -> DownloadResult:
+        if not consent:
+            return DownloadResult(
+                "needs_consent",
+                "voice models download only after you tap Download "
+                "in onboarding; nothing was fetched")
+        rel = PurePosixPath(spec.filename)
+        if rel.is_absolute() or ".." in rel.parts:
+            return DownloadResult("error", "unsafe model filename")
+        if not spec.url.startswith("https://"):
+            return DownloadResult("error", "model URL must be https")
+        if spec.sha256 and not spec.hash_verified:
+            return DownloadResult(
+                "unverified_hash",
+                "manifest hash is not verified; refusing to trust it")
+        if not spec.hash_verified and not allow_unverified:
+            return DownloadResult(
+                "unverified_hash",
+                f"{spec.id}: no verified checksum pinned yet; "
+                "onboarding must warn and ask before downloading")
+        dest = self.dir / spec.filename
+        if dest.is_file() and spec.sha256 and spec.hash_verified:
+            if self._sha_file(dest) == spec.sha256:
+                return DownloadResult("already_present",
+                                      path=str(dest))
+        if dest.is_file() and not spec.sha256:
+            return DownloadResult("already_present", path=str(dest))
+        # disk-space check before any network
+        try:
+            free = self.free_space(self.dir)
+        except OSError as exc:
+            return DownloadResult("error", f"disk check failed: {exc}")
+        needed = int(spec.approx_bytes * 1.2) + 50_000_000
+        if free < needed:
+            return DownloadResult(
+                "disk_full",
+                f"need ~{needed // 1_000_000}MB free, have "
+                f"{free // 1_000_000}MB; free space or pick the "
+                "smaller STT tier")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_name(dest.name + ".part")
+        existing = part.stat().st_size if part.exists() else 0
+        headers = {}
+        if existing:
+            headers["Range"] = f"bytes={existing}-"
+        try:
+            status, resp_headers, stream = self.opener(spec.url, headers)
+        except OSError as exc:
+            return DownloadResult(
+                "interrupted",
+                f"download interrupted ({exc}); partial file kept "
+                "for resume", bytes_downloaded=existing)
+        mode = "ab" if (existing and status == 206) else "wb"
+        if existing and status == 200:
+            existing = 0        # server ignored Range: restart safely
+        downloaded = existing
+        try:
+            with part.open(mode) as fh:
+                for chunk in stream:
+                    if not chunk:
+                        continue
+                    downloaded += len(chunk)
+                    if downloaded > self.max_bytes:
+                        return DownloadResult(
+                            "error",
+                            "download exceeded size cap; aborted, "
+                            "partial kept out of the models folder",
+                            bytes_downloaded=downloaded)
+                    fh.write(chunk)
+        except OSError as exc:
+            return DownloadResult(
+                "interrupted",
+                f"download interrupted ({exc}); resume will "
+                "continue from the partial file",
+                bytes_downloaded=downloaded)
+        if spec.sha256 and spec.hash_verified:
+            actual = self._sha_file(part)
+            if actual != spec.sha256:
+                bad = part.with_name(part.name + ".bad")
+                part.replace(bad)
+                return DownloadResult(
+                    "checksum_failed",
+                    "downloaded file does not match the pinned "
+                    "checksum; quarantined, not installed. Retry "
+                    "the download.",
+                    bytes_downloaded=downloaded)
+        part.replace(dest)       # atomic install
+        return DownloadResult("installed", path=str(dest),
+                              bytes_downloaded=downloaded)
+
+    @staticmethod
+    def _sha_file(path: Path) -> str:
+        h = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(_CHUNK), b""):
+                h.update(chunk)
+        return h.hexdigest()

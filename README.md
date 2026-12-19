@@ -1,6 +1,28 @@
-# Jarvis Assistant
+# JARVIS
 
-A full-stack Jarvis-style AI assistant featuring voice interaction, automation plugins, proactive routines, remote APIs, and desktop/mobile dashboards. This document explains how to set up the development environment, run the system, package deliverables, and understand the architecture for future contributions.
+A personal, profile-based Windows assistant: it uses your real
+desktop and Chrome like a human (no per-service connectors), works
+in the background on its own Task View desktop without stealing
+focus, remembers deeply, repairs itself behind tests, and stays
+lightweight. Everything personal lives in your profile folder;
+nothing about any one person is hard-coded. Free/open-source
+components only; see NOTICE.md. The project licence is still the
+maintainer's decision (see the placeholder LICENSE).
+
+Current product slices (see `docs/`): profile + nine broad toggles,
+human GUI operator, brain/memory, Windows-native layer, free-API
+model router, self-repair + laptop-off cloud queue + Tauri orb
+shell, and slice 8: big-AI escalation (ChatGPT/Claude/Gemini/Muse
+in Chrome, only when own models realistically cannot), full memory
+import (ChatGPT/Claude/Gemini/Muse exports, WhatsApp/Instagram
+export files), tiered memory brain with hybrid recall, background
+lanes, and hardening (offline drill, kill switch, audit chain,
+profile backup). Panel APIs live under `/api/panel/` (escalation,
+memory-import, memory-brain, background/lanes, hardening).
+
+Install (Windows, once built): per-user NSIS installer
+(`packaging/installer.nsi`), no admin, profile data kept on
+uninstall. Development: `python -m pytest tests/friday -q`.
 
 ---
 

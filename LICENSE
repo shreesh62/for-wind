@@ -1,0 +1,16 @@
+LICENCE DECISION PENDING - PLACEHOLDER, NOT A LICENCE GRANT
+
+The maintainer has not yet chosen the project licence for JARVIS.
+This file exists so packaging and community-release checklists do
+not silently ship without one, and so the decision is flagged
+rather than invented by a contributor or an AI.
+
+Until the maintainer replaces this file with a real licence text
+(for example MIT or Apache-2.0, after checking compatibility with
+every dependency in NOTICE.md), no licence is granted to copy,
+modify or redistribute this software beyond what applicable law
+already permits. Third-party components keep their own licences;
+see NOTICE.md.
+
+Maintainer action: choose the licence, replace this file with the
+full licence text, and update NOTICE.md in the same commit.

@@ -25,6 +25,7 @@ class OrbState(str, Enum):
     WAITING = "waiting"      # waiting for human (approval/CAPTCHA/2FA)
     ERROR = "error"
     OFFLINE = "offline"
+    BACKGROUND_BUSY = "background_busy"  # working, zero focus theft
 
 
 class VoicePipeline:

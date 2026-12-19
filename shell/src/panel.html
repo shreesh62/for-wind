@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Jarvis</title>
+<style>
+  body{font-family:system-ui,sans-serif;margin:0;padding:20px;
+    background:#10131a;color:#e8ecf4}
+  iframe{width:100%;height:calc(100vh - 90px);border:0;border-radius:12px}
+  button{background:#5b8cff;color:#fff;border:0;border-radius:8px;
+    padding:8px 14px;cursor:pointer}
+  #kill{background:#c0392b}
+</style></head>
+<body>
+<h2>Jarvis</h2>
+<p>
+  <button id="kill">Kill switch</button>
+  <span id="queue"></span>
+</p>
+<!-- The full panel UI is served by the daemon (slice 2) so shell
+     and browser always show the identical surface. -->
+<iframe src="http://127.0.0.1:8801/panel" title="Jarvis panel"></iframe>
+<script type="module">
+import { killSwitch, queueStatus } from "./bridge.js";
+document.getElementById("kill").addEventListener("click", async () => {
+  await killSwitch();
+  document.getElementById("queue").textContent = "Kill switch tripped.";
+});
+queueStatus().then((q) => {
+  const counts = q.queue && q.queue.counts ? q.queue.counts : {};
+  document.getElementById("queue").textContent =
+    "Cloud queue: " + JSON.stringify(counts);
+}).catch(() => {
+  document.getElementById("queue").textContent =
+    "Daemon offline — start JARVIS to see the panel.";
+});
+</script>
+</body></html>

@@ -1,0 +1,87 @@
+# Self-repair, laptop-off queue, shell, onboarding (slice 7)
+
+## Self-repair (`friday/repair/`)
+
+Diagnose (traceback / pytest failure / log) → patch proposal →
+isolated copy of the tree → targeted + golden tests in the copy →
+promote only on proof. Existing code is never deleted or replaced
+before the replacement passes. Consequential patches (safety,
+credentials, auth, payments, deletions, dependency changes, >5
+files) additionally need human approval. Every attempt is in a
+hash-chained audit trail; a rollback snapshot of the originals is
+kept; a per-error budget (default 3/day) and identical-patch loop
+detection stop thrash; the kill switch stops a repair at any stage
+and promotion rolls back if it fails mid-write. Settings:
+`repair.enabled`, `repair.require_approval_consequential`,
+`repair.max_attempts_per_error`. Panel: `GET /api/panel/repair`.
+
+## Laptop-off queue (`friday/cloudqueue/` + `cloudflare-queue/`)
+
+Optional, off by default (`cloud.queue_enabled`,
+`cloud.queue_url`). Local durable SQLite queue works fully offline:
+enqueue anytime, sync when online. The Cloudflare Worker + D1
+holds/prepares/researches while the laptop is off; GUI work is
+never executed in the cloud — it becomes ready and the desktop
+executes it on wake, exactly once (atomic claim), through the same
+operator pipeline and broad toggles. Idempotency keys make
+duplicate pushes/pulls/completions harmless; same key with a
+different payload is a conflict, surfaced, never silently merged.
+Tasks expire (max 30 days). Requests are HMAC-signed with a
+per-device secret from the credential broker (never in settings,
+logs, or the cloud payload); the cloud never holds passwords or
+sessions. Panel: `GET/POST /api/panel/queue`, `POST .../queue/sync`.
+Deploy steps for the free Cloudflare account are in
+`cloudflare-queue/README.md` — nothing deploys without sign-in.
+
+## Shell (`shell/`, Tauri 2)
+
+Orb always-on-top + panel window, autostart, signed updater via
+GitHub Releases (`latest.json` + minisign signature verified before
+install). Least-privilege capabilities: no window can touch the
+filesystem or shell; the daemon does that work. Frontend bridge
+talks only to the localhost panel API. Config is validated in
+tests (`friday/shell/validate.py`); the placeholder updater pubkey
+fails validation until `tauri signer generate` provides the real
+one. Build instructions in `shell/README.md` (Windows + Rust).
+
+## Packaging (`packaging/jarvis-daemon.spec`)
+
+PyInstaller `--onedir` daemon sidecar beside the shell, NSIS
+per-user installer, profile/models under `%APPDATA%\Jarvis`,
+secrets in Windows Credential Manager. Layout and build order in
+`packaging/README.md`.
+
+## Voice model onboarding (`friday/onboarding/`)
+
+One voice path: LiveKit `hey_jarvis` wake (Apache-2.0), Silero VAD
+(MIT), faster-whisper STT (MIT), Kokoro TTS (Apache-2.0). Models
+download once, only after explicit consent, with disk-space check,
+resume, size cap, and checksum verification when a verified hash
+is pinned. Hashes not yet verifiable are flagged in the manifest
+and onboarding warns before downloading — no invented hashes.
+Panel: `GET /api/panel/onboarding/models`.
+
+## New requirements: interfaces now, full build slice 8/9
+
+- Memory import (ChatGPT/Gemini/Muse/Claude exports):
+  `friday/brain/memory_import.py` contract + generic parser,
+  consent-gated, source-attributed (`import:<provider>`), deduped
+  into active profile memory, local only. Per-provider parsers +
+  review-before-import panel UI: slice 8.
+- Personal knowledge / people graph:
+  `friday/brain/people.py` local store (who, which app, what was
+  told whom, when, how JARVIS saw it), governed by broad Messaging
+  toggle + `people.learning_enabled` (default off), forget-person
+  supported. Frequent human-like GUI reading of WhatsApp Web /
+  Instagram in real Chrome (no connectors, no unofficial
+  libraries) + panel people view: slice 9. Sign-in needed on PC:
+  WhatsApp Web QR scan and Instagram login in his real Chrome
+  profile, done by Shreesh himself (WhatsApp message for help).
+- Background computer use: `friday/human/background.py` lane
+  contract + honest feasibility (CDP background tab yes, UIA
+  patterns partial, SendInput never background, virtual-desktop
+  placement partial via official IVirtualDesktopManager with a
+  user-created Task View desktop on his laptop, Cua escape hatch). Orb gains
+  `background_busy` state; panel `GET /api/panel/background`.
+  Zero cursor/focus theft is enforced by refusing foreground-only
+  actions in the background lane.

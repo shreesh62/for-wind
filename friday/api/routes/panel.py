@@ -76,7 +76,8 @@ class PanelState:
                  store: Optional[ProfileStore] = None,
                  broker: Optional[CredentialBroker] = None,
                  surface: Any = None,
-                 model_router: Any = None) -> None:
+                 model_router: Any = None,
+                 router_transport: Any = None) -> None:
         root = os.getenv("JARVIS_PROFILES_ROOT") or None
         if store is None and root is None and \
                 os.getenv("FRIDAY_DRY_RUN") == "1":
@@ -128,10 +129,61 @@ class PanelState:
         self.planner = GoalPlanner(
             fastpath=self.fastpath, routines=self.routines,
             privacy_router=self.privacy_router)
+        # Slice 6 model router: provider registry, paste-key vault
+        # (broker/keychain, values never returned), quota, routing
+        # explain, lifecycle, buddy budgets. Transport injected in
+        # tests (fake, no network/keys); production plain HTTPS.
+        from friday.router import RouterService
+        self.router_service = RouterService(
+            self.profile, self.broker, profile_dir,
+            transport=router_transport)
         self.scheduler = Scheduler(
             profile_dir, self.gate, runner=self._run_job,
             notify=lambda title, body: setattr(
                 self, "orb_state", OrbState.WAITING))
+        # Slice 7: laptop-off queue (local half), self-repair audit,
+        # voice-model onboarding manifest. Cloud sync transport is
+        # attached by the runtime only when the user enabled the
+        # queue and configured a Worker URL + broker secret.
+        from friday.cloudqueue import LocalQueue
+        from friday.repair import AuditTrail
+        self.profile_dir = profile_dir
+        self.cloud_queue = LocalQueue(profile_dir)
+        self.cloud_client = None
+        self.repair_audit = AuditTrail(
+            profile_dir / "repair" / "repair-audit.jsonl")
+        from friday.human.background import BackgroundSession
+        self.background = BackgroundSession()
+        # Slice 8: big-AI escalation + memory bridge, full memory
+        # import + people knowledge, memory brain, background
+        # lanes, hardening. GUI operator attaches on the PC; without
+        # it escalation reports background_unavailable honestly.
+        from friday.escalation import Escalator, GuiDelegationAdapter
+        from friday.escalation import MemoryBridge
+        from friday.hardening import HardeningController
+        from friday.human.lanes import LaneRouter
+        from friday.memory_brain import MemoryBrain
+        from friday.memory_import import MemoryImportStore
+        from friday.memory_import import PeopleKnowledge
+        settings = self.profile.settings or {}
+        self.memory_bridge = MemoryBridge(profile_dir)
+        self.escalator = Escalator(
+            GuiDelegationAdapter(operator=None),
+            bridge=self.memory_bridge,
+            allow_personal=bool(settings.get(
+                "escalation.allow_personal_context")),
+            memory=self.memory)
+        self.memory_import = MemoryImportStore(profile_dir)
+        self.people_knowledge = PeopleKnowledge(
+            profile_dir, self_name=self.profile.user_name or "")
+        self.memory_brain = MemoryBrain(profile_dir, consent={
+            "instagram": bool(settings.get("memory.domain_instagram")),
+            "whatsapp": bool(settings.get("memory.domain_whatsapp")),
+            "gmail": bool(settings.get("memory.domain_gmail")),
+        })
+        self.lanes = LaneRouter()
+        self.hardening = HardeningController(profile_dir,
+                                             kill=self.kill)
 
     def _run_job(self, job: Job) -> dict:
         """Scheduled work through the same fast path / operator."""
@@ -245,6 +297,57 @@ class MemoryCreate(BaseModel):
 
 class MemoryUpdate(BaseModel):
     text: str
+
+
+class ProviderKeySubmit(BaseModel):
+    # Write-only: stored via broker, never echoed in any response.
+    api_key: str
+
+
+class QueueCreate(BaseModel):
+    goal: str
+    kind: str = "gui"                # prepare | research | gui
+    payload: Optional[Dict[str, Any]] = None
+    idempotency_key: Optional[str] = None
+    ttl_seconds: float = 7 * 86400
+
+
+class EscalationAssess(BaseModel):
+    goal: str
+    kind: str = "general"
+    difficulty: int = 50
+    quality_needed: int = 70
+    context_tokens: int = 4000
+    sources_needed: int = 0
+    stakes: str = "normal"
+    deadline_s: float = 600.0
+
+
+class MemoryImportPreview(BaseModel):
+    filename: str = "export.json"
+    content_text: str = ""
+    account_label: str = "default"
+
+
+class CandidateReview(BaseModel):
+    decision: str                    # approve | reject
+
+
+class BrainRecall(BaseModel):
+    query: str
+    token_budget: int = 1200
+    person_id: str = ""
+    thread: str = ""
+
+
+class RouterExplain(BaseModel):
+    role: str = "executor"
+    sensitivity: str = "personal"
+    command: str = ""
+    routine: str = ""
+    est_context_tokens: int = 4096
+    needs_tools: bool = False
+    modalities: Optional[List[str]] = None
 
 
 # Fast-path routines as human GUI steps: open the site in the real
@@ -474,6 +577,61 @@ def build_router(ctx, auth) -> APIRouter:
         decision = planner.route(req.text)
         return {"route": decision.to_dict() if decision else None}
 
+    # -- model router (slice 6) --------------------------------------
+    @router.get("/router/providers", dependencies=[Depends(auth)])
+    async def router_providers() -> dict:
+        return {"providers": panel.router_service.providers_view()}
+
+    @router.post("/router/providers/{provider_id}/key",
+                 dependencies=[Depends(auth)])
+    async def router_store_key(provider_id: str,
+                               req: ProviderKeySubmit) -> dict:
+        try:
+            status = panel.router_service.store_key(
+                provider_id, req.api_key)
+        except KeyError:
+            raise HTTPException(404, f"unknown provider: {provider_id}")
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        return {"key": status}   # status only, never the value
+
+    @router.post("/router/providers/{provider_id}/test",
+                 dependencies=[Depends(auth)])
+    async def router_test_key(provider_id: str) -> dict:
+        try:
+            return {"key": panel.router_service.test_key(provider_id)}
+        except KeyError:
+            raise HTTPException(404, f"unknown provider: {provider_id}")
+
+    @router.delete("/router/providers/{provider_id}/key",
+                   dependencies=[Depends(auth)])
+    async def router_delete_key(provider_id: str) -> dict:
+        try:
+            return panel.router_service.delete_key(provider_id)
+        except KeyError:
+            raise HTTPException(404, f"unknown provider: {provider_id}")
+
+    @router.get("/router/models", dependencies=[Depends(auth)])
+    async def router_models() -> dict:
+        return {"models": panel.router_service.models_view()}
+
+    @router.post("/router/explain", dependencies=[Depends(auth)])
+    async def router_explain(req: RouterExplain) -> dict:
+        try:
+            return {"decision": panel.router_service.explain(
+                role=req.role, sensitivity=req.sensitivity,
+                command=req.command, routine=req.routine,
+                est_context_tokens=req.est_context_tokens,
+                needs_tools=req.needs_tools,
+                modalities=req.modalities)}
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+
+    @router.get("/router/lifecycle", dependencies=[Depends(auth)])
+    async def router_lifecycle() -> dict:
+        return {"lifecycle": panel.router_service.lifecycle_view(),
+                "buddy": panel.router_service.buddy_view()}
+
     @router.get("/jobs", dependencies=[Depends(auth)])
     async def list_jobs() -> dict:
         return {"jobs": [j.to_dict() for j in panel.scheduler.list(
@@ -558,6 +716,128 @@ def build_router(ctx, auth) -> APIRouter:
         if not panel.memory.delete(kind, ref):
             raise HTTPException(404, "no such memory item")
         return {"deleted": ref}
+
+    # -- slice 7: cloud queue, self-repair, onboarding ----------------
+    @router.get("/queue", dependencies=[Depends(auth)])
+    async def queue_status() -> dict:
+        settings = panel.profile.settings or {}
+        return {"queue": panel.cloud_queue.status_view(),
+                "enabled": bool(settings.get("cloud.queue_enabled")),
+                "configured": bool(settings.get("cloud.queue_url"))}
+
+    @router.post("/queue", dependencies=[Depends(auth)])
+    async def queue_create(req: QueueCreate) -> dict:
+        from friday.cloudqueue import ConflictError, QueueError
+        try:
+            task = panel.cloud_queue.enqueue(
+                req.goal, kind=req.kind, payload=req.payload,
+                idempotency_key=req.idempotency_key,
+                ttl_seconds=req.ttl_seconds)
+        except ConflictError as exc:
+            raise HTTPException(409, str(exc))
+        except QueueError as exc:
+            raise HTTPException(422, str(exc))
+        return {"task": task.to_dict()}
+
+    @router.post("/queue/sync", dependencies=[Depends(auth)])
+    async def queue_sync() -> dict:
+        if panel.cloud_client is None:
+            return {"sync": {"status": "not_configured",
+                             "detail": "enable the cloud queue and "
+                             "set cloud.queue_url + queue secret "
+                             "first; tasks stay safely local"}}
+        return {"sync": panel.cloud_client.sync()}
+
+    @router.get("/repair", dependencies=[Depends(auth)])
+    async def repair_status() -> dict:
+        entries = panel.repair_audit.entries()
+        return {"audit_ok": panel.repair_audit.verify(),
+                "entries": entries[-50:]}
+
+    @router.get("/background", dependencies=[Depends(auth)])
+    async def background_status() -> dict:
+        return {"background": panel.background.status(),
+                "orb_state": panel.background.orb_state(
+                    panel.orb_state.value)}
+
+    @router.get("/onboarding/models", dependencies=[Depends(auth)])
+    async def onboarding_models() -> dict:
+        from friday.onboarding import MANIFEST, manifest_view
+        from friday.onboarding import ModelDownloader
+        downloader = ModelDownloader(panel.profile_dir / "models")
+        view = manifest_view()
+        for item, spec in zip(view["models"], MANIFEST):
+            item["installed"] = downloader.installed(spec)
+        return {"onboarding": view}
+
+    # -- slice 8: escalation, memory import/brain, lanes, hardening --
+    @router.get("/escalation", dependencies=[Depends(auth)])
+    async def escalation_status() -> dict:
+        return {"escalation": panel.escalator.status_view()}
+
+    @router.post("/escalation/assess", dependencies=[Depends(auth)])
+    async def escalation_assess(req: EscalationAssess) -> dict:
+        from friday.escalation import EscalationRequest, assess
+        try:
+            decision = assess(EscalationRequest(
+                goal=req.goal, kind=req.kind,
+                difficulty=req.difficulty,
+                quality_needed=req.quality_needed,
+                context_tokens=req.context_tokens,
+                sources_needed=req.sources_needed,
+                stakes=req.stakes, deadline_s=req.deadline_s),
+                panel.escalator.own)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        return {"assessment": decision.to_dict()}
+
+    @router.get("/memory-import", dependencies=[Depends(auth)])
+    async def memory_import_status() -> dict:
+        return {"memory_import": panel.memory_import.status_view(),
+                "people": panel.people_knowledge.people()}
+
+    @router.post("/memory-import/preview",
+                 dependencies=[Depends(auth)])
+    async def memory_import_preview(req: MemoryImportPreview) -> dict:
+        return {"preview": panel.memory_import.preview(
+            req.content_text.encode(), req.filename,
+            account_label=req.account_label)}
+
+    @router.post("/memory-import/candidates/{fact_id}/review",
+                 dependencies=[Depends(auth)])
+    async def candidate_review(fact_id: str,
+                               req: CandidateReview) -> dict:
+        try:
+            return panel.memory_import.review_candidate(
+                fact_id, req.decision)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+
+    @router.get("/memory-brain", dependencies=[Depends(auth)])
+    async def memory_brain_status() -> dict:
+        return {"memory_brain": panel.memory_brain.status_view()}
+
+    @router.post("/memory-brain/recall", dependencies=[Depends(auth)])
+    async def memory_brain_recall(req: BrainRecall) -> dict:
+        return {"pack": panel.memory_brain.pack_context(
+            req.query, token_budget=req.token_budget,
+            person_id=req.person_id, thread=req.thread)}
+
+    @router.get("/background/lanes", dependencies=[Depends(auth)])
+    async def background_lanes() -> dict:
+        return {"lanes": panel.lanes.status_view(),
+                "background": panel.background.status()}
+
+    @router.get("/hardening", dependencies=[Depends(auth)])
+    async def hardening_status() -> dict:
+        return {"hardening": panel.hardening.status_view()}
+
+    @router.post("/hardening/offline-drill",
+                 dependencies=[Depends(auth)])
+    async def offline_drill() -> dict:
+        from friday.hardening import offline_drill as drill
+        return {"drill": drill(local_model=False,
+                               queue_available=True)}
 
     return router
 

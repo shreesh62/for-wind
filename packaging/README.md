@@ -54,3 +54,28 @@ the desktop app phase (deferred).
 - Build requires the same OS/arch as the target (Windows x64)
 - First build is slow (~minutes); subsequent builds faster
 - UPX compression reduces size (~50-100MB final)
+
+## Slice 7: daemon sidecar + NSIS layout (supersedes zip sharing)
+
+`packaging/jarvis-daemon.spec` is the product sidecar spec
+(--onedir, UPX off, no console, voice models excluded and
+downloaded on consent). Per-user layout, no admin:
+
+```text
+%LOCALAPPDATA%\Programs\Jarvis\
+  Jarvis.exe            Tauri shell (orb + panel, shell/)
+  jarvis-daemon\        PyInstaller --onedir sidecar
+  uninstall.exe         NSIS (keeps data by default)
+%APPDATA%\Jarvis\
+  Profiles\<name>\      profile, memory, queue, repair snapshots
+  Models\               voice models (consent download)
+  Cache\                disposable
+```
+
+Secrets: Windows Credential Manager only. Build order: PyInstaller
+sidecar, copy beside shell, `npm run tauri build` (NSIS currentUser
++ signed updater artifacts), publish installer + .sig + latest.json
+to GitHub Releases. Daemon autostart via Task Scheduler logon task
+in the interactive session, never a Windows service. Unsigned
+installers trigger SmartScreen; document More info -> Run anyway
+for early builds, never disable SmartScreen globally.

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Jarvis</title>
+<style>
+  html,body{margin:0;background:transparent;overflow:hidden;
+    font-family:system-ui,sans-serif}
+  #orb{width:72px;height:72px;margin:12px;border-radius:50%;
+    background:radial-gradient(circle at 35% 35%,#bcd7ff,#5b8cff 55%,#274b9f);
+    box-shadow:0 0 24px rgba(91,140,255,.55);cursor:pointer;
+    -webkit-app-region:drag}
+  #orb[data-state="listening"]{box-shadow:0 0 32px rgba(80,255,190,.8)}
+  #orb[data-state="acting"],#orb[data-state="thinking"]{
+    animation:pulse 1.2s ease-in-out infinite}
+  #orb[data-state="waiting"]{background:radial-gradient(circle at 35% 35%,#ffe9b8,#ffb84d 55%,#9f6a27)}
+  #orb[data-state="error"]{background:radial-gradient(circle at 35% 35%,#ffc4c4,#ff5b5b 55%,#9f2727)}
+  #orb[data-state="offline"]{filter:grayscale(.8);opacity:.7}
+  @keyframes pulse{50%{transform:scale(1.07)}}
+</style></head>
+<body>
+<div id="orb" data-state="idle" title="Jarvis — click for panel"></div>
+<script type="module">
+import { orbState } from "./bridge.js";
+const orb = document.getElementById("orb");
+orb.addEventListener("click", async () => {
+  try {
+    if (window.__TAURI__) await window.__TAURI__.core.invoke("open_panel");
+  } catch (e) { /* plain-browser preview: no shell */ }
+});
+async function poll() {
+  try {
+    const s = await orbState();
+    orb.dataset.state = s.state || "idle";
+  } catch (e) {
+    orb.dataset.state = "offline";
+  }
+}
+poll();
+setInterval(poll, 1500);
+</script>
+</body></html>

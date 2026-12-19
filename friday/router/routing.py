@@ -1,0 +1,401 @@
+"""Routing policy: smart, fast, never slower than a human.
+
+Decision order, all local arithmetic, no LLM call to choose an
+LLM, target <5ms:
+
+1. Fast path / routine bypass: deterministic GUI steps and known
+   routines need no model at all. Most commands end here.
+2. Privacy gate: secret -> local only; personal -> local or
+   Cloudflare-class no-train (NVIDIA/Gemini public-only unless the
+   profile toggle explicitly allows them); public -> any.
+3. Capability filter: role, modality, context fit, tools.
+4. Quota/health filter: key saved, breaker closed, quota headroom
+   including role reserves, lifecycle state not retired.
+5. Score: quality prior - latency penalty - quota scarcity -
+   failure rate; tie-break lower latency. Pins win while alive.
+
+Execution streams under a per-role deadline; a deadline miss or
+failure falls back exactly once to the next candidate, then
+reports honestly. Hedging is never used for personal data or
+scarce quota (and is off by default entirely in this slice).
+GUI-first human operation is unchanged: this router only chooses
+the thinking model; Gmail is still opened in Chrome, there are
+no service connectors here.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence
+
+from friday.profile.fastpath import FastPathRouter
+from friday.router.adapter import ChatResult
+from friday.router.lifecycle import Lifecycle, classify_error
+from friday.router.providers import (ModelSpec, ProviderRegistry,
+                                     ProviderSpec, Role, ROLE_BUDGETS,
+                                     Sensitivity)
+from friday.router.quota import HealthStore, QuotaLedger
+from friday.router.vault import KeyVault
+
+
+@dataclass
+class RouteRequest:
+    role: Role = Role.EXECUTOR
+    sensitivity: Sensitivity = Sensitivity.PERSONAL
+    command: str = ""              # for fastpath matching only
+    routine: str = ""              # known routine -> bypass
+    est_context_tokens: int = 4096
+    needs_tools: bool = False
+    modalities: Sequence[str] = ("text",)
+    hard: bool = False             # explicit hard task: reasoning up
+
+
+@dataclass
+class Candidate:
+    provider: str
+    model: str
+    score: float
+    reasons: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {"provider": self.provider, "model": self.model,
+                "score": round(self.score, 4),
+                "reasons": self.reasons}
+
+
+@dataclass
+class RouteDecision:
+    bypass: bool = False
+    bypass_routine: str = ""
+    primary: Optional[Candidate] = None
+    fallback: Optional[Candidate] = None
+    rejected: List[Dict[str, str]] = field(default_factory=list)
+    deadline_s: float = 0.0
+    decision_ms: float = 0.0
+    explain: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.bypass or self.primary is not None
+
+    def to_dict(self) -> dict:
+        return {"bypass": self.bypass,
+                "bypass_routine": self.bypass_routine,
+                "primary": self.primary.to_dict()
+                if self.primary else None,
+                "fallback": self.fallback.to_dict()
+                if self.fallback else None,
+                "rejected": self.rejected,
+                "deadline_s": self.deadline_s,
+                "decision_ms": round(self.decision_ms, 3),
+                "explain": self.explain}
+
+
+@dataclass
+class ExecuteResult:
+    ok: bool
+    text: str = ""
+    provider: str = ""
+    model: str = ""
+    tool_calls: List[Dict[str, Any]] = field(default_factory=list)
+    used_fallback: bool = False
+    bypass: bool = False
+    detail: str = ""
+    decision: Optional[RouteDecision] = None
+
+    def to_dict(self) -> dict:
+        return {"ok": self.ok, "text": self.text,
+                "provider": self.provider, "model": self.model,
+                "tool_calls": self.tool_calls,
+                "used_fallback": self.used_fallback,
+                "bypass": self.bypass, "detail": self.detail,
+                "decision": self.decision.to_dict()
+                if self.decision else None}
+
+
+class ModelRouter:
+    def __init__(self, registry: ProviderRegistry, vault: KeyVault,
+                 ledger: QuotaLedger, health: HealthStore,
+                 lifecycle: Optional[Lifecycle] = None,
+                 fastpath: Optional[FastPathRouter] = None) -> None:
+        self.registry = registry
+        self.vault = vault
+        self.ledger = ledger
+        self.health = health
+        self.lifecycle = lifecycle or Lifecycle()
+        self.fastpath = fastpath or FastPathRouter()
+        self._concurrency: Dict[str, threading.Semaphore] = {}
+        self._lock = threading.Lock()
+
+    # -- decision -------------------------------------------------------
+    def route(self, request: RouteRequest,
+              now: Optional[float] = None) -> RouteDecision:
+        started = time.perf_counter()
+        now = time.time() if now is None else now
+        decision = RouteDecision(
+            deadline_s=float(ROLE_BUDGETS[request.role]["deadline_s"]))
+        # 1. fastpath / routine bypass: no model at all.
+        if request.routine:
+            decision.bypass = True
+            decision.bypass_routine = request.routine
+            decision.explain = (
+                f"known routine {request.routine!r}: no model call")
+            decision.decision_ms = (time.perf_counter() - started) * 1000
+            return decision
+        if request.command:
+            fast = self.fastpath.route(request.command)
+            if fast.handled:
+                decision.bypass = True
+                decision.bypass_routine = fast.routine
+                decision.explain = (
+                    f"fast path {fast.routine!r}: deterministic GUI "
+                    "routine, no model call")
+                decision.decision_ms = \
+                    (time.perf_counter() - started) * 1000
+                return decision
+
+        pins = self._pins(request.role)
+        candidates: List[Candidate] = []
+        for spec in self.registry.all():
+            # 2. privacy gate
+            if not self.registry.privacy_allows(
+                    spec.id, request.sensitivity):
+                decision.rejected.append({
+                    "provider": spec.id, "model": "*",
+                    "reason": f"privacy: {request.sensitivity.value} "
+                              f"data not allowed on "
+                              f"{spec.privacy.value} provider"})
+                continue
+            if spec.needs_key and not self.vault.has_key(spec.id):
+                decision.rejected.append({
+                    "provider": spec.id, "model": "*",
+                    "reason": "no key saved"})
+                continue
+            for model in spec.models_for(request.role):
+                reject = self._capability_reject(
+                    spec, model, request)
+                if reject:
+                    decision.rejected.append({
+                        "provider": spec.id, "model": model.id,
+                        "reason": reject})
+                    continue
+                # 4. quota / health / lifecycle
+                allowed, why = self.health.breaker(
+                    spec.id, model.id).peek(now)
+                if not allowed:
+                    decision.rejected.append({
+                        "provider": spec.id, "model": model.id,
+                        "reason": f"breaker: {why}"})
+                    continue
+                if self._lifecycle_retired(request.role, spec.id,
+                                           model.id):
+                    decision.rejected.append({
+                        "provider": spec.id, "model": model.id,
+                        "reason": "lifecycle: retired"})
+                    continue
+                headroom, why = self.ledger.headroom(
+                    spec, request.role,
+                    est_tokens=request.est_context_tokens, now=now)
+                if not headroom:
+                    decision.rejected.append({
+                        "provider": spec.id, "model": model.id,
+                        "reason": f"quota: {why}"})
+                    continue
+                candidates.append(self._score(
+                    spec, model, request, pins, now))
+
+        candidates.sort(key=lambda c: (-c.score, c.provider, c.model))
+        if candidates:
+            decision.primary = candidates[0]
+        if len(candidates) > 1:
+            # Single fallback, prefer a different provider so one
+            # provider outage cannot take both.
+            decision.fallback = next(
+                (c for c in candidates[1:]
+                 if c.provider != candidates[0].provider),
+                candidates[1])
+        decision.explain = self._explain(request, decision)
+        decision.decision_ms = (time.perf_counter() - started) * 1000
+        return decision
+
+    def _pins(self, role: Role) -> set:
+        return {e.key() for e in self.lifecycle.chains.get(role, [])
+                if e.pinned and e.state != "retired"}
+
+    def _lifecycle_retired(self, role: Role, provider: str,
+                           model: str) -> bool:
+        return any(e.key() == (provider, model)
+                   and e.state == "retired"
+                   for e in self.lifecycle.chains.get(role, []))
+
+    @staticmethod
+    def _capability_reject(spec: ProviderSpec, model: ModelSpec,
+                           request: RouteRequest) -> str:
+        if request.est_context_tokens > model.context:
+            return (f"context {request.est_context_tokens} exceeds "
+                    f"model context {model.context}; compact first")
+        for modality in request.modalities:
+            if modality not in model.modalities:
+                return f"modality {modality} not supported"
+        if request.needs_tools and not model.tools:
+            return "tool calling not supported"
+        return ""
+
+    def _score(self, spec: ProviderSpec, model: ModelSpec,
+               request: RouteRequest, pins: set,
+               now: float) -> Candidate:
+        health = self.health.health(spec.id, model.id)
+        budget = ROLE_BUDGETS[request.role]
+        quality = model.quality * float(budget["quality_weight"])
+        latency_penalty = min(
+            0.5, health.latency_ewma_s
+            / max(1.0, float(budget["deadline_s"])) * 0.5)
+        scarcity = self.ledger.scarcity(spec, now) * 0.2
+        failure = (1.0 - health.success_ewma) * 0.5
+        tool_penalty = (1.0 - health.tool_valid_ewma) * 0.2 \
+            if request.needs_tools else 0.0
+        score = quality - latency_penalty - scarcity - failure \
+            - tool_penalty
+        reasons = [f"quality {quality:.2f}",
+                   f"latency ewma {health.latency_ewma_s:.2f}s",
+                   f"success ewma {health.success_ewma:.2f}"]
+        if (spec.id, model.id) in pins:
+            score += 10.0     # pin wins while alive
+            reasons.append("pinned by user")
+        if spec.privacy.value == "local":
+            reasons.append("local")
+        return Candidate(spec.id, model.id, score, reasons)
+
+    @staticmethod
+    def _explain(request: RouteRequest,
+                 decision: RouteDecision) -> str:
+        if decision.primary is None:
+            return (f"no eligible model for {request.role.value} / "
+                    f"{request.sensitivity.value}: "
+                    f"{len(decision.rejected)} candidates rejected "
+                    "(see rejected list); add a key, wait for quota "
+                    "reset, or use a local model")
+        text = (f"{request.role.value}/{request.sensitivity.value} "
+                f"-> {decision.primary.provider}/"
+                f"{decision.primary.model} "
+                f"(score {decision.primary.score:.3f}: "
+                f"{', '.join(decision.primary.reasons)})")
+        if decision.fallback:
+            text += (f"; fallback {decision.fallback.provider}/"
+                     f"{decision.fallback.model}")
+        return text
+
+    # -- execution --------------------------------------------------------
+    def _semaphore(self, spec: ProviderSpec) -> threading.Semaphore:
+        with self._lock:
+            return self._concurrency.setdefault(
+                spec.id,
+                threading.Semaphore(max(1, spec.quota.concurrency)))
+
+    def execute(self, request: RouteRequest,
+                messages: List[dict], *,
+                tools: Optional[List[dict]] = None,
+                tool_choice: Any = None,
+                structured: bool = False,
+                now: Optional[float] = None) -> ExecuteResult:
+        decision = self.route(request, now=now)
+        if decision.bypass:
+            return ExecuteResult(
+                ok=True, bypass=True, decision=decision,
+                detail=decision.explain)
+        if decision.primary is None:
+            return ExecuteResult(ok=False, decision=decision,
+                                 detail=decision.explain)
+        attempts = [decision.primary]
+        if decision.fallback is not None:
+            attempts.append(decision.fallback)   # exactly one fallback
+        last_detail = ""
+        for index, candidate in enumerate(attempts):
+            result = self._attempt(candidate, request, messages,
+                                   tools=tools,
+                                   tool_choice=tool_choice,
+                                   structured=structured, now=now)
+            if result.ok:
+                return ExecuteResult(
+                    ok=True, text=result.text,
+                    provider=candidate.provider,
+                    model=candidate.model,
+                    tool_calls=result.tool_calls,
+                    used_fallback=index > 0, decision=decision)
+            last_detail = result.detail or result.error_kind
+        return ExecuteResult(
+            ok=False, decision=decision,
+            detail=f"primary and fallback failed: {last_detail}")
+
+    def _attempt(self, candidate: Candidate, request: RouteRequest,
+                 messages: List[dict], *, tools, tool_choice,
+                 structured, now) -> ChatResult:
+        spec = self.registry.get(candidate.provider)
+        breaker = self.health.breaker(spec.id, candidate.model)
+        allowed, why = breaker.allows(now)
+        if not allowed:
+            return ChatResult(ok=False, status=0, error_kind=why,
+                              detail=f"breaker {why}")
+        semaphore = self._semaphore(spec)
+        if not semaphore.acquire(timeout=decision_timeout(request)):
+            return ChatResult(ok=False, status=0,
+                              error_kind="concurrency",
+                              detail="provider concurrency cap reached")
+        try:
+            adapter = self.vault.adapter(spec.id)
+            reasoning = "high" if request.hard else None
+            if request.role is Role.EMBEDDINGS:
+                text = "\n".join(str(m.get("content", ""))
+                                 for m in messages)
+                result = adapter.embeddings(
+                    candidate.model, [text],
+                    timeout_s=decision_timeout(request))
+            else:
+                result = adapter.chat(
+                    candidate.model, messages, role=request.role,
+                    tools=tools, tool_choice=tool_choice,
+                    reasoning=reasoning, structured=structured,
+                    timeout_s=decision_timeout(request))
+        except Exception as exc:  # transport must never crash routing
+            result = ChatResult(
+                ok=False, status=0,
+                detail=f"transport exception {type(exc).__name__}")
+        finally:
+            semaphore.release()
+        # Deadline honesty: a slow success past deadline counts as a
+        # miss for health purposes but is still returned if usable.
+        error = classify_error(
+            result.status, result.headers,
+            detail=result.detail,
+            empty=(result.status == 200 and not result.ok),
+            tool_valid=result.tool_json_valid, now=now)
+        result.error_kind = error.kind
+        self.ledger.record(spec, candidate.model, request.role,
+                           ok=result.ok,
+                           tokens_in=result.tokens_in,
+                           tokens_out=result.tokens_out, now=now)
+        self.health.observe(
+            spec.id, candidate.model, ok=result.ok,
+            latency_s=result.latency_s,
+            tool_valid=result.tool_json_valid,
+            error_kind="" if result.ok else error.kind,
+            retry_after_s=error.retry_after_s, now=now)
+        if error.sunset_at:
+            self.lifecycle.on_sunset(spec.id, candidate.model,
+                                     error.sunset_at,
+                                     error.successor, now=now)
+        if error.kind == "retired":
+            self.lifecycle.on_retired(spec.id, candidate.model,
+                                      now=now)
+        if error.kind == "key_invalid":
+            self.lifecycle.notify(
+                f"{spec.name} rejected the saved key; check it in "
+                "Settings -> Providers. Routing avoids it until "
+                "the key changes.", kind="key")
+        return result
+
+
+def decision_timeout(request: RouteRequest) -> float:
+    return float(ROLE_BUDGETS[request.role]["deadline_s"])

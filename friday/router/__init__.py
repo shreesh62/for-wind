@@ -1,23 +1,57 @@
-"""Request Router — classifies intent and routes to JARVIS or FRIDAY mode.
+"""Router package.
 
-JARVIS = Assistant Mode (fast, conversational, no agent loop)
-FRIDAY = Agent Mode (perception, planning, execution, verification)
+Two routers, one coherent surface:
 
-Complexity Levels:
-- Level 0: Simple questions → JARVIS → Response (no planning, no verification)
-- Level 1: Simple actions → FRIDAY → Action → Verify → Done
-- Level 2: Multi-step tasks → FRIDAY → Mini Plan → Execute → Verify
-- Level 3: Complex goals → FRIDAY → Full Agent Loop (Observe Plan Act Verify Repair)
-
-Principle: Default to JARVIS. Use FRIDAY only when execution is required.
+- Request router (original): classifies intent, JARVIS vs FRIDAY
+  mode, complexity levels. Default to JARVIS.
+- Model router (slice 6): which thinking model serves a role --
+  provider registry (NVIDIA, Groq, Gemini, Cloudflare, OpenRouter,
+  SambaNova, local llama.cpp/Ollama), paste-key vault via the
+  credential broker, quota ledger, circuit breaker, privacy ->
+  capability -> quota -> score routing, auto model lifecycle, and
+  buddy CPU/RAM budgets. GUI-first human operation is unchanged:
+  this chooses the brain, Gmail still opens in Chrome.
 """
 
 from friday.router.classifier import RequestClassifier, ComplexityLevel, RequestMode
 from friday.router.request_router import RequestRouter
+from friday.router.providers import (
+    ModelSpec, PrivacyClass, ProviderRegistry, ProviderSpec,
+    QuotaSpec, Role, Sensitivity,
+)
+from friday.router.adapter import (
+    ChatResult, OpenAIAdapter, TransportResponse, redact,
+    urllib_transport,
+)
+from friday.router.vault import KeyStatus, KeyVault
+from friday.router.quota import Breaker, Health, HealthStore, QuotaLedger
+from friday.router.lifecycle import (
+    CanaryResult, ChainEntry, Lifecycle, classify_error,
+    diff_catalogue, parse_deprecation_headers, run_canary,
+)
+from friday.router.buddy import (
+    BuddyBudgets, LocalModelCaps, LocalModelResidency, Presence,
+    WindowsQoS, background_decision, local_model_caps,
+)
+from friday.router.routing import (
+    Candidate, ExecuteResult, ModelRouter, RouteDecision, RouteRequest,
+)
+from friday.router.service import RouterService
 
 __all__ = [
-    "RequestClassifier",
-    "ComplexityLevel",
-    "RequestMode",
+    "RequestClassifier", "ComplexityLevel", "RequestMode",
     "RequestRouter",
+    "ModelSpec", "PrivacyClass", "ProviderRegistry", "ProviderSpec",
+    "QuotaSpec", "Role", "Sensitivity",
+    "ChatResult", "OpenAIAdapter", "TransportResponse", "redact",
+    "urllib_transport",
+    "KeyStatus", "KeyVault",
+    "Breaker", "Health", "HealthStore", "QuotaLedger",
+    "CanaryResult", "ChainEntry", "Lifecycle", "classify_error",
+    "diff_catalogue", "parse_deprecation_headers", "run_canary",
+    "BuddyBudgets", "LocalModelCaps", "LocalModelResidency",
+    "Presence", "WindowsQoS", "background_decision",
+    "local_model_caps",
+    "Candidate", "ExecuteResult", "ModelRouter", "RouteDecision",
+    "RouteRequest", "RouterService",
 ]
