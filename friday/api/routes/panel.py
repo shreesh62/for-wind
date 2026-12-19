@@ -29,6 +29,9 @@ from friday.profile import (
     ProfileGate,
     ProfileStore,
 )
+from friday.human import (
+    HumanOperator, KillSwitch, RoutineStep, RoutineStore,
+)
 from friday.voice import OrbState, VoicePipeline
 
 UI_FILE = Path(__file__).resolve().parents[2] / "ui" / "panel.html"
@@ -67,7 +70,8 @@ class PanelState:
 
     def __init__(self, profile: Optional[Profile] = None,
                  store: Optional[ProfileStore] = None,
-                 broker: Optional[CredentialBroker] = None) -> None:
+                 broker: Optional[CredentialBroker] = None,
+                 surface: Any = None) -> None:
         root = os.getenv("JARVIS_PROFILES_ROOT") or None
         if store is None and root is None and \
                 os.getenv("FRIDAY_DRY_RUN") == "1":
@@ -93,6 +97,20 @@ class PanelState:
         self.voice = VoicePipeline(self.profile)
         self.onboarded = bool(self.profile.user_name
                               and self.profile.user_name != "default")
+        # Slice 3: human operator. Surface is injected by the runtime
+        # on the user's PC (real Chrome/desktop); without one, operator
+        # tasks queue honestly instead of pretending to act.
+        self.kill = KillSwitch()
+        profile_dir = self.store.profile_dir(
+            self.profile.user_name or "default")
+        self.routines = RoutineStore(profile_dir)
+        self.surface = surface
+        self.operator = (
+            HumanOperator(surface, self.gate, routines=self.routines,
+                          kill=self.kill, pace_seconds=0.15,
+                          on_orb=lambda s: setattr(
+                              self, "orb_state", OrbState(s)))
+            if surface is not None else None)
 
     def save(self) -> None:
         self.store.save(self.profile)
@@ -150,6 +168,31 @@ class CommandSubmit(BaseModel):
 
 class OrbUpdate(BaseModel):
     state: str
+
+
+class OperatorStep(BaseModel):
+    action: str
+    target: str = ""
+    text: str = ""
+    expect: str = ""
+
+
+class OperatorRun(BaseModel):
+    goal: str
+    toggle: str = "browser"
+    steps: Optional[List[OperatorStep]] = None
+
+
+# Fast-path routines as human GUI steps: open the site in the real
+# browser like a person. No Gmail/Maps API anywhere in this path.
+_FAST_STEPS = {
+    "open_gmail": [RoutineStep("open", "https://mail.google.com",
+                               expect="Inbox")],
+    "open_maps": [RoutineStep("open", "https://maps.google.com",
+                              expect="Maps")],
+    "open_youtube": [RoutineStep("open", "https://www.youtube.com",
+                                 expect="YouTube")],
+}
 
 
 def build_router(ctx, auth) -> APIRouter:
@@ -268,6 +311,14 @@ def build_router(ctx, auth) -> APIRouter:
         fast = panel.fastpath.route(req.text)
         if fast.handled:
             panel.orb_state = OrbState.ACTING
+            steps = _FAST_STEPS.get(fast.routine)
+            if panel.operator is not None and steps:
+                toggle = "email" if fast.routine == "open_gmail" \
+                    else "browser"
+                result = panel.operator.run(req.text, toggle, steps)
+                return {"path": "fast", "routine": fast.routine,
+                        "args": fast.args, "task": None,
+                        "operator": result.to_dict()}
             return {"path": "fast", "routine": fast.routine,
                     "args": fast.args, "task": None}
         task = _submit_task(panel, ctx, req.text)
@@ -284,6 +335,36 @@ def build_router(ctx, auth) -> APIRouter:
         if task is None:
             raise HTTPException(404, "no such task")
         return {"task": task.to_dict()}
+
+    # -- human operator (slice 3) ---------------------------------------
+    @router.post("/operator/run", dependencies=[Depends(auth)])
+    async def operator_run(req: OperatorRun) -> dict:
+        if req.toggle not in TOGGLES:
+            raise HTTPException(404, f"unknown toggle: {req.toggle}")
+        if panel.operator is None:
+            task = _submit_task(panel, ctx, req.goal)
+            return {"status": "queued", "task": task.to_dict(),
+                    "detail": "no surface attached on this machine yet"}
+        steps = ([RoutineStep(s.action, s.target, s.text, s.expect)
+                  for s in req.steps] if req.steps else None)
+        result = panel.operator.run(req.goal, req.toggle, steps)
+        return {"status": result.status, "operator": result.to_dict()}
+
+    @router.get("/routines", dependencies=[Depends(auth)])
+    async def list_routines() -> dict:
+        return {"routines": [r.to_dict() for r in panel.routines.list()]}
+
+    @router.post("/kill", dependencies=[Depends(auth)])
+    async def kill_switch() -> dict:
+        panel.kill.trip()
+        panel.orb_state = OrbState.ERROR
+        return {"killed": True}
+
+    @router.post("/kill/reset", dependencies=[Depends(auth)])
+    async def kill_reset() -> dict:
+        panel.kill.reset()
+        panel.orb_state = OrbState.IDLE
+        return {"killed": False}
 
     @router.get("/orb", dependencies=[Depends(auth)])
     async def get_orb() -> dict:

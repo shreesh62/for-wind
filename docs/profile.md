@@ -79,3 +79,19 @@ Kokoro TTS with Piper fallback, half-duplex with barge-in. All
 lazy-loaded, off unless the Voice listening toggle is on, models
 download once during onboarding (free, on-device). Credential API
 returns handles and audit events only; values never leave the broker.
+
+## Human operator (slice 3)
+
+JARVIS uses the laptop like a human: no Gmail API, no Maps API, no
+service connectors. It opens real Chrome/apps, perceives the screen
+structure (DOM/UI Automation, OCR/vision fallback), acts, re-observes
+and demands evidence each step worked. Layout changed? It repairs:
+re-observe, fuzzy re-resolve, re-plan. Successful tasks become learned
+routines in your profile folder (`routines.json`) and replay fast with
+verification; routines invalidate themselves when layouts change.
+
+Governance is the nine broad toggles: say yes to email once, then
+JARVIS just uses Gmail in Chrome. Kill switch: `POST /api/panel/kill`.
+Operator API: `POST /api/panel/operator/run`, `GET /api/panel/routines`.
+On your PC the runtime attaches the real Chrome/desktop surface; until
+then operator tasks queue honestly instead of pretending to act.
