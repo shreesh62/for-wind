@@ -9,8 +9,10 @@ never leave the broker.
 
 from __future__ import annotations
 
+import json
 import os
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,12 +54,17 @@ class Approval:
     status: str = "pending"          # pending|approved|always|denied
     task_id: str = ""
     binding: str = ""                # exact action+amount+target
+    created_at: float = field(default_factory=time.time)
+    expires_at: float = field(
+        default_factory=lambda: time.time() + 86400)
 
     def to_dict(self) -> dict:
         return {"id": self.id, "toggle": self.toggle,
                 "action": self.action, "detail": self.detail,
                 "amount": self.amount, "status": self.status,
-                "task_id": self.task_id, "binding": self.binding}
+                "task_id": self.task_id, "binding": self.binding,
+                "created_at": self.created_at,
+                "expires_at": self.expires_at}
 
 
 @dataclass
@@ -113,12 +120,30 @@ class PanelState:
             existing = self.store.list_profiles()
             chosen = active or (existing[0] if existing else None)
             self._profile_slug = chosen
-            self.profile = (self.store.load(chosen) if chosen
-                            else Profile(user_name="default"))
+            self.degraded_notices = []
+            if chosen:
+                try:
+                    self.profile = self.store.load(chosen)
+                except Exception as exc:
+                    quarantined = self.store.quarantine(chosen)
+                    self.degraded_notices.append(
+                        f"profile.toml was corrupt/empty ({exc}); "
+                        f"quarantined to {quarantined}, booted "
+                        "degraded with a fresh identity in the same "
+                        "folder; memory/jobs untouched")
+                    self.profile = Profile(user_name=chosen)
+                    try:
+                        self.store.save(self.profile)
+                    except Exception:
+                        pass
+            else:
+                self.profile = Profile(user_name="default")
             if not existing:
                 self.store.create(self.profile)
             elif active is None:
                 self.store.set_active(self.profile.user_name)
+        if not hasattr(self, "degraded_notices"):
+            self.degraded_notices = []
         self.gate = ProfileGate(self.profile)
         self.broker = broker or CredentialBroker(self.profile)
         self.fastpath = FastPathRouter()
@@ -150,6 +175,7 @@ class PanelState:
         self.broker.attach_index(
             profile_dir / "credentials-index.json")
         self.routines = RoutineStore(profile_dir)
+        self._load_inbox()
         # Production surface factory (anti-nerf #1): win32-guarded
         # DesktopSurface + CDP real Chrome, honest failure. Tests
         # inject a surface or run off-Windows/dry-run and never
@@ -177,6 +203,7 @@ class PanelState:
                           on_orb=lambda s: setattr(
                               self, "orb_state", OrbState(s)))
             if surface is not None else None)
+        self._quarantine_corrupt_dbs(profile_dir)
         self.memory = ProfileMemory(profile_dir)
         self.quota = QuotaLedger(profile_dir)
         # Paste-key router powers tasks (#2): RouterService first,
@@ -326,6 +353,97 @@ class PanelState:
                                  decision),
             model_answer=lambda text: self._model_answer(text),
             classifier=model_classifier(self.router_adapter))
+
+    def _quarantine_corrupt_dbs(self, profile_dir) -> None:
+        """Corrupt DB must not brick boot (D-H2): quarantine + notice."""
+        import sqlite3 as _sq
+        candidates = [profile_dir / name for name in (
+            "brain.db", "memory_brain.db", "cloud-queue.db",
+            "escalation.db", "router.db", "memory_import.db",
+            "people_knowledge.db")]
+        candidates.append(profile_dir / "memory" / "memory.db")
+        for path in candidates:
+            if not path.is_file() or path.stat().st_size == 0:
+                continue
+            bad = False
+            try:
+                head = path.read_bytes()[:16]
+                if not head.startswith(b"SQLite format 3"):
+                    bad = True
+                else:
+                    conn = _sq.connect(f"file:{path}?mode=ro",
+                                       uri=True)
+                    row = conn.execute(
+                        "PRAGMA integrity_check").fetchone()
+                    conn.close()
+                    bad = not row or row[0] != "ok"
+            except Exception:
+                bad = True
+            if bad:
+                stamp = int(time.time())
+                for suffix in ("", "-wal", "-shm"):
+                    src = Path(str(path) + suffix)
+                    if src.is_file():
+                        src.replace(Path(
+                            str(path) + f".corrupt-{stamp}" + suffix))
+                self.degraded_notices.append(
+                    f"{path.name} was corrupt; quarantined as "
+                    f"{path.name}.corrupt-{stamp} and recreated; "
+                    "other profile data untouched")
+
+    # -- approvals/tasks persistence (D-H3) --
+    def _inbox_path(self):
+        return self.profile_dir / "approvals-tasks.json"
+
+    def persist_inbox(self) -> None:
+        try:
+            data = {"approvals": [a.to_dict()
+                                  for a in self.approvals.values()],
+                    "tasks": [t.to_dict()
+                              for t in self.tasks.values()]}
+            path = self._inbox_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            tmp.replace(path)
+        except Exception:
+            pass
+
+    def _load_inbox(self) -> None:
+        path = self._inbox_path()
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            now = time.time()
+            for item in data.get("approvals", []):
+                approval = Approval(
+                    item["id"], item["toggle"], item["action"],
+                    item.get("detail", ""), item.get("amount"),
+                    item.get("status", "pending"),
+                    item.get("task_id", ""), item.get("binding", ""),
+                    item.get("created_at", now),
+                    item.get("expires_at", now + 86400))
+                if approval.status == "pending" and \
+                        approval.expires_at < now:
+                    approval.status = "expired"
+                self.approvals[approval.id] = approval
+            for item in data.get("tasks", []):
+                task = PanelTask(
+                    item["id"], item["goal"],
+                    item.get("status", "queued"),
+                    item.get("result", ""), item.get("toggle", "browser"),
+                    item.get("approval_id", ""), item.get("lane", ""),
+                    item.get("evidence", {}))
+                if task.status == "running":
+                    task.status = "queued"
+                    task.result = ("interrupted by restart; queued "
+                                   "again, not lost")
+                self.tasks[task.id] = task
+        except Exception as exc:
+            self.degraded_notices.append(
+                f"approvals/tasks inbox unreadable ({exc}); "
+                "started with empty inbox")
 
     def _wire_agents(self) -> None:
         import asyncio as _asyncio
@@ -601,6 +719,8 @@ class PanelState:
             "presets": sorted(PRESETS),
             "standing_rules": [r.to_dict() for r in p.standing_rules],
             "orb_state": self.orb_state.value,
+            "degraded_notices": list(
+                getattr(self, "degraded_notices", [])),
         }
 
 
@@ -674,6 +794,19 @@ class JobCreate(BaseModel):
     daily_time: str = ""
     watch_path: str = ""
     missed_policy: str = "run_once"
+    weekday: Optional[int] = None
+
+
+class JobUpdate(BaseModel):
+    goal: Optional[str] = None
+    toggle: Optional[str] = None
+    kind: Optional[str] = None
+    run_at: Optional[float] = None
+    interval_seconds: Optional[int] = None
+    daily_time: Optional[str] = None
+    watch_path: Optional[str] = None
+    missed_policy: Optional[str] = None
+    weekday: Optional[int] = None
 
 
 class MemoryCreate(BaseModel):
@@ -762,9 +895,10 @@ class VoiceDownload(BaseModel):
 class EscalationRun(BaseModel):
     model_config = ConfigDict(extra="forbid")
     goal: str = Field(min_length=1, max_length=4000)
-    kind: str = "reasoning"
+    kind: str = "general"
     difficulty: int = 80
     sensitivity: str = "public"
+    confirm_personal: bool = False
 
 
 class RepairPropose(BaseModel):
@@ -809,6 +943,24 @@ def _decide_approval(panel: PanelState, ctx, approval_id: str,
     approval = panel.approvals.get(approval_id)
     if approval is None or approval.status != "pending":
         raise HTTPException(404, "no such pending approval")
+    if approval.expires_at and approval.expires_at < time.time():
+        approval.status = "expired"
+        panel.persist_inbox()
+        raise HTTPException(410, "approval expired; ask again")
+    from friday.mechanisms import exact_approval_binding
+    expected = exact_approval_binding(
+        approval.action, approval.amount, approval.detail)
+    task = panel.tasks.get(approval.task_id) \
+        if approval.task_id else None
+    if approval.binding and approval.binding != expected:
+        raise HTTPException(
+            409, "approval binding mismatch: action changed since "
+                 "approval was created; refusing")
+    if task is not None and approval.action.startswith("task:") \
+            and task.goal != approval.detail:
+        raise HTTPException(
+            409, "task goal changed since approval was created; "
+                 "refusing to execute mutated goal")
     if decision == "deny":
         approval.status = "denied"
     elif decision == "once":
@@ -827,6 +979,12 @@ def _decide_approval(panel: PanelState, ctx, approval_id: str,
         raise HTTPException(422, "decision must be once|always|deny")
     if not any(a.status == "pending" for a in panel.approvals.values()):
         panel.orb_state = OrbState.IDLE
+    terminal_result = None
+    if decision in ("once", "always") and \
+            approval.action.startswith("terminal:"):
+        command = approval.action[len("terminal:"):]
+        result = panel.terminal.run_string(command, approved=True)
+        terminal_result = result.to_dict()
     task_view = None
     if approval.task_id and approval.task_id in panel.tasks:
         task = panel.tasks[approval.task_id]
@@ -836,7 +994,9 @@ def _decide_approval(panel: PanelState, ctx, approval_id: str,
         elif not panel.kill.tripped:
             _execute_task(panel, ctx, task)
         task_view = task.to_dict()
+    panel.persist_inbox()
     return {"approval": approval.to_dict(), "task": task_view,
+            "terminal_result": terminal_result,
             "standing_rules": [r.to_dict()
                                for r in panel.profile.standing_rules]}
 
@@ -942,6 +1102,7 @@ def build_router(ctx, auth) -> APIRouter:
                 req.action, req.amount, req.detail))
         panel.approvals[approval.id] = approval
         panel.orb_state = OrbState.WAITING
+        panel.persist_inbox()
         return {"decision": decision.to_dict(),
                 "approval": approval.to_dict()}
 
@@ -978,9 +1139,10 @@ def build_router(ctx, auth) -> APIRouter:
             raise HTTPException(422, "command must not be empty")
         from friday.conversation.parser import parse as _parse_cmd
         _parsed = _parse_cmd(text)
-        _conversational = _parsed.intent not in (
-            "operator_task", "answer") or _parsed.consequential \
-            or bool(_parsed.needs)
+        # Answer intents (negation, gibberish, identity, clarify)
+        # must never fall through to the operator queue.
+        _conversational = _parsed.intent != "operator_task" \
+            or _parsed.consequential or bool(_parsed.needs)
         if panel.kill.tripped and not _conversational:
             raise HTTPException(
                 409, "kill switch is tripped; reset it to continue")
@@ -1003,8 +1165,9 @@ def build_router(ctx, auth) -> APIRouter:
             text, profile=panel.profile, memory=panel.memory,
             router_providers=panel.router_service.providers_view(),
             surface_attached=panel.operator is not None)
-        panel.memory.add_event(f"Command: {text}", kind="command",
-                               source="user")
+        from friday.secrets_text import redact as _redact_cmd
+        panel.memory.add_event(f"Command: {_redact_cmd(text)}",
+                               kind="command", source="user")
         if decision.mode == "answer":
             panel.orb_state = OrbState.IDLE
             answer = decision.answer
@@ -1272,9 +1435,21 @@ def build_router(ctx, auth) -> APIRouter:
                 run_at=req.run_at,
                 interval_seconds=req.interval_seconds,
                 daily_time=req.daily_time, watch_path=req.watch_path,
-                missed_policy=req.missed_policy))
+                missed_policy=req.missed_policy, weekday=req.weekday))
         except ValueError as exc:
             raise HTTPException(422, str(exc))
+        return {"job": job.to_dict()}
+
+    @router.put("/jobs/{job_id}", dependencies=[Depends(auth)])
+    @router.patch("/jobs/{job_id}", dependencies=[Depends(auth)])
+    async def update_job(job_id: str, req: JobUpdate) -> dict:
+        try:
+            job = panel.scheduler.update(
+                job_id, **req.model_dump(exclude_none=True))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        if job is None:
+            raise HTTPException(404, "no such active job")
         return {"job": job.to_dict()}
 
     @router.delete("/jobs/{job_id}", dependencies=[Depends(auth)])
@@ -1315,6 +1490,11 @@ def build_router(ctx, auth) -> APIRouter:
     async def memory_add(req: MemoryCreate) -> dict:
         if not req.text.strip():
             raise HTTPException(422, "memory text must not be empty")
+        from friday.secrets_text import contains_secret
+        if contains_secret(req.text):
+            raise HTTPException(
+                422, "secret values are never stored in memory; "
+                     "use the credential broker")
         if req.kind == "fact":
             ref = panel.memory.add_fact(req.text, source=req.source)
             brain = panel.memory_brain.remember(
@@ -1395,9 +1575,26 @@ def build_router(ctx, auth) -> APIRouter:
                              "first; tasks stay safely local"}}
         sync = panel.cloud_client.sync()
         claimed = []
-        for queued in panel.cloud_queue.claim_ready_gui():
-            task = _submit_task(panel, ctx, queued.goal)
+        for queued in panel.cloud_queue.claim_ready_gui(allow_local=False):
+            try:
+                task = _submit_task(panel, ctx, queued.goal)
+            except Exception as exc:
+                panel.cloud_queue.fail(queued.idempotency_key,
+                                       str(exc))
+                continue
             claimed.append(task.to_dict())
+            if task.status in ("denied", "killed", "error"):
+                panel.cloud_queue.fail(
+                    queued.idempotency_key,
+                    task.result or task.status)
+            elif task.status == "waiting_approval":
+                # Lease will reclaim if approval never comes.
+                pass
+            else:
+                panel.cloud_queue.complete(
+                    queued.idempotency_key,
+                    {"task_id": task.id, "status": task.status,
+                     "result": task.result})
         return {"sync": sync, "claimed_gui_tasks": claimed}
 
     @router.get("/repair", dependencies=[Depends(auth)])
@@ -1541,11 +1738,38 @@ def build_router(ctx, auth) -> APIRouter:
         if panel.surface is None:
             return {"injected": False,
                     "detail": panel.surface_status}
+        # Resolve the real password element + current origin;
+        # client toggle/element names are hints, not authority.
+        try:
+            obs = panel.surface.observe()
+        except Exception:
+            # Legacy surface that cannot observe: hint-only target,
+            # no origin to bind (real surfaces always observe).
+            obs = type("Obs", (), {"elements": [], "url": ""})()
+        element = None
+        for cand in obs.elements:
+            if cand.attrs.get("type") == "password" or \
+                    "password" in cand.label.lower():
+                element = cand
+                break
+        if element is None and req.element:
+            try:
+                element = obs.find(req.element)
+            except (LookupError, AttributeError):
+                element = None
+        if element is None and not obs.elements and req.element:
+            # Surface cannot enumerate elements (legacy/fake):
+            # hint string is the only target available.
+            element = req.element
+        if element is None:
+            return {"injected": False,
+                    "detail": "no password field in current "
+                              "observation"}
         def sink(secret: str) -> None:
-            panel.surface.type_text(req.element or "password",
-                                    secret)
+            panel.surface.type_text(element, secret)
         return {"injected": panel.broker.inject(
-            handle, toggle=req.toggle, sink=sink)}
+            handle, toggle=req.toggle, sink=sink,
+            origin=getattr(obs, "url", ""))}
 
     # -- profile export/import/switch ---------------------------------
     @router.get("/profiles", dependencies=[Depends(auth)])
@@ -1573,7 +1797,9 @@ def build_router(ctx, auth) -> APIRouter:
                 src, overwrite=req.overwrite)
         except Exception as exc:
             raise HTTPException(422, str(exc))
-        return {"imported": profile.user_name}
+        return {"imported": profile.user_name,
+                "stripped_authority": getattr(
+                    profile, "import_stripped", [])}
 
     @router.post("/profiles/switch", dependencies=[Depends(auth)])
     async def switch_profile(req: ProfileSwitch) -> dict:
@@ -1629,13 +1855,21 @@ def build_router(ctx, auth) -> APIRouter:
         if not settings.get("escalation.enabled", True):
             return {"status": "disabled",
                     "detail": "escalation.enabled is off"}
+        if req.sensitivity.lower() in ("personal", "private") \
+                and not req.confirm_personal:
+            raise HTTPException(
+                422, "personal escalation needs confirm_personal=true "
+                     "(goal leaves this machine)")
         from friday.escalation import EscalationRequest
-        outcome = panel.escalator.run(
-            EscalationRequest(
-                goal=req.goal, kind=req.kind,
-                difficulty=req.difficulty,
-                sensitivity=req.sensitivity),
-            kill=lambda: panel.kill.tripped)
+        try:
+            outcome = panel.escalator.run(
+                EscalationRequest(
+                    goal=req.goal, kind=req.kind,
+                    difficulty=req.difficulty,
+                    sensitivity=req.sensitivity),
+                kill=lambda: panel.kill.tripped)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
         return {"outcome": outcome.to_dict()}
 
     @router.post("/repair/propose", dependencies=[Depends(auth)])
@@ -1795,7 +2029,10 @@ def build_router(ctx, auth) -> APIRouter:
     @router.get("/abilities/{ability_id}",
                 dependencies=[Depends(auth)])
     async def ability_status(ability_id: str) -> dict:
-        return panel.abilities.status(ability_id)
+        status = panel.abilities.status(ability_id)
+        if status.get("state") == "unknown":
+            raise HTTPException(404, f"unknown ability: {ability_id}")
+        return status
 
     @router.get("/terminal/system", dependencies=[Depends(auth)])
     async def terminal_system() -> dict:
@@ -1806,15 +2043,44 @@ def build_router(ctx, auth) -> APIRouter:
     async def terminal_run(req: TerminalRun) -> dict:
         if panel.kill.tripped:
             raise HTTPException(409, "kill switch is tripped")
+        # Client-supplied `approved` is IGNORED (B-C1): approval is
+        # a server-side exact-bound inbox decision.
+        from friday.terminal.runner import parse_command_string
+        try:
+            argv = parse_command_string(req.command)
+            cls = panel.terminal.classify(argv)
+        except ValueError:
+            cls = None
         decision = panel.gate.check(
             "coding", f"terminal:{req.command[:80]}")
-        if not decision.allowed and not req.approved:
+        needs = (not decision.allowed) or (
+            cls is not None and cls.level == "approval")
+        if cls is not None and cls.level == "refused":
+            result = panel.terminal.run_string(req.command)
+            return {"result": result.to_dict()}
+        if needs:
+            if not decision.allowed and not decision.needs_approval \
+                    and (cls is None or cls.level != "approval"):
+                return {"result": {
+                    "ok": False, "classification": "denied",
+                    "detail": decision.reason}}
+            from friday.mechanisms import exact_approval_binding
+            action = f"terminal:{req.command}"
+            approval = Approval(
+                uuid.uuid4().hex[:12], "coding", action,
+                req.command, None,
+                binding=exact_approval_binding(
+                    action, None, req.command))
+            panel.approvals[approval.id] = approval
+            panel.orb_state = OrbState.WAITING
+            panel.persist_inbox()
             return {"result": {
                 "ok": False, "classification": "approval",
-                "detail": decision.reason}}
+                "detail": "needs exact approval in inbox",
+                "approval_id": approval.id},
+                "approval": approval.to_dict()}
         result = panel.terminal.run_string(
-            req.command, approved=req.approved,
-            timeout_s=req.timeout_s)
+            req.command, approved=False, timeout_s=req.timeout_s)
         return {"result": result.to_dict()}
 
     return router
@@ -1863,7 +2129,10 @@ def _infer_toggle(panel: PanelState, goal: str) -> str:
         return "email"
     if any(k in low for k in ("whatsapp", "message", "instagram")):
         return "messaging"
-    if any(k in low for k in ("pay", "buy", "order", "book")):
+    if any(k in low for k in (
+            "pay", "buy", "order", "book", "purchase", "checkout",
+            "transfer", "subscribe", "send money", "upi", "paytm",
+            "confirm purchase", "place order")):
         return "shopping_payments"
     if any(k in low for k in ("file", "folder", "window", "volume",
                               "screenshot", "lock")):
@@ -1931,9 +2200,20 @@ def _submit_task(panel: PanelState, ctx, goal: str,
     govern bridge/operator/agent paths. Denied gate creates no
     approval; approval-needed creates a linked inbox entry and
     waits; kill marks tasks killed."""
+    from friday.secrets_text import contains_secret
+    if contains_secret(goal):
+        task = PanelTask(uuid.uuid4().hex[:12],
+                         "[redacted secret-bearing task]")
+        task.status = "denied"
+        task.result = ("secret value in task text; refused and "
+                       "not queued (use credential broker)")
+        panel.tasks[task.id] = task
+        panel.persist_inbox()
+        return task
     task = PanelTask(uuid.uuid4().hex[:12], goal)
     task.toggle = toggle or _infer_toggle(panel, goal)
     panel.tasks[task.id] = task
+    panel.persist_inbox()
     panel.task_ledger.record(task.id, "submitted", goal)
     if panel.kill.tripped:
         task.status = "killed"
@@ -1947,10 +2227,14 @@ def _submit_task(panel: PanelState, ctx, goal: str,
         return task
     if decision.needs_approval:
         from friday.mechanisms import exact_approval_binding
+        from friday.conversation.parser import _AMOUNT
+        _m = _AMOUNT.search(goal)
+        _amount = float((_m.group(1) or _m.group(2)).replace(",", "")) \
+            if _m else None
         approval = Approval(
             uuid.uuid4().hex[:12], task.toggle, f"task:{goal}",
-            goal, None, task_id=task.id,
-            binding=exact_approval_binding(f"task:{goal}", None,
+            goal, _amount, task_id=task.id,
+            binding=exact_approval_binding(f"task:{goal}", _amount,
                                            goal))
         panel.approvals[approval.id] = approval
         task.approval_id = approval.id

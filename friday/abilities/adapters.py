@@ -40,6 +40,10 @@ class DocumentsAdapter:
         path = Path(path)
         if not path.is_file():
             raise FileNotFoundError(str(path))
+        if path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+            return {"engine": "none", "markdown": "", "chars": 0,
+                    "detail": "image file: use OCR ability, not "
+                              "document conversion"}
         try:
             markitdown = _require("markitdown",
                                   "pip install markitdown==0.1.10")
@@ -47,6 +51,12 @@ class DocumentsAdapter:
                 enable_plugins=False).convert(str(path))
             text = getattr(result, "markdown", None) or \
                 getattr(result, "text_content", "")
+            if path.suffix.lower() == ".pdf" and (
+                    text.startswith("%PDF") or "\x00" in text):
+                return {"engine": "markitdown", "markdown": "",
+                        "chars": 0, "ok": False,
+                        "detail": "corrupt/unparseable PDF: raw "
+                                  "bytes are not markdown"}
             return {"engine": "markitdown", "markdown": text,
                     "chars": len(text)}
         except AbilityUnavailable:
@@ -166,8 +176,21 @@ class OcrAdapter:
             txts = [row[1] for row in result[0]]
             scores = [row[2] for row in result[0]]
         txts = list(txts or [])
-        return {"engine": "rapidocr", "text": "\n".join(txts),
-                "lines": txts,
+        text = "\n".join(txts)
+        # Devanagari gate: digit/zero soup with no letters is the
+        # known RapidOCR failure on Devanagari; never pass it as
+        # confident text (D-H5).
+        letters = sum(ch.isalpha() for ch in text)
+        digits = sum(ch.isdigit() for ch in text)
+        warning = ""
+        if text.strip() and letters == 0 and digits >= 3:
+            warning = ("OCR returned digit-only output; this is the "
+                       "known Devanagari failure mode. Text is NOT "
+                       "trusted; use a Devanagari-capable OCR or "
+                       "read the image directly.")
+        return {"engine": "rapidocr", "text": text,
+                "lines": txts, "ok": not warning,
+                "warning": warning,
                 "confidence": (sum(scores) / len(scores)
                                if scores else None)}
 
@@ -223,17 +246,20 @@ class DataAdapter:
         try:
             duckdb = _require("duckdb", "pip install duckdb==2.0.1")
             conn = duckdb.connect(":memory:")
+            rel = conn.read_csv(str(path))
+            conn.register("data_src", rel)
+            conn.execute("CREATE TABLE data AS SELECT * FROM data_src")
             conn.execute("SET enable_external_access=false")
             rows = conn.execute(
-                "SELECT count(*) FROM read_csv_auto(?)",
-                [str(path)]).fetchone()[0]
+                "SELECT count(*) FROM data").fetchone()[0]
             cols = [d[0] for d in conn.execute(
-                "SELECT * FROM read_csv_auto(?) LIMIT 0",
-                [str(path)]).description]
+                "SELECT * FROM data LIMIT 0").description]
             return {"engine": "duckdb", "rows": rows,
                     "columns": cols}
         except AbilityUnavailable:
             pass
+        except Exception:
+            pass  # fall through to exact builtin
         with path.open(newline="", encoding="utf-8",
                        errors="replace") as fh:
             reader = csv.DictReader(fh)
@@ -264,11 +290,17 @@ class DataAdapter:
         if not re.match(r"(?is)^\s*select\b", sql) or \
                 ";" in sql.strip().rstrip(";"):
             raise ValueError("read-only single SELECT only")
+        if re.search(r"(?i)\b(read_csv|read_parquet|read_json|"
+                     r"read_file|st_read|parquet_scan|csv_scan|"
+                     r"httpfs|attach|copy|install|load)\b", sql):
+            raise ValueError(
+                "table/file functions refused: query the registered "
+                "'data' relation only")
         conn = duckdb.connect(":memory:")
-        view = str(Path(path)).replace("'", "''")
-        conn.execute(
-            f"CREATE VIEW data AS SELECT * FROM "
-            f"read_csv_auto('{view}')")
+        rel = conn.read_csv(str(Path(path)))
+        conn.register("data_src", rel)
+        conn.execute("CREATE TABLE data AS SELECT * FROM data_src")
+        conn.execute("SET enable_external_access=false")
         cur = conn.execute(sql)
         cols = [d[0] for d in cur.description]
         rows = [dict(zip(cols, row))
@@ -276,8 +308,38 @@ class DataAdapter:
         return {"engine": "duckdb", "columns": cols, "rows": rows}
 
 
+    def polars_summary(self, path: Path) -> dict:
+        polars = _require("polars", "pip install polars==2.2.0")
+        frame = polars.read_csv(str(path))
+        return {"engine": "polars", "rows": frame.height,
+                "columns": frame.columns}
+
+
 def data_analysis() -> DataAdapter:
     return DataAdapter()
+
+
+class PolarsAdapter(DataAdapter):
+    def csv_summary(self, path: Path) -> dict:
+        return self.polars_summary(path)
+
+
+def polars_analysis() -> PolarsAdapter:
+    return PolarsAdapter()
+
+
+class DoclingAdapter(DocumentsAdapter):
+    def convert(self, path: Path) -> dict:
+        docling = _require("docling", "pip install docling==2.158.0")
+        converter = docling.DocumentConverter()
+        result = converter.convert(str(path))
+        text = result.document.export_to_markdown()
+        return {"engine": "docling", "markdown": text,
+                "chars": len(text)}
+
+
+def docling_documents() -> DoclingAdapter:
+    return DoclingAdapter()
 
 
 # -- security scanners (pinned external) ---------------------------------------------
@@ -310,11 +372,25 @@ class SecurityScannerAdapter:
         findings = []
         try:
             parsed = json.loads(result.stdout or "[]")
-            findings = parsed if isinstance(parsed, list) else \
-                parsed.get("Results", parsed.get("results", []))
+            if isinstance(parsed, list):
+                findings = parsed
+            elif isinstance(parsed, dict):
+                raw = parsed.get("Results", parsed.get("results", []))
+                for entry in raw or []:
+                    if isinstance(entry, dict) and \
+                            isinstance(entry.get("packages"), list):
+                        for pkg in entry["packages"]:
+                            findings.append({
+                                "source": entry.get("source"),
+                                **(pkg if isinstance(pkg, dict)
+                                   else {"package": pkg})})
+                    else:
+                        findings.append(entry)
         except ValueError:
             findings = []
-        return {"tool": self.tool, "ok": result.ok,
+        # gitleaks/osv exit 1 WITH findings = scan succeeded.
+        ok = result.ok or (result.returncode == 1 and bool(findings))
+        return {"tool": self.tool, "ok": ok,
                 "returncode": result.returncode,
                 "findings": findings,
                 "detail": result.detail or result.stderr[:500]}
@@ -403,7 +479,8 @@ class MediaAdapter:
             data = {}
         return {"ok": result.ok, "format": data.get("format", {}),
                 "streams": data.get("streams", []),
-                "detail": result.detail}
+                "detail": result.detail or result.stderr[:500]
+                or ("" if result.ok else "ffprobe failed")}
 
     def licence(self, *, runner: Any = None) -> dict:
         if shutil.which("ffmpeg") is None:

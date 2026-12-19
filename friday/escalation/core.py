@@ -149,8 +149,12 @@ def assess(req: EscalationRequest,
     own = own or OwnCapabilities()
     if req.kind not in KINDS:
         raise ValueError(f"unknown escalation kind: {req.kind}")
+    req.sensitivity = str(req.sensitivity).strip().lower()
+    if req.sensitivity in ("private", "confidential"):
+        req.sensitivity = "personal"
     if req.sensitivity not in SENSITIVITIES:
-        raise ValueError(f"unknown sensitivity: {req.sensitivity}")
+        # Unknown = treat as secret (fail closed), never public.
+        req.sensitivity = "secret"
     if req.stakes not in ("low", "normal", "high", "critical"):
         raise ValueError(f"unknown stakes: {req.stakes}")
     for name, value in (("difficulty", req.difficulty),
@@ -266,8 +270,12 @@ def service_order(kind: str,
                   preferred: Optional[Sequence[str]] = None) -> List[str]:
     """Fallback chain: strongest for the kind first, down/sign-in last."""
     health = health or {}
-    ids = [s for s in (preferred or SERVICES) if s in SERVICES]
+    # Muse has no sanctioned CLI: never waste a deadline slot.
+    ids = [s for s in (preferred or SERVICES)
+           if s in SERVICES and s != "muse"]
     for sid in SERVICES:
+        if sid == "muse":
+            continue
         if sid not in ids:
             ids.append(sid)
     penalty = {"ok": 0, "unknown": 5, "slow": 25,
@@ -283,7 +291,8 @@ _SECRET_PATTERNS = [
      "[redacted-key]"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[redacted-key]"),
     (re.compile(r"(?i)\b(password|passwd|otp|pin|cvv|secret|api[_ ]?key|"
-                r"access[_ ]?token)\b\s*[:=]\s*\S+"), r"\1=[redacted]"),
+                r"access[_ ]?token)\b\s*(?:is|hai|[:=])\s*\S+"),
+     r"\1=[redacted]"),
     (re.compile(r"\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b"),
      "[redacted-card]"),
     (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
@@ -293,7 +302,7 @@ _SECRET_PATTERNS = [
     (re.compile(r"(?i)\b\d{6}\b(?=\s*(?:is your|otp|code))"),
      "[redacted-code]"),
 ]
-_FORBIDDEN_WORDS = ("password is", "otp is", "cvv is")
+_FORBIDDEN_WORDS = ()  # redacted forms are safe to send
 
 
 def redact(text: str) -> str:
@@ -308,7 +317,8 @@ def leak_scan(text: str,
     """Return leak descriptions; empty means the packet is clean."""
     leaks = []
     for pattern, _ in _SECRET_PATTERNS:
-        for match in pattern.findall(text or ""):
+        for match in pattern.finditer(text or ""):
+            match = match.group(0)
             token = match if isinstance(match, str) else match[0]
             if "redacted" not in str(token):
                 leaks.append(f"secret-like pattern: {pattern.pattern[:40]}")
@@ -351,19 +361,24 @@ def build_packet(req: EscalationRequest, service: str, *,
     """
     if service not in SERVICES:
         raise ValueError(f"unknown big AI service: {service}")
-    if req.sensitivity == "secret":
+    _sens = str(req.sensitivity).strip().lower()
+    if _sens in ("secret",) or _sens not in (
+            "public", "personal", "private", "confidential"):
         raise ValueError(
-            "secret sensitivity: prompt packet refused, never sent")
+            "secret/unknown sensitivity: prompt packet refused")
     dropped: List[str] = []
     kept: List[str] = []
     labels: List[str] = []
     budget = max_context_chars
     items = sorted(req.context, key=lambda i: -i.relevance)
     for item in items:
-        if item.sensitivity == "secret":
-            dropped.append(f"{item.label}: secret, never sent")
+        _isens = str(item.sensitivity).strip().lower()
+        if _isens not in ("public", "personal", "private",
+                          "confidential"):
+            dropped.append(f"{item.label}: secret/unknown, never sent")
             continue
-        if item.sensitivity == "personal" and not allow_personal:
+        if _isens in ("personal", "private", "confidential") \
+                and not allow_personal:
             dropped.append(f"{item.label}: personal, toggle off")
             continue
         text = redact(item.text.strip())
@@ -377,7 +392,7 @@ def build_packet(req: EscalationRequest, service: str, *,
         budget -= len(text)
         kept.append(f"[{item.label}] {text}")
         labels.append(item.label)
-    for fact in bridge_context:
+    for fact in (bridge_context if allow_personal else ()):
         text = redact(str(fact).strip())[:500]
         if text and budget > 200:
             kept.append(f"[shared memory] {text}")
@@ -705,7 +720,7 @@ class MemoryBridge:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO ledger VALUES (?,?,?,?,?,?,?,?,?)",
-                (ref, time.time(), service, kind, goal[:500], packet_hash,
+                (ref, time.time(), service, kind, redact(goal)[:500], packet_hash,
                  status, conversation_ref[:300], detail[:500]))
             self._conn.commit()
         return ref
@@ -932,11 +947,19 @@ class Escalator:
             if remaining <= 0:
                 break
             per_service = remaining / slots_left
-            bridge_ctx = (self.bridge.shared_context(req.goal[:60])
+            bridge_ctx = (self.bridge.shared_context(req.goal[:60]) if self.allow_personal else []
                           if self.bridge else [])
-            packet = build_packet(req, service,
-                                  allow_personal=self.allow_personal,
-                                  bridge_context=bridge_ctx)
+            try:
+                packet = build_packet(
+                    req, service,
+                    allow_personal=self.allow_personal,
+                    bridge_context=bridge_ctx)
+            except ValueError as exc:
+                return EscalationOutcome(
+                    "refused_privacy", decision, attempts=attempts,
+                    detail=str(exc),
+                    takeover={"continue_goal": redact(req.goal),
+                              "via": "own_models"})
             result = self.adapter.submit(packet, deadline_s=per_service,
                                          kill=kill)
             remaining -= min(max(result.elapsed_s, 0.0),
@@ -989,7 +1012,7 @@ class Escalator:
                 try:
                     self.memory.add_event(
                         f"Escalated {req.kind} to {service}: "
-                        f"{req.goal[:200]} -> verified result",
+                        f"{redact(req.goal)[:200]} -> verified result",
                         kind="escalation", source=f"big-ai:{service}")
                     if result.text:
                         self.memory.add_fact(

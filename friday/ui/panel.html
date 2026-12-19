@@ -44,7 +44,7 @@
   #voiceOut{margin-bottom:12px}
   #cmd{flex:1;min-width:240px}
   button{background:linear-gradient(135deg,var(--accent),var(--accent2));
-    border:0;color:white;border-radius:12px;padding:11px 18px;font:inherit;
+    border:0;color:#0b0e17;border-radius:12px;padding:11px 18px;font:inherit;
     font-weight:600;cursor:pointer}
   button.ghost{background:#0d1222;border:1px solid var(--line);color:var(--text)}
   .toggle{display:flex;justify-content:space-between;align-items:center;
@@ -75,9 +75,11 @@
   select:focus-visible,textarea:focus-visible,summary:focus-visible{
     outline:2px solid var(--accent2)}
   label{font-size:13px;color:var(--muted)}
+  .skip{position:absolute;left:-9999px}.skip:focus{left:12px;top:12px;background:var(--card);color:var(--text);padding:8px;z-index:9}
 </style>
 </head>
 <body>
+<a href="#cmd" class="skip">Skip to ask Jarvis</a>
 <main>
   <header>
     <canvas id="orb" width="184" height="184" aria-label="Jarvis status orb"></canvas>
@@ -86,11 +88,12 @@
       <p class="sub"><span id="state">idle</span> · <span id="who"></span></p>
     </div>
   </header>
+  <div id="degraded" role="alert"></div>
 
   <section>
     <h2>Ask Jarvis</h2>
     <div class="row">
-      <label for="cmd">Ask or tell Jarvis</label><input id="cmd" placeholder="Open Gmail, research this, organise my downloads…"
+      <label for="cmd">Ask or tell Jarvis</label><input id="cmd" aria-label="Open Gmail, research this, organise my downloads…" placeholder="Open Gmail, research this, organise my downloads…"
              autocomplete="off">
       <button id="send">Do it</button>
     </div>
@@ -105,7 +108,7 @@
     <div class="row">
       <label for="apiKey">API key</label>
       <input id="apiKey" type="password" autocomplete="off"
-             placeholder="Paste API key">
+             aria-label="Paste API key" placeholder="Paste API key">
       <button id="saveKey">Connect</button>
     </div>
     <p id="authErr" class="err"></p>
@@ -125,9 +128,9 @@
   <section>
     <h2>Profile</h2>
     <div class="row">
-      <label for="user_name">Your name</label><input id="user_name" placeholder="Your name">
-      <label for="assistant_name">Assistant name</label><input id="assistant_name" placeholder="Assistant name">
-      <label for="wake_phrase">Wake phrase</label><input id="wake_phrase" placeholder="Wake phrase">
+      <label for="user_name">Your name</label><input id="user_name" aria-label="Your name" placeholder="Your name">
+      <label for="assistant_name">Assistant name</label><input id="assistant_name" aria-label="Assistant name" placeholder="Assistant name">
+      <label for="wake_phrase">Wake phrase</label><input id="wake_phrase" aria-label="Wake phrase" placeholder="Wake phrase">
       <label for="language">Language</label><select id="language">
         <option value="en">English</option>
         <option value="hi">Hindi</option>
@@ -165,7 +168,7 @@
   <section>
     <h2>Memory</h2>
     <div class="row">
-      <label for="memq">Search memory</label><input id="memq" placeholder="Search what Jarvis remembers…"
+      <label for="memq">Search memory</label><input id="memq" aria-label="Search what Jarvis remembers…" placeholder="Search what Jarvis remembers…"
              autocomplete="off">
       <button id="memsearch" class="ghost">Search</button>
     </div>
@@ -192,9 +195,9 @@
   <section>
     <h2>Create scheduled job</h2>
     <div class="row">
-      <input id="jobGoal" placeholder="Goal, e.g. open gmail">
-      <input id="jobToggle" placeholder="Toggle" value="browser">
-      <input id="jobDaily" placeholder="Daily time HH:MM">
+      <input id="jobGoal" aria-label="Goal, e.g. open gmail" placeholder="Goal, e.g. open gmail">
+      <input id="jobToggle" aria-label="Toggle" placeholder="Toggle" value="browser">
+      <input id="jobDaily" aria-label="Daily time HH:MM" placeholder="Daily time HH:MM">
       <button id="jobCreate" class="ghost">Create job</button>
     </div>
   </section>
@@ -204,10 +207,10 @@
     <p class="muted">Write-only: values go to the OS keychain and
        are never shown again.</p>
     <div class="row">
-      <input id="credService" placeholder="Service">
-      <input id="credUser" placeholder="Username">
+      <input id="credService" aria-label="Service" placeholder="Service">
+      <input id="credUser" aria-label="Username" placeholder="Username">
       <input id="credSecret" type="password" autocomplete="off"
-             placeholder="Secret">
+             aria-label="Secret" placeholder="Secret">
       <button id="credAdd" class="ghost">Save credential</button>
     </div>
     <div id="credentials" class="muted"></div>
@@ -218,7 +221,7 @@
     <textarea id="importText" rows="4" aria-label="Memory export to import"
       placeholder="Paste a ChatGPT/Gemini/Muse export"></textarea>
     <div class="row">
-      <input id="importFile" placeholder="Filename" value="export.json">
+      <input id="importFile" aria-label="Filename" placeholder="Filename" value="export.json">
       <button id="importPreview" class="ghost">Preview import</button>
     </div>
     <div id="importOut" class="muted"></div>
@@ -227,18 +230,18 @@
   <section>
     <h2>Escalation, cloud, repair</h2>
     <div class="row">
-      <input id="escGoal" placeholder="Hard goal for big-AI CLI handoff">
+      <input id="escGoal" aria-label="Hard goal for big-AI CLI handoff" placeholder="Hard goal for big-AI CLI handoff">
       <button id="escRun" class="ghost">Run escalation</button>
     </div>
     <div class="row">
-      <input id="cloudUrl" placeholder="Cloud queue Worker URL">
+      <input id="cloudUrl" aria-label="Cloud queue Worker URL" placeholder="Cloud queue Worker URL">
       <input id="cloudSecret" type="password" autocomplete="off"
-             placeholder="Queue secret">
+             aria-label="Queue secret" placeholder="Queue secret">
       <button id="cloudSave" class="ghost">Save cloud settings</button>
       <button id="queueSync" class="ghost">Sync queue</button>
     </div>
     <div class="row">
-      <input id="repairError" placeholder="Paste an error to diagnose">
+      <input id="repairError" aria-label="Paste an error to diagnose" placeholder="Paste an error to diagnose">
       <button id="repairBtn" class="ghost">Diagnose repair</button>
     </div>
     <div id="opsOut" class="muted"></div>
@@ -259,7 +262,7 @@
     <div id="profiles" class="muted"></div>
     <div class="row">
       <button id="profileExport" class="ghost">Export profile</button>
-      <input id="profileSwitchName" placeholder="Profile to switch to">
+      <input id="profileSwitchName" aria-label="Profile to switch to" placeholder="Profile to switch to">
       <button id="profileSwitch" class="ghost">Switch profile</button>
     </div>
     <textarea id="profileImportText" rows="3"
@@ -269,7 +272,7 @@
   </section>
 </main>
 
-<div id="wizard"><div class="box">
+<div id="wizard"><div class="box" role="dialog" aria-modal="true" aria-label="Jarvis onboarding">
   <p class="dots" id="wdots">● ○ ○ ○ ○</p>
   <div id="wbody"></div>
   <div class="row" style="margin-top:16px;justify-content:space-between">
@@ -332,6 +335,8 @@ async function refresh() {
   $("title").textContent = profile.assistant_name;
   $("who").textContent = profile.user_name ? "for " + profile.user_name : "";
   setState(profile.orb_state);
+  $("degraded").innerHTML = (profile.degraded_notices||[]).map(
+    n => `<section><p class="err">${esc(n)}</p></section>`).join("");
   for (const f of ["user_name","assistant_name","wake_phrase","language"])
     $(f).value = profile[f];
   $("presets").innerHTML = profile.presets.map(p =>
@@ -420,7 +425,7 @@ async function refreshProviders() {
         <span class="muted">${esc(st)}${p.personal_allowed ? " · personal ok" : " · public only"}</span></span>
         ${needs ? `<span class="row">
           <input type="password" autocomplete="off"
-            placeholder="Paste key" data-key-for="${esc(p.id)}"
+            aria-label="API key" placeholder="Paste key" data-key-for="${esc(p.id)}"
             aria-label="${esc(p.name)} API key">
           <button class="ghost" data-save-key="${esc(p.id)}">Save key</button>
           <button class="ghost" data-test-key="${esc(p.id)}">Test</button>
@@ -559,9 +564,9 @@ let step = 0;
 const steps = [
   () => `<h1>Meet your Jarvis</h1><p class="muted">One assistant that uses
     your laptop like you do. Two minutes to make it yours.</p>`,
-  () => `<h2>You</h2><input id="w_user" placeholder="Your name">
-    <input id="w_assistant" placeholder="Assistant name" value="Jarvis">
-    <input id="w_wake" placeholder="Wake phrase" value="Hey Jarvis">
+  () => `<h2>You</h2><input id="w_user" aria-label="Your name" placeholder="Your name">
+    <input id="w_assistant" aria-label="Assistant name" placeholder="Assistant name" value="Jarvis">
+    <input id="w_wake" aria-label="Wake phrase" placeholder="Wake phrase" value="Hey Jarvis">
     <select id="w_lang"><option value="en">English</option>
     <option value="hi">Hindi</option><option value="mr">Marathi</option>
     <option value="hinglish">Hinglish</option></select>`,
@@ -574,15 +579,35 @@ const steps = [
   () => `<h2>Model provider</h2><p class="muted">Paste a free
     provider key (for example NVIDIA) so Jarvis can think about
     novel tasks. You can skip and add it later in Model providers.</p>
-    <input id="w_provider" placeholder="Provider id (nvidia)" value="nvidia">
+    <input id="w_provider" aria-label="Provider id (nvidia)" placeholder="Provider id (nvidia)" value="nvidia">
     <input id="w_key" type="password" autocomplete="off"
-      placeholder="Paste API key (optional)">
+      aria-label="Paste API key (optional)" placeholder="Paste API key (optional)">
     <p class="muted" id="w_err"></p>`,
   () => `<h1>Done</h1><p class="muted">Ask it anything, schedule anything.
     Approvals you grant once are remembered, so it asks less over time.</p>
     <p class="err" id="w_err"></p>`,
 ];
-function startWizard() { $("wizard").style.display = "grid"; renderStep(); }
+let wizardReturnFocus = null;
+function startWizard() { wizardReturnFocus = document.activeElement;
+  $("wizard").style.display = "grid"; renderStep();
+  const first = $("wizard").querySelector("input,select,button:not(#wback)");
+  if (first) first.focus(); }
+document.addEventListener("keydown", e => {
+  if ($("wizard").style.display !== "grid") return;
+  if (e.key === "Escape") { $("wizard").style.display = "none";
+    if (wizardReturnFocus) wizardReturnFocus.focus(); }
+  if (e.key === "Tab") {
+    const els = [...$("wizard").querySelectorAll(
+      "input,select,button")].filter(el => el.offsetParent !== null);
+    if (!els.length) return;
+    const first = els[0], last = els[els.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault(); last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault(); first.focus();
+    }
+  }
+});
 function renderStep() {
   $("wbody").innerHTML = steps[step]();
   $("wdots").textContent = steps.map((_, i) => i === step ? "●" : "○").join(" ");

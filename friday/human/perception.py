@@ -39,8 +39,12 @@ class Element:
         return self.name or self.text
 
     def to_dict(self) -> dict:
+        _secret = (self.attrs.get("type") == "password"
+                   or "password" in self.label.lower())
         return {"ref": self.ref, "role": self.role, "name": self.name,
-                "text": self.text, "value": self.value,
+                "text": self.text,
+                "value": "[redacted]" if _secret and self.value
+                else self.value,
                 "enabled": self.enabled, "bounds": self.bounds}
 
 
@@ -57,13 +61,18 @@ class Observation:
 
     @property
     def layout_hash(self) -> str:
-        """Hash of structure (roles+labels), not content values.
-
-        Learned routines key on this: same layout, replay is safe;
-        different layout, routine is invalidated and re-planned.
-        """
-        parts = [self.surface, _norm(self.title)]
-        parts += [f"{e.role}:{_norm(e.label)}" for e in self.elements]
+        """Hash of everything that changes meaning (B-H1): URL,
+        labels, field values (hashed), bounds, enabled, selector."""
+        parts = [self.surface, _norm(self.title), self.url]
+        for e in self.elements:
+            val = hashlib.sha256(
+                (e.value or "").encode()).hexdigest()[:8] \
+                if e.value else ""
+            bounds = ",".join(str(int(v)) for v in e.bounds) \
+                if e.bounds else ""
+            parts.append(
+                f"{e.role}:{_norm(e.label)}:{val}:{bounds}:"
+                f"{int(e.enabled)}:{e.attrs.get('selector','')}")
         return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
 
     @property
@@ -81,12 +90,26 @@ class Observation:
             return None
         pool = [e for e in self.elements
                 if e.enabled and (not role or e.role == role)]
-        for e in pool:
-            if _norm(e.label) == q:
-                return e
-        for e in pool:
-            if q in _norm(e.label) or q in _norm(e.text):
-                return e
+        exact = [e for e in pool if _norm(e.label) == q]
+        if len(exact) > 1:
+            raise LookupError(
+                f"ambiguous: {len(exact)} elements exactly named "
+                f"{query!r}; refusing to guess")
+        if exact:
+            return exact[0]
+        subs = [e for e in pool
+                if q in _norm(e.label) or q in _norm(e.text)]
+        if len(subs) > 1 and len({_norm(e.label) for e in subs}) > 1:
+            # Prefer shortest label only if it is a word-boundary
+            # prefix and unique at that length; else ambiguous.
+            subs_sorted = sorted(subs, key=lambda e: len(e.label))
+            if len(subs_sorted[0].label) == len(subs_sorted[1].label):
+                raise LookupError(
+                    f"ambiguous: {query!r} matches "
+                    f"{[e.label for e in subs]}; refusing to guess")
+            return subs_sorted[0]
+        if subs:
+            return subs[0]
         if fuzzy and pool:
             best = max(pool, key=lambda e: SequenceMatcher(
                 None, q, _norm(e.label)).ratio())
@@ -105,8 +128,11 @@ class Observation:
         """Compact text form for a planner prompt: structure, not pixels."""
         lines = [f"[{self.surface}] {self.title} {self.url}".strip()]
         for e in self.elements[:limit]:
+            _secret = (e.attrs.get("type") == "password"
+                       or "password" in e.label.lower())
             lines.append(f"- {e.role or 'element'}: {e.label!r}"
-                         + (f" value={e.value!r}" if e.value else ""))
+                         + (f" value={'[redacted]' if _secret else e.value!r}"
+                            if e.value else ""))
         return "\n".join(lines)
 
 
@@ -147,14 +173,18 @@ DOM_SNAPSHOT_JS = r"""
     const r = n.getBoundingClientRect();
     const style = getComputedStyle(n);
     if (r.width === 0 || r.height === 0 || style.visibility === 'hidden'
-        || style.display === 'none') continue;
+        || style.display === 'none' || style.opacity === '0'
+        || n.getAttribute('aria-hidden') === 'true'
+        || r.bottom < 0 || r.right < 0
+        || r.top > innerHeight * 3 || r.left > innerWidth * 3) continue;
     const name = (n.getAttribute('aria-label') || n.placeholder
       || n.innerText || n.value || n.title || '').trim().slice(0, 120);
     els.push({
       ref: 'e' + (i++),
       role: n.getAttribute('role') || n.tagName.toLowerCase(),
       name, text: (n.innerText || '').trim().slice(0, 200),
-      value: (n.value || '').slice(0, 200),
+      value: (n.type === 'password' ? '' : (n.value || '')).slice(0, 200),
+      type: n.type || '',
       enabled: !n.disabled,
       bounds: [r.x, r.y, r.width, r.height],
       selector: n.id ? '#' + CSS.escape(n.id) : '',
@@ -170,10 +200,13 @@ def observation_from_dom(data: Dict[str, Any]) -> Observation:
     elements = tuple(
         Element(ref=str(e.get("ref", i)), role=str(e.get("role", "")),
                 name=str(e.get("name", "")), text=str(e.get("text", "")),
-                value=str(e.get("value", "")),
+                value=("" if e.get("type") == "password"
+                       or "password" in str(e.get("name","")).lower()
+                       else str(e.get("value", ""))),
                 enabled=bool(e.get("enabled", True)),
                 bounds=tuple(e["bounds"]) if e.get("bounds") else None,
-                attrs={"selector": e.get("selector", "")})
+                attrs={"selector": e.get("selector", ""),
+                       "type": e.get("type", "")})
         for i, e in enumerate(data.get("elements", [])))
     return Observation(surface="browser", title=str(data.get("title", "")),
                        url=str(data.get("url", "")), elements=elements,

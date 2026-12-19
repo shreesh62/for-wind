@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -68,7 +69,8 @@ class Routine:
 
 
 def goal_key(goal: str) -> str:
-    return " ".join(goal.strip().lower().split()).rstrip(".!?")
+    # Keep punctuation/amounts: "login to bank!" != "login to bank".
+    return " ".join(goal.strip().lower().split())
 
 
 class RoutineStore:
@@ -77,6 +79,7 @@ class RoutineStore:
     def __init__(self, profile_dir: Path) -> None:
         self.path = Path(profile_dir) / "routines.json"
         self._routines: Dict[str, Routine] = {}
+        self._lock = threading.RLock()
         self._load()
 
     def _load(self) -> None:
@@ -111,13 +114,29 @@ class RoutineStore:
 
     def record(self, goal: str, toggle: str,
                steps: List[RoutineStep]) -> Routine:
-        routine = Routine(goal_key=goal_key(goal), toggle=toggle,
-                          steps=list(steps), successes=1)
-        self._routines[routine.goal_key] = routine
-        self._save()
-        return routine
+        from friday.secrets_text import contains_secret, redact
+        clean = []
+        for step in steps:
+            text = step.text
+            if contains_secret(text) or "password" in \
+                    (step.target or "").lower():
+                text = ""  # secrets never persist in routines
+            clean.append(RoutineStep(
+                action=step.action, target=redact(step.target),
+                text=text, expect=redact(step.expect),
+                layout_hash=step.layout_hash))
+        with self._lock:
+            routine = Routine(goal_key=goal_key(redact(goal)),
+                              toggle=toggle, steps=clean, successes=1)
+            self._routines[routine.goal_key] = routine
+            self._save()
+            return routine
 
     def mark(self, goal: str, *, success: bool) -> None:
+        with self._lock:
+            return self._mark_locked(goal, success=success)
+
+    def _mark_locked(self, goal: str, *, success: bool) -> None:
         routine = self._routines.get(goal_key(goal))
         if routine is None:
             return

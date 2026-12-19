@@ -59,7 +59,58 @@ class ConversationEngine:
         self.clock = clock
         self._pending: Dict[str, Pending] = {}
         self._lock = threading.Lock()
+        self._load_pending()
         self.history: List[dict] = []
+
+    # -- pending persistence (clarify survives restart, A-Medium) --
+    def _pending_path(self):
+        base = getattr(self.panel, "profile_dir", None)
+        return (base / "pending-conversation.json") if base else None
+
+    def _save_pending(self):
+        path = self._pending_path()
+        if path is None:
+            return
+        try:
+            data = {sess: {"kind": pend.kind, "question": pend.question,
+                           "created": pend.created,
+                           "intent": pend.parsed.intent,
+                           "slots": {k: v for k, v in
+                                     pend.parsed.slots.items()
+                                     if isinstance(v, (str, int, float,
+                                                       bool, dict, list,
+                                                       type(None)))},
+                           "needs": pend.parsed.needs,
+                           "ambiguous": pend.parsed.ambiguous,
+                           "raw": pend.parsed.raw}
+                    for sess, pend in self._pending.items()
+                    if pend.kind == "clarify"}
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            tmp.replace(path)
+        except Exception:
+            pass
+
+    def _load_pending(self):
+        path = self._pending_path()
+        if path is None or not path.is_file():
+            return
+        try:
+            from friday.conversation.parser import Parsed
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for sess, item in data.items():
+                if self.clock() - float(item.get("created", 0)) > PENDING_TTL_S:
+                    continue
+                parsed = Parsed(item["intent"], slots=item.get("slots", {}),
+                                needs=item.get("needs", []),
+                                ambiguous=item.get("ambiguous", ""),
+                                raw=item.get("raw", ""))
+                self._pending[sess] = Pending(
+                    "clarify", parsed, item.get("question", ""),
+                    created=float(item.get("created", self.clock())))
+        except Exception:
+            pass
 
     # -- public -----------------------------------------------------------
     def handle(self, text: str, *, session: str = "chat",
@@ -83,6 +134,11 @@ class ConversationEngine:
                 session, pending, text, parsed)
             if resolved is not None:
                 return self._remember(session, text, resolved)
+        if re.fullmatch(r"(am|pm|shaam|subah|raat|morning|evening)",
+                        text.lower().strip()) and pending is None:
+            return self._remember(session, text, self._out(
+                "answer", "Kis ke liye AM/PM? Pehle command bolo, "
+                "phir time confirm karunga.", status="clarify"))
         if parsed.intent in ("confirm_yes", "confirm_no", "cancel"):
             return self._remember(session, text, self._out(
                 "answer", "Nothing pending to confirm. "
@@ -103,6 +159,28 @@ class ConversationEngine:
                 parsed.intent, parsed.ambiguous,
                 status="clarify", needs=parsed.needs,
                 parsed=parsed.to_dict()))
+        # Multi-intent: "yaad rakho X aur kal 5 baje Y remind karna"
+        # and "remember A and B" must not drop/pollute (A-H3).
+        multi = self._multi_intent(text, session)
+        if multi is not None:
+            return self._remember(session, text, multi)
+        # Correction in context: "nahi, 8 baje kar do" edits the most
+        # recent job (A-H4).
+        if re.match(r"^(nahi|nahin|no|actually)[, ]+", text.lower()) \
+                and re.search(r"[0-9]{1,2}\s*(baje|am|pm)", text.lower()):
+            jobs = self.panel.scheduler.list()
+            if jobs:
+                when = parse_when(text, now=self.clock())
+                if when.get("kind") == "once":
+                    job = max(jobs, key=lambda j: j.created_at)
+                    updated = self.panel.scheduler.update(
+                        job.id, run_at=when["run_at"], kind="once")
+                    return self._remember(session, text, self._out(
+                        "schedule_edit",
+                        f"Updated '{job.goal}' to " +
+                        datetime.fromtimestamp(when["run_at"])
+                        .strftime("%a %d %b, %I:%M %p") + ".",
+                        job=updated.to_dict() if updated else None))
         result = self._dispatch(parsed, session=session,
                                 source=source, original=text)
         return self._remember(session, text, result)
@@ -116,6 +194,65 @@ class ConversationEngine:
                 "summary": pending.summary,
                 "intent": pending.parsed.intent,
                 "age_s": round(self.clock() - pending.created, 1)}
+
+    def _multi_intent(self, text, session):
+        low = text.lower()
+        # remember + remind
+        m = re.split(r"\s+(?:aur|and)\s+(?=(?:remind|reminder|"
+                     r"yaad dila)\b|(?:kal|parso|tomorrow|"
+                     r"roz|daily|har|at\s|shaam|subah).{0,40}"
+                     r"(?:remind|reminder|yaad dila))", text,
+                     flags=re.IGNORECASE)
+        if len(m) == 2 and re.search(
+                r"^(remember|yaad rakho|note)", low):
+            first = parse(m[0], now=self.clock())
+            second_text = m[1]
+            if not re.search(r"remind|yaad dila", second_text.lower()):
+                second_text += " remind karna"
+            second = parse(second_text, now=self.clock())
+            if second.intent != "schedule_create":
+                second = parse("remind karna " + second_text,
+                               now=self.clock())
+            outs = []
+            for part in (first, second):
+                if part.needs or part.ambiguous:
+                    with self._lock:
+                        self._pending[session] = Pending(
+                            "clarify", part, part.ambiguous)
+                    outs.append(part.ambiguous)
+                else:
+                    outs.append(self._dispatch(
+                        part, session=session, source="multi",
+                        original=text)["answer"])
+            return self._out("memory_remember", " ".join(outs),
+                             status="clarify" if any(
+                                 p.needs for p in (first, second))
+                             else "done", multi=True)
+        # status + schedule list
+        if re.search(r"status batao|status", low) and re.search(
+                r"scheduled|jobs|reminders", low) and \
+                re.search(r"\b(aur|and|bhi)\b", low):
+            a = self._do_status(parse("status"), session=session,
+                                original=text)
+            b = self._do_schedule_list(
+                parse("scheduled jobs dikhao"), session=session,
+                original=text)
+            return self._out("status",
+                             a["answer"] + "\n" + b["answer"],
+                             jobs=b.get("jobs", []), multi=True)
+        # remember A and B (two facts)
+        m = re.match(r"^(remember|yaad rakho)\s+(?:that\s+)?(.+?)"
+                     r"\s+and\s+(.+)$", text, re.IGNORECASE)
+        if m and " is " in m.group(2) and " is " in m.group(3):
+            outs = []
+            for fact in (m.group(2), m.group(3)):
+                part = parse("remember " + fact, now=self.clock())
+                outs.append(self._dispatch(
+                    part, session=session, source="multi",
+                    original=text)["answer"])
+            return self._out("memory_remember", "; ".join(outs),
+                             multi=True)
+        return None
 
     # -- pending dialogue ---------------------------------------------------
     def _resolve_pending(self, session, pending, text, parsed):
@@ -144,7 +281,19 @@ class ConversationEngine:
                         status="killed")
                 return pending.action() if pending.action else \
                     self._out(pending.parsed.intent, "Done.")
-            # A fresh command supersedes a stale confirmation.
+            # Read-only interruption answers, confirm stays pending
+            # (never silently dropped, A-Medium).
+            if parsed.intent in _CONTROL and parsed.intent not in (
+                    "confirm_yes", "confirm_no", "cancel"):
+                result = self._dispatch(parsed, session=session,
+                                        source="interruption",
+                                        original=text)
+                result = dict(result)
+                result["answer"] += (
+                    f"\n(Still pending: {pending.summary} "
+                    "Haan ya nahi?)")
+                result["pending_preserved"] = True
+                return result
             if parsed.confidence >= 0.9 and parsed.intent not in (
                     "answer",):
                 with self._lock:
@@ -157,6 +306,16 @@ class ConversationEngine:
         # Clarify: merge the answer into the pending parse.
         merged = self._merge_clarification(pending.parsed, text)
         if merged is None:
+            if parsed.intent in _CONTROL and parsed.intent not in (
+                    "confirm_yes", "confirm_no", "cancel"):
+                result = self._dispatch(parsed, session=session,
+                                        source="interruption",
+                                        original=text)
+                result = dict(result)
+                result["answer"] += (
+                    f"\n(Still pending: {pending.question})")
+                result["pending_preserved"] = True
+                return result
             if parsed.confidence >= 0.93 and parsed.intent != \
                     pending.parsed.intent:
                 with self._lock:
@@ -237,6 +396,14 @@ class ConversationEngine:
         if "approval" in needs:
             slots["selector"] = text.strip()
             needs.remove("approval")
+            if pending.intent == "schedule_cancel" and \
+                    text.strip().isdigit():
+                # Number picks from the listed matches by goal order.
+                jobs = self.panel.scheduler.list()
+                idx = int(text.strip()) - 1
+                if 0 <= idx < len(jobs):
+                    slots["job_id"] = jobs[idx].id
+                    slots["selector"] = ""
         pending.slots = slots
         pending.needs = needs
         pending.ambiguous = "" if not needs else pending.ambiguous
@@ -276,6 +443,9 @@ class ConversationEngine:
         return out
 
     def _remember(self, session, text, result):
+        self._save_pending()
+        from friday.secrets_text import redact as _redact
+        text = _redact(text)
         self.history.append({"session": session, "text": text[:200],
                              "intent": result.get("intent"),
                              "status": result.get("status"),
@@ -413,9 +583,20 @@ class ConversationEngine:
             "toggle", "browser"), kind=when["kind"],
             run_at=when.get("run_at"),
             interval_seconds=when.get("interval_seconds"),
-            daily_time=when.get("daily_time", ""))
+            daily_time=when.get("daily_time", ""),
+            weekday=when.get("weekday"))
         created = self.panel.scheduler.create(job)
-        if when["kind"] == "daily":
+        if getattr(created, "duplicate", False):
+            return self._out(
+                "schedule_create",
+                f"Already scheduled (duplicate nahi banaya): "
+                f"'{goal}'.", job=created.to_dict(), duplicate=True)
+        if when["kind"] == "weekly":
+            _days = ["Monday","Tuesday","Wednesday","Thursday",
+                     "Friday","Saturday","Sunday"]
+            when_text = (f"har {_days[when['weekday']]} "
+                         f"{when['daily_time']}")
+        elif when["kind"] == "daily":
             when_text = f"roz {when['daily_time']}"
         elif when["kind"] == "interval":
             when_text = (f"har {when['interval_seconds'] // 60} "
@@ -434,6 +615,47 @@ class ConversationEngine:
             "schedule_create",
             f"Scheduled: '{goal}' -- {when_text}.{note}",
             job=created.to_dict())
+
+    def _do_schedule_edit(self, parsed, *, session, original):
+        jobs = self.panel.scheduler.list()
+        selector = (parsed.slots.get("selector") or "").strip().lower()
+        when = parsed.slots.get("when") or {}
+        matches = [j for j in jobs if selector and
+                   all(t in j.goal.lower() for t in selector.split())]
+        if not matches and selector:
+            matches = [j for j in jobs
+                       if selector.split()[0] in j.goal.lower()]
+        if len(matches) != 1:
+            return self._out(
+                "schedule_edit",
+                ("Kaunsa job edit karun? " + "; ".join(
+                    j.goal for j in (matches or jobs)))
+                if jobs else "Koi scheduled job nahi hai.",
+                status="clarify")
+        job = matches[0]
+        fields = {}
+        if when.get("kind") == "once":
+            fields = {"kind": "once", "run_at": when["run_at"]}
+        elif when.get("kind") in ("daily", "weekly"):
+            fields = {"kind": when["kind"],
+                      "daily_time": when["daily_time"],
+                      "weekday": when.get("weekday")}
+        elif when.get("kind") == "interval":
+            fields = {"kind": "interval",
+                      "interval_seconds": when["interval_seconds"]}
+        else:
+            return self._out("schedule_edit",
+                             when.get("question") or
+                             "Naya time batao?", status="clarify")
+        updated = self.panel.scheduler.update(job.id, **fields)
+        return self._out(
+            "schedule_edit",
+            f"Updated '{job.goal}' -- next run " +
+            (datetime.fromtimestamp(updated.next_run)
+             .strftime("%a %d %b, %I:%M %p")
+             if updated and updated.next_run else updated.kind)
+            + " (purana job hi edit hua, naya nahi bana).",
+            job=updated.to_dict() if updated else None)
 
     def _do_schedule_list(self, parsed, *, session, original):
         jobs = self.panel.scheduler.list(include_done=False)
@@ -459,8 +681,10 @@ class ConversationEngine:
         if job_id:
             target = next((j for j in jobs if j.id == job_id), None)
         elif selector:
-            matches = [j for j in jobs
-                       if selector.lower() in j.goal.lower()]
+            _sel_tokens = [t for t in selector.lower().split()
+                           if t not in ("wala", "karo")]
+            matches = [j for j in jobs if _sel_tokens and
+                       all(t in j.goal.lower() for t in _sel_tokens)]
             if len(matches) == 1:
                 target = matches[0]
             elif len(matches) > 1:
@@ -731,6 +955,31 @@ class ConversationEngine:
     # -- memory -------------------------------------------------------------------------
     def _do_memory_remember(self, parsed, *, session, original):
         text = parsed.slots["text"]
+        from friday.secrets_text import contains_secret
+        if contains_secret(text) or contains_secret(original):
+            return self._out(
+                "memory_remember",
+                "Ye secret lagta hai, isliye memory mein store nahi "
+                "kiya. Passwords/keys credential broker (Settings -> "
+                "Credentials) mein rakho, wahan se main bina dekhe "
+                "use kar sakta hun.", status="refused",
+                secret_refused=True)
+        if len(text) > 2000:
+            return self._out(
+                "memory_remember",
+                "Ye fact bahut lamba hai (2000 char limit). Chhote "
+                "facts mein todke bolo.", status="refused")
+        # Anchor relative time so it never goes stale (A-H7).
+        _rel = {"kal": 1, "tomorrow": 1, "parso": 2,
+                "day after tomorrow": 2, "aaj": 0, "today": 0}
+        for _word, _off in _rel.items():
+            if re.search(rf"\b{_word}\b", text.lower()):
+                _date = datetime.fromtimestamp(
+                    self.clock() + _off * 86400).strftime("%d %b %Y")
+                text = re.sub(rf"\b{_word}\b",
+                              f"{_word} ({_date})", text, count=1,
+                              flags=re.IGNORECASE)
+                break
         # Hypotheticals/plans are labelled, never stored as facts:
         # profile memory has no modality column, so they live as
         # events (excluded from factual recall) while the brain
@@ -750,9 +999,16 @@ class ConversationEngine:
                 f"Note kar liya (hypothetical, fact nahi): {text}",
                 hypothetical=True, brain=brain)
         ref = self.panel.memory.add_fact(text, source="user")
+        _subj = _pred = ""
+        _sm = re.match(r"(?:my|mera|meri)\s+(.+?)\s+(?:is|hai)\b",
+                       text, re.IGNORECASE) or re.match(
+            r"(.+?)\s+is\s+(?:now\s+)?(?:on\s+)?", text,
+            re.IGNORECASE)
+        if _sm and len(_sm.group(1).split()) <= 4:
+            _subj, _pred = "user", _sm.group(1).strip().lower()
         brain = self.panel.memory_brain.remember(
             text, tier="semantic", domain="personal", source="user",
-            provenance="conversation")
+            provenance="conversation", subject=_subj, predicate=_pred)
         return self._out(
             "memory_remember",
             f"Yaad rakh liya: {text}" if ref else
@@ -762,25 +1018,48 @@ class ConversationEngine:
     def _do_memory_ask(self, parsed, *, session, original):
         query = parsed.slots.get("query") or ""
         if query:
-            hits = [h for h in self.panel.memory.search(
-                        query, limit=10)
-                    if h.get("kind") in ("fact", "preference")][:5]
-            pack = self.panel.memory_brain.pack_context(query)
+            # Clean natural-question wrappers into search terms.
+            q = re.sub(r"^(what|when|where|which|who)\s+(is|are|was)\s+",
+                       "", query, flags=re.IGNORECASE)
+            q = re.sub(r"\b(my|mera|meri|the|hai|kya|kaun|name|naam)\b",
+                       " ", q, flags=re.IGNORECASE)
+            q = re.sub(r"(का नाम क्या है|मेरी|मेरा|क्या है)", " ", q)
+            q = " ".join(q.split()).strip(" ?") or query
+            # Sister/brother Devanagari bridge.
+            q = q.replace("बहन", "sister behen").replace(
+                "भाई", "brother bhai")
+            hits = [h for h in self.panel.memory.search(q, limit=10)
+                    if h.get("kind") in ("fact", "preference")]
+            q_tokens = [t.lower() for t in re.findall(
+                r"[^\W_]+", q, re.UNICODE)
+                if len(t) > 2 and t.lower() not in (
+                    "what","when","where","which","remember","about")]
+            def relevant(h):
+                text_low = h["text"].lower()
+                if not q_tokens:
+                    return True
+                covered = sum(1 for t in q_tokens if t in text_low)
+                return covered >= max(1, (len(q_tokens) + 1) // 2)
+            hits = [h for h in hits if relevant(h)][:5]
             texts = [h["text"] for h in hits]
-            for line in pack.get("index_lines", []):
-                # Index lines carry "[tier/domain] text (score..)";
-                # skip when the same fact is already listed plain.
-                if any(t.lower() in line.lower() for t in texts):
-                    continue
-                if line not in texts:
-                    texts.append(line)
             if not texts:
+                pack = self.panel.memory_brain.pack_context(q)
+                for item in pack.get("packed", [])[:3]:
+                    if item["score"] >= 0.35 and relevant(
+                            {"text": item["text"]}):
+                        texts.append(item["text"])
+            # Dedupe, never raw index/score formatting.
+            seen, uniq = set(), []
+            for t in texts:
+                if t.lower() not in seen:
+                    seen.add(t.lower()); uniq.append(t)
+            if not uniq:
                 return self._out(
                     "memory_ask",
                     f"'{query}' ke baare mein kuch yaad nahi hai. "
                     "Bata do, yaad rakh lunga.", results=[])
             return self._out("memory_ask",
-                             "Yaad hai: " + "; ".join(texts[:5]),
+                             "Yaad hai: " + "; ".join(uniq[:5]),
                              results=hits)
         facts = self.panel.memory.list_items("fact", limit=10)
         if not facts:
@@ -800,9 +1079,18 @@ class ConversationEngine:
     def _do_memory_forget(self, parsed, *, session, original):
         query = parsed.slots["query"]
         everything = parsed.slots.get("everything")
+        _qtokens = [t.lower() for t in re.findall(
+            r"[^\W_]+", query, re.UNICODE)
+            if len(t) > 2 and t.lower() not in (
+                "my","mera","meri","the","about")]
         hits = [] if everything else [
             h for h in self.panel.memory.search(query, limit=20)
-            if h.get("kind") in ("fact", "preference")]
+            if h.get("kind") in ("fact", "preference")
+            and _qtokens and all(
+                t in h["text"].lower() for t in _qtokens
+                if t not in ("favourite","favorite","date","day",
+                             "time","name","mera","meri"))
+            and any(t in h["text"].lower() for t in _qtokens)]
         if not everything and not hits:
             return self._out("memory_forget",
                              f"'{query}' matching kuch mila nahi, "
@@ -830,9 +1118,10 @@ class ConversationEngine:
                     if self.panel.memory.delete(hit["kind"],
                                                 hit["id"]):
                         deleted += 1
-                brain = self.panel.memory_brain.forget(
-                    contains=query)
-                deleted += brain.get("deleted", 0)
+                for hit in hits:
+                    brain = self.panel.memory_brain.forget(
+                        contains=hit["text"])
+                    deleted += brain.get("deleted", 0)
             return self._out("memory_forget",
                              f"Forgotten. {deleted} item(s) "
                              "deleted and tombstoned.",
@@ -842,6 +1131,14 @@ class ConversationEngine:
     # -- operator / escalation / terminal ------------------------------------------------
     def _do_operator_task(self, parsed, *, session, original):
         goal = parsed.slots.get("goal") or original
+        from friday.secrets_text import contains_secret
+        if contains_secret(goal):
+            return self._out(
+                "operator_task",
+                "Is task mein secret value hai, isliye queue nahi "
+                "kiya. Credential broker mein store karo, phir bina "
+                "value bole task do.", status="refused",
+                secret_refused=True)
         if self._paused():
             return self._out(
                 "operator_task",
@@ -987,6 +1284,25 @@ class ConversationEngine:
 
     # -- answer / model -----------------------------------------------------------------------
     def _do_answer(self, parsed, *, session, original):
+        intent0 = parsed.slots.get("answer_intent")
+        if intent0 == "negated_noop":
+            toggle = parsed.slots.get("toggle")
+            extra = ""
+            if toggle:
+                extra = (f" {toggle} abhi "
+                         f"{'on' if self.panel.profile.is_enabled(toggle) else 'off'} "
+                         "hai, waisa hi rakha.")
+            return self._out(
+                "answer",
+                "Samajh gaya, nahi karunga." + extra,
+                answer_intent="negated_noop", status="done")
+        if intent0 == "clarify_unknown":
+            return self._out(
+                "answer",
+                "Samjha nahi. Thoda clear bolo, jaise 'status "
+                "batao', 'kal shaam 5 baje remind karna gym', ya "
+                "'yaad rakho mera exam Friday hai'.",
+                answer_intent="clarify_unknown", status="clarify")
         from friday.self_awareness import decide
         decision = decide(
             original, profile=self.panel.profile,

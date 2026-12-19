@@ -458,6 +458,15 @@ class ProviderRegistry:
         if not pid or pid in self._providers:
             raise ValueError(f"bad or duplicate provider id: {pid!r}")
         privacy = PrivacyClass(str(cfg.get("privacy", "public")))
+        from urllib.parse import urlparse as _up
+        _host = (_up(str(cfg.get("base_url", ""))).hostname
+                 or "").lower()
+        if privacy is PrivacyClass.LOCAL and _host not in (
+                "127.0.0.1", "localhost", "::1"):
+            privacy = PrivacyClass.PUBLIC_ONLY
+        if _host in ("integrate.api.nvidia.com",) or \
+                _host.endswith(".nvidia.com"):
+            privacy = PrivacyClass.PUBLIC_ONLY
         models = []
         for m in cfg.get("models", []) or []:
             roles = [Role(r) for r in m.get("roles", ["executor"])]
@@ -513,6 +522,16 @@ class ProviderRegistry:
 
     def base_url(self, provider_id: str) -> str:
         cfg = self.url_config(provider_id)
+        if "__base_url__" in cfg and not provider_id.startswith("local-"):
+            # Cloud key must never be pointed at an arbitrary host.
+            from urllib.parse import urlparse as _up
+            _want = (_up(self.get(provider_id).base_url).hostname
+                     or "").lower()
+            _got = (_up(cfg["__base_url__"]).hostname or "").lower()
+            if _want and _got != _want:
+                raise ValueError(
+                    f"base_url override host {_got!r} does not match "
+                    f"provider host {_want!r}; refusing to send key")
         if provider_id.startswith("local-") and "__base_url__" in cfg:
             from urllib.parse import urlparse
             host = urlparse(cfg["__base_url__"]).hostname or ""
@@ -541,6 +560,19 @@ class ProviderRegistry:
     def privacy_allows(self, provider_id: str,
                        sensitivity: Sensitivity) -> bool:
         spec = self.get(provider_id)
+        # Host-bound hard blocks, not id spelling (C-C9).
+        from urllib.parse import urlparse as _up
+        try:
+            _host = (_up(self.base_url(provider_id)).hostname
+                     or "").lower()
+        except Exception:
+            return sensitivity is Sensitivity.PUBLIC
+        if sensitivity is Sensitivity.SECRET:
+            return _host in ("127.0.0.1", "localhost", "::1")
+        if sensitivity is Sensitivity.PERSONAL and (
+                _host.endswith(".nvidia.com")
+                or _host == "integrate.api.nvidia.com"):
+            return False
         if sensitivity is Sensitivity.PUBLIC:
             return True
         if sensitivity is Sensitivity.SECRET:

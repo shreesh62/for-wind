@@ -94,10 +94,11 @@ class CredentialHandle:
     id: str
     service: str
     username: str
+    origin: str = ""      # bound site origin/host, if known
 
     def to_dict(self) -> Dict[str, str]:
         return {"id": self.id, "service": self.service,
-                "username": self.username}
+                "username": self.username, "origin": self.origin}
 
 
 @dataclass
@@ -135,7 +136,8 @@ class CredentialBroker:
                 for item in json.loads(self._index_path.read_text(
                         encoding="utf-8")):
                     handle = CredentialHandle(
-                        item["id"], item["service"], item["username"])
+                        item["id"], item["service"], item["username"],
+                        item.get("origin", ""))
                     self._handles[handle.id] = handle
             except Exception:
                 pass
@@ -149,14 +151,21 @@ class CredentialBroker:
             [h.to_dict() for h in self._handles.values()]),
             encoding="utf-8")
 
-    def store(self, service: str, username: str, secret: str) -> CredentialHandle:
+    def store(self, service: str, username: str, secret: str,
+              origin: str = "") -> CredentialHandle:
         if not secret:
             raise ValueError("secret must not be empty")
         self._backend.set(service, username, secret)
-        handle = CredentialHandle(uuid.uuid4().hex[:12], service, username)
+        for existing in self._handles.values():
+            if existing.service == service and \
+                    existing.username == username:
+                return existing  # one handle per login
+        handle = CredentialHandle(uuid.uuid4().hex[:12], service,
+                                  username, origin or service)
         self._handles[handle.id] = handle
         self._save_index()
         self.audit.append(AuditEvent("store", service, username))
+        del self.audit[:-500]
         return handle
 
     def handle_for(self, service: str, username: str) -> CredentialHandle:
@@ -166,15 +175,28 @@ class CredentialBroker:
         return handle
 
     def inject(self, handle: CredentialHandle, *, toggle: str,
-               sink: Callable[[str], None]) -> bool:
+               sink: Callable[[str], None], approved: bool = False,
+               origin: str = "") -> bool:
         """Deliver the secret straight to the sink (login field) if the
         broad toggle allows it. Returns False and audits a refusal if
         the capability is off or the credential is missing. The value
         is never returned to the caller."""
-        if not self._profile.is_enabled(toggle):
+        from friday.profile.model import AutonomyLevel
+        if not self._profile.is_enabled(toggle) or (
+                self._profile.level(toggle) == AutonomyLevel.ASK
+                and not approved):
             self.audit.append(AuditEvent("refused", handle.service,
                                          handle.username, toggle))
             return False
+        if origin and handle.origin:
+            from urllib.parse import urlparse
+            want = urlparse(handle.origin).hostname or handle.origin
+            got = urlparse(origin).hostname or origin
+            if want.lower() != got.lower() and \
+                    not got.lower().endswith("." + want.lower()):
+                self.audit.append(AuditEvent(
+                    "refused", handle.service, handle.username, toggle))
+                return False
         secret = self._backend.get(handle.service, handle.username)
         if secret is None:
             self.audit.append(AuditEvent("refused", handle.service,
@@ -190,7 +212,11 @@ class CredentialBroker:
         return list(self._handles.values())
 
     def delete(self, handle: CredentialHandle) -> bool:
-        ok = self._backend.delete(handle.service, handle.username)
+        shared = any(h.id != handle.id and h.service == handle.service
+                     and h.username == handle.username
+                     for h in self._handles.values())
+        ok = True if shared else self._backend.delete(
+            handle.service, handle.username)
         self._handles.pop(handle.id, None)
         self._save_index()
         self.audit.append(AuditEvent("delete", handle.service,

@@ -164,7 +164,9 @@ def test_panel_xss_defences(client):
         assert raw not in html
     r = client.get("/panel")
     assert "Content-Security-Policy" in r.headers
-    assert "JARVIS" in client.get("/openapi.json").json()["info"]["title"]
+    # Docs/OpenAPI are private by default (round2 B): schema must
+    # not leak unauthenticated; JARVIS_ENABLE_DOCS=1 re-enables.
+    assert client.get("/openapi.json").status_code == 404
 
 
 # auth dead-end + router UI present in panel

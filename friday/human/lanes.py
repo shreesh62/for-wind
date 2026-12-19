@@ -178,6 +178,12 @@ def dedicated_chrome_command(chrome_exe: str, profile_dir: Path, *,
                           "inside the JARVIS profile folder"}
     if not (1024 <= int(debugging_port) <= 65535):
         return {"status": "refused", "detail": "bad debugging port"}
+    if start_url.startswith("-") or not (
+            start_url == "about:blank"
+            or start_url.startswith(("http://", "https://"))):
+        return {"status": "refused",
+                "detail": "start_url must be http/https/about:blank, "
+                          "never a Chrome switch"}
     user_data = profile_dir / "chrome-jarvis"
     args = [
         chrome_exe,
@@ -236,8 +242,10 @@ class FocusGuard:
             changed.append("current desktop")
         if not changed:
             return {"ok": True, "detail": "zero focus/cursor theft"}
-        # The user's own input explains a change; JARVIS's does not.
-        if after.user_input_ts > before.user_input_ts:
+        # User input may explain cursor+foreground together,
+        # never a simultaneous clipboard+desktop+foreground sweep.
+        if after.user_input_ts > before.user_input_ts and \
+                set(changed) <= {"cursor", "foreground window"}:
             return {"ok": True,
                     "detail": "change explained by user's own input: "
                               + ", ".join(changed)}
@@ -332,10 +340,11 @@ class LaneRouter:
                 "background-safe surface (CDP/UIA pattern), zero "
                 "focus/cursor theft enforced by guard")
         if read_only:
+            # Caller explicitly asserts read-only; unknown kinds
+            # without that assertion stay foreground (B-H7).
             return LaneDecision(
                 "background", "ok",
-                "unknown read-only action: background attempt "
-                "allowed, verified by read-back")
+                "caller-asserted read-only action in background")
         return LaneDecision(
             "foreground", "background_unavailable",
             f"unknown action kind {action_kind!r}: refused in "

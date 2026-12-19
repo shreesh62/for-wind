@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 INTENTS = (
-    "schedule_create", "schedule_list", "schedule_cancel",
+    "schedule_create", "schedule_list", "schedule_cancel", "schedule_edit",
     "toggle_set", "toggle_status", "preset_set",
     "approval_list", "approval_decide", "key_status", "key_test",
     "memory_ask", "memory_remember", "memory_forget", "memory_list",
@@ -126,7 +126,14 @@ def normalise(text: str) -> str:
     text = re.sub(
         r"^(hey|ok|okay|hi|hello|अरे)?\s*(jarvis|जार्विस|जर्विस)"
         r"[,:\s]+", "", text, flags=re.IGNORECASE)
-    return text.strip(" .")
+    text = text.strip(" .")
+    _typos = {"statuz":"status","staus":"status","rember":"remember",
+      "remeber":"remember","remembr":"remember","shedule":"schedule",
+      "schedul":"schedule","remindr":"reminder","remider":"reminder",
+      "bataoo":"batao","dikhaoo":"dikhao","cancle":"cancel",
+      "aproval":"approval","approvel":"approval","togle":"toggle",
+      "brower":"browser","browsr":"browser","memori":"memory"}
+    return " ".join(_typos.get(w.lower(), w) for w in text.split(" "))
 
 
 def _num(token: str) -> Optional[float]:
@@ -164,6 +171,7 @@ def parse_when(text: str, *, now: Optional[float] = None) -> dict:
                         "question": "Interval must be at least "
                                     "1 minute. Kitne minute mein?"}
             return {"kind": "interval", "interval_seconds": secs}
+    weekly = bool(re.search(r"\b(har|every)\s+(" + "|".join(_WEEKDAYS) + r")\b", low))
     daily = bool(re.search(
         r"\b(every day|daily|roz|रोज़|रोज|har din|हर दिन|"
         r"every morning|every evening|every night)\b", low))
@@ -225,14 +233,27 @@ def parse_when(text: str, *, now: Optional[float] = None) -> dict:
         if m and 0 <= int(m.group(1)) <= 23:
             hour, minute = int(m.group(1)), int(m.group(2) or 0)
     day_offset = None
-    if re.search(r"\b(tomorrow|kal|कल)\b", low):
-        # "kal" also means yesterday; with a future time it is
-        # tomorrow in command context.
-        day_offset = 1
-    elif re.search(r"\b(day after tomorrow|parso|परसों|परसो)\b", low):
+    if re.search(r"\b(day after tomorrow|parso|परसों|परसो)\b", low):
         day_offset = 2
+    elif re.search(r"\b(tomorrow|kal|कल)\b", low):
+        day_offset = 1
     elif re.search(r"\b(today|aaj|आज|tonight|aaj raat)\b", low):
         day_offset = 0
+    explicit_date = None
+    _months = {m:i+1 for i,m in enumerate(
+        ("january","february","march","april","may","june","july",
+         "august","september","october","november","december"))}
+    _months.update({m[:3]:v for m,v in list(_months.items())})
+    _dm = re.search(r"\b([0-9]{1,2})(?:st|nd|rd|th)?\s+(" +
+                    "|".join(_months) + r")\b(?:\s+([0-9]{4}))?", low) or \
+          re.search(r"\b(" + "|".join(_months) +
+                    r")\s+([0-9]{1,2})(?:st|nd|rd|th)?\b(?:,?\s+([0-9]{4}))?", low)
+    if _dm:
+        if _dm.group(1).isdigit():
+            _d,_mo,_y = int(_dm.group(1)), _months[_dm.group(2)], _dm.group(3)
+        else:
+            _mo,_d,_y = _months[_dm.group(1)], int(_dm.group(2)), _dm.group(3)
+        explicit_date = (_d,_mo,int(_y) if _y else None)
     weekday = next((v for k, v in _WEEKDAYS.items()
                     if re.search(rf"\b{re.escape(k)}\b", low)), None)
     if hour is None:
@@ -249,24 +270,42 @@ def parse_when(text: str, *, now: Optional[float] = None) -> dict:
         return {"kind": "ambiguous",
                 "question": f"{hour}:{minute:02d} is not a valid "
                             "time. Sahi time batao?"}
-    if meridiem == "pm" and hour < 12:
+    _part12 = re.search(r"\b(raat|रात|night)\s*12\s*(?:baje|बजे)", low)
+    if _part12 and hour == 12:
+        hour, meridiem = 0, "24h"
+    elif meridiem == "pm" and hour < 12:
         hour += 12
     elif meridiem == "am" and hour == 12:
         hour = 0
-    elif meridiem is None and 1 <= hour <= 12 and not daily \
-            and day_offset is None and weekday is None:
+    elif meridiem is None and 1 <= hour <= 12:
         # "remind me at 5" -- genuinely ambiguous.
         return {"kind": "ambiguous",
                 "question": f"{hour}:{minute:02d} AM ya PM?",
                 "hour": hour, "minute": minute}
+    if weekly and weekday is not None:
+        return {"kind": "weekly", "weekday": weekday,
+                "daily_time": f"{hour:02d}:{minute:02d}"}
     if daily:
         return {"kind": "daily",
                 "daily_time": f"{hour:02d}:{minute:02d}"}
     base = datetime.fromtimestamp(now)
     target = base.replace(hour=hour, minute=minute, second=0,
                           microsecond=0)
+    if explicit_date is not None:
+        _d,_mo,_y = explicit_date
+        try:
+            target = target.replace(day=_d, month=_mo,
+                                    year=_y or base.year)
+        except ValueError:
+            return {"kind": "ambiguous",
+                    "question": "That date does not exist. Sahi date batao?"}
+        if target.timestamp() <= now and not _y:
+            target = target.replace(year=base.year + 1)
+        return {"kind": "once", "run_at": target.timestamp()}
     if weekday is not None:
         delta = (weekday - base.weekday()) % 7
+        if re.search(r"\b(agle hafte|next week|agla hafta)\b", low):
+            delta += 7
         target += timedelta(days=delta)
         if target.timestamp() <= now:
             target += timedelta(days=7)
@@ -286,7 +325,7 @@ def parse_when(text: str, *, now: Optional[float] = None) -> dict:
 def _goal_from_schedule(text: str) -> str:
     goal = text
     goal = re.sub(
-        r"^(please\s+)?(remind me( to)?|reminder( lagao| set karo)?|"
+        r"^(please\s+)?(remind me(\s+to\b)?|reminder( lagao| set karo)?|"
         r"schedule( karo)?|yaad dilana|yaad dila dena|"
         r"मुझे याद दिलाना|याद दिलाना)\s*[:,-]?\s*", "", goal,
         flags=re.IGNORECASE)
@@ -317,8 +356,17 @@ def _goal_from_schedule(text: str) -> str:
                   "", goal)
     goal = re.sub(r"\b(at|par)\s+[0-9]{1,2}(:[0-9]{2})?\b", "",
                   goal, flags=re.IGNORECASE)
-    goal = re.sub(r"\b(remind me( to)?|har|every)\b", "", goal,
+    goal = re.sub(r"\b(remind me(\s+to\b)?|har|every)\b", "", goal,
                   flags=re.IGNORECASE)
+    goal = re.sub(r"\b(day after tomorrow|agle hafte|next week|har|every|"
+                  r"brooo+|bro|pls|please|actually|instead)\b", "", goal,
+                  flags=re.IGNORECASE)
+    goal = re.sub(r"\b[0-9]{1,2}(?:st|nd|rd|th)?\s+(january|february|march|"
+                  r"april|may|june|july|august|september|october|november|"
+                  r"december)(\s+[0-9]{4})?\s*(ko)?\b", "", goal,
+                  flags=re.IGNORECASE)
+    goal = re.sub(r"\b(monday|tuesday|wednesday|thursday|friday|saturday|"
+                  r"sunday)\b", "", goal, flags=re.IGNORECASE)
     goal = re.sub(r"^to\s+", "", goal.strip(),
                   flags=re.IGNORECASE)
     goal = re.sub(r"\s+", " ", goal).strip(" ,:-")
@@ -366,6 +414,39 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
         p.intent, p.confidence = "cancel", 0.95
         return p
 
+
+    # --- negation / ability-question guard (round2 A-C1/H9) ---
+    # "mat karo / do not / don't / nahi" must never execute the
+    # opposite toggle, create the negated reminder, or store the
+    # negated fact. Ability questions are questions, not commands.
+    _neg = bool(re.search(
+        r"\b(do not|don't|dont|never|mat karo|mat karna|nahi karna|"
+        r"nahin karna|mat rakho|mat lagao|band mat|chalu mat)\b", low)
+        or "मत करो" in low or "मत रखो" in low)
+    _toggle0 = _toggle_in(low)
+    if _neg and (_toggle0 or re.search(
+            r"\b(remind|reminder|remember|yaad rakho|schedule)\b", low)):
+        p.intent, p.confidence = "answer", 0.97
+        p.slots["answer_intent"] = "negated_noop"
+        p.slots["negated"] = clean
+        if _toggle0:
+            p.slots["toggle"] = _toggle0
+        return p
+    if _toggle0 and re.search(
+            r"^(can|could|will|would) you\b|kya tum .*sakta|"
+            r"kya tum .*sakti|sakta hai kya|sakti hai kya", low):
+        p.intent, p.confidence = "toggle_status", 0.95
+        p.slots["toggle"] = _toggle0
+        p.slots["ability_question"] = True
+        return p
+    if _toggle0 and re.search(
+            r"(status kya hai|on hai ya off|off hai ya on|"
+            r"is .* (on|off)|hai kya|chalu hai|band hai)", low) \
+            and not re.search(r"\b(kar do|karo|turn|enable|disable)\b", low):
+        p.intent, p.confidence = "toggle_status", 0.95
+        p.slots["toggle"] = _toggle0
+        return p
+
     # --- kill / pause / resume (safety first, exact-ish) ---
     if re.search(r"\b(reset (the )?kill|kill reset|un-?kill|"
                  r"kill switch (reset|off)( karo)?)\b", low):
@@ -396,7 +477,8 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
             r"(status|status batao|report|kya chal raha hai|"
             r"what are you doing|how is everything|system status|"
             r"daemon status|jarvis status)", low) or \
-            "क्या चल रहा" in low or low == "स्टेटस":
+            "क्या चल रहा" in low or low in (
+                "स्टेटस", "स्थिति बताओ", "स्थिति", "हाल बताओ"):
         p.intent, p.confidence = "status", 0.95
         return p
     if re.search(r"\b(super ?abilities|abilities|capability "
@@ -498,6 +580,48 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
         p.intent, p.confidence = "key_status", 0.9
         return p
 
+
+    # --- natural questions answered from memory/clock (A-H1/D-H4) ---
+    if re.search(r"^(tum kaun ho|तुम कौन हो|aap kaun ho|"
+                 r"आप कौन हो)\??$", low):
+        p.intent, p.confidence = "answer", 0.96
+        p.slots["answer_intent"] = "identity"
+        return p
+    if re.search(r"(what time is it|abhi kitne baje|kitne baje hain|"
+                 r"अभी कितने बजे|time kya hai|samay kya hai)", low):
+        p.intent, p.confidence = "answer", 0.96
+        p.slots["answer_intent"] = "time"
+        return p
+    if re.search(r"(aaj (ki )?date|today'?s date|aaj kya din|"
+                 r"आज की तारीख|आज क्या दिन)", low):
+        p.intent, p.confidence = "answer", 0.96
+        p.slots["answer_intent"] = "date"
+        return p
+    _mq = None
+    _m = re.match(r"^(?:who is|who's)\s+(.+?)\??$", clean, re.I)
+    if _m and _m.group(1).lower() not in ("jarvis", "friday"):
+        _mq = _m.group(1)
+    _m = re.match(r"^(.+?)\s+(?:kaun hai|कौन है|kaun hain)\??$",
+                  clean, re.I)
+    if _m and _mq is None and "tum" not in low:
+        _mq = _m.group(1)
+    _m = re.match(
+        r"^(?:what|when|where|which|mera|meri|मेरा|मेरी)\b.*\??$",
+        clean, re.I)
+    if _mq is None and _m and re.search(
+            r"\b(my|mera|meri|मेरा|मेरी|मुझे)\b", low) and \
+            not re.search(r"\b(open|send|delete|pay|book|download|"
+                          r"remind|schedule|turn|browser|email)\b", low):
+        _mq = clean.rstrip("?")
+    if _mq is None and re.search(
+            r"(का नाम क्या है|ka naam kya hai|name kya hai)", low):
+        _mq = clean.rstrip("?")
+    if _mq:
+        p.intent, p.confidence = "memory_ask", 0.93
+        p.slots["query"] = _mq.strip()
+        p.slots["natural_question"] = True
+        return p
+
     # --- memory ---
     m = re.match(
         r"^(?:please\s+)?(?:remember|yaad rakho|yaad rakhna|"
@@ -540,6 +664,24 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
         p.slots["query"] = m.group(1).strip()
         return p
 
+
+    # --- schedule edit / correction (A-H4) ---
+    if re.search(r"\b(reminder|job)\b.*\b(kar do|change|badal|"
+                 r"move|shift)\b", low) and re.search(
+            r"([0-9]{1,2}\s*(baje|am|pm)|kal|parso|tomorrow)", low) \
+            and not re.search(r"^\s*(remind|schedule)\b", low):
+        p.intent, p.confidence = "schedule_edit", 0.93
+        _sel = re.sub(r"\b(reminder|job|ko|kar do|change|badal do|"
+                      r"move|shift|actually|instead|make|the)\b", "",
+                      low)
+        _sel = re.sub(r"\b(kal|parso|tomorrow|shaam|subah|raat|"
+                      r"dopahar)\b", "", _sel)
+        _sel = re.sub(r"[0-9]{1,2}(:[0-9]{2})?\s*(baje|am|pm)?", "",
+                      _sel)
+        p.slots["selector"] = " ".join(_sel.split())
+        p.slots["when"] = parse_when(clean, now=now)
+        return p
+
     # --- schedule list / cancel ---
     if re.search(r"\b(scheduled|jobs?|reminders?)\b", low) and \
             re.search(r"\b(list|show|dikhao|kya hai|batao|"
@@ -556,7 +698,7 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
             p.slots["job_id"] = idm.group(1)
         sel = re.sub(
             r"\b(cancel|hata do|delete|band karo|reminder|job|"
-            r"schedule|scheduled|the|wala|वाला)\b", "", low).strip()
+            r"schedule|scheduled|the|wala|karo|kar do|वाला)\b", "", low).strip()
         p.slots["selector"] = sel
         return p
 
@@ -675,8 +817,8 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
                     p.slots.get("enabled"):
                 p.consequential = True
             return p
-    if toggle and re.search(r"\b(is|hai kya|status|on hai|off hai)\b",
-                            low) and "toggle" in low or \
+    if (toggle and re.search(
+            r"\b(is|hai kya|status|on hai|off hai)\b", low)) or \
             re.search(r"\b(toggles?|permissions?)\s+(status|list|"
                       r"dikhao|batao)\b", low):
         p.intent, p.confidence = "toggle_status", 0.92
@@ -731,6 +873,24 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
         p.intent, p.confidence = "operator_task", 0.4
         p.needs = ["goal"]
         p.ambiguous = "Kya karun exactly? Thoda detail batao."
+        return p
+    _words = re.findall(r"[a-z\u0900-\u097f]+", low)
+    _known = set("open close send email message book buy pay download "
+                 "upload delete move rename create write code fix "
+                 "search google play check organise organize install "
+                 "run launch click type fill submit order gmail "
+                 "whatsapp youtube maps file folder window volume "
+                 "screenshot lock call show tell explain describe "
+                 "karo karna hai mera meri mujhe tum aap please "
+                 "the a an to in on for and or of with from at by "
+                 "this that it is are was were be been have has "
+                 "i you he she we they my your his her our their "
+                 "me him them us what when where who why how".split())
+    if not _words or (len(_words) <= 4 and
+                      not any(w in _known or len(w) > 7
+                              for w in _words)):
+        p.intent, p.confidence = "answer", 0.6
+        p.slots["answer_intent"] = "clarify_unknown"
         return p
     p.intent, p.confidence = "operator_task", 0.8
     p.slots["goal"] = clean

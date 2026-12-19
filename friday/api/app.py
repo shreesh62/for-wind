@@ -75,17 +75,27 @@ def create_jarvis_api(
         # pause/kill governed, idle-budgeted. First tick after
         # the interval so tests never fire real work.
         panel = ctx.panel
-        panel.daemon.start(first_tick_delay=True)
+        try:
+            panel.daemon.start(acquire_lock=True,
+                               first_tick_delay=True)
+        except Exception as exc:
+            # Another daemon owns this profile: panel still serves,
+            # scheduler runs in exactly one process (C-C1).
+            panel.daemon_lock_error = str(exc)
         try:
             yield
         finally:
             panel.daemon.stop()
 
+    _docs = os.getenv("JARVIS_ENABLE_DOCS") == "1"
     app = FastAPI(
         title="JARVIS API",
         description="JARVIS personal assistant — backend for desktop and mobile clients",
         version="0.1.0",
         lifespan=lifespan,
+        docs_url="/docs" if _docs else None,
+        redoc_url=None,
+        openapi_url="/openapi.json" if _docs else None,
     )
 
     # CORS: localhost/Tauri origins by default; widen only via explicit env
@@ -93,7 +103,8 @@ def create_jarvis_api(
     _cors_env = (os.getenv("JARVIS_CORS_ORIGINS", "")
                  or os.getenv("FRIDAY_CORS_ORIGINS", "")).strip()
     _cors_origins = (
-        [o.strip() for o in _cors_env.split(",") if o.strip()]
+        [o.strip() for o in _cors_env.split(",")
+         if o.strip() and o.strip() != "*"]
         if _cors_env
         else [
             "http://127.0.0.1:8801",
@@ -131,12 +142,34 @@ def create_jarvis_api(
 
     @app.middleware("http")
     async def _guard(request, call_next):
+        from fastapi.responses import JSONResponse
+        # CSRF/origin: state-changing cross-origin requests refused
+        # even in unauthenticated-local mode (B-C10).
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            origin = request.headers.get("origin", "")
+            if origin and origin not in _cors_origins:
+                return JSONResponse(
+                    {"detail": "cross-origin state change refused"},
+                    status_code=403)
+            if request.headers.get("sec-fetch-site") == "cross-site":
+                return JSONResponse(
+                    {"detail": "cross-site state change refused"},
+                    status_code=403)
         length = request.headers.get("content-length")
         if length and length.isdigit() and int(length) > 1_000_000:
-            from fastapi.responses import JSONResponse
             return JSONResponse(
                 {"detail": "request body too large (1 MB limit)"},
                 status_code=413)
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            body = await request.body()
+            if len(body) > 1_000_000:
+                return JSONResponse(
+                    {"detail": "request body too large (1 MB limit)"},
+                    status_code=413)
+            async def _receive():
+                return {"type": "http.request", "body": body,
+                        "more_body": False}
+            request._receive = _receive
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options",
                                     "nosniff")

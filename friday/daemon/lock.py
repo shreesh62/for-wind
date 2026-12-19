@@ -74,10 +74,12 @@ class SingleInstanceLock:
                 return True
         beat = float(holder.get("heartbeat") or
                      holder.get("started_epoch") or 0)
-        return bool(beat and time.time() - beat > self.stale_after_s
-                    and holder.get("host") != socket.gethostname())
+        # Stale heartbeat = hung holder, any host (C-C14).
+        return bool(beat and time.time() - beat > self.stale_after_s)
 
     def acquire(self, *, force_stale: bool = True) -> dict:
+        if self.held:
+            return self.holder or {}
         holder = self._read_holder()
         if holder and holder.get("token") != self.token and \
                 not (force_stale and self._is_stale(holder)):

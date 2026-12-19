@@ -70,6 +70,20 @@ class JarvisDaemon:
         self.supervisor.add("control", self._control_tick,
                             control_interval_s, policy=policy)
         panel.daemon = self
+        self._control_seen = 0.0
+        self._control_seen_id = ""
+        self._stop_requested = False
+        # Stale control from before this process started must not
+        # replay (C-C2): baseline to existing file, then clear it.
+        try:
+            _cp = self.state_dir / "control.json"
+            if _cp.exists():
+                _data = json.loads(_cp.read_text(encoding="utf-8"))
+                self._control_seen = float(_data.get("ts") or 0)
+                self._control_seen_id = str(_data.get("id") or "")
+                _cp.unlink()
+        except Exception:
+            pass
 
     # -- lifecycle ---------------------------------------------------------
     def start(self, *, acquire_lock: bool = False,
@@ -122,6 +136,13 @@ class JarvisDaemon:
         return self.status()
 
     def resume(self, *, source: str = "api") -> dict:
+        if not self.running and self.started_at is not None:
+            # Resume-after-stop must actually restart loops or say so.
+            try:
+                self.start(acquire_lock=not self.lock.held,
+                           first_tick_delay=False)
+            except Exception:
+                pass
         self.paused = False
         self.panel.paused = False
         self.supervisor.reset_tripped()
@@ -166,8 +187,10 @@ class JarvisDaemon:
         if action not in ("pause", "resume", "kill", "reset_kill",
                           "stop", "status"):
             raise ValueError(f"unknown daemon action {action!r}")
+        import uuid as _uuid
         _atomic_write_json(self.state_dir / "control.json", {
-            "action": action, "source": source, "ts": self.clock()})
+            "action": action, "source": source, "ts": self.clock(),
+            "id": _uuid.uuid4().hex})
         return {"requested": action, "source": source}
 
     def _control_requested_stop(self) -> bool:
@@ -182,9 +205,19 @@ class JarvisDaemon:
         except Exception:
             return
         ts = float(data.get("ts") or 0)
-        if ts <= getattr(self, "_control_seen", 0):
+        cid = str(data.get("id") or "")
+        if cid and cid == getattr(self, "_control_seen_id", ""):
             return
-        self._control_seen = ts
+        if not cid and ts <= getattr(self, "_control_seen", 0):
+            return
+        if ts < getattr(self, "_control_seen", 0) and not cid:
+            return
+        self._control_seen = max(ts, getattr(self, "_control_seen", 0))
+        self._control_seen_id = cid
+        try:
+            path.unlink()  # consumed: never replayed on restart
+        except OSError:
+            pass
         action = data.get("action")
         source = data.get("source", "cli")
         if action == "pause":

@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, List, Optional
 from friday.profile.autonomy import ProfileGate
 from friday.profile.model import TOGGLES
 
-JOB_KINDS = ("once", "interval", "daily", "watch_file")
+JOB_KINDS = ("once", "interval", "daily", "weekly", "watch_file")
 MISSED_POLICIES = ("run_once", "skip")
 
 
@@ -48,11 +48,14 @@ class Job:
     status: str = "active"                # active|cancelled|done
     watch_state: str = ""                 # last seen file fingerprint
     created_at: float = field(default_factory=time.time)
+    weekday: Optional[int] = None       # weekly: 0=Mon
+    retry_count: int = 0
+    retry_after: Optional[float] = None
 
     def to_dict(self) -> dict:
         return {k: getattr(self, k) for k in (
             "id", "goal", "toggle", "kind", "run_at", "interval_seconds",
-            "daily_time", "watch_path", "missed_policy", "next_run",
+            "daily_time", "watch_path", "missed_policy", "next_run", "weekday",
             "last_run", "last_status", "status", "created_at")}
 
 
@@ -71,6 +74,18 @@ def _next_daily(daily_time: str, now: float) -> float:
     if dt.timestamp() <= now:
         dt += timedelta(days=1)
     return dt.timestamp()
+
+
+def _next_weekly(weekday: int, daily_time: str, now: float) -> float:
+    if not (0 <= int(weekday) <= 6):
+        raise ValueError("weekday must be 0-6")
+    base = _next_daily(daily_time, now)
+    dt = datetime.fromtimestamp(base)
+    delta = (int(weekday) - dt.weekday()) % 7
+    cand = dt + timedelta(days=delta)
+    if cand.timestamp() <= now:
+        cand += timedelta(days=7)
+    return cand.timestamp()
 
 
 def _fingerprint(path: str) -> str:
@@ -114,6 +129,14 @@ class Scheduler:
                 id TEXT PRIMARY KEY, ts REAL, title TEXT, body TEXT,
                 read INTEGER DEFAULT 0);
             """)
+        cols = {r[1] for r in self._conn.execute(
+            "PRAGMA table_info(jobs)")}
+        for col, decl in (("weekday","INTEGER"),
+                          ("retry_count","INTEGER DEFAULT 0"),
+                          ("retry_after","REAL")):
+            if col not in cols:
+                self._conn.execute(
+                    f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
         self._conn.commit()
 
     # -- CRUD ---------------------------------------------------------------
@@ -139,19 +162,76 @@ class Scheduler:
             if not job.daily_time:
                 raise ValueError("daily job needs daily_time HH:MM")
             job.next_run = _next_daily(job.daily_time, now)
+        elif job.kind == "weekly":
+            if job.weekday is None or not job.daily_time:
+                raise ValueError("weekly job needs weekday + daily_time")
+            job.next_run = _next_weekly(job.weekday, job.daily_time, now)
         elif job.kind == "watch_file":
             if not job.watch_path:
                 raise ValueError("watch_file job needs watch_path")
             job.watch_state = _fingerprint(job.watch_path)
             job.next_run = None
+        # Dedupe identical active jobs (A-H4 duplicate schedule).
+        for existing in self.list():
+            if (existing.goal.strip().lower() ==
+                    job.goal.strip().lower()
+                    and existing.kind == job.kind
+                    and existing.next_run == job.next_run
+                    and existing.daily_time == job.daily_time):
+                existing.duplicate = True  # type: ignore[attr-defined]
+                return existing
         with self._lock:
             self._conn.execute(
-                "INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO jobs (id,goal,toggle,kind,run_at,"
+                "interval_seconds,daily_time,watch_path,missed_policy,"
+                "next_run,last_run,last_status,status,watch_state,"
+                "created_at,weekday,retry_count,retry_after) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (job.id, job.goal, job.toggle, job.kind, job.run_at,
                  job.interval_seconds, job.daily_time, job.watch_path,
                  job.missed_policy, job.next_run, job.last_run,
                  job.last_status, job.status, job.watch_state,
-                 job.created_at))
+                 job.created_at, job.weekday, 0, None))
+            self._conn.commit()
+        return job
+
+    def update(self, job_id: str, **fields) -> Optional[Job]:
+        """Edit an active job in place (goal/time/kind/toggle)."""
+        job = self.get(job_id)
+        if job is None or job.status != "active":
+            return None
+        for key in ("goal","toggle","kind","run_at",
+                    "interval_seconds","daily_time","weekday",
+                    "missed_policy","watch_path"):
+            if key in fields and fields[key] is not None:
+                setattr(job, key, fields[key])
+        if job.toggle not in TOGGLES:
+            raise ValueError(f"unknown toggle: {job.toggle}")
+        if job.kind not in JOB_KINDS:
+            raise ValueError(f"unknown job kind: {job.kind}")
+        now = self.clock()
+        if job.kind == "once":
+            if job.run_at is None:
+                raise ValueError("once job needs run_at")
+            job.next_run = job.run_at
+        elif job.kind == "daily":
+            job.next_run = _next_daily(job.daily_time, now)
+        elif job.kind == "weekly":
+            job.next_run = _next_weekly(job.weekday, job.daily_time, now)
+        elif job.kind == "interval":
+            if not job.interval_seconds or job.interval_seconds < 60:
+                raise ValueError("interval_seconds>=60")
+            job.next_run = job.run_at or (now + job.interval_seconds)
+        job.retry_count, job.retry_after = 0, None
+        with self._lock:
+            self._conn.execute(
+                "UPDATE jobs SET goal=?,toggle=?,kind=?,run_at=?,"
+                "interval_seconds=?,daily_time=?,watch_path=?,"
+                "missed_policy=?,next_run=?,weekday=?,retry_count=0,"
+                "retry_after=NULL WHERE id=?",
+                (job.goal, job.toggle, job.kind, job.run_at,
+                 job.interval_seconds, job.daily_time, job.watch_path,
+                 job.missed_policy, job.next_run, job.weekday, job.id))
             self._conn.commit()
         return job
 
@@ -166,7 +246,14 @@ class Scheduler:
                    last_status=row["last_status"] or "",
                    status=row["status"],
                    watch_state=row["watch_state"] or "",
-                   created_at=row["created_at"])
+                   created_at=row["created_at"],
+                   weekday=(row["weekday"] if "weekday" in row.keys()
+                            else None),
+                   retry_count=(row["retry_count"] or 0
+                                if "retry_count" in row.keys() else 0),
+                   retry_after=(row["retry_after"]
+                                if "retry_after" in row.keys()
+                                else None))
 
     def list(self, *, include_done: bool = False) -> List[Job]:
         sql = "SELECT * FROM jobs"
@@ -192,9 +279,11 @@ class Scheduler:
         with self._lock:
             self._conn.execute(
                 "UPDATE jobs SET next_run=?, last_run=?, last_status=?,"
-                " status=?, watch_state=? WHERE id=?",
+                " status=?, watch_state=?, retry_count=?,"
+                " retry_after=? WHERE id=?",
                 (job.next_run, job.last_run, job.last_status,
-                 job.status, job.watch_state, job.id))
+                 job.status, job.watch_state, job.retry_count,
+                 job.retry_after, job.id))
             self._conn.commit()
 
     # -- notifications --------------------------------------------------------
@@ -253,6 +342,8 @@ class Scheduler:
                     continue
             elif job.next_run is None or job.next_run > now:
                 continue
+            elif job.retry_after and job.retry_after > now:
+                continue  # backoff: queued job must not refire/spam
             else:
                 trigger = "due"
                 missed = now - job.next_run > self.missed_grace
@@ -264,6 +355,14 @@ class Scheduler:
             results.append(self._run_one(job, now, trigger))
         return results
 
+    def _backoff(self, job: Job, now: float, status: str) -> bool:
+        """Exponential backoff; True if first notification warranted."""
+        first = job.last_status != status or job.retry_count == 0
+        job.retry_count += 1
+        delay = min(3600, 60 * (2 ** min(job.retry_count - 1, 6)))
+        job.retry_after = now + delay
+        return first
+
     def _run_one(self, job: Job, now: float, trigger: str) -> dict:
         for toggle, action in (
                 ("proactive_scheduled", f"scheduled:{job.goal}"),
@@ -272,20 +371,25 @@ class Scheduler:
             if not decision.allowed:
                 status = ("needs_approval" if decision.needs_approval
                           else "denied")
-                self.add_notification(
-                    f"Scheduled task {status}: {job.goal}",
-                    decision.reason)
-                # Denied/approval-needed work is NOT lost: job stays
-                # active and due so approval can resurrect it.
+                first = self._backoff(job, now, status)
+                if first:
+                    self.add_notification(
+                        f"Scheduled task {status}: {job.goal}",
+                        decision.reason)
                 job.last_run = now
                 job.last_status = status
                 self._save(job)
                 return {"job": job.id, "goal": job.goal,
                         "status": status, "detail": decision.reason}
         if self.runner is None:
+            first = self._backoff(job, now, "queued")
             job.last_run = now
             job.last_status = "queued"
             self._save(job)
+            if first:
+                self.add_notification(
+                    f"Scheduled task queued: {job.goal}",
+                    "no operator runtime attached yet")
             return {"job": job.id, "goal": job.goal, "status": "queued",
                     "detail": "no operator runtime attached yet; "
                     "job kept due, not dropped"}
@@ -296,11 +400,13 @@ class Scheduler:
         except Exception as exc:  # job failure is data, not a crash
             status, detail = "error", f"{type(exc).__name__}: {exc}"
         if status in ("queued", "needs_approval", "denied"):
+            first = self._backoff(job, now, status)
             job.last_run = now
             job.last_status = status
             self._save(job)
-            self.add_notification(
-                f"Scheduled task {status}: {job.goal}", detail)
+            if first:
+                self.add_notification(
+                    f"Scheduled task {status}: {job.goal}", detail)
             return {"job": job.id, "goal": job.goal, "status": status,
                     "detail": detail, "trigger": trigger}
         pending = getattr(job, "_pending_watch_state", None)
@@ -326,4 +432,8 @@ class Scheduler:
             job.next_run = now + (job.interval_seconds or 3600)
         elif job.kind == "daily":
             job.next_run = _next_daily(job.daily_time, now)
+        elif job.kind == "weekly":
+            job.next_run = _next_weekly(job.weekday or 0,
+                                        job.daily_time, now)
+        job.retry_count, job.retry_after = 0, None
         self._save(job)

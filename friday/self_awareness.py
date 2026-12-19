@@ -65,13 +65,17 @@ LIMITS: List[str] = [
 
 _ANSWER_PATTERNS = [
     (r"^(hi|hello|hey|namaste|yo)\b", "greeting"),
-    (r"who are you|what are you|your name|are you (jarvis|friday|"
+    (r"who are you|what are you|your name|tum kaun ho|तुम कौन हो|"
+     r"aap kaun ho|आप कौन हो|are you (jarvis|friday|"
      r"self.?aware|alive|conscious)", "identity"),
     (r"what can you do|what do you do|your (capabilities|abilities|"
      r"powers|features)|help me$|^help$", "capabilities"),
     (r"what (can'?t|cannot) you do|your limits|limitations", "limits"),
-    (r"what(?:'s| is) the time|current time|time now", "time"),
-    (r"what(?:'s| is) (the )?date|what day is (it|today)", "date"),
+    (r"what(?:'s| is) the time|current time|time now|"
+     r"what time is it|abhi kitne baje|kitne baje hain|"
+     r"अभी कितने बजे|time kya hai", "time"),
+    (r"what(?:'s| is) (the )?date|what day is (it|today)|"
+     r"aaj (ki )?date|aaj kya din|आज की तारीख", "date"),
     (r"what do you (remember|know) about me|my name|who am i",
      "memory_self"),
     (r"how are you|how do you feel", "status"),

@@ -156,8 +156,12 @@ class OpenAIAdapter:
                            structured: bool = False) -> Dict[str, Any]:
         # HARD free guard (owner rule: always free models).
         # OpenRouter paid ids never leave this process.
-        if ("free_suffix_models" in self.spec.quirks
-                and not model_id.endswith(":free")):
+        from urllib.parse import urlparse as _up
+        _host = (_up(self.base_url).hostname or "").lower()
+        if (_host == "openrouter.ai"
+                or "free_suffix_models" in self.spec.quirks) and \
+                not (model_id.endswith(":free")
+                     and len(model_id) > len(":free")):
             raise ValueError(
                 f"refused non-free model for {self.spec.id}: "
                 f"{model_id}")
@@ -244,10 +248,13 @@ class OpenAIAdapter:
             model_id, messages, role=role, tools=tools,
             tool_choice=tool_choice, max_tokens=max_tokens,
             reasoning=reasoning, structured=structured)
+        _started = time.monotonic()
         resp = self._transport("POST", self._url("/chat/completions"),
                                self._headers(), payload, deadline)
         stripped: List[str] = []
-        if resp.status == 400:
+        _detail = _error_detail(resp).lower() if resp.status == 400 \
+            else ""
+        if resp.status == 400 and "degraded" not in _detail:
             # Strip named param; NV Qwen 400 often does not name
             # reasoning_effort, so strip it unnamed once too.
             param = _unsupported_param(resp)
@@ -259,9 +266,11 @@ class OpenAIAdapter:
                 stripped.append(param)
                 if param not in self.learned_quirks:
                     self.learned_quirks.append(f"strip:{param}")
-                resp = self._transport(
-                    "POST", self._url("/chat/completions"),
-                    self._headers(), payload, deadline)
+                _remaining = deadline - (time.monotonic() - _started)
+                if _remaining > 0:
+                    resp = self._transport(
+                        "POST", self._url("/chat/completions"),
+                        self._headers(), payload, _remaining)
         return _parse_chat(resp, stripped,
                            requested_model=model_id,
                            detect_reroute=(
@@ -271,8 +280,12 @@ class OpenAIAdapter:
     def embeddings(self, model_id: str, inputs: List[str], *,
                    input_type: str = "passage",
                    timeout_s: float = 10.0) -> ChatResult:
-        if ("free_suffix_models" in self.spec.quirks
-                and not model_id.endswith(":free")):
+        from urllib.parse import urlparse as _up
+        _host = (_up(self.base_url).hostname or "").lower()
+        if (_host == "openrouter.ai"
+                or "free_suffix_models" in self.spec.quirks) and \
+                not (model_id.endswith(":free")
+                     and len(model_id) > len(":free")):
             raise ValueError(
                 f"refused non-free model for {self.spec.id}: "
                 f"{model_id}")

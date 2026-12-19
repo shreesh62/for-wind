@@ -26,6 +26,15 @@ from friday.profile.autonomy import ProfileGate
 
 ACTIONS = ("open", "click", "type", "key", "scroll", "wait", "read",
            "screenshot")
+import re as _re
+_PAYMENT_STEP = _re.compile(
+    r"\b(pay|payment|buy|purchase|checkout|confirm purchase|order|"
+    r"book|subscribe|transfer|send money|upi|place order|paytm|"
+    r"confirm order|pay now)\b", _re.IGNORECASE)
+_CONSEQUENTIAL_STEP = _re.compile(
+    r"\b(delete|remove|submit|send|post|publish)\b",
+    _re.IGNORECASE)
+_NON_IDEMPOTENT = ("click", "key", "type")
 
 
 @dataclass
@@ -81,7 +90,8 @@ class HumanOperator:
                  pace_seconds: float = 0.15,
                  sleeper: Callable[[float], None] = time.sleep,
                  on_orb: Optional[Callable[[str], None]] = None,
-                 max_attempts: int = 3) -> None:
+                 max_attempts: int = 3,
+                 lane_router=None, focus_guard=None) -> None:
         self.surface = surface
         self.gate = gate
         self.routines = routines
@@ -90,8 +100,14 @@ class HumanOperator:
         self._sleep = sleeper
         self._on_orb = on_orb or (lambda state: None)
         self.max_attempts = max_attempts
-        self._foreground = threading.Lock()          # one foreground actor
-        self._background = threading.Semaphore(2)    # bounded bg lanes
+        # ONE lock per surface across lanes: foreground and
+        # background can never drive the same surface at once.
+        self._surface_lock = threading.RLock()
+        self._foreground = self._surface_lock
+        self._background = self._surface_lock
+        from friday.human.lanes import LaneRouter
+        self.lane_router = lane_router or LaneRouter()
+        self.focus_guard = focus_guard
 
     # -- public -----------------------------------------------------------
     def run(self, goal: str, toggle: str,
@@ -102,6 +118,10 @@ class HumanOperator:
             ) -> TaskResult:
         """Run a goal. Learned routine first (verified replay); explicit
         steps next; replan callback supplies steps for novel goals."""
+        if lane not in ("foreground", "background"):
+            return TaskResult(goal, False, status="denied",
+                              detail=f"unknown lane {lane!r} refused")
+        self._lane, self._toggle = lane, toggle
         decision = self.gate.check(toggle, f"operator:{goal}")
         if not decision.allowed:
             status = ("needs_approval" if decision.needs_approval
@@ -109,13 +129,25 @@ class HumanOperator:
             self._on_orb("waiting" if decision.needs_approval else "idle")
             return TaskResult(goal, False, status=status,
                               detail=decision.reason)
-
+        # Consequential goal/step gate independent of caller toggle.
+        _steps_text = " ".join(
+            f"{st.action} {st.target} {st.text}" for st in (steps or []))
+        if _PAYMENT_STEP.search(goal) or \
+                _PAYMENT_STEP.search(_steps_text):
+            pay = self.gate.check(
+                "shopping_payments",
+                f"operator-step:{goal} {_steps_text}".strip())
+            if not pay.allowed:
+                return TaskResult(
+                    goal, False,
+                    status=("needs_approval" if pay.needs_approval
+                            else "denied"),
+                    detail="consequential step needs exact approval: "
+                           + pay.reason)
         if self.kill.tripped:
             return TaskResult(goal, False, status="killed",
                               detail="kill switch tripped")
-        lock = (self._foreground if lane == "foreground"
-                else self._background)
-        with lock:
+        with self._surface_lock:
             if self.kill.tripped:
                 return TaskResult(goal, False, status="killed",
                                   detail="kill switch tripped")
@@ -143,12 +175,19 @@ class HumanOperator:
                 if replan is None:
                     return result
                 steps = None
+                self._completed = [(r.step.action, r.step.target)
+                                   for r in result.steps if r.ok]
             if steps is None:
                 if replan is None:
                     return TaskResult(
                         goal, False, status="failed",
                         detail="no routine, steps or planner for goal")
                 steps = replan(goal, self.surface.observe())
+            completed = getattr(self, "_completed", [])
+            if completed:
+                steps = [st for st in steps
+                         if (st.action, st.target) not in completed]
+                self._completed = []
             result = self._execute(goal, steps, replan)
             if result.ok and self.routines is not None:
                 recorded = [RoutineStep(
@@ -166,21 +205,60 @@ class HumanOperator:
                  replan) -> TaskResult:
         results: List[StepResult] = []
         final_text = ""
+        completed = []
         for step in steps:
+            # Toggle revocation mid-task stops the next step.
+            toggle = getattr(self, "_toggle", "browser")
+            decision = self.gate.check(toggle, "operator:step")
+            if not decision.allowed:
+                return TaskResult(
+                    goal, False, results,
+                    status=("needs_approval"
+                            if decision.needs_approval else "denied"),
+                    detail=decision.reason)
             if self.kill.tripped:
                 self._on_orb("error")
                 return TaskResult(goal, False, results, status="killed",
                                   detail="kill switch tripped")
-            result, final_text = self._step(step, replan, goal)
+            result, final_text = self._step(
+                step, replan, goal, completed=completed)
             results.append(result)
+            if result.ok:
+                completed.append((step.action, step.target))
             if not result.ok:
                 return TaskResult(goal, False, results, status="failed",
                                   detail=result.evidence,
                                   final_text=final_text)
         return TaskResult(goal, True, results, final_text=final_text)
 
-    def _step(self, step: RoutineStep, replan, goal: str):
+    def _step(self, step: RoutineStep, replan, goal: str, completed=None):
         """Observation-bound step with verification and repair."""
+        if getattr(self, "_lane", "foreground") == "background":
+            surface_name = getattr(self.surface, "name", "")
+            kind = ("cdp_input" if surface_name == "browser"
+                    and step.action in ("click", "type", "key")
+                    else "read_tree" if step.action in (
+                        "read", "screenshot", "scroll", "wait")
+                    else "send_input")
+            decision = self.lane_router.route(kind)
+            if decision.lane != "background":
+                return StepResult(
+                    step, False,
+                    f"background_unavailable: {decision.reason}",
+                    1), ""
+        _step_text = f"{step.action} {step.target} {step.text}"
+        if _PAYMENT_STEP.search(_step_text) or \
+                _CONSEQUENTIAL_STEP.search(_step_text):
+            _gate_toggle = ("shopping_payments"
+                            if _PAYMENT_STEP.search(_step_text)
+                            else getattr(self, "_toggle", "browser"))
+            pay = self.gate.check(
+                _gate_toggle,
+                f"operator-step:{step.action} {step.target}")
+            if not pay.allowed:
+                return StepResult(
+                    step, False,
+                    "needs exact approval: " + pay.reason, 1), ""
         last_evidence = ""
         for attempt in range(1, self.max_attempts + 1):
             if self.kill.tripped:
@@ -214,10 +292,22 @@ class HumanOperator:
                                    repaired=attempt > 1),
                         after.text if step.action == "read" else "")
             last_evidence = evidence
+            if step.action in _NON_IDEMPOTENT:
+                # Acted but unverified: repeating could double-pay/
+                # double-send/double-type. Never retry (B-C4).
+                return StepResult(
+                    step, False,
+                    evidence + "; not retried: non-idempotent "
+                    "action may already have taken effect",
+                    attempt), ""
             # Repair: ask planner for a corrected tail once, if wired.
             if replan is not None and attempt == self.max_attempts - 1:
                 try:
                     fixed = replan(goal, after)
+                    if fixed and completed:
+                        fixed = [st for st in fixed
+                                 if (st.action, st.target)
+                                 not in completed]
                     if fixed:
                         sub = self._execute(goal, fixed, None)
                         if sub.ok:
@@ -238,14 +328,27 @@ class HumanOperator:
         if action == "open":
             self.surface.open(step.target)
         elif action == "click":
-            element = obs.find(step.target, fuzzy=fuzzy)
+            element = None
+            for _role in ("button", "link", ""):
+                try:
+                    element = obs.find(step.target, role=_role,
+                                       fuzzy=fuzzy)
+                except LookupError:
+                    raise
+                if element is not None:
+                    break
             if element is None:
                 raise LookupError(f"no element matching {step.target!r} "
                                   f"on {obs.title!r}")
             self.surface.click(element)
         elif action == "type":
-            element = (obs.find(step.target, fuzzy=fuzzy)
-                       if step.target else None)
+            element = None
+            if step.target:
+                for _role in ("textbox", "input", "textarea", ""):
+                    element = obs.find(step.target, role=_role,
+                                       fuzzy=fuzzy)
+                    if element is not None:
+                        break
             if step.target and element is None:
                 raise LookupError(f"no field matching {step.target!r}")
             self.surface.type_text(element, step.text)
@@ -265,13 +368,26 @@ class HumanOperator:
     def _verify(step: RoutineStep, before: Observation,
                 after: Observation, output: Any):
         if step.expect:
-            if after.contains(step.expect):
+            if after.contains(step.expect) and (
+                    not before.contains(step.expect)
+                    or diff(before, after).changed):
                 return True, f"evidence: {step.expect!r} present"
+            if after.contains(step.expect):
+                if step.action == "open":
+                    from urllib.parse import urlparse
+                    if urlparse(step.target).hostname == \
+                            urlparse(after.url).hostname:
+                        return True, "evidence: already at target"
+                return False, (f"{step.expect!r} was already present "
+                               "before acting; not evidence")
             return False, f"expected {step.expect!r} not seen on " \
                           f"{after.title!r}"
         if step.action == "open":
-            changed = diff(before, after).changed or \
-                step.target.split("//")[-1].split("/")[0] in after.url
+            from urllib.parse import urlparse
+            _want = urlparse(step.target).hostname
+            _got = urlparse(after.url).hostname
+            changed = diff(before, after).changed and (
+                not _want or _want == _got)
             return changed, ("evidence: surface changed to "
                              f"{after.title!r}") if changed else \
                 "open produced no observable change"

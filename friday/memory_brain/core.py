@@ -625,6 +625,11 @@ class MemoryBrain:
                             0.6 if entry["graph"] > 0.2 else 0.0)
             score = (0.75 * score + 0.25 * entry["lexical"]) \
                 * (0.08 + 0.92 * relevance)
+            _nums = [t for t in query_tokens if t.isdigit()]
+            if _nums and all(t in item_tokens for t in _nums):
+                score += 0.5  # exact numeric id wins (D-M11)
+            if query.lower() in text.lower():
+                score += 0.3
             if entry["status"] == "contested":
                 score *= 0.7
             if entry["stale"]:
@@ -749,6 +754,10 @@ class MemoryBrain:
         packed, excluded, used = [], [], 0
         packed_token_sets = []
         for item in result["items"]:
+            if len(packed) >= 12:
+                excluded.append({"id": item["id"],
+                                 "reason": "pack item cap (12)"})
+                continue
             tokens = max(1, len(item["text"]) // 4)
             if item["score"] < min_score:
                 excluded.append({"id": item["id"],

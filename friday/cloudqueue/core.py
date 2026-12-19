@@ -103,7 +103,12 @@ class LocalQueue:
                 "created_at REAL, expires_at REAL, version INTEGER, "
                 "prepared_result TEXT DEFAULT '', "
                 "result TEXT DEFAULT '', attempts INTEGER DEFAULT 0, "
-                "claim_token TEXT DEFAULT '')")
+                "claim_token TEXT DEFAULT '', claimed_at REAL)")
+            cols = {r[1] for r in conn.execute(
+                "PRAGMA table_info(tasks)")}
+            if "claimed_at" not in cols:
+                conn.execute(
+                    "ALTER TABLE tasks ADD COLUMN claimed_at REAL")
             conn.execute("SELECT count(*) FROM tasks").fetchone()
             conn.commit()
             return conn
@@ -125,7 +130,7 @@ class LocalQueue:
                 "created_at REAL, expires_at REAL, version INTEGER, "
                 "prepared_result TEXT DEFAULT '', "
                 "result TEXT DEFAULT '', attempts INTEGER DEFAULT 0, "
-                "claim_token TEXT DEFAULT '')")
+                "claim_token TEXT DEFAULT '', claimed_at REAL)")
             conn.commit()
             return conn
 
@@ -146,7 +151,15 @@ class LocalQueue:
         payload = payload or {}
         if not isinstance(payload, dict):
             raise QueueError("payload must be an object")
-        body = json.dumps(payload, ensure_ascii=False)
+        from friday.secrets_text import contains_secret, payload_has_secret
+        if contains_secret(goal) or payload_has_secret(payload):
+            raise QueueError(
+                "secret values are never queued/synced; queue a "
+                "task description without credentials")
+        try:
+            body = json.dumps(payload, ensure_ascii=False)
+        except (TypeError, ValueError) as exc:
+            raise QueueError(f"payload not JSON-serializable: {exc}")
         if len(body.encode("utf-8")) + len(goal.encode("utf-8")) \
                 > MAX_PAYLOAD_BYTES:
             raise QueueError(
@@ -172,8 +185,10 @@ class LocalQueue:
                 task.duplicate = True
                 return task
             self._conn.execute(
-                "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?, '', '',"
-                " 0, '')",
+                "INSERT INTO tasks (key,goal,kind,payload,"
+                "payload_hash,status,created_at,expires_at,version,"
+                "prepared_result,result,attempts,claim_token) "
+                "VALUES (?,?,?,?,?,?,?,?,?, '', '', 0, '')",
                 (key, goal, kind, body, ph, "queued_local", now,
                  now + ttl_seconds, 1))
             self._conn.commit()
@@ -223,10 +238,17 @@ class LocalQueue:
     def expire_due(self) -> int:
         now = self.clock()
         with self._lock:
+            # Executing lease: reclaim after 15 min (crash/approval
+            # strand), expire after TTL.
+            self._conn.execute(
+                "UPDATE tasks SET status='ready_gui', claim_token='' "
+                "WHERE status='executing' AND claimed_at IS NOT NULL "
+                "AND claimed_at<? AND expires_at>=?",
+                (now - 900, now))
             cur = self._conn.execute(
                 "UPDATE tasks SET status='expired' WHERE expires_at<? "
                 "AND status IN ('queued_local','queued_cloud',"
-                "'prepared','ready_gui')", (now,))
+                "'prepared','ready_gui','executing')", (now,))
             self._conn.commit()
             return cur.rowcount
 
@@ -240,7 +262,7 @@ class LocalQueue:
                 "quarantined_db": self.quarantined}
 
     # -- wake execution (desktop GUI, exactly once) -------------------
-    def claim_ready_gui(self) -> List[QueueTask]:
+    def claim_ready_gui(self, *, allow_local: bool = True) -> List[QueueTask]:
         """Claim prepared GUI tasks for desktop execution. Claiming
         is atomic; a second claim returns nothing for the same task,
         so a wake-sync replay cannot double-execute."""
@@ -249,14 +271,16 @@ class LocalQueue:
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT {self._COLS} FROM tasks WHERE status IN "
-                "('ready_gui','prepared','queued_local','queued_cloud')"
-                " AND kind='gui' ORDER BY created_at").fetchall()
+                + ("('ready_gui','prepared','queued_local',"
+                   "'queued_cloud')" if allow_local else
+                   "('ready_gui','prepared','queued_cloud')")
+                + " AND kind='gui' ORDER BY created_at").fetchall()
             for row in rows:
                 token = uuid.uuid4().hex
                 cur = self._conn.execute(
-                    "UPDATE tasks SET status='executing', "
+                    "UPDATE tasks SET status='executing', claimed_at=?, "
                     "claim_token=? WHERE key=? AND status=?",
-                    (token, row[0], row[5]))
+                    (self.clock(), token, row[0], row[5]))
                 if cur.rowcount == 1:
                     self._conn.commit()
                     claimed.append(self._get_locked(row[0]))
@@ -269,10 +293,16 @@ class LocalQueue:
         if task.status == "done":
             task.duplicate = True        # idempotent completion
             return task
+        if task.status not in ("executing", "ready_gui", "prepared",
+                               "queued_cloud"):
+            raise QueueError(
+                f"cannot complete task in status {task.status}")
         self._set(key, status="done", result=str(result)[:8000])
         return self.get(key)
 
     def fail(self, key: str, detail: str) -> QueueTask:
+        if self.get(key) is None:
+            raise QueueError("no such task")
         self._set(key, status="failed", result=str(detail)[:8000])
         return self.get(key)
 
@@ -369,7 +399,7 @@ class CloudQueueClient:
                         task.goal, task.kind, task.payload),
                     "expires_at": task.expires_at,
                     "version": task.version})
-            except OSError as exc:
+            except Exception as exc:
                 self.queue._set(task.idempotency_key,
                                 attempts=task.attempts + 1)
                 return {"status": "offline", "pushed": pushed,
@@ -385,17 +415,30 @@ class CloudQueueClient:
             else:
                 self.queue._set(task.idempotency_key,
                                 attempts=task.attempts + 1)
+                if status in (429, 500, 502, 503):
+                    return {"status": "backoff", "pushed": pushed,
+                            "pulled": pulled,
+                            "detail": f"cloud {status}; backing off, "
+                                      "remaining tasks kept local"}
         # pull cloud state (prepared research / ready GUI)
         try:
             status, resp = self._call(
                 "GET", f"/v1/tasks?device={self.signer.device_id}", {})
-        except OSError as exc:
+        except Exception as exc:
             return {"status": "offline", "pushed": pushed, "pulled": 0,
                     "detail": f"pull offline: {exc}"}
         if status != 200:
             return {"status": "error", "pushed": pushed, "pulled": 0,
                     "detail": f"cloud returned {status}"}
+        if not isinstance(resp, dict) or not isinstance(
+                resp.get("tasks", []), list):
+            return {"status": "error", "pushed": pushed, "pulled": 0,
+                    "detail": "malformed cloud response; local "
+                              "state untouched"}
         for remote in resp.get("tasks", []):
+            if not isinstance(remote, dict):
+                conflicts += 1
+                continue
             key = remote.get("idempotency_key", "")
             local = self.queue.get(key)
             if local is None:
@@ -407,9 +450,11 @@ class CloudQueueClient:
                             "kind", "gui"),
                         payload=remote.get("payload") or {},
                         idempotency_key=key,
-                        ttl_seconds=max(
-                            60.0, float(remote.get("expires_at", 0))
-                            - self.queue.clock()))
+                        ttl_seconds=min(
+                            MAX_TTL_SECONDS, max(
+                                60.0, float(remote.get(
+                                    "expires_at", 0))
+                                - self.queue.clock())))
                 except (QueueError, ValueError, TypeError):
                     conflicts += 1
                     continue
@@ -428,6 +473,8 @@ class CloudQueueClient:
                     < self.queue.clock():
                 self.queue._set(key, status="expired")
                 continue
+            if int(remote.get("version", 1) or 1) < local.version:
+                continue  # stale pull must not regress state
             new_status = remote.get("status", local.status)
             if new_status == "done" and local.kind == "gui":
                 # cloud must never claim GUI done; treat as prepared

@@ -346,6 +346,11 @@ def detect_local_models(router_service: Any, *,
                         "utf-8", "replace")
             if status != 200:
                 errors[provider_id] = f"HTTP {status}"
+                try:
+                    router_service.vault.set_local_present(
+                        provider_id, False)
+                except Exception:
+                    pass
                 continue
             data = json.loads(body)
             ids = [str(m.get("id")) for m in data.get("data", [])
@@ -354,8 +359,24 @@ def detect_local_models(router_service: Any, *,
                 found[provider_id] = ids
                 _register_local_models(router_service, provider_id,
                                        ids)
+                try:
+                    router_service.vault.set_local_present(
+                        provider_id, True)
+                except Exception:
+                    pass
+            else:
+                try:
+                    router_service.vault.set_local_present(
+                        provider_id, False)
+                except Exception:
+                    pass
         except Exception as exc:
             errors[provider_id] = f"{type(exc).__name__}: {exc}"
+            try:
+                router_service.vault.set_local_present(
+                    provider_id, False)
+            except Exception:
+                pass
     return {"detected": found, "errors": errors,
             "available": bool(found)}
 

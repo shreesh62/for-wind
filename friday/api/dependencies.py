@@ -11,7 +11,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
-from fastapi import Header, HTTPException, WebSocket
+from fastapi import Header, HTTPException, Request, WebSocket
 
 
 @dataclass
@@ -43,7 +43,8 @@ def make_auth_dependency(api_key: str):
     implicit approval.
     """
 
-    async def verify_api_key(x_api_key: str = Header(None, alias="X-API-Key")):
+    _failures: dict = {}
+    async def verify_api_key(request: Request = None, x_api_key: str = Header(default="")):
         if not api_key:
             if _unauthenticated_local_allowed():
                 return True
@@ -52,6 +53,17 @@ def make_auth_dependency(api_key: str):
                 detail="REMOTE_API_KEY not configured",
             )
         if not x_api_key or not hmac.compare_digest(x_api_key, api_key):
+            import time as _time
+            ip = (request.client.host if request is not None
+                  and request.client else "unknown")
+            now = _time.time()
+            hits = [t for t in _failures.get(ip, [])
+                    if now - t < 60] + [now]
+            _failures[ip] = hits
+            if len(hits) > 20:
+                raise HTTPException(
+                    status_code=429,
+                    detail="too many auth failures; wait a minute")
             raise HTTPException(status_code=401, detail="Invalid API key")
         return True
 
@@ -59,7 +71,12 @@ def make_auth_dependency(api_key: str):
 
 
 def verify_ws_token(websocket: WebSocket, api_key: str) -> bool:
-    """Validate a WebSocket connection token (query param)."""
+    """Validate a WebSocket connection token + origin."""
+    origin = websocket.headers.get("origin", "")
+    if origin and not any(origin.startswith(p) for p in (
+            "http://127.0.0.1", "http://localhost",
+            "tauri://localhost", "http://tauri.localhost")):
+        return False
     if not api_key:
         return _unauthenticated_local_allowed()
     token = websocket.query_params.get("token", "")

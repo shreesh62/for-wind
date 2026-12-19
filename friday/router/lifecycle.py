@@ -89,13 +89,14 @@ def parse_deprecation_headers(headers: Dict[str, str],
     retry = lowered.get("retry-after", "").strip()
     if retry:
         try:
-            out["retry_after_s"] = float(retry)
+            out["retry_after_s"] = min(3600.0, max(1.0, float(retry)))
         except ValueError:
             try:
                 dt = parsedate_to_datetime(retry)
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=timezone.utc)
-                out["retry_after_s"] = max(0.0, dt.timestamp() - now)
+                out["retry_after_s"] = min(
+                    3600.0, max(1.0, dt.timestamp() - now))
             except (TypeError, ValueError):
                 pass
     return out

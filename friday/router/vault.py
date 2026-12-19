@@ -183,17 +183,33 @@ class KeyVault:
                     headers["Authorization"] = f"Bearer {secret}"
 
             allowed = self.broker.inject(handle, toggle=self.toggle,
-                                         sink=sink)
+                                         sink=sink, approved=True)
             if not allowed:
                 return {}
             return headers
 
         return build
 
+    def cloud_allowed(self, provider_id: str) -> bool:
+        spec = self.registry.get(provider_id)
+        if not spec.needs_key:
+            return True
+        # system_control toggle governs cloud key use AND payload.
+        return bool(self.broker._profile.is_enabled(self.toggle))
+
     def adapter(self, provider_id: str) -> OpenAIAdapter:
         spec = self.registry.get(provider_id)
+        transport = self.transport
+        if spec.needs_key and not self.cloud_allowed(provider_id):
+            def transport(method, url, headers, payload, timeout_s,
+                          _pid=provider_id):
+                from friday.router.adapter import TransportResponse
+                return TransportResponse(
+                    status=0, headers={}, body=None,
+                    text="cloud disabled by toggle: payload not sent",
+                    latency_s=0.0)
         return OpenAIAdapter(spec, self.registry.base_url(provider_id),
-                             self.transport,
+                             transport,
                              self.headers_fn(provider_id))
 
     # -- test probe ------------------------------------------------------

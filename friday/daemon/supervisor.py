@@ -78,10 +78,14 @@ class LoopSupervisor:
 
     def stop(self, timeout: float = 5.0) -> None:
         self._stop.set()
+        deadline = time.monotonic() + timeout
         for thread in self._threads.values():
-            thread.join(timeout=timeout)
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
         for loop in self.loops.values():
-            if loop.state != "tripped":
+            thread = self._threads.get(loop.name)
+            if thread is not None and thread.is_alive():
+                loop.state = "hung"
+            elif loop.state != "tripped":
                 loop.state = "stopped"
 
     @property
@@ -191,7 +195,13 @@ class ProcessSupervisor:
         while not self._stop.is_set():
             self.state = "running"
             started = self.clock()
-            self._proc = self._spawn()
+            try:
+                self._proc = self._spawn()
+            except Exception as exc:
+                self.state = "tripped"
+                self.on_event({"event": "spawn_failed",
+                               "error": f"{type(exc).__name__}: {exc}"})
+                return "spawn_failed"
             self.on_event({"event": "started",
                            "pid": getattr(self._proc, "pid", None)})
             code = self._proc.wait()

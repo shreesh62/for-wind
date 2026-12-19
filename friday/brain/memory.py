@@ -25,6 +25,19 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 KINDS = ("event", "fact", "preference")
+from friday.secrets_text import contains_secret as _contains_secret
+
+_SINGULAR = ("exam","favourite","favorite","colour","color","food",
+  "name","helmet","bike","mood","blood group","sister","brother",
+  "mother","father","college","school","city","birthday","phone")
+def _subject_key(text):
+    low = normalise(text).lower()
+    m = re.match(r"(?:my|mera|meri|मेरा|मेरी)\s+(.+?)\s+(?:is|hai|है)\b", low)
+    if m: return m.group(1).strip()
+    m = re.match(r"(?:the\s+)?(.+?)\s+is\s+(?:now\s+)?(?:on\s+)?", low)
+    if m and len(m.group(1).split()) <= 4: return m.group(1).strip()
+    return ""
+
 
 
 def normalise(text: str) -> str:
@@ -77,6 +90,8 @@ class ProfileMemory:
                   source: str = "jarvis",
                   meta: Optional[Dict[str, Any]] = None,
                   ts: Optional[float] = None) -> str:
+        if _contains_secret(text):
+            text = "[redacted secret-bearing event]"
         ref = uuid.uuid4().hex[:12]
         with self._lock:
             self._conn.execute(
@@ -91,6 +106,12 @@ class ProfileMemory:
                  confidence: float = 1.0,
                  ts: Optional[float] = None) -> Optional[str]:
         """Add a fact; exact-normalised duplicates are ignored."""
+        if _contains_secret(text):
+            raise ValueError("secret values are never stored in "
+                             "memory; use the credential broker")
+        if len(text) > 2000:
+            raise ValueError("fact too long (2000 char limit); "
+                             "split it into smaller facts")
         norm = normalise(text).lower()
         if not norm:
             return None
@@ -101,12 +122,29 @@ class ProfileMemory:
                 (ref, ts or time.time(), text, source, confidence, norm))
             if cur.rowcount == 0:
                 return None
+            # Supersession: a corrected/singular fact replaces the
+            # older value instead of both being recalled (A-H6).
+            key = _subject_key(text)
+            corrected = bool(re.search(r"\b(now|not|ab|nahi|instead)\b",
+                                       norm))
+            if key and (corrected or any(k in key for k in _SINGULAR)):
+                for row in self._conn.execute(
+                        "SELECT id,text FROM facts WHERE id!=?",
+                        (ref,)).fetchall():
+                    if _subject_key(row["text"]) == key:
+                        self._conn.execute(
+                            "DELETE FROM facts WHERE id=?", (row["id"],))
+                        self._conn.execute(
+                            "DELETE FROM memory_fts WHERE kind='fact' "
+                            "AND ref_id=?", (row["id"],))
             self._index("fact", ref, text)
             self._conn.commit()
         return ref
 
     def set_preference(self, key: str, value: str, *,
                        source: str = "user") -> None:
+        if _contains_secret(f"{key} {value}"):
+            raise ValueError("secret values are never stored in memory")
         with self._lock:
             self._conn.execute(
                 "INSERT INTO preferences VALUES(?,?,?,?)"
@@ -170,7 +208,28 @@ class ProfileMemory:
                     {"kind": "preference", "id": row["key"],
                      "text": f"{row['key']}: {row['value']}",
                      "source": row["source"]})
-        return list(results.values())[:limit]
+        q_tokens = [t.lower() for t in terms if len(t) > 1]
+        def _score(item):
+            text_low = item["text"].lower()
+            covered = sum(1 for t in q_tokens if t in text_low)
+            exact = 2 if q.lower() in text_low else 0
+            # Numeric tokens (fact 1999) are discriminative: weight.
+            numeric = sum(3 for t in q_tokens if t.isdigit()
+                          and t in text_low)
+            return -(exact + numeric + covered)
+        ranked = sorted(results.values(), key=_score)
+        if len(q_tokens) >= 2:
+            full = [r for r in ranked
+                    if all(t in r["text"].lower() for t in q_tokens
+                           if t not in ("my","mera","meri","the","is",
+                                        "what","when","who","hai"))]
+            # Full-name / multi-token precision when a full match
+            # exists; otherwise keep ranked partial recall.
+            if full:
+                ranked = full + [r for r in ranked if r not in full]
+                ranked = full if len(full) < len(ranked) and \
+                    any(t[0].isupper() for t in terms) else ranked
+        return ranked[:limit]
 
     def _text_for(self, kind: str, ref: str) -> Optional[str]:
         if kind == "preference":
@@ -218,6 +277,8 @@ class ProfileMemory:
             raise ValueError(f"unknown memory kind: {kind}")
         if not normalise(text):
             raise ValueError("memory text must not be empty")
+        if _contains_secret(text):
+            raise ValueError("secret values are never stored in memory")
         with self._lock:
             if kind == "preference":
                 if self.get_preference(ref) is None:

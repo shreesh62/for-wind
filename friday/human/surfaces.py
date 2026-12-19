@@ -81,6 +81,18 @@ class BrowserSurface:
         return observation_from_dom(page.evaluate(DOM_SNAPSHOT_JS))
 
     def open(self, target: str) -> None:
+        from urllib.parse import urlparse
+        parsed = urlparse(target)
+        if target != "about:blank" and parsed.scheme not in (
+                "http", "https"):
+            raise SurfaceUnavailable(
+                f"refusing to open {parsed.scheme or 'schemeless'}: "
+                "target; http/https only")
+        if (parsed.hostname or "").lower() in (
+                "localhost", "127.0.0.1", "::1"):
+            raise SurfaceUnavailable(
+                "refusing to open localhost from the operator "
+                "(own API protection)")
         self._require_page().goto(target, wait_until="domcontentloaded")
 
     def _locator(self, element: Element) -> Any:
@@ -89,7 +101,16 @@ class BrowserSurface:
         if selector:
             return page.locator(selector).first
         if element.label:
-            return page.get_by_text(element.label, exact=False).first
+            loc = page.get_by_text(element.label, exact=True)
+            try:
+                count = loc.count()
+            except Exception:
+                count = 1
+            if count != 1:
+                raise SurfaceUnavailable(
+                    f"ambiguous/stale element {element.label!r}: "
+                    f"{count} matches at click time")
+            return loc.first
         raise SurfaceUnavailable(f"cannot locate element {element.ref!r}")
 
     def click(self, element: Element) -> None:
@@ -105,6 +126,13 @@ class BrowserSurface:
             page.keyboard.type(text)
 
     def press_key(self, key: str) -> None:
+        allowed = {"Enter","Tab","Escape","Space","Backspace",
+                   "Delete","Home","End","PageUp","PageDown",
+                   "ArrowUp","ArrowDown","ArrowLeft","ArrowRight"}
+        if key not in allowed and not (
+                len(key) == 1 and key.isalnum()):
+            raise SurfaceUnavailable(
+                f"key {key!r} not on the browser allowlist")
         self._require_page().keyboard.press(key)
 
     def scroll(self, direction: str = "down", amount: int = 3) -> None:
@@ -187,15 +215,31 @@ class DesktopSurface:
         self._window = None
 
     def click(self, element: Element) -> None:
-        ctrl = self._win().child_window(title=element.label)
-        ctrl.click_input()
+        # Exact title + uniqueness: never first-duplicate guessing.
+        matches = [c for c in self._win().descendants()
+                   if (c.element_info.name or "") == element.label]
+        if len(matches) != 1:
+            raise SurfaceUnavailable(
+                f"ambiguous/stale desktop element "
+                f"{element.label!r}: {len(matches)} matches")
+        matches[0].click_input()
 
     def type_text(self, element: Optional[Element], text: str) -> None:
         if element is not None:
             self.click(element)
-        self._win().type_keys(text, with_spaces=True)
+        escaped = "".join(
+            "{" + ch + "}" if ch in "{}^%~+()[]" else ch
+            for ch in text)
+        self._win().type_keys(escaped, with_spaces=True)
 
     def press_key(self, key: str) -> None:
+        allowed = {"ENTER","TAB","ESC","ESCAPE","SPACE","BACKSPACE",
+                   "DELETE","HOME","END","PAGEUP","PAGEDOWN","UP",
+                   "DOWN","LEFT","RIGHT","F1","F2","F3","F4","F5",
+                   "F6","F7","F8","F9","F10","F11","F12"}
+        if key.upper() not in allowed:
+            raise SurfaceUnavailable(
+                f"key {key!r} not on the desktop allowlist")
         self._win().type_keys("{%s}" % key.upper())
 
     def scroll(self, direction: str = "down", amount: int = 3) -> None:

@@ -164,7 +164,7 @@ def default_abilities() -> List[Ability]:
             pinned="docling==2.158.0", download_mb=800,
             isolation="sidecar, first-use download",
             golden_test="table-heavy paper vs hand-checked cells",
-            adapter=adapters.documents),
+            adapter=adapters.docling_documents),
         Ability(
             "office-write", "Office write (docx/xlsx)",
             "Create/edit Word and Excel offline",
@@ -201,7 +201,7 @@ def default_abilities() -> List[Ability]:
             "MIT", "coding", "python", module="polars",
             pinned="polars==2.2.0", download_mb=40,
             golden_test="known-answer CSV aggregate",
-            adapter=adapters.data_analysis),
+            adapter=adapters.polars_analysis),
         Ability(
             "gitleaks", "Gitleaks secret scan",
             "Secret scanning for repos/self-repair",

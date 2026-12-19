@@ -68,7 +68,9 @@ def dumps_toml(data: Dict[str, Any]) -> str:
             for k, v in scalars.items():
                 lines.append(f"{_toml_key(k)} = {_toml_value(v)}")
         for k, v in table.items():
-            key = f"{prefix}.{k}" if prefix else k
+            safe_k = str(k).replace("\n", " ").replace("]", "")
+            key = f"{prefix}.{_toml_key(safe_k)}" if prefix \
+                else _toml_key(safe_k)
             if isinstance(v, dict):
                 emit(key, v)
             elif isinstance(v, list) and v and isinstance(v[0], dict):
@@ -128,6 +130,24 @@ class ProfileStore:
         name = profile.user_name or "default"
         path = self.profile_dir(name)
         if self.exists(name) and not overwrite:
+            # Slug collision ("A B" vs "a-b"): different person gets
+            # a hashed folder instead of merging profiles.
+            try:
+                existing = self.load(name)
+            except Exception:
+                existing = None
+            if existing is not None and \
+                    existing.user_name != profile.user_name:
+                import hashlib
+                digest = hashlib.sha256(
+                    name.encode()).hexdigest()[:8]
+                path = self.root / f"{slugify(name)}-{digest}"
+                path.mkdir(parents=True, exist_ok=True)
+                (path / "memory").mkdir(exist_ok=True)
+                target = path / PROFILE_FILE
+                target.write_text(dumps_toml(profile.to_dict()),
+                                  encoding="utf-8")
+                return path
             raise FileExistsError(f"profile already exists: {name}")
         path.mkdir(parents=True, exist_ok=True)
         (path / "memory").mkdir(exist_ok=True)
@@ -157,9 +177,39 @@ class ProfileStore:
     def load(self, name: str) -> Profile:
         target = self.profile_dir(name) / PROFILE_FILE
         if not target.is_file():
-            raise FileNotFoundError(f"no such profile: {name}")
-        with open(target, "rb") as fh:
-            return Profile.from_dict(tomllib.load(fh))
+            # Hashed collision folder fallback.
+            cands = sorted(self.root.glob(slugify(name) + "-*")) \
+                if self.root.is_dir() else []
+            for cand in cands:
+                if (cand / PROFILE_FILE).is_file():
+                    target = cand / PROFILE_FILE
+                    break
+            else:
+                raise FileNotFoundError(f"no such profile: {name}")
+        raw = target.read_bytes()
+        if not raw.strip():
+            raise ValueError(
+                "profile.toml is empty/truncated; refusing silent "
+                "identity reset (quarantine + restore needed)")
+        try:
+            data = tomllib.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise ValueError(f"profile.toml corrupt: {exc}") from exc
+        if not (data.get("identity") or {}).get("user_name"):
+            raise ValueError(
+                "profile.toml has no identity; refusing silent reset")
+        return Profile.from_dict(data)
+
+    def quarantine(self, name: str) -> Optional[Path]:
+        """Move a corrupt profile.toml aside, never delete it."""
+        target = self.profile_dir(name) / PROFILE_FILE
+        if not target.is_file():
+            return None
+        import time as _time
+        dest = target.with_name(
+            f"profile.toml.corrupt-{int(_time.time())}")
+        os.replace(target, dest)
+        return dest
 
     def export_profile(self, name: str, dest: Path) -> Path:
         """Export profile.toml with anything secret-looking stripped."""
@@ -173,6 +223,26 @@ class ProfileStore:
     def import_profile(self, src: Path, *, overwrite: bool = False) -> Profile:
         with open(src, "rb") as fh:
             profile = Profile.from_dict(_strip_secrets(tomllib.load(fh)))
+        # Imported profiles never self-grant authority (B-H10).
+        stripped = []
+        if profile.autonomy_preset == "limitless":
+            profile.autonomy_preset = "balanced"
+            stripped.append("limitless preset -> balanced")
+        if profile.standing_rules:
+            profile.standing_rules = []
+            stripped.append("standing rules removed")
+        from friday.profile.model import AutonomyLevel
+        for toggle, level in list(profile.toggle_levels.items()):
+            if level > int(AutonomyLevel.ASK):
+                profile.toggle_levels[toggle] = int(AutonomyLevel.ASK)
+                stripped.append(f"{toggle} capped at ask")
+        settings = dict(profile.settings or {})
+        for key in list(settings):
+            if key.startswith(("terminal.", "cloud.", "escalation.")):
+                del settings[key]
+                stripped.append(f"setting {key} removed")
+        profile.settings = settings
+        profile.import_stripped = stripped  # type: ignore[attr-defined]
         self.create(profile, overwrite=overwrite)
         return profile
 

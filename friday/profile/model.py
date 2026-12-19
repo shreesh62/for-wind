@@ -84,7 +84,11 @@ _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 def slugify(name: str) -> str:
     slug = _SLUG_RE.sub("-", name.strip().lower()).strip("-")
-    return slug or "profile"
+    if slug:
+        return slug
+    import hashlib
+    digest = hashlib.sha256(name.strip().encode()).hexdigest()[:8]
+    return f"profile-{digest}"
 
 
 @dataclass
