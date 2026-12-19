@@ -63,3 +63,26 @@ the placeholder LICENSE file, which grants nothing until replaced.
 Dropped: Piper (GPL), pvporcupine, edge-tts, Groq. Chatterbox is
 demoted and not a JARVIS voice path. Project licence remains the
 owner's decision; LICENSE is a placeholder granting nothing.
+
+## Conversational daemon + super-abilities components
+
+Core code is stdlib-only. Optional abilities are lazy,
+first-use installs or user-installed pinned binaries; none is
+bundled. Licence-clean set (verified 20 Dec 2026):
+
+| Component | Use | Licence | Pinning |
+|---|---|---|---|
+| MarkItDown | documents fast path | MIT | markitdown==0.1.10 |
+| Docling | layout/tables | MIT code; per-model check | docling==2.158.0 sidecar |
+| RapidOCR | OCR | Apache-2.0 code+models | rapidocr==3.10.0 |
+| Trafilatura | article extraction | Apache-2.0 | trafilatura==2.4.0 |
+| DuckDB / Polars | data analysis | MIT | duckdb==2.0.1, polars==2.2.0 |
+| python-docx / openpyxl | Office write | MIT | pinned in requirements |
+| Gitleaks / OSV-Scanner / Trivy | security audit | MIT / Apache-2.0 external | pinned release, hash-verified |
+| OmniParser v3 weights | grounding fallback | MIT weights only | hash-pinned opt-in; AGPL checkpoints rejected |
+| IndicTrans2 | Hindi/Marathi translation | MIT models+code | distilled pack, hash-pinned opt-in |
+| FFmpeg | media | LGPL core; GPL builds never bundled | user-installed, build checked |
+
+Rejected on licence/owner grounds and registered as such:
+n8n, Firecrawl, SearXNG, MinerU, Marker/Surya weights, NLLB,
+FLUX-dev, Groq.

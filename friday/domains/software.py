@@ -16,9 +16,13 @@ class SoftwareDomain:
     DEFERRED = False
 
     def __init__(self, registry: Any = None,
-                 root: Path | None = None) -> None:
+                 root: Path | None = None,
+                 terminal_runner: Any = None) -> None:
         self.registry = registry
         self.root = Path(root or Path.cwd()).resolve()
+        # Injected by the runtime (domains are composition
+        # leaves and import no other friday modules).
+        self.terminal_runner = terminal_runner
 
     def _confine(self, path: str) -> Path:
         target = (self.root / path).resolve()
@@ -38,18 +42,30 @@ class SoftwareDomain:
         return {"ok": True, "path": str(target),
                 "bytes": len(content.encode())}
 
-    def run(self, argv: List[str], *, timeout_s: float = 60) -> dict:
+    def run(self, argv: List[str], *, timeout_s: float = 60,
+            approved: bool = False) -> dict:
+        """Allowlisted terminal only: no free shell, env scrubbed,
+        timeout kills the tree, output capped. Approval-class
+        commands (tests, installs, writes) need approved=True
+        from the caller's gate."""
         if not argv or any(not isinstance(a, str) for a in argv):
             return {"ok": False, "detail": "argv list required"}
-        proc = subprocess.run(argv, cwd=self.root,
-                              capture_output=True, text=True,
-                              timeout=timeout_s)
-        return {"ok": proc.returncode == 0,
-                "returncode": proc.returncode,
-                "stdout": proc.stdout[-4000:],
-                "stderr": proc.stderr[-4000:]}
+        if self.terminal_runner is None:
+            return {"ok": False, "classification": "refused",
+                    "detail": "terminal runner not injected; "
+                              "refusing unallowlisted execution"}
+        result = self.terminal_runner.run(
+            argv, approved=approved,
+                            timeout_s=timeout_s)
+        return {"ok": result.ok, "returncode": result.returncode,
+                "stdout": result.stdout[-4000:],
+                "stderr": result.stderr[-4000:],
+                "classification": result.classification,
+                "category": result.category,
+                "detail": result.detail,
+                "timed_out": result.timed_out}
 
     def test(self, targets: List[str] | None = None) -> dict:
         argv = [sys.executable, "-m", "pytest", "-q",
                 *(targets or ["tests"])]
-        return self.run(argv, timeout_s=600)
+        return self.run(argv, timeout_s=600, approved=True)

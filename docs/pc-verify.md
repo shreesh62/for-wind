@@ -39,3 +39,14 @@ the Linux VM.
 ## Installer
 - [ ] python scripts/build_installer.py on Windows, install the
       NSIS package per-user, first run, uninstall keeps profile.
+
+## Conversation, daemon, terminal, abilities
+- [ ] Voice/chat: Hinglish schedule, toggle, approval, memory,
+      pause/resume/kill/reset end to end on the real mic.
+- [ ] Daemon autostart: install-autostart, log off/on, single
+      instance, heartbeat fresh, tray/orb status, pause by voice.
+- [ ] Terminal: PowerShell templates (battery/disks/services),
+      winget list, git/python in a real project, injection refusal.
+- [ ] Abilities first-use installs: MarkItDown, RapidOCR
+      Devanagari golden set, DuckDB CSV, Gitleaks/OSV/Trivy
+      pinned binaries, FFmpeg build licence (`ffmpeg -L`).

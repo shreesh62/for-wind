@@ -1,0 +1,16 @@
+# Optional super-abilities: installed on first use with consent,
+# never required for core JARVIS. Licence-clean pins only
+# (research/super-abilities.md, 20 Dec 2026).
+markitdown==0.1.10          # MIT, documents fast path
+trafilatura==2.4.0          # Apache-2.0, article extraction
+rapidocr==3.10.0            # Apache-2.0 code+models, OCR
+duckdb==2.0.1               # MIT, data analysis
+polars==2.2.0               # MIT, data analysis
+python-docx==1.1.2          # MIT, Office write
+openpyxl==3.1.5             # MIT, Office write
+# Heavy/quality tiers stay opt-in sidecars, not in this file:
+# docling==2.158.0 (MIT code; per-model licence check at download)
+# IndicTrans2 distilled pack, OmniParser v3 MIT weights:
+# model downloads with consent + hash pin, never pip-bundled.
+# External pinned binaries (user-installed, hash-verified):
+# gitleaks, osv-scanner, trivy, ffmpeg (build licence checked).

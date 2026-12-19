@@ -60,18 +60,30 @@ class PowerShellWorker:
         if self._runner is not None:
             out = self._runner(script)
         elif is_windows():
-            proc = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive",
-                 "-Command", script],
-                capture_output=True, text=True, timeout=self.timeout)
+            try:
+                proc = subprocess.run(
+                    ["powershell.exe", "-NoProfile",
+                     "-NonInteractive", "-Command", script],
+                    capture_output=True, text=True,
+                    timeout=self.timeout)
+            except subprocess.TimeoutExpired:
+                raise SurfaceUnavailable(
+                    f"PowerShell {name} timed out after "
+                    f"{self.timeout:g}s")
             if proc.returncode != 0:
                 raise SurfaceUnavailable(
                     f"PowerShell {name} failed: {proc.stderr[:200]}")
-            out = proc.stdout
+            out = proc.stdout[:200000]
         else:
             raise SurfaceUnavailable(
                 "PowerShell/CIM requires Windows or a runner fake")
-        return json.loads(out) if out.strip() else None
+        if not out.strip():
+            return None
+        try:
+            return json.loads(out)
+        except ValueError:
+            raise SurfaceUnavailable(
+                f"PowerShell {name} returned non-JSON output")
 
     @staticmethod
     def templates() -> List[str]:

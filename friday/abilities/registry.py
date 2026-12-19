@@ -1,0 +1,267 @@
+"""Capability registry: super-abilities without bloat.
+
+Every ability registers name, plain promise, licence (code and
+weights), size, toggle, isolation, golden test and install hint.
+Nothing heavy imports at startup: availability is probed with
+find_spec / which only, adapters import lazily on first use,
+external tools are pinned user-installed binaries, and a missing
+ability degrades honestly with the exact install step.
+Source: research/super-abilities.md (20 Dec 2026).
+"""
+from __future__ import annotations
+
+import importlib.util
+import shutil
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional
+
+# Licence-clean only: MIT/Apache/BSD/MPL code+weights, or external
+# subprocess tools the user installs. Rejected traps are listed
+# so the registry can explain a refusal, not silently omit.
+REJECTED = {
+    "n8n": "Sustainable Use licence, not OSI",
+    "firecrawl": "AGPL embedding",
+    "searxng": "AGPL embedding",
+    "mineru": "custom terms + attribution",
+    "marker": "OpenRAIL-M weights, revenue cap",
+    "nllb": "CC-BY-NC weights",
+    "flux-dev": "non-commercial weights",
+    "groq": "owner decision: not a JARVIS provider",
+}
+
+
+@dataclass
+class Ability:
+    id: str
+    name: str
+    promise: str
+    licence: str
+    toggle: str
+    kind: str                    # python | external | interface
+    module: str = ""             # import name for python kind
+    binary: str = ""             # executable for external kind
+    pinned: str = ""             # version pin / install hint
+    download_mb: Optional[int] = None
+    isolation: str = "in-process lazy"
+    golden_test: str = ""
+    offline: bool = True
+    priority: str = "P0"
+    adapter: Optional[Callable[[], Any]] = field(
+        default=None, repr=False)
+
+    def to_dict(self) -> dict:
+        return {k: getattr(self, k) for k in (
+            "id", "name", "promise", "licence", "toggle", "kind",
+            "module", "binary", "pinned", "download_mb",
+            "isolation", "golden_test", "offline", "priority")}
+
+
+def _spec(module: str) -> bool:
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+class AbilityRegistry:
+    def __init__(self, profile: Any = None, *,
+                 which: Callable[[str], Optional[str]] = shutil.which,
+                 spec_probe: Callable[[str], bool] = _spec):
+        self.profile = profile
+        self._which = which
+        self._spec = spec_probe
+        self.abilities: Dict[str, Ability] = {}
+        for ability in default_abilities():
+            self.register(ability)
+
+    def register(self, ability: Ability) -> None:
+        if ability.id in REJECTED:
+            raise ValueError(
+                f"{ability.id} is licence/owner-rejected: "
+                f"{REJECTED[ability.id]}")
+        self.abilities[ability.id] = ability
+
+    def get(self, ability_id: str) -> Optional[Ability]:
+        aliases = {"ocr": "rapidocr", "osv": "osv-scanner",
+                   "indictrans": "indictrans2",
+                   "documents": "markitdown", "data": "duckdb"}
+        return self.abilities.get(
+            aliases.get(ability_id, ability_id))
+
+    def enabled(self, ability: Ability) -> bool:
+        if self.profile is None:
+            return True
+        try:
+            return bool(self.profile.is_enabled(ability.toggle))
+        except Exception:
+            return True
+
+    def status(self, ability_id: str) -> dict:
+        ability = self.get(ability_id)
+        if ability is None:
+            if ability_id in REJECTED:
+                return {"id": ability_id, "state": "rejected",
+                        "detail": REJECTED[ability_id]}
+            return {"id": ability_id, "state": "unknown",
+                    "detail": "not in the capability registry"}
+        if not self.enabled(ability):
+            state, detail = "toggle_off", (
+                f"{ability.toggle} toggle is off")
+        elif ability.kind == "python":
+            present = self._spec(ability.module)
+            state = "ready" if present else "not_installed"
+            detail = (f"module {ability.module} present (lazy)"
+                      if present else
+                      f"install on first use: pip install "
+                      f"{ability.pinned}")
+        elif ability.kind == "external":
+            path = self._which(ability.binary)
+            state = "ready" if path else "not_installed"
+            detail = (f"{ability.binary} at {path}" if path else
+                      f"user-installed pinned binary: "
+                      f"{ability.pinned}")
+        else:  # interface: adapter decides, weights opt-in
+            state = "interface"
+            detail = ("interface ready; model/weights are an "
+                      "opt-in download with consent + hash pin")
+        return {**ability.to_dict(), "state": state,
+                "detail": detail, "enabled": self.enabled(ability)}
+
+    def status_view(self) -> dict:
+        return {"abilities": [self.status(aid)
+                              for aid in self.abilities],
+                "rejected": REJECTED}
+
+    def load(self, ability_id: str):
+        """Lazy-load an adapter; honest error when absent/off."""
+        ability = self.get(ability_id)
+        if ability is None:
+            raise KeyError(f"unknown ability {ability_id!r}")
+        status = self.status(ability_id)
+        if status["state"] == "toggle_off":
+            raise PermissionError(status["detail"])
+        if ability.adapter is None:
+            raise RuntimeError(
+                f"{ability_id} has no adapter wired yet")
+        return ability.adapter()
+
+
+def default_abilities() -> List[Ability]:
+    from friday.abilities import adapters
+    return [
+        Ability(
+            "markitdown", "MarkItDown documents",
+            "PDF/Office/HTML/ZIP to Markdown, fast path",
+            "MIT", "files", "python", module="markitdown",
+            pinned="markitdown==0.1.10", download_mb=20,
+            golden_test="offer letter + mark sheet extraction",
+            adapter=adapters.documents),
+        Ability(
+            "docling", "Docling layout documents",
+            "Layout/tables/reading-order with positions",
+            "MIT code; per-model licence verified at download",
+            "files", "python", module="docling",
+            pinned="docling==2.158.0", download_mb=800,
+            isolation="sidecar, first-use download",
+            golden_test="table-heavy paper vs hand-checked cells",
+            adapter=adapters.documents),
+        Ability(
+            "office-write", "Office write (docx/xlsx)",
+            "Create/edit Word and Excel offline",
+            "MIT", "files", "python", module="docx",
+            pinned="python-docx==1.1.2 openpyxl==3.1.5",
+            golden_test="write then re-read values",
+            adapter=adapters.office_write),
+        Ability(
+            "rapidocr", "RapidOCR",
+            "Offline OCR (ONNX CPU), Devanagari golden-gated",
+            "Apache-2.0 code+models", "files", "python",
+            module="rapidocr", pinned="rapidocr==3.10.0",
+            download_mb=60,
+            golden_test="Devanagari/Roman/receipt digit accuracy",
+            adapter=adapters.ocr),
+        Ability(
+            "trafilatura", "Trafilatura reader",
+            "Clean article text + metadata from a page",
+            "Apache-2.0", "browser", "python",
+            module="trafilatura", pinned="trafilatura==2.4.0",
+            download_mb=5,
+            golden_test="article fixture main-text extraction",
+            adapter=adapters.web_reader),
+        Ability(
+            "duckdb", "DuckDB analysis",
+            "SQL over CSV/Parquet/Excel/JSON in-process",
+            "MIT", "coding", "python", module="duckdb",
+            pinned="duckdb==2.0.1", download_mb=30,
+            golden_test="known-answer CSV aggregate",
+            adapter=adapters.data_analysis),
+        Ability(
+            "polars", "Polars analysis",
+            "Lazy/streaming DataFrames, out-of-core",
+            "MIT", "coding", "python", module="polars",
+            pinned="polars==2.2.0", download_mb=40,
+            golden_test="known-answer CSV aggregate",
+            adapter=adapters.data_analysis),
+        Ability(
+            "gitleaks", "Gitleaks secret scan",
+            "Secret scanning for repos/self-repair",
+            "MIT (external binary)", "coding", "external",
+            binary="gitleaks",
+            pinned="gitleaks v8 pinned release, hash-verified",
+            isolation="pinned external subprocess",
+            golden_test="seeded fake secret is caught",
+            adapter=lambda: adapters.security_scanner("gitleaks")),
+        Ability(
+            "osv-scanner", "OSV-Scanner",
+            "Lockfile vulnerability + licence scan",
+            "Apache-2.0 (external binary)", "coding", "external",
+            binary="osv-scanner",
+            pinned="osv-scanner pinned release, hash-verified",
+            isolation="pinned external subprocess",
+            golden_test="known-vuln lockfile is caught",
+            adapter=lambda: adapters.security_scanner(
+                "osv-scanner")),
+        Ability(
+            "trivy", "Trivy scan",
+            "Deps/IaC/secrets/SBOM scan",
+            "Apache-2.0 (external binary)", "coding", "external",
+            binary="trivy",
+            pinned="trivy pinned release, signature-verified; "
+                   "never curl|sh latest",
+            isolation="pinned external subprocess",
+            golden_test="seeded secret + vuln lockfile caught",
+            adapter=lambda: adapters.security_scanner("trivy")),
+        Ability(
+            "omniparser", "OmniParser grounding fallback",
+            "Set-of-Mark UI grounding when UIA/DOM fail",
+            "MIT weights v3 only; AGPL checkpoints rejected",
+            "system_control", "interface",
+            pinned="icon_detect_v3 MIT weights, hash-pinned",
+            download_mb=400, isolation="optional sidecar",
+            golden_test="labelled screenshot element recall",
+            priority="P1", adapter=adapters.grounding),
+        Ability(
+            "indictrans2", "IndicTrans2 translation",
+            "Hindi/Marathi formal translation, distilled tier",
+            "MIT models+code", "messaging", "interface",
+            pinned="ai4bharat/indictrans2 distilled 211M, "
+                   "hash-pinned opt-in pack",
+            download_mb=850, isolation="opt-in model pack",
+            golden_test="50 Hinglish/Hindi lines judged",
+            priority="P1", adapter=adapters.translation),
+        Ability(
+            "hinglish", "Hinglish layer",
+            "Roman Hinglish detect/transliterate, register kept",
+            "own code + free models", "messaging", "interface",
+            pinned="built-in", golden_test="Hinglish command set",
+            adapter=adapters.translation),
+        Ability(
+            "ffmpeg", "FFmpeg media",
+            "Cut/convert/caption/loudness, external binary",
+            "LGPL core; GPL builds never bundled, build checked",
+            "files", "external", binary="ffmpeg",
+            pinned="user-installed via winget; ffmpeg -L checked",
+            isolation="external subprocess",
+            golden_test="probe + licence check + caption sync",
+            adapter=adapters.media),
+    ]

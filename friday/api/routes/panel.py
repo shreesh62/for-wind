@@ -293,6 +293,39 @@ class PanelState:
         self._wire_agents()
         self._wire_voice()
         self.observer_state = {"running": False, "last": None}
+        # Conversational layer + background daemon + terminal +
+        # super-abilities: chat/voice can do nearly everything
+        # the panel can; daemon loops are supervised, not ad-hoc.
+        self.paused = False
+        self._ctx = None
+        from friday.terminal import TerminalRunner
+        _term_root = (self.profile.settings or {}).get(
+            "terminal.root")
+        self.terminal = TerminalRunner(
+            Path(_term_root) if _term_root else profile_dir,
+            kill_check=lambda: self.kill.tripped,
+            audit=lambda entry: self.memory.add_event(
+                f"Terminal: {entry['argv']} -> "
+                f"{entry['classification']}/{entry['category']} "
+                f"ok={entry['ok']}", kind="terminal"))
+        from friday.abilities import AbilityRegistry
+        self.abilities = AbilityRegistry(self.profile)
+        from friday.daemon import JarvisDaemon
+        self.daemon = JarvisDaemon(
+            self,
+            scheduler_interval_s=float(os.getenv(
+                "JARVIS_SCHEDULER_INTERVAL_S", "30")))
+        from friday.conversation import ConversationEngine
+        from friday.conversation.engine import model_classifier
+        self.conversation = ConversationEngine(
+            self,
+            submit_task=lambda goal: _submit_task(
+                self, self._ctx, goal).to_dict(),
+            decide_approval=lambda approval_id, decision:
+                _decide_approval(self, self._ctx, approval_id,
+                                 decision),
+            model_answer=lambda text: self._model_answer(text),
+            classifier=model_classifier(self.router_adapter))
 
     def _wire_agents(self) -> None:
         import asyncio as _asyncio
@@ -389,32 +422,106 @@ class PanelState:
             "heartbeat": self.heartbeat.status(),
         }
 
-    def handle_command_text(self, text: str) -> dict:
-        """Sync command path shared by voice + API answer mode."""
-        fast = self.fastpath.route(text)
-        if fast.handled:
-            from friday.human.fast_steps import handler_for
-            answer = handler_for(fast.routine)
-            if answer:
-                return {"path": "answer", "answer": answer,
-                        "routine": fast.routine}
+    def _model_answer(self, text: str) -> str:
         context = self.recall_context(text)
         prompt = (f"Memory:\n{context}\n\nUser: {text}"
                   if context else text)
         result = self.router_adapter.complete_text(
             prompt, role="executor", sensitivity="personal")
-        answer = result.text if getattr(result, "ok", False) else ""
-        return {"path": "answer",
-                "answer": answer or (
-                    "No model provider is configured yet; paste a "
-                    "free key in Settings."),
-                "routine": ""}
+        return result.text if getattr(result, "ok", False) else ""
+
+    def handle_command_text(self, text: str,
+                            session: str = "voice") -> dict:
+        """Sync command path shared by voice + API answer mode.
+
+        Conversational layer first (schedule/toggles/approvals/
+        memory/pause/kill/status...); general questions fall to
+        the paste-key router. Voice transcripts and chat text
+        behave identically.
+        """
+        def model_answer(question: str) -> str:
+            context = self.recall_context(question)
+            prompt = (f"Memory:\n{context}\n\nUser: {question}"
+                      if context else question)
+            result = self.router_adapter.complete_text(
+                prompt, role="executor", sensitivity="personal")
+            return result.text if getattr(result, "ok", False) \
+                else ""
+
+        result = self.conversation.handle(
+            text, session=session, source="voice",
+            model_answer=model_answer)
+        if result.get("status") == "no_model":
+            result = dict(result)
+            result["answer"] = (
+                "No model provider is configured yet; paste a "
+                "free key in Settings.")
+        result.setdefault("routine", "")
+        return result
+
+    def briefing(self) -> dict:
+        """Morning briefing composed from local state only.
+
+        Jobs, notifications, approvals, tasks, queue and daemon --
+        no GUI, no model, no invented mail/calendar content. When
+        no desktop surface is attached that limit is stated, not
+        papered over.
+        """
+        from datetime import datetime as _dt
+        now = _dt.now()
+        jobs = self.scheduler.list()
+        today = [j for j in jobs if j.next_run and
+                 _dt.fromtimestamp(j.next_run).date() == now.date()]
+        upcoming = sorted((j for j in jobs if j.next_run),
+                          key=lambda j: j.next_run)[:5]
+        unread = self.scheduler.notifications(unread_only=True)
+        approvals = [a for a in self.approvals.values()
+                     if a.status == "pending"]
+        active = [t for t in self.tasks.values() if t.status in
+                  ("queued", "running", "waiting_approval")]
+        queue = self.cloud_queue.status_view()
+        daemon = self.daemon.status() if getattr(
+            self, "daemon", None) is not None else {}
+        lines = [f"Briefing -- {now.strftime('%a %d %b, %I:%M %p')}."]
+        lines.append(
+            f"Scheduled: {len(today)} job(s) due today, "
+            f"{len(jobs)} active total.")
+        for j in upcoming:
+            lines.append(
+                f"- {j.goal} at "
+                f"{_dt.fromtimestamp(j.next_run).strftime('%a %I:%M %p')}")
+        lines.append(f"Notifications: {len(unread)} unread.")
+        for n in unread[:3]:
+            lines.append(f"- {n['title']}")
+        lines.append(
+            f"Approvals pending: {len(approvals)}. "
+            f"Active tasks: {len(active)}. "
+            f"Offline queue: {queue.get('counts', {})}.")
+        lines.append(
+            f"Daemon: {daemon.get('state', 'unknown')}; "
+            f"models ready: "
+            f"{', '.join(self.router_adapter.keyed_providers()) or 'none yet'}.")
+        if self.operator is None:
+            lines.append(
+                "Mail/calendar are not in this briefing: no "
+                "desktop surface on this machine yet (PC lane).")
+        return {"text": "\n".join(lines),
+                "jobs_today": len(today), "jobs_active": len(jobs),
+                "unread_notifications": len(unread),
+                "pending_approvals": len(approvals),
+                "active_tasks": len(active),
+                "queue": queue.get("counts", {}),
+                "daemon_state": daemon.get("state", "unknown"),
+                "surface_attached": self.operator is not None}
 
     def _run_job(self, job: Job) -> dict:
         """Scheduled work through the governed operator path."""
         if self.kill.tripped:
             return {"status": "killed",
                     "detail": "kill switch tripped"}
+        if "briefing" in job.goal.lower():
+            return {"status": "done",
+                    "detail": self.briefing()["text"]}
         from friday.human.fast_steps import handler_for, steps_for
         fast = self.fastpath.route(job.goal)
         if fast.handled:
@@ -527,6 +634,18 @@ class ApprovalDecide(BaseModel):
 
 class CommandSubmit(BaseModel):
     text: str = Field(min_length=1, max_length=20000)
+
+
+class ConversationSubmit(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    session: str = Field(default="chat", max_length=64)
+    source: str = Field(default="chat", max_length=32)
+
+
+class TerminalRun(BaseModel):
+    command: str = Field(min_length=1, max_length=2000)
+    approved: bool = False
+    timeout_s: float = Field(default=60.0, gt=0, le=600)
 
 
 class OrbUpdate(BaseModel):
@@ -683,9 +802,49 @@ _FAST_STEPS = {
 }
 
 
+
+def _decide_approval(panel: PanelState, ctx, approval_id: str,
+                     decision: str, cap=None) -> dict:
+    """One approval-decide path for panel clicks and conversation."""
+    approval = panel.approvals.get(approval_id)
+    if approval is None or approval.status != "pending":
+        raise HTTPException(404, "no such pending approval")
+    if decision == "deny":
+        approval.status = "denied"
+    elif decision == "once":
+        approval.status = "approved"
+    elif decision == "always":
+        use_cap = cap if cap is not None else approval.amount
+        try:
+            panel.gate.approve_once(
+                approval.toggle, approval.action,
+                always=True, cap=use_cap)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        approval.status = "always"
+        panel.save()
+    else:
+        raise HTTPException(422, "decision must be once|always|deny")
+    if not any(a.status == "pending" for a in panel.approvals.values()):
+        panel.orb_state = OrbState.IDLE
+    task_view = None
+    if approval.task_id and approval.task_id in panel.tasks:
+        task = panel.tasks[approval.task_id]
+        if decision == "deny":
+            task.status = "denied"
+            task.result = "approval denied"
+        elif not panel.kill.tripped:
+            _execute_task(panel, ctx, task)
+        task_view = task.to_dict()
+    return {"approval": approval.to_dict(), "task": task_view,
+            "standing_rules": [r.to_dict()
+                               for r in panel.profile.standing_rules]}
+
+
 def build_router(ctx, auth) -> APIRouter:
     router = APIRouter(prefix="/api/panel", tags=["panel"])
     panel: PanelState = ctx.panel
+    panel._ctx = ctx
 
     @router.get("/profile", dependencies=[Depends(auth)])
     async def get_profile() -> dict:
@@ -790,39 +949,8 @@ def build_router(ctx, auth) -> APIRouter:
                  dependencies=[Depends(auth)])
     async def decide_approval(approval_id: str,
                               req: ApprovalDecide) -> dict:
-        approval = panel.approvals.get(approval_id)
-        if approval is None or approval.status != "pending":
-            raise HTTPException(404, "no such pending approval")
-        if req.decision == "deny":
-            approval.status = "denied"
-        elif req.decision == "once":
-            approval.status = "approved"
-        elif req.decision == "always":
-            cap = req.cap if req.cap is not None else approval.amount
-            try:
-                panel.gate.approve_once(
-                    approval.toggle, approval.action,
-                    always=True, cap=cap)
-            except ValueError as exc:
-                raise HTTPException(422, str(exc))
-            approval.status = "always"
-            panel.save()
-        else:
-            raise HTTPException(422, "decision must be once|always|deny")
-        if not any(a.status == "pending" for a in panel.approvals.values()):
-            panel.orb_state = OrbState.IDLE
-        task_view = None
-        if approval.task_id and approval.task_id in panel.tasks:
-            task = panel.tasks[approval.task_id]
-            if req.decision == "deny":
-                task.status = "denied"
-                task.result = "approval denied"
-            elif not panel.kill.tripped:
-                _execute_task(panel, ctx, task)
-            task_view = task.to_dict()
-        return {"approval": approval.to_dict(), "task": task_view,
-                "standing_rules": [r.to_dict()
-                                   for r in panel.profile.standing_rules]}
+        return _decide_approval(panel, ctx, approval_id,
+                                req.decision, cap=req.cap)
 
     # -- credentials: handles only, never values -------------------------
     @router.get("/credentials", dependencies=[Depends(auth)])
@@ -845,12 +973,31 @@ def build_router(ctx, auth) -> APIRouter:
 
     @router.post("/command", dependencies=[Depends(auth)])
     async def submit_command(req: CommandSubmit) -> dict:
-        if panel.kill.tripped:
-            raise HTTPException(
-                409, "kill switch is tripped; reset it to continue")
         text = req.text.strip()
         if not text:
             raise HTTPException(422, "command must not be empty")
+        from friday.conversation.parser import parse as _parse_cmd
+        _parsed = _parse_cmd(text)
+        _conversational = _parsed.intent not in (
+            "operator_task", "answer") or _parsed.consequential \
+            or bool(_parsed.needs)
+        if panel.kill.tripped and not _conversational:
+            raise HTTPException(
+                409, "kill switch is tripped; reset it to continue")
+        if _conversational:
+            result = panel.conversation.handle(
+                text, session="chat", source="chat")
+            if result.get("status") == "killed" and \
+                    _parsed.intent not in (
+                        "kill", "kill_reset", "status", "pause",
+                        "resume"):
+                raise HTTPException(
+                    409, "kill switch is tripped; reset it to "
+                         "continue")
+            return result
+        if panel.paused and _parsed.intent == "operator_task":
+            return panel.conversation.handle(
+                text, session="chat", source="chat")
         from friday.self_awareness import decide
         decision = decide(
             text, profile=panel.profile, memory=panel.memory,
@@ -983,7 +1130,8 @@ def build_router(ctx, auth) -> APIRouter:
     @router.get("/orb", dependencies=[Depends(auth)])
     async def get_orb() -> dict:
         return {"state": panel.orb_state.value,
-                "voice": panel.voice.status()}
+                "voice": panel.voice.status(),
+                "daemon": panel.daemon.orb_status()}
 
     @router.post("/orb", dependencies=[Depends(auth)])
     async def set_orb(update: OrbUpdate) -> dict:
@@ -1137,6 +1285,9 @@ def build_router(ctx, auth) -> APIRouter:
 
     @router.post("/jobs/run-due", dependencies=[Depends(auth)])
     async def run_due_jobs() -> dict:
+        if panel.paused or panel.kill.tripped:
+            return {"results": [], "detail":
+                    "paused/killed: scheduled work held"}
         return {"results": panel.scheduler.run_due()}
 
     @router.get("/notifications", dependencies=[Depends(auth)])
@@ -1608,6 +1759,64 @@ def build_router(ctx, auth) -> APIRouter:
                     providers=panel.router_service
                     .providers_view())}
 
+    # -- conversation / daemon / terminal / abilities -------------------
+    @router.post("/conversation", dependencies=[Depends(auth)])
+    async def conversation(req: ConversationSubmit) -> dict:
+        if not req.text.strip():
+            raise HTTPException(422, "command must not be empty")
+        return panel.conversation.handle(
+            req.text.strip(), session=req.session or "chat",
+            source=req.source or "chat")
+
+    @router.get("/briefing", dependencies=[Depends(auth)])
+    async def briefing() -> dict:
+        return {"briefing": panel.briefing()}
+
+    @router.get("/daemon", dependencies=[Depends(auth)])
+    async def daemon_status() -> dict:
+        return {"daemon": panel.daemon.status(),
+                "orb": panel.daemon.orb_status()}
+
+    @router.post("/daemon/{action}", dependencies=[Depends(auth)])
+    async def daemon_action(action: str) -> dict:
+        actions = {"pause": panel.daemon.pause,
+                   "resume": panel.daemon.resume,
+                   "kill": panel.daemon.kill,
+                   "reset-kill": panel.daemon.reset_kill,
+                   "reset_kill": panel.daemon.reset_kill}
+        if action not in actions:
+            raise HTTPException(404, f"unknown daemon action {action}")
+        return {"daemon": actions[action](source="panel")}
+
+    @router.get("/abilities", dependencies=[Depends(auth)])
+    async def abilities() -> dict:
+        return panel.abilities.status_view()
+
+    @router.get("/abilities/{ability_id}",
+                dependencies=[Depends(auth)])
+    async def ability_status(ability_id: str) -> dict:
+        return panel.abilities.status(ability_id)
+
+    @router.get("/terminal/system", dependencies=[Depends(auth)])
+    async def terminal_system() -> dict:
+        return {"system": panel.terminal.system_info(),
+                "processes": panel.terminal.processes(limit=20)}
+
+    @router.post("/terminal", dependencies=[Depends(auth)])
+    async def terminal_run(req: TerminalRun) -> dict:
+        if panel.kill.tripped:
+            raise HTTPException(409, "kill switch is tripped")
+        decision = panel.gate.check(
+            "coding", f"terminal:{req.command[:80]}")
+        if not decision.allowed and not req.approved:
+            return {"result": {
+                "ok": False, "classification": "approval",
+                "detail": decision.reason}}
+        result = panel.terminal.run_string(
+            req.command, approved=req.approved,
+            timeout_s=req.timeout_s)
+        return {"result": result.to_dict()}
+
     return router
 
 
@@ -1749,7 +1958,12 @@ def _submit_task(panel: PanelState, ctx, goal: str,
         panel.orb_state = OrbState.WAITING
         return task
     panel.orb_state = OrbState.THINKING
-    if panel.operator is None and getattr(ctx, "bridge", None) is None:
+    # Legacy bridge execution is opt-in only: without a desktop
+    # operator a GUI task queues honestly instead of reporting
+    # "running" through the demoted legacy path.
+    legacy_bridge = os.getenv("JARVIS_LEGACY_BRIDGE") == "1"
+    if panel.operator is None and not (
+            legacy_bridge and getattr(ctx, "bridge", None) is not None):
         task.status = "queued"
         task.result = panel.surface_status
         return task

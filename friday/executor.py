@@ -498,7 +498,20 @@ class GoalExecutor:
         return "No file to edit"
 
     def _dispatch_run_command(self, target: str, cap, ctx: ExecutionContext) -> str:
-        return f"Command execution: {target} (gated for safety)"
+        # Reached only after the permission gate allowed it.
+        # Still allowlist-only: chaining/injection refused,
+        # approval-class commands refused here (exact approval
+        # belongs to the conversation/panel lane).
+        from pathlib import Path as _Path
+        from friday.terminal import TerminalRunner
+        root = _Path(getattr(ctx, "workspace", None) or ".").resolve()
+        result = TerminalRunner(root).run_string(target)
+        if result.classification != "safe_read":
+            return (f"Command refused ({result.classification}): "
+                    f"{result.detail}")
+        body = (result.stdout or result.stderr).strip()
+        return (f"Command exit {result.returncode}: "
+                f"{body[:1000]}")
 
     def _dispatch_delivery(self, target: str, cap, ctx: ExecutionContext) -> str:
         # Send message / email (confirmation + verified delivery, M6)
