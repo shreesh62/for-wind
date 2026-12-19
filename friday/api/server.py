@@ -77,25 +77,29 @@ def create_app():
           f"{stats['semantic']['total_facts']} facts, "
           f"embeddings={'on' if stats['semantic']['has_embeddings'] else 'off'}")
 
-    # Initialize Playwright browser session for FRIDAY actions
+    # Browser path: desktop-control of the user's real Chrome is the default
+    # (see friday/actions/browser_strategy.py). The legacy Playwright session
+    # is opt-in only; it used to auto-launch a Chromium window on every start.
     playwright_manager = None
-    try:
-        from automation.playwright_manager import PlaywrightManager
-        playwright_manager = PlaywrightManager(
-            "friday_session",
-            headless=False,
-            use_chrome_profile=True,
-            chrome_profile="Default",
-            auto_launch=True,
-        )
-        # Ensure Chrome is running with debug port
-        if playwright_manager.ensure_chrome_remote_debug():
-            print("[✓] Browser: Chrome connected (remote debug)")
-        else:
-            print("[⚠] Browser: Chrome not available (actions limited)")
-            playwright_manager = None
-    except Exception as exc:
-        print(f"[⚠] Browser: {exc}")
+    if os.getenv("FRIDAY_ENABLE_LEGACY_PLAYWRIGHT", "") == "1":
+        try:
+            from automation.playwright_manager import PlaywrightManager
+            playwright_manager = PlaywrightManager(
+                "friday_session",
+                headless=False,
+                use_chrome_profile=True,
+                chrome_profile=os.getenv("FRIDAY_CHROME_PROFILE", "Default"),
+                auto_launch=os.getenv("FRIDAY_PLAYWRIGHT_AUTO_LAUNCH", "") == "1",
+            )
+            if playwright_manager.ensure_chrome_remote_debug():
+                print("[✓] Browser: legacy Playwright Chrome connected (remote debug)")
+            else:
+                print("[⚠] Browser: legacy Playwright Chrome not available (actions limited)")
+                playwright_manager = None
+        except Exception as exc:
+            print(f"[⚠] Browser: {exc}")
+    else:
+        print("[✓] Browser: real-Chrome desktop-control path (legacy Playwright off)")
 
     # M12: opt-in kernel-backed execution. Default (flag unset) constructs the
     # bridge exactly as before. When FRIDAY_USE_KERNEL_EXECUTION=1, build a real
@@ -377,7 +381,14 @@ def create_app():
         model_router=model_router,
         api_key=api_key,
     )
-    print(f"[✓] API: ready (auth={'enabled' if api_key else 'disabled'})")
+    if api_key:
+        print("[✓] API: ready (auth=enabled)")
+    elif os.getenv("FRIDAY_ALLOW_UNAUTHENTICATED_LOCAL", "") == "1":
+        print("[⚠] API: ready (auth=DISABLED by explicit local-only opt-in; "
+              "set REMOTE_API_KEY in .env to enable auth)")
+    else:
+        print("[⚠] API: ready (auth=fail-closed: REMOTE_API_KEY not set, "
+              "authenticated routes will reject requests)")
 
     return app
 
@@ -385,6 +396,13 @@ def create_app():
 def start_server(host: str = "127.0.0.1", port: int = 8801):
     """Start the FRIDAY API server."""
     import uvicorn
+
+    # Fail closed on exposure: never bind beyond localhost without a key.
+    if host not in ("127.0.0.1", "localhost", "::1") and not os.getenv("REMOTE_API_KEY", ""):
+        raise SystemExit(
+            "Refusing to bind non-localhost host without REMOTE_API_KEY set. "
+            "Set REMOTE_API_KEY in .env first."
+        )
 
     print("=" * 50)
     print("  FRIDAY API Server")

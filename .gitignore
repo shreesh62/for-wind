@@ -33,3 +33,19 @@ friday_data/
 # friday/benchmarks/capability/baseline.json seed stays pristine/all-unmeasured).
 baseline.local.json
 friday/benchmarks/capability/baseline.local.json
+
+# Secrets and credential stores
+security/credentials.dat
+# Runtime memory stores (local state, may contain personal data)
+jarvis_memory/
+memory_store/
+memory.json
+memory.index
+interaction_log.json
+# Logs, screenshots, temp media
+logs/
+screenshots/
+*.log
+edge_temp.wav
+test.png
+test_out.txt

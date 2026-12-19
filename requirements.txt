@@ -21,3 +21,13 @@ pywinauto==0.6.8
 pillow==10.4.0
 uiautomation==2.0.18
 pytesseract==0.3.10
+httpx==0.25.2
+keyring==25.5.0
+mss==10.0.0
+python-docx==1.1.2
+openpyxl==3.1.5
+pyperclip==1.9.0
+pygetwindow==0.0.9
+pywin32==308; platform_system == "Windows"
+# Heavy optional OCR/vision deps (easyocr pulls torch; optional fallback)
+opencv-python>=4.10,<5

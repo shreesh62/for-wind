@@ -225,6 +225,7 @@ class BrowserController:
         The exception is still raised; this only makes the failure observable.
         """
         if not self._loop:
+            coro.close()
             self._error = "Browser controller not started"
             raise RuntimeError(self._error)
         fut: Future = asyncio.run_coroutine_threadsafe(coro, self._loop)

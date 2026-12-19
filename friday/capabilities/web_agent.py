@@ -112,14 +112,14 @@ class WebAgent:
             elements = obs.get("elements", [])
             url, title = obs.get("url", ""), obs.get("title", "")
 
-            # Block detection (captcha/login wall) — try to solve, then honest stop.
+            # Block detection (captcha/login wall) — pause for the human, then honest stop.
             page_text = self._browser.read_text(1500) if hasattr(self._browser, "read_text") else ""
             if is_blocked_page(page_text, url, title):
-                # Attempt captcha solve before giving up
+                # Wait for the human to clear the wall in their Chrome window
                 from friday.capabilities.captcha_solver import attempt_captcha_solve
                 solved = attempt_captcha_solve(self._browser, timeout=20.0)
                 if solved:
-                    result.history.append("captcha: solved (extension or API)")
+                    result.history.append("captcha: cleared by human")
                     continue  # page moved past captcha, re-observe
                 shot = capture_screenshot(label="webagent_blocked")
                 if evidence is not None and shot.is_real:

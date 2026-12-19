@@ -13,7 +13,3 @@ uvicorn==0.30.6
 pydantic==2.12.4
 httpx==0.25.2
 python-telegram-bot==20.6
-
-# Captcha solving — NopeCHA is free for personal use and works with Playwright.
-# Used as a fallback when a site throws a captcha at the WebAgent.
-nopecha>=1.0.0

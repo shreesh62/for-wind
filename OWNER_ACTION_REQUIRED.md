@@ -39,7 +39,7 @@ python -m friday.api.server
 # In another terminal, send a command:
 $body = '{"text":"Open Instagram and check who has messaged me","wake_word":"friday"}'
 Invoke-RestMethod -Uri "http://127.0.0.1:8801/api/command" -Method Post `
-  -Headers @{"X-API-Key"="shreesh1201";"Content-Type"="application/json"} `
+  -Headers @{"X-API-Key"="$env:REMOTE_API_KEY";"Content-Type"="application/json"} `
   -Body $body
 ```
 
@@ -57,3 +57,6 @@ Should navigate to Instagram DMs and (when logged in) read the message list.
 - 324 tests passing
 - Server output shows: `[✓] Browser: Chrome connected (remote debug)`
 - Tested: navigated to instagram.com/direct/inbox (4.2s)
+
+
+> Note: set API keys in your local `.env` only. Never commit key values to the repo.

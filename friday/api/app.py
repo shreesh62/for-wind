@@ -76,9 +76,24 @@ def create_friday_api(
         lifespan=lifespan,
     )
 
+    # CORS: localhost/Tauri origins by default; widen only via explicit env
+    # list (comma-separated) for e.g. a mobile dashboard on the LAN.
+    _cors_env = os.getenv("FRIDAY_CORS_ORIGINS", "").strip()
+    _cors_origins = (
+        [o.strip() for o in _cors_env.split(",") if o.strip()]
+        if _cors_env
+        else [
+            "http://127.0.0.1:8801",
+            "http://localhost:8801",
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+            "tauri://localhost",
+            "http://tauri.localhost",
+        ]
+    )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=_cors_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],

@@ -1,0 +1,38 @@
+"""Profile core (slice 1): generic engine + user-owned profile.
+
+One coherent JARVIS on the surface; underneath, exactly as much
+machinery as measurably helps -- broad toggles, standing approvals,
+a credential broker the brain cannot read, and a fast path for
+everyday commands.
+"""
+
+from friday.profile.autonomy import ProfileDecision, ProfileGate
+from friday.profile.credentials import (
+    CredentialBroker,
+    CredentialHandle,
+    InMemoryBackend,
+    KeyringBackend,
+)
+from friday.profile.fastpath import FastPathRouter, FastResult
+from friday.profile.model import (
+    PRESETS,
+    TOGGLES,
+    AutonomyLevel,
+    Profile,
+    StandingRule,
+)
+from friday.profile.registry import (
+    SettingSpec,
+    SettingsRegistry,
+    core_registry,
+)
+from friday.profile.store import GuestProfile, ProfileStore
+
+__all__ = [
+    "PRESETS", "TOGGLES", "AutonomyLevel", "Profile", "StandingRule",
+    "ProfileStore", "GuestProfile",
+    "SettingSpec", "SettingsRegistry", "core_registry",
+    "ProfileGate", "ProfileDecision",
+    "CredentialBroker", "CredentialHandle", "InMemoryBackend",
+    "KeyringBackend", "FastPathRouter", "FastResult",
+]
