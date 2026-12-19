@@ -524,6 +524,51 @@ class ConversationEngine:
                              "reset the kill switch and let JARVIS "
                              "act again?", action)
 
+    def _do_sign_in(self, parsed, *, session, original):
+        return self._sign(parsed, sign_out=False)
+
+    def _do_sign_out(self, parsed, *, session, original):
+        return self._sign(parsed, sign_out=True)
+
+    def _sign(self, parsed, *, sign_out):
+        from friday.signin import SignInExecutor, plan_sign_in, \
+            resolve_service
+        service = str(parsed.slots.get("service") or "").strip()
+        spec = resolve_service(service)
+        name = spec.id if spec else service
+        surface = getattr(self.panel, "surface", None)
+        if surface is None:
+            handle = self.panel.broker.find(name) if name else None
+            if handle is None and not sign_out:
+                answer = (
+                    f"I can sign in to {name or 'that'} like a human "
+                    "once Chrome is attached on your laptop, but no "
+                    f"saved {name} login exists in this profile yet. "
+                    "Add it once in JARVIS Settings > Credentials "
+                    f"(service={name}, your username, password "
+                    "write-only into Windows Credential Manager). "
+                    "Never send me the password in chat. Plan: " +
+                    "; ".join(plan_sign_in(name)))
+            else:
+                answer = (
+                    f"No browser surface is attached here, so I "
+                    f"cannot {'sign out of' if sign_out else 'sign in to'} "
+                    f"{name} from this machine. On your laptop I will: "
+                    + "; ".join(plan_sign_in(name)))
+            return self._out("sign_out" if sign_out else "sign_in",
+                             answer, status="needs_surface",
+                             service=name, whatsapp_flag=True)
+        executor = SignInExecutor(surface, self.panel.broker,
+                                  self.panel.profile,
+                                  kill=self.panel.kill)
+        result = (executor.sign_out(name) if sign_out
+                  else executor.sign_in(name, background=True))
+        return self._out("sign_out" if sign_out else "sign_in",
+                         result.detail or result.status,
+                         status=result.status, service=name,
+                         signin=result.to_dict(),
+                         whatsapp_flag=result.whatsapp_flag)
+
     def _do_status(self, parsed, *, session, original):
         panel = self.panel
         daemon = getattr(panel, "daemon", None)

@@ -49,8 +49,12 @@ class BrowserSurface:
 
     name = "browser"
 
-    def __init__(self, page: Any = None) -> None:
+    def __init__(self, page: Any = None,
+                 allow_localhost: bool = False) -> None:
         self._page = page
+        # Fixture/test origins only; production surfaces never set this,
+        # so the operator still cannot be aimed at JARVIS's own API.
+        self._allow_localhost = allow_localhost
 
     @classmethod
     def connect_cdp(cls, endpoint: str) -> "BrowserSurface":
@@ -88,7 +92,8 @@ class BrowserSurface:
             raise SurfaceUnavailable(
                 f"refusing to open {parsed.scheme or 'schemeless'}: "
                 "target; http/https only")
-        if (parsed.hostname or "").lower() in (
+        if not self._allow_localhost and \
+                (parsed.hostname or "").lower() in (
                 "localhost", "127.0.0.1", "::1"):
             raise SurfaceUnavailable(
                 "refusing to open localhost from the operator "

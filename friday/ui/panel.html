@@ -203,17 +203,31 @@
   </section>
 
   <section>
-    <h2>Credentials</h2>
-    <p class="muted">Write-only: values go to the OS keychain and
-       are never shown again.</p>
+    <h2>Credentials &amp; sign-in</h2>
+    <p class="muted">Add a login once (Gmail, Instagram, any site).
+       The password is write-only: it goes to Windows Credential
+       Manager, is never shown again, and JARVIS injects it only on
+       that site's real origin. Existing Chrome sessions and Google
+       one-click are always tried first; CAPTCHA/2FA pauses for you.</p>
     <div class="row">
-      <input id="credService" aria-label="Service" placeholder="Service">
+      <input id="credService" aria-label="Service"
+             placeholder="Service (gmail, instagram, …)" list="credServices">
+      <datalist id="credServices">
+        <option value="gmail"></option><option value="instagram"></option>
+        <option value="whatsapp"></option><option value="chatgpt"></option>
+        <option value="github"></option>
+      </datalist>
       <input id="credUser" aria-label="Username" placeholder="Username">
-      <input id="credSecret" type="password" autocomplete="off"
-             aria-label="Secret" placeholder="Secret">
+      <input id="credOrigin" aria-label="Site origin"
+             placeholder="Site origin (auto for known services)">
+      <input id="credLabel" aria-label="Label"
+             placeholder="Label (e.g. personal)">
+      <input id="credSecret" type="password" autocomplete="new-password"
+             aria-label="Password" placeholder="Password (write-only)">
       <button id="credAdd" class="ghost">Save credential</button>
     </div>
     <div id="credentials" class="muted"></div>
+    <p id="signinOut" role="status" class="muted"></p>
   </section>
 
   <section>
@@ -750,11 +764,32 @@ async function refreshOps() {
       `<div>${esc(x.goal)}: <b>${esc(x.status)}</b> ${esc(x.result)}</div>`).join("")
       : "No tasks yet.";
     const creds = await api("/api/panel/credentials");
-    $("credentials").innerHTML = creds.handles.map(h =>
-      `<div>${esc(h.service)} / ${esc(h.username)}
-       <button class="ghost" data-del-cred="${esc(h.id)}">Delete</button></div>`).join("");
+    $("credentials").innerHTML = creds.handles.length ? creds.handles.map(h =>
+      `<div>${esc(h.label || h.service)} / ${esc(h.username)}
+       <span class="muted">${esc(h.origin || "")}
+       ${h.present === true ? "· saved" : h.present === false ? "· missing" : "· keychain unavailable"}
+       ${h.locked_seconds ? "· locked " + h.locked_seconds + "s" : ""}</span>
+       <button class="ghost" data-signin="${esc(h.service)}" data-user="${esc(h.username)}">Sign in</button>
+       <button class="ghost" data-rotate-cred="${esc(h.id)}">Rotate</button>
+       <button class="ghost" data-del-cred="${esc(h.id)}">Delete</button></div>`).join("")
+      : "No saved logins yet. Add Gmail/Instagram above, or just stay signed in in Chrome.";
     document.querySelectorAll("[data-del-cred]").forEach(el =>
       el.onclick = async () => { await api("/api/panel/credentials/" + el.dataset.delCred, {method:"DELETE"}); refreshOps(); });
+    document.querySelectorAll("[data-rotate-cred]").forEach(el =>
+      el.onclick = async () => {
+        const secret = $("credSecret").value;
+        if (!secret) { $("signinOut").textContent =
+          "Type the new password in the password box, then click Rotate."; return; }
+        await api("/api/panel/credentials/" + el.dataset.rotateCred + "/rotate",
+          {method:"POST", body: JSON.stringify({secret})});
+        $("credSecret").value = ""; refreshOps(); });
+    document.querySelectorAll("[data-signin]").forEach(el =>
+      el.onclick = async () => {
+        $("signinOut").textContent = "Signing in to " + el.dataset.signin + "…";
+        const r = await api("/api/panel/signin", {method:"POST",
+          body: JSON.stringify({service: el.dataset.signin,
+            username: el.dataset.user, background: true})});
+        $("signinOut").textContent = r.detail || r.status; refreshOps(); });
     const v = await api("/api/panel/voice");
     $("voiceOut").innerHTML = voiceSummary(
       (v.components || {}).files, v.loop);
@@ -773,6 +808,7 @@ $("jobCreate").onclick = async () => {
 $("credAdd").onclick = async () => {
   await api("/api/panel/credentials", {method:"POST", body: JSON.stringify({
     service: $("credService").value, username: $("credUser").value,
+    origin: $("credOrigin").value, label: $("credLabel").value,
     secret: $("credSecret").value})});
   $("credSecret").value = ""; refreshOps(); };
 async function runInto(el, label, fn) {

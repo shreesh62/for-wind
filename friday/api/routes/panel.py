@@ -865,7 +865,23 @@ class CredentialCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     service: str = Field(min_length=1, max_length=120)
     username: str = Field(min_length=1, max_length=200)
+    origin: str = Field(default="", max_length=300)
+    label: str = Field(default="", max_length=120)
+    kind: str = Field(default="", max_length=20)
     secret: str = Field(min_length=1, max_length=4000)
+
+
+class CredentialRotate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    secret: str = Field(min_length=1, max_length=2000)
+
+
+class SignInRun(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    service: str = Field(min_length=1, max_length=120)
+    username: str = Field(default="", max_length=200)
+    approved: bool = False
+    background: bool = True
 
 
 class CredentialInject(BaseModel):
@@ -1116,9 +1132,29 @@ def build_router(ctx, auth) -> APIRouter:
     # -- credentials: handles only, never values -------------------------
     @router.get("/credentials", dependencies=[Depends(auth)])
     async def credential_status() -> dict:
+        from friday.profile.credentials import (
+            CredentialBackendUnavailable)
+        from friday.signin import SERVICES
+        handles = []
+        for h in panel.broker.handles():
+            row = h.to_dict()
+            try:
+                row["present"] = panel.broker.presence(h)
+            except CredentialBackendUnavailable:
+                row["present"] = None  # keychain unavailable (setup)
+            row["locked_seconds"] = int(panel.broker.locked_seconds(h))
+            handles.append(row)
         return {
-            "handles": [h.to_dict() for h in panel.broker.handles()],
+            "handles": handles,
             "audit": [e.to_dict() for e in panel.broker.audit[-50:]],
+            "services": [
+                {"id": spec.id, "toggle": spec.toggle,
+                 "origin": spec.hosts[0],
+                 "username_hint": spec.username_hint}
+                for spec in SERVICES.values()],
+            "profile": panel.broker.profile_slug,
+            "note": "values are write-only in the OS keychain "
+                    "(Windows Credential Manager); handles only here",
         }
 
     # -- commands & operator tasks ---------------------------------------
@@ -1708,9 +1744,15 @@ def build_router(ctx, auth) -> APIRouter:
     async def credential_create(req: CredentialCreate) -> dict:
         from friday.profile.credentials import (
             CredentialBackendUnavailable)
+        from friday.signin import resolve_service
+        spec = resolve_service(req.service)
+        origin = req.origin or (
+            f"https://{spec.hosts[0]}" if spec else "")
+        service = spec.id if spec else req.service
         try:
             handle = panel.broker.store(
-                req.service, req.username, req.secret)
+                service, req.username, req.secret, origin=origin,
+                label=req.label, kind=req.kind)
         except CredentialBackendUnavailable as exc:
             raise HTTPException(503, str(exc))
         except ValueError as exc:
@@ -1724,6 +1766,84 @@ def build_router(ctx, auth) -> APIRouter:
             if handle.id == handle_id:
                 return {"deleted": panel.broker.delete(handle)}
         raise HTTPException(404, "no such credential handle")
+
+    @router.post("/credentials/{handle_id}/rotate",
+                 dependencies=[Depends(auth)])
+    async def credential_rotate(handle_id: str,
+                                req: CredentialRotate) -> dict:
+        from friday.profile.credentials import (
+            CredentialBackendUnavailable)
+        handle = panel.broker.get_handle(handle_id)
+        if handle is None:
+            raise HTTPException(404, "no such credential handle")
+        try:
+            rotated = panel.broker.rotate(handle, req.secret)
+        except CredentialBackendUnavailable as exc:
+            raise HTTPException(503, str(exc))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        return {"handle": rotated.to_dict(), "rotated": True}
+
+    @router.get("/credentials/{handle_id}/presence",
+                dependencies=[Depends(auth)])
+    async def credential_presence(handle_id: str) -> dict:
+        from friday.profile.credentials import (
+            CredentialBackendUnavailable)
+        handle = panel.broker.get_handle(handle_id)
+        if handle is None:
+            raise HTTPException(404, "no such credential handle")
+        try:
+            present = panel.broker.presence(handle)
+        except CredentialBackendUnavailable as exc:
+            raise HTTPException(503, str(exc))
+        return {"present": present,
+                "locked_seconds": int(
+                    panel.broker.locked_seconds(handle))}
+
+    @router.get("/signin/plan", dependencies=[Depends(auth)])
+    async def signin_plan(service: str = "gmail") -> dict:
+        from friday.signin import plan_sign_in, resolve_service
+        spec = resolve_service(service)
+        handle = panel.broker.find(spec.id if spec else service)
+        return {"service": spec.id if spec else service,
+                "plan": plan_sign_in(service),
+                "saved_login": bool(handle),
+                "username": handle.username if handle else "",
+                "surface_attached": panel.surface is not None}
+
+    @router.post("/signin", dependencies=[Depends(auth)])
+    async def signin_run(req: SignInRun) -> dict:
+        from friday.signin import SignInExecutor, plan_sign_in
+        if panel.kill.tripped:
+            raise HTTPException(409, "kill switch is tripped")
+        if panel.surface is None:
+            return {"status": "needs_surface",
+                    "service": req.service,
+                    "detail": "no browser surface attached here; "
+                              "sign-in runs in your real Chrome on "
+                              "the laptop",
+                    "plan": plan_sign_in(req.service),
+                    "whatsapp_flag": True}
+        executor = SignInExecutor(panel.surface, panel.broker,
+                                  panel.profile, kill=panel.kill)
+        result = executor.sign_in(
+            req.service, username=req.username,
+            approved=req.approved, background=req.background)
+        return result.to_dict()
+
+    @router.post("/signout", dependencies=[Depends(auth)])
+    async def signout_run(req: SignInRun) -> dict:
+        from friday.signin import SignInExecutor
+        if panel.kill.tripped:
+            raise HTTPException(409, "kill switch is tripped")
+        if panel.surface is None:
+            return {"status": "needs_surface", "service": req.service,
+                    "detail": "no browser surface attached here",
+                    "whatsapp_flag": True}
+        executor = SignInExecutor(panel.surface, panel.broker,
+                                  panel.profile, kill=panel.kill)
+        return executor.sign_out(req.service,
+                                 approved=req.approved).to_dict()
 
     @router.post("/credentials/{handle_id}/inject",
                  dependencies=[Depends(auth)])

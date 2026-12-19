@@ -24,6 +24,7 @@ INTENTS = (
     "pause", "resume", "kill", "kill_reset", "status",
     "answer", "help", "confirm_yes", "confirm_no", "cancel",
     "terminal", "ability_list", "ability_status", "briefing",
+    "sign_in", "sign_out",
 )
 
 _DEV_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
@@ -613,6 +614,19 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
             not re.search(r"\b(open|send|delete|pay|book|download|"
                           r"remind|schedule|turn|browser|email)\b", low):
         _mq = clean.rstrip("?")
+    # Stored-fact questions without "my": "when is the scholarship
+    # deadline?", "what is the wifi name" -- personal-domain nouns
+    # route to memory first; engine falls back honestly on no hits.
+    if _mq is None and re.match(
+            r"^(?:what|when|where|which)\b.*\??$", clean, re.I) and \
+            re.search(r"\b(deadline|birthday|anniversary|address|"
+                      r"password|wifi|favourite|favorite|meeting|"
+                      r"appointment|exam|interview|flight|train|"
+                      r"hotel|booking|phone number|email address)\b",
+                      low) and not re.search(
+            r"\b(open|send|delete|pay|book|download|remind|schedule|"
+            r"search|google|check online)\b", low):
+        _mq = clean.rstrip("?")
     if _mq is None and re.search(
             r"(का नाम क्या है|ka naam kya hai|name kya hai)", low):
         _mq = clean.rstrip("?")
@@ -824,6 +838,33 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
         p.intent, p.confidence = "toggle_status", 0.92
         if toggle:
             p.slots["toggle"] = toggle
+        return p
+
+    # --- sign in / out (broker-backed, human lane for 2FA/CAPTCHA) ---
+    m = re.search(
+        r"\b(log ?in|sign ?in|login|signin)\b(?:\s+(?:to|into|on|me|"
+        r"karo|kar do|karna))?\s*(?:to|into|on)?\s*"
+        r"(gmail|google mail|google|instagram|insta|whatsapp|chatgpt|"
+        r"github|[a-z0-9][a-z0-9 ._-]{1,40})?\s*$", low)
+    if m and not re.search(r"\b(password|otp|code)\s*(is|hai|:)", low):
+        service = (m.group(2) or "").strip()
+        p.intent, p.confidence = "sign_in", 0.93
+        p.slots["service"] = service
+        if not service:
+            p.needs = ["service"]
+            p.ambiguous = "Kisme login karun? Gmail, Instagram, ya koi aur site?"
+        return p
+    m = re.search(
+        r"\b(log ?out|sign ?out|logout|signout)\b(?:\s+(?:from|of|"
+        r"karo|kar do))?\s*(?:from|of)?\s*"
+        r"(gmail|google|instagram|insta|whatsapp|chatgpt|github)?\s*$",
+        low)
+    if m:
+        p.intent, p.confidence = "sign_out", 0.93
+        p.slots["service"] = (m.group(2) or "").strip()
+        if not p.slots["service"]:
+            p.needs = ["service"]
+            p.ambiguous = "Kis se logout karun?"
         return p
 
     # --- escalation ---

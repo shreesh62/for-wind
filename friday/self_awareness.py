@@ -19,6 +19,13 @@ CAPABILITIES: List[Dict[str, str]] = [
     {"id": "browser", "can": "Use your real Chrome like a human: "
      "Gmail, sites, research, forms (no per-service connectors)",
      "needs": "browser toggle on; sign-in help for CAPTCHA/2FA"},
+    {"id": "signin", "can": "Sign in to Gmail, Instagram and other "
+     "sites like a human: existing Chrome session first, then Google "
+     "one-click/account chooser, then your saved login injected by "
+     "the credential broker on the site's real origin only",
+     "needs": "login saved once in Settings > Credentials (Windows "
+     "Credential Manager, write-only) or an existing Chrome session; "
+     "CAPTCHA/2FA/passkey pauses for you (WhatsApp flag)"},
     {"id": "desktop", "can": "Open/control Windows apps, files and "
      "system settings via UIA/Win32/shortcuts/terminal allowlist",
      "needs": "system_control/files toggles; Windows PC attached"},
