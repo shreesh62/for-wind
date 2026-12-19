@@ -1,0 +1,86 @@
+# Windows-native layer (slice 5)
+
+JARVIS is fully Windows-compatible through official surfaces, and
+human-like where the human surface is the point.
+
+## Doctrine
+
+- **Service/world tasks stay human.** Mail means open Gmail in
+  your real Chrome and work the page. Maps, messaging, shopping,
+  GitHub: real Chrome / real app GUI, perceived via DOM/UIA tree,
+  learned routines. No per-service connectors, ever.
+- **OS/machine tasks use the fastest official Windows route.**
+  Windows, files, settings, volume, wifi, installs, printing,
+  scheduling, notifications, power: UIA, Win32, COM, PowerShell/
+  CIM, WinRT, winget. Clicking Settings is a slower front-end to
+  the same subsystem; the GUI remains the fallback.
+- **Fallback ladder everywhere:** official API/COM/WinRT/CIM ->
+  UIA/DOM tree -> window messages/CDP/shortcuts -> OCR -> vision
+  -> foreground SendInput (mutex, announced) -> human lane.
+  Escalate only on observed failure; every attempt is recorded.
+- **Evidence or it didn't happen.** Registry read-back, CIM
+  property, UIA value, file hash, winget list entry, Sent-folder
+  row. "Clicked it" is never evidence.
+- **Human lane, not refusal.** UAC consent, lock screen, CAPTCHA,
+  2FA, biometric passkey, payment confirmation: JARVIS prepares
+  everything, pauses with orb amber + toast, resumes the second
+  you act. No bypass, no refusal of the task.
+- **Never elevate JARVIS.** Medium integrity always; elevated
+  target = human lane. This keeps Defender/SmartScreen calm.
+- **Buddy budgets.** Idle <=5% of one core, <=300MB always-on,
+  local inference thread-capped. JARVIS never makes the PC feel
+  overloaded. Background lanes: zero foreground/cursor
+  disturbance, asserted in tests.
+
+## Package (`friday/windows/`)
+
+| Module | Role |
+|---|---|
+| `probes.py` | Capability registry, TTL probes, buddy budget |
+| `sta.py` | STA worker pool, COM deadline watchdog |
+| `uia.py` | UIA patterns (allowlist), MSAA fallback, stale-observation guard |
+| `win32.py` | Windows, monitors/DPI (physical px), session/power |
+| `input.py` | SendInput fencing, clipboard snapshot/restore, Unicode/Indic typing |
+| `shell.py` | Known folders, launch/protocol URIs, IFileOperation + undo journal, recycle-only delete |
+| `system.py` | PowerShell/CIM allowlist worker, registry journal, Task Scheduler (interactive session only) |
+| `devices.py` | Wifi/bluetooth/printers/PnP (WinRT + CIM) |
+| `audio.py` | WASAPI endpoints, GSMTC media session |
+| `capture.py` | Tree-first, then WGC -> DXGI -> PrintWindow -> BitBlt |
+| `notify.py` | Toast approvals: HMAC-signed, expiring, panel is source of truth |
+| `packages.py` | winget exact-id, approval-gated, list-verified |
+| `chrome.py` | Real-profile auto-connect, dedicated profile unattended |
+| `office.py` | Office COM private instance, macros force-disabled |
+| `credentials.py` | Credential Manager via keyring/DPAPI broker |
+| `matrix.py` | 24-task capability matrix, planner routing, ladder, human lane |
+| `operator.py` | Route -> ladder -> evidence, kill switch, disturbance check |
+
+Stdlib core. Windows bindings are lazy and optional
+(`requirements-windows.txt`): pywin32, pywinauto, uiautomation,
+comtypes, keyring, sounddevice, pycaw, winsdk, dxcam,
+windows-capture. Off Windows, probes report honestly unavailable
+and fake adapters exercise identical routing logic.
+
+## Panel API
+
+- `GET /api/panel/windows/health` — capability report + budgets
+- `POST /api/panel/windows/route` — matrix route decision for a
+  goal (toggle-governed, human-lane aware)
+
+## Governance
+
+The nine broad toggles govern every route. Consequential actions
+(install, power, permanent changes) need exact approval or a
+standing rule. Payments always exact-approve. Delete means
+recycle with undo. Registry writes are HKCU-only, backed up and
+journaled; HKLM is a human lane.
+
+## On the PC (when approved)
+
+1. `pip install -r requirements-windows.txt`
+2. Chrome: open `chrome://inspect/#remote-debugging`, click
+   Allow once for real-profile work.
+3. Task Scheduler registers the daemon at logon (interactive
+   session, restart on failure); autostart toggle in panel.
+4. Golden tasks on real hardware: Gmail/Maps in real Chrome,
+   occluded-window UIA, volume/media, winget install in Sandbox,
+   lock-mid-task queue/resume, toast approve/deny.

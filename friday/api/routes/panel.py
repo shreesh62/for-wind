@@ -460,6 +460,20 @@ def build_router(ctx, auth) -> APIRouter:
         return {"quota": panel.quota.view(
             slots_from_profile(panel.profile))}
 
+    # -- windows-native layer (slice 5) ----------------------------------
+    @router.get("/windows/health", dependencies=[Depends(auth)])
+    async def windows_health() -> dict:
+        from friday.windows import CapabilityRegistry
+        return {"windows": CapabilityRegistry().report()}
+
+    @router.post("/windows/route", dependencies=[Depends(auth)])
+    async def windows_route(req: CommandSubmit) -> dict:
+        from friday.profile.autonomy import ProfileGate
+        from friday.windows import WindowsPlanner
+        planner = WindowsPlanner(gate=ProfileGate(panel.profile))
+        decision = planner.route(req.text)
+        return {"route": decision.to_dict() if decision else None}
+
     @router.get("/jobs", dependencies=[Depends(auth)])
     async def list_jobs() -> dict:
         return {"jobs": [j.to_dict() for j in panel.scheduler.list(
