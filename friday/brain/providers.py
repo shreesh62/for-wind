@@ -160,7 +160,7 @@ class FakeProvider:
     """Deterministic provider for tests and offline demos.
 
     Implements the existing ModelProvider protocol, so planner code
-    cannot tell it apart from Groq/Gemini/local. Responses may be a
+    cannot tell it apart from cloud/local. Responses may be a
     list (consumed in order), a callable(prompt)->str, or one string.
     """
 

@@ -152,13 +152,84 @@ class QuotaLedger:
                 (spec.id, now - 60.0)).fetchone()
         return int(row[0])
 
+    def used_today_model(self, spec, model_id, now=None) -> int:
+        now = time.time() if now is None else now
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(SUM(counted),0) FROM router_usage"
+                " WHERE provider=? AND model=? AND day=?",
+                (spec.id, model_id,
+                 day_key(spec.quota.reset_tz, now))).fetchone()
+        return int(row[0])
+
+    def tokens_today_model(self, spec, model_id, now=None) -> int:
+        now = time.time() if now is None else now
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(SUM(tokens_in+tokens_out),0)"
+                " FROM router_usage WHERE provider=? AND model=?"
+                " AND day=?",
+                (spec.id, model_id,
+                 day_key(spec.quota.reset_tz, now))).fetchone()
+        return int(row[0])
+
+    def neurons_used_today(self, spec, now=None) -> float:
+        now = time.time() if now is None else now
+        total = 0.0
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT model, COALESCE(SUM(tokens_in),0),"
+                " COALESCE(SUM(tokens_out),0),"
+                " COALESCE(SUM(counted),0) FROM router_usage"
+                " WHERE provider=? AND day=? GROUP BY model",
+                (spec.id, day_key(spec.quota.reset_tz, now))).fetchall()
+        for model_id, tin, tout, counted in rows:
+            model = spec.model(model_id)
+            if model is None:
+                continue
+            # Estimate when token counts missing: 500in/300out.
+            tin = tin or counted * 500
+            tout = tout or counted * 300
+            total += (tin / 1000.0 * model.neurons_per_1k_in
+                      + tout / 1000.0 * model.neurons_per_1k_out)
+        return total
+
     def headroom(self, spec: ProviderSpec, role: Role,
-                 *, est_tokens: int = 0,
+                 *, est_tokens: int = 0, model_id: str = "",
                  now: Optional[float] = None) -> Tuple[bool, str]:
         """(allowed, reason). Role reserves: non-reserve roles may
         not spend the reserved slice of the daily quota."""
         now = time.time() if now is None else now
         q = spec.quota
+        model = spec.model(model_id) if model_id else None
+        if model is not None:
+            if model.rpd is not None and \
+                    self.used_today_model(spec, model_id, now) \
+                    >= model.rpd:
+                return False, (f"per-model daily quota "
+                               f"{model.rpd} spent for {model_id}")
+            if model.tokens_per_day is not None and \
+                    self.tokens_today_model(spec, model_id, now) \
+                    + max(est_tokens, 1) > model.tokens_per_day:
+                return False, "per-model daily token quota spent"
+            if model.rpm is not None:
+                with self._lock:
+                    row = self._conn.execute(
+                        "SELECT COALESCE(SUM(counted),0) FROM"
+                        " router_usage WHERE provider=? AND model=?"
+                        " AND ts>?",
+                        (spec.id, model_id, now - 60.0)).fetchone()
+                if int(row[0]) >= model.rpm:
+                    return False, f"per-model rpm {model.rpm} reached"
+        if q.neurons_per_day is not None and model is not None:
+            est_neurons = (max(est_tokens, 500) / 1000.0
+                           * model.neurons_per_1k_in
+                           + 300 / 1000.0 * model.neurons_per_1k_out)
+            if self.neurons_used_today(spec, now) + est_neurons \
+                    > q.neurons_per_day:
+                return False, (f"Cloudflare Neuron budget "
+                               f"{q.neurons_per_day}/day would be "
+                               "exceeded")
         if q.rpm is not None and \
                 self.used_last_minute(spec, now) >= q.rpm:
             return False, f"rpm limit {q.rpm} reached"
@@ -182,8 +253,16 @@ class QuotaLedger:
         return True, "ok"
 
     def scarcity(self, spec: ProviderSpec,
-                 now: Optional[float] = None) -> float:
+                 now: Optional[float] = None,
+                 model_id: str = "") -> float:
         """0 (plenty) .. 1 (spent), for routing score."""
+        model = spec.model(model_id) if model_id else None
+        if spec.quota.neurons_per_day:
+            return min(1.0, self.neurons_used_today(spec, now)
+                       / spec.quota.neurons_per_day)
+        if model is not None and model.rpd:
+            return min(1.0, self.used_today_model(
+                spec, model_id, now) / model.rpd)
         if not spec.quota.rpd:
             return 0.0
         return min(1.0, self.used_today(spec, now) / spec.quota.rpd)
@@ -194,6 +273,10 @@ class QuotaLedger:
         return {
             "provider": spec.id,
             "used_today": self.used_today(spec, now),
+            "neurons_used_today": round(
+                self.neurons_used_today(spec, now), 1)
+            if spec.quota.neurons_per_day else None,
+            "neurons_per_day": spec.quota.neurons_per_day,
             "rpd": spec.quota.rpd, "rpm": spec.quota.rpm,
             "used_last_minute": self.used_last_minute(spec, now),
             "reset_tz": spec.quota.reset_tz,

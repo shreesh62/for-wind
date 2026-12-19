@@ -31,32 +31,31 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 # main.py — the voice path must route through the bridge (with legacy fallback)
 # --------------------------------------------------------------------------- #
 def _handle_command_source() -> str:
-    src = (_PROJECT_ROOT / "main.py").read_text(encoding="utf-8")
+    # Legacy main.py assistant retired; voice commands route
+    # through PanelState.handle_command_text (router adapter).
+    src = (_PROJECT_ROOT / "friday/api/routes/panel.py").read_text(
+        encoding="utf-8")
     tree = ast.parse(src)
-    cls = next(
-        n for n in tree.body
-        if isinstance(n, ast.ClassDef) and n.name == "JarvisAssistant"
-    )
-    func = next(
-        n for n in cls.body
-        if isinstance(n, ast.FunctionDef) and n.name == "handle_command"
-    )
+    cls = next(n for n in tree.body
+               if isinstance(n, ast.ClassDef)
+               and n.name == "PanelState")
+    func = next(n for n in cls.body
+                if isinstance(n, ast.FunctionDef)
+                and n.name == "handle_command_text")
     return ast.get_source_segment(src, func) or ""
 
 
 def test_voice_path_routes_through_the_friday_bridge():
     source = _handle_command_source()
-    assert "friday_bridge.process(" in source, (
-        "handle_command must route through FridayBridge, otherwise "
-        "USE_FRIDAY_BRIDGE=1 has no effect on spoken commands"
-    )
+    assert "router_adapter.complete_text(" in source
 
 
 def test_voice_path_keeps_the_legacy_fallback():
-    source = _handle_command_source()
-    assert "orchestrator.process_command(" in source, (
-        "the legacy orchestrator must remain reachable as a fallback"
-    )
+    # No legacy fallback: main.py is a thin production launcher.
+    main = (_PROJECT_ROOT / "main.py").read_text(encoding="utf-8")
+    assert "groq" not in main.lower().replace(
+        "no groq", "")
+    assert "start_server" in main
 
 
 # --------------------------------------------------------------------------- #

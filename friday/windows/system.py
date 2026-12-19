@@ -138,6 +138,12 @@ class RegistryJournal:
         change = self.changes.pop()
         if self._fake is not None:
             self._fake[f"{change.key}\\{change.value_name}"] = change.old
+        elif is_windows():
+            from friday.windows.real_backends import WinregBackend
+            WinregBackend().write(change.key, change.value_name,
+                                  change.old)
+        else:
+            raise SurfaceUnavailable("registry requires Windows")
         return f"restored {change.key}\\{change.value_name}={change.old!r}"
 
 
@@ -153,6 +159,11 @@ class ScheduledTaskSpec:
     run_only_when_logged_on: bool = True
     restart_on_failure: bool = True
     wake_to_run: bool = False
+    description: str = ""
+    command: str = ""
+    arguments: str = ""
+    start_time: str = ""
+    wake: bool = False
 
     def to_dict(self) -> dict:
         return vars(self).copy()
@@ -170,8 +181,9 @@ class TaskSchedulerAdapter:
         if self._runner is not None:
             evidence = self._runner(spec.to_dict())
         elif is_windows():
-            raise SurfaceUnavailable(
-                "Schedule.Service COM binds on PC install")
+            from friday.windows.real_backends import (
+                register_scheduled_task)
+            evidence = register_scheduled_task(spec)
         else:
             raise SurfaceUnavailable(
                 "Task Scheduler requires Windows or a runner fake")

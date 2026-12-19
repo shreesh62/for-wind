@@ -121,17 +121,19 @@ class PromotionPipeline:
         kernel.subscribe("capability.candidate", self._on_candidate)
 
     def _on_candidate(self, event: Any) -> None:
-        """Defensive stub: candidates cannot be benchmarked without a suite here.
-
-        The real benchmarked promotion is driven by ``submit(...)`` in tests and
-        integration. This handler reads its payload defensively and never raises
-        into the kernel tick loop.
-        """
+        """Bus candidates carry no benchmark suite: record an honest
+        rejected/no-evidence outcome instead of a silent no-op.
+        Real promotion goes through submit() with evidence."""
         try:
             payload = getattr(event, "payload", None) or {}
-            # No suite/evaluate available on the bus — nothing to promote safely.
-            _ = payload.get("proposed_id")
-        except Exception:  # noqa: BLE001 — a handler must never break the tick loop
+            self.rejected_no_evidence = getattr(
+                self, "rejected_no_evidence", [])
+            self.rejected_no_evidence.append({
+                "proposed_id": payload.get("proposed_id"),
+                "outcome": "rejected_no_evidence",
+                "detail": "no benchmark suite/evaluate on the bus; "
+                          "submit with evidence to promote"})
+        except Exception:
             return
 
     def _finish(self, result: PromotionResult) -> PromotionResult:

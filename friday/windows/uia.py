@@ -71,13 +71,9 @@ class UiaAdapter:
             return self._backend
         if not is_windows():
             raise SurfaceUnavailable("UIA requires Windows")
-        try:
-            import pywinauto  # noqa: F401  lazy, BSD-3
-        except ImportError as exc:
-            raise SurfaceUnavailable(
-                "pywinauto not installed; GUI/OCR fallback") from exc
-        raise SurfaceUnavailable(
-            "real UIA backend binds on PC install; fake in VM tests")
+        from friday.windows.real_backends import PywinautoUiaBackend
+        self._backend = PywinautoUiaBackend()
+        return self._backend
 
     def tree(self, hwnd: int = 0) -> List[UiaElement]:
         backend = self._real_backend()

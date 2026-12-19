@@ -16,11 +16,32 @@
   h1{font-size:26px;margin:0} .sub{color:var(--muted);margin:2px 0 0}
   #state{font-weight:600;color:var(--accent2);text-transform:capitalize}
   section{background:var(--card);border:1px solid var(--line);
-    border-radius:18px;padding:18px;margin-top:16px}
+    border-radius:18px;padding:18px;margin-top:16px;min-width:0;
+    overflow-wrap:anywhere}
   h2{font-size:15px;margin:0 0 12px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
   .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
-  input,select{background:#0d1222;border:1px solid var(--line);color:var(--text);
-    border-radius:12px;padding:11px 13px;font:inherit}
+  .row>*{min-width:0}
+  input,select,textarea{background:#0d1222;border:1px solid var(--line);
+    color:var(--text);border-radius:12px;padding:11px 13px;font:inherit;
+    max-width:100%}
+  textarea{display:block;width:100%;min-height:88px;margin:10px 0;
+    resize:vertical}
+  textarea::placeholder{color:var(--muted)}
+  .output{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;
+    background:#0d1222;border:1px solid var(--line);border-radius:12px;
+    padding:12px;margin:10px 0 0;max-height:320px;overflow:auto;
+    font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}
+  .summary{list-style:none;margin:10px 0 0;padding:0}
+  .summary li{display:flex;justify-content:space-between;gap:16px;
+    padding:7px 0;border-bottom:1px solid var(--line);
+    overflow-wrap:anywhere}
+  .summary li:last-child{border-bottom:0}
+  .summary b{color:var(--text);font-weight:600;flex:0 0 auto}
+  .summary span{text-align:right;min-width:0}
+  details{margin-top:8px} summary{cursor:pointer;color:var(--muted)}
+  #wiring,#voiceOut,#opsOut,#importOut,#tasks,#log,#answer{
+    overflow-wrap:anywhere;min-width:0}
+  #voiceOut{margin-bottom:12px}
   #cmd{flex:1;min-width:240px}
   button{background:linear-gradient(135deg,var(--accent),var(--accent2));
     border:0;color:white;border-radius:12px;padding:11px 18px;font:inherit;
@@ -50,7 +71,9 @@
   .err{color:var(--err)} .ok{color:var(--ok)}
   #answer{white-space:pre-wrap;background:#0d1222;border:1px solid var(--line);
     border-radius:12px;padding:12px;margin-top:10px;display:none}
-  .switch:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid var(--accent2)}
+  .switch:focus-visible,button:focus-visible,input:focus-visible,
+  select:focus-visible,textarea:focus-visible,summary:focus-visible{
+    outline:2px solid var(--accent2)}
   label{font-size:13px;color:var(--muted)}
 </style>
 </head>
@@ -149,6 +172,100 @@
     <div id="memory" class="muted"></div>
     <p class="muted">Search facts, events and preferences. Every item
        can be edited or forgotten here.</p>
+  </section>
+
+  <section>
+    <h2>Safety</h2>
+    <div class="row">
+      <button id="killBtn">Kill switch: stop everything</button>
+      <button id="killReset" class="ghost">Reset kill switch</button>
+      <span id="killState" class="muted"></span>
+    </div>
+    <div id="wiring" class="muted">Wiring status loading…</div>
+  </section>
+
+  <section>
+    <h2>Tasks</h2>
+    <div id="tasks" class="muted">No tasks yet.</div>
+  </section>
+
+  <section>
+    <h2>Create scheduled job</h2>
+    <div class="row">
+      <input id="jobGoal" placeholder="Goal, e.g. open gmail">
+      <input id="jobToggle" placeholder="Toggle" value="browser">
+      <input id="jobDaily" placeholder="Daily time HH:MM">
+      <button id="jobCreate" class="ghost">Create job</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Credentials</h2>
+    <p class="muted">Write-only: values go to the OS keychain and
+       are never shown again.</p>
+    <div class="row">
+      <input id="credService" placeholder="Service">
+      <input id="credUser" placeholder="Username">
+      <input id="credSecret" type="password" autocomplete="off"
+             placeholder="Secret">
+      <button id="credAdd" class="ghost">Save credential</button>
+    </div>
+    <div id="credentials" class="muted"></div>
+  </section>
+
+  <section>
+    <h2>Memory import</h2>
+    <textarea id="importText" rows="4" aria-label="Memory export to import"
+      placeholder="Paste a ChatGPT/Gemini/Muse export"></textarea>
+    <div class="row">
+      <input id="importFile" placeholder="Filename" value="export.json">
+      <button id="importPreview" class="ghost">Preview import</button>
+    </div>
+    <div id="importOut" class="muted"></div>
+  </section>
+
+  <section>
+    <h2>Escalation, cloud, repair</h2>
+    <div class="row">
+      <input id="escGoal" placeholder="Hard goal for big-AI CLI handoff">
+      <button id="escRun" class="ghost">Run escalation</button>
+    </div>
+    <div class="row">
+      <input id="cloudUrl" placeholder="Cloud queue Worker URL">
+      <input id="cloudSecret" type="password" autocomplete="off"
+             placeholder="Queue secret">
+      <button id="cloudSave" class="ghost">Save cloud settings</button>
+      <button id="queueSync" class="ghost">Sync queue</button>
+    </div>
+    <div class="row">
+      <input id="repairError" placeholder="Paste an error to diagnose">
+      <button id="repairBtn" class="ghost">Diagnose repair</button>
+    </div>
+    <div id="opsOut" class="muted"></div>
+  </section>
+
+  <section>
+    <h2>Voice</h2>
+    <div id="voiceOut" class="muted">Voice status loading…</div>
+    <div class="row">
+      <button id="voiceDownload" class="ghost">Download voice models</button>
+      <button id="voiceStart" class="ghost">Start listening</button>
+      <button id="voiceStop" class="ghost">Stop listening</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Profiles</h2>
+    <div id="profiles" class="muted"></div>
+    <div class="row">
+      <button id="profileExport" class="ghost">Export profile</button>
+      <input id="profileSwitchName" placeholder="Profile to switch to">
+      <button id="profileSwitch" class="ghost">Switch profile</button>
+    </div>
+    <textarea id="profileImportText" rows="3"
+      aria-label="Exported profile to import"
+      placeholder="Paste exported profile to import"></textarea>
+    <button id="profileImport" class="ghost">Import profile</button>
   </section>
 </main>
 
@@ -520,6 +637,164 @@ refresh().catch(e => {
     log("Cannot reach Jarvis API: " + e.message);
   }
 });
+
+/* --- readable status/output rendering (never dump raw JSON) --- */
+function pretty(value) {
+  return typeof value === "string" ? value
+    : JSON.stringify(value, null, 2) ?? String(value);
+}
+function showOutput(el, value) {
+  el.innerHTML = `<pre class="output">${esc(pretty(value))}</pre>`;
+}
+function summaryRows(rows) {
+  return `<ul class="summary">${rows.map(([label, value]) =>
+    `<li><b>${esc(label)}</b><span>${value}</span></li>`).join("")}</ul>`;
+}
+const VOICE_LABELS = {wake: "Wake word", vad: "Voice activity detection",
+  stt: "Speech to text", tts_model: "Text to speech model",
+  tts_voices: "Text to speech voices"};
+function voiceSummary(files, loop) {
+  const entries = Object.entries(files || {});
+  const missing = entries.filter(([, s]) => s !== "installed");
+  const head = !entries.length ? "Voice status unavailable."
+    : missing.length
+      ? "Voice is not ready yet. Download the missing models to use it."
+      : "Voice models are installed and ready.";
+  const rows = entries.map(([k, s]) => [VOICE_LABELS[k] || k,
+    s === "installed" ? '<span class="ok">Installed</span>'
+                      : '<span class="err">Missing</span>']);
+  const listening = loop && loop.running
+    ? '<p class="ok">Listening now.</p>' : "";
+  return `<p>${esc(head)}</p>${summaryRows(rows)}${listening}`;
+}
+function surfaceSummary(surface) {
+  const text = String(surface ?? "");
+  const grab = name => {
+    const m = text.match(new RegExp(`['"]${name}['"]:\\s*['"]([^'"]*)['"]`));
+    return m ? m[1] : "";
+  };
+  const platform = grab("platform"), browser = grab("browser"),
+        desktop = grab("desktop");
+  if (platform || browser || desktop) {
+    return [platform, browser && "browser " + browser,
+            desktop && "desktop " + desktop].filter(Boolean).join(" · ");
+  }
+  return text.length > 160 ? text.slice(0, 157) + "…" : text;
+}
+function wiringSummary(w) {
+  const providers = w.keyed_providers || [];
+  const local = w.local_models || {};
+  const detected = Object.keys(local.detected || {});
+  const beat = (w.heartbeat || {}).last || {};
+  const rows = [
+    ["Kill switch", w.kill_tripped
+      ? '<span class="err">Tripped — everything is stopped</span>'
+      : '<span class="ok">Off — Jarvis can act</span>'],
+    ["Laptop control", w.operator
+      ? '<span class="ok">Ready</span>'
+      : "Not attached on this machine — operator tasks will queue"],
+    ["Desktop surface", esc(surfaceSummary(w.surface))],
+    ["Providers with keys", providers.length
+      ? esc(providers.join(", ")) : "None yet — add one above"],
+    ["Local models", detected.length ? esc(detected.join(", "))
+      : (local.errors && Object.keys(local.errors).length
+          ? "None detected (local model servers unreachable)"
+          : "None detected")],
+    ["Cloud queue", w.cloud_configured ? "Configured" : "Not configured"],
+    ["Voice", w.voice_ready ? '<span class="ok">Ready</span>'
+      : "Not ready — models missing (see Voice below)"],
+    ["Heartbeat", esc([beat.status || "unknown",
+      beat.tasks != null ? beat.tasks + " task(s)" : "",
+      beat.approvals_pending != null
+        ? beat.approvals_pending + " approval(s) waiting" : ""]
+      .filter(Boolean).join(" · "))],
+  ];
+  return summaryRows(rows)
+    + `<details><summary>Technical details</summary>`
+    + `<pre class="output">${esc(pretty(w))}</pre></details>`;
+}
+
+async function refreshOps() {
+  try {
+    const w = await api("/api/panel/wiring");
+    $("wiring").innerHTML = wiringSummary(w.wiring || {});
+    $("killState").textContent = w.wiring && w.wiring.kill_tripped
+      ? "KILLED" : "";
+    const {tasks} = await api("/api/panel/tasks");
+    $("tasks").innerHTML = tasks.length ? tasks.map(x =>
+      `<div>${esc(x.goal)}: <b>${esc(x.status)}</b> ${esc(x.result)}</div>`).join("")
+      : "No tasks yet.";
+    const creds = await api("/api/panel/credentials");
+    $("credentials").innerHTML = creds.handles.map(h =>
+      `<div>${esc(h.service)} / ${esc(h.username)}
+       <button class="ghost" data-del-cred="${esc(h.id)}">Delete</button></div>`).join("");
+    document.querySelectorAll("[data-del-cred]").forEach(el =>
+      el.onclick = async () => { await api("/api/panel/credentials/" + el.dataset.delCred, {method:"DELETE"}); refreshOps(); });
+    const v = await api("/api/panel/voice");
+    $("voiceOut").innerHTML = voiceSummary(
+      (v.components || {}).files, v.loop);
+    const profs = await api("/api/panel/profiles");
+    $("profiles").textContent = "Active: " + profs.active + " | All: " + profs.profiles.join(", ");
+  } catch (e) {}
+}
+$("killBtn").onclick = async () => { await api("/api/panel/kill", {method:"POST"}); $("killState").textContent = "KILLED"; refreshOps(); };
+$("killReset").onclick = async () => { await api("/api/panel/kill/reset", {method:"POST"}); $("killState").textContent = ""; refreshOps(); };
+$("jobCreate").onclick = async () => {
+  await api("/api/panel/jobs", {method:"POST", body: JSON.stringify({
+    goal: $("jobGoal").value, toggle: $("jobToggle").value || "browser",
+    kind: $("jobDaily").value ? "daily" : "once",
+    daily_time: $("jobDaily").value || null})});
+  refresh(); };
+$("credAdd").onclick = async () => {
+  await api("/api/panel/credentials", {method:"POST", body: JSON.stringify({
+    service: $("credService").value, username: $("credUser").value,
+    secret: $("credSecret").value})});
+  $("credSecret").value = ""; refreshOps(); };
+async function runInto(el, label, fn) {
+  try { showOutput(el, await fn()); }
+  catch (e) { showOutput(el, label + " failed: " + e.message); }
+}
+$("importPreview").onclick = () => runInto($("importOut"), "Import preview",
+  async () => (await api("/api/panel/memory-import/preview", {method:"POST",
+    body: JSON.stringify({content_text: $("importText").value,
+      filename: $("importFile").value})})).preview);
+$("escRun").onclick = () => runInto($("opsOut"), "Escalation",
+  async () => { const r = await api("/api/panel/escalation/run",
+    {method:"POST", body: JSON.stringify({goal: $("escGoal").value})});
+    return r.outcome || r; });
+$("cloudSave").onclick = () => runInto($("opsOut"), "Cloud settings",
+  async () => { const r = await api("/api/panel/cloud/settings",
+    {method:"POST", body: JSON.stringify({enabled: true,
+      queue_url: $("cloudUrl").value, secret: $("cloudSecret").value})});
+    $("cloudSecret").value = ""; return r; });
+$("queueSync").onclick = () => runInto($("opsOut"), "Queue sync",
+  () => api("/api/panel/queue/sync", {method:"POST"}));
+$("repairBtn").onclick = () => runInto($("opsOut"), "Repair diagnosis",
+  () => api("/api/panel/repair/propose", {method:"POST",
+    body: JSON.stringify({error_text: $("repairError").value})}));
+$("voiceDownload").onclick = () => {
+  if (!confirm("Download voice models? Unverified hashes will be refused unless you accept.")) return;
+  runInto($("voiceOut"), "Voice download", async () =>
+    (await api("/api/panel/voice/download", {method:"POST",
+      body: JSON.stringify({consent: true,
+        allow_unverified: false})})).results); };
+$("voiceStart").onclick = () => runInto($("voiceOut"), "Start listening",
+  () => api("/api/panel/voice/start", {method:"POST"}));
+$("voiceStop").onclick = () => runInto($("voiceOut"), "Stop listening",
+  () => api("/api/panel/voice/stop", {method:"POST"}));
+$("profileExport").onclick = async () => {
+  const r = await api("/api/panel/profiles/export");
+  $("profileImportText").value = r.content; };
+$("profileImport").onclick = async () => {
+  await api("/api/panel/profiles/import", {method:"POST",
+    body: JSON.stringify({content: $("profileImportText").value})});
+  refreshOps(); };
+$("profileSwitch").onclick = async () => {
+  await api("/api/panel/profiles/switch", {method:"POST",
+    body: JSON.stringify({name: $("profileSwitchName").value})});
+  refreshOps(); };
+refreshOps();
+setInterval(refreshOps, 5000);
 setInterval(() => api("/api/panel/orb").then(r => setState(r.state)).catch(() => {}), 4000);
 </script>
 </body>

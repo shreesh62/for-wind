@@ -111,8 +111,7 @@ class FileOperator:
         """Delete = recycle. Permanent delete is not offered here."""
         if self.recycle_dir is None:
             if is_windows():
-                raise SurfaceUnavailable(
-                    "real Recycle Bin via IFileOperation on PC")
+                return self._recycle_windows(source)
             raise SurfaceUnavailable("recycle_dir required off-Windows")
         self.recycle_dir.mkdir(parents=True, exist_ok=True)
         dest = self.recycle_dir / (
@@ -122,6 +121,22 @@ class FileOperator:
         self._record(JournalEntry("recycle", str(source),
                                   str(dest), fp))
         return f"recycled to {dest.name}, undo available"
+
+    def _recycle_windows(self, source: Path) -> str:
+        """SHFileOperation FO_DELETE | FOF_ALLOWUNDO: real bin."""
+        import win32com.shell.shell as shell
+        import win32com.shell.shellcon as shellcon
+        fp = file_fingerprint(source) if source.is_file() else ""
+        result, _aborted = shell.SHFileOperation(
+            (0, shellcon.FO_DELETE, str(source), None,
+             shellcon.FOF_ALLOWUNDO | shellcon.FOF_NOCONFIRMATION,
+             None, None))
+        if result != 0 or source.exists():
+            raise SurfaceUnavailable(
+                f"Recycle Bin refused {source} (code {result})")
+        self._record(JournalEntry("recycle", str(source),
+                                  "Recycle Bin", fp))
+        return "recycled via SHFileOperation FOF_ALLOWUNDO"
 
     def undo_last(self) -> str:
         for entry in reversed(self.journal):

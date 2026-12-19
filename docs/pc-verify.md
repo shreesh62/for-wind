@@ -1,0 +1,41 @@
+# PC-only verification checklist
+
+Run on the real Windows PC. Nothing here is claimed verified from
+the Linux VM.
+
+## Surface and Chrome
+- [ ] Dedicated JARVIS Chrome profile launches and CDP attaches
+      on 127.0.0.1:9333; real profile is never the default lane.
+- [ ] Playwright 1.66 extension lane with browser.extension_lane
+      enabled and the extension installed.
+- [ ] Gmail/Maps/YouTube fastpaths verify on screen; screenshot
+      and lock-screen routines produce evidence.
+
+## Windows backends
+- [ ] pywinauto UIA tree/patterns on Notepad, Settings, Explorer.
+- [ ] pywin32 window enumeration, cloaked detection, DPI, move.
+- [ ] Clipboard round-trip with Devanagari text.
+- [ ] SendInput Unicode typing including Devanagari.
+- [ ] WASAPI volume read-back and GSMTC media keys.
+- [ ] BitBlt capture; DXGI/WGC capture if installed.
+- [ ] ShellExecute launch, registry read/write, Task Scheduler
+      registration, virtual desktop move, Recycle Bin undo.
+- [ ] WiFi/Bluetooth WinRT scans.
+
+## Voice
+- [ ] Download voice models with consent; pin hashes after first
+      verified download.
+- [ ] LiveKit hey_jarvis wake, Silero endpointing, whisper.cpp
+      large-v3-turbo transcription, Kokoro playback, barge-in.
+- [ ] Sounddevice loop on the real microphone and speakers.
+
+## Models and escalation
+- [ ] Paste each provider key, run key test, confirm routing and
+      quota ledgers against real dashboards.
+- [ ] Local llama.cpp/Ollama detection and tier model load;
+      loopback-only endpoint refusal for non-local URLs.
+- [ ] Sanctioned CLI handoff for each installed vendor CLI.
+
+## Installer
+- [ ] python scripts/build_installer.py on Windows, install the
+      NSIS package per-user, first run, uninstall keeps profile.

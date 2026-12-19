@@ -1,265 +1,124 @@
 # JARVIS
 
-A personal, profile-based Windows assistant: it uses your real
-desktop and Chrome like a human (no per-service connectors), works
-in the background on its own Task View desktop without stealing
-focus, remembers deeply, repairs itself behind tests, and stays
-lightweight. Everything personal lives in your profile folder;
-nothing about any one person is hard-coded. Free/open-source
-components only; see NOTICE.md. The project licence is still the
-maintainer's decision (see the placeholder LICENSE).
+One singular personal assistant for Windows. It answers directly
+when it knows, and acts on your real desktop and Chrome like a
+human when a task needs it. Everything personal lives in your
+profile folder. Nothing about any one person is hard-coded.
+Free and open-source components only, zero money.
 
-Current product slices (see `docs/`): profile + nine broad toggles,
-human GUI operator, brain/memory, Windows-native layer, free-API
-model router, self-repair + laptop-off cloud queue + Tauri orb
-shell, and slice 8: big-AI escalation (ChatGPT/Claude/Gemini/Muse
-in Chrome, only when own models realistically cannot), full memory
-import (ChatGPT/Claude/Gemini/Muse exports, WhatsApp/Instagram
-export files), tiered memory brain with hybrid recall, background
-lanes, and hardening (offline drill, kill switch, audit chain,
-profile backup). Panel APIs live under `/api/panel/` (escalation,
-memory-import, memory-brain, background/lanes, hardening).
+## Honest status
 
-Install (Windows, once built): per-user NSIS installer
-(`packaging/installer.nsi`), no admin, profile data kept on
-uninstall. Development: `python -m pytest tests/friday -q`.
+This is a working codebase with a large test suite, not a finished
+consumer product. The panel, operator, router, memory, scheduler,
+voice pipeline and Windows adapters are wired together in
+production code. Real desktop, Chrome, microphone and model
+behaviour still needs verification on the actual Windows PC; see
+`docs/pc-verify.md` for the exact checklist. Anything that cannot
+run on the current machine reports that honestly instead of
+claiming success.
 
----
+The project licence is an owner decision that has not been made
+yet. `LICENSE` is a placeholder and grants no licence. Choose a
+licence and replace it before any release.
 
-## Quick Start
+## How it runs
 
-- **Clone & enter project**
-  ```powershell
-  git clone <repo-url>
-  cd "JARVIS VERSIONS/for wind"
-  ```
-- **Create `.env`** (copy `.env.example`) and provide API keys. Required variables today:
-  ```env
-  WEATHER_API_KEY=...
-  PORCUPINE_ACCESS_KEY=...
-  DISTANCEMATRIX_API_KEY=...
-  GEOCODING_API_KEY=...
-  REMOTE_API_KEY=choose-a-strong-token
-  ```
-- **Install Python dependencies**
-  ```powershell
-  python -m venv .venv
-  .venv\Scripts\activate
-  pip install --upgrade pip
-  pip install -r requirements.txt  # or manual: pyinstaller, playwright, fastapi, uvicorn, websockets, psutil
-  playwright install
-  ```
-  - Alternate environment (Python 3.12) snapshot lives in `requirements-312.txt`, generated from the latest working setup (`pytest`, `websockets`, Playwright toolchain).
-- **Install JavaScript dependencies**
-  ```powershell
-  npm install --prefix desktop_app
-  npm install --prefix mobile_dashboard
-  ```
-- **Run everything**
-  ```powershell
-  # Terminal 1 - Jarvis core
-  python main.py
-
-  # Terminal 2 - Electron desktop shell (development)
-  npm start --prefix desktop_app
-
-  # Terminal 3 - Mobile dashboard dev server
-  npm run dev --prefix mobile_dashboard
-  ```
-  - Desktop UI opens automatically (Electron).
-  - Mobile dashboard served at `http://127.0.0.1:5173/`.
-  - Remote REST endpoints live at `http://127.0.0.1:8801/` requiring `X-API-Key: REMOTE_API_KEY`.
-  - JARVIS panel (web) available at `http://127.0.0.1:8801/panel` after entering the same API key. Quick action buttons trigger common commands (browser summary, screenshot, window focus, weather) and display queued remote commands.
-
----
-
-## Packaging & Distribution
-
-- **Backend executable**
-  ```powershell
-  pip install pyinstaller
-  pyinstaller jarvis_backend.spec
-  ```
-  - Output: `dist/jarvis-backend/` containing a standalone executable.
-
-- **Desktop installer**
-  ```powershell
-  npm run dist --prefix desktop_app
-  ```
-  - Produces an NSIS installer under `desktop_app/dist/`.
-  - Customize icons/config in `desktop_app/package.json` (`build` field).
-
-- **Mobile dashboard**
-  - Currently served via Vite dev server.
-  - Production build: `npm run build --prefix mobile_dashboard` (outputs to `mobile_dashboard/dist/`).
-  - Deploy via static hosting or embed in future mobile packaging.
-
----
-
-## Project Structure
-
-```
-automation/              Playwright automation utilities (Gmail, WhatsApp, Instagram, etc.)
-awareness/               System & window monitors (psutil, Windows accessibility)
-config.py                Centralized settings loader (`get_settings()`)
-core/                    Assistant orchestration, capability dispatcher, intent parsing, routine scheduler
-memory/                  Short/long-term memory management
-plugins/                 Capability plugins (manifest + module pattern)
-server/                  FastAPI remote control server + static remote dashboard
-ui/                      WebSocket-based desktop control surface
-desktop_app/             Electron shell (main process + renderer)
-mobile_dashboard/        Vite/React remote dashboard client
-services/                External API services (weather, maps)
-main.py                  JarvisAssistant entry point (voice loop, scheduling, remote server boot)
-jarvis_backend.spec      PyInstaller recipe for backend bundling
+```powershell
+python -m jarvis.api.server
 ```
 
----
+That starts the API and panel on localhost. Production wiring
+builds a profile, a surface (desktop plus Chrome over CDP on
+Windows, honest failure elsewhere), and the paste-key model router
+that powers planning, answers and operator tasks. Open `/panel`.
 
-## Core Services & Flows
+Chrome lanes: a dedicated JARVIS Chrome profile over CDP is the
+default background lane. Playwright 1.66 also supports an
+extension lane for the real profile; it is opt-in
+(`browser.extension_lane=true`), needs the extension installed on
+the PC, and is never faked. Chrome 136 and later blocks remote
+debugging on the default profile, which is why the dedicated
+profile exists.
 
-- **Voice Loop (`main.py`)**
-  - Wake word via Porcupine → microphone capture → command routing through `AssistantOrchestrator`.
-  - Responses spoken via Edge-TTS (`edge_tts_voice.speak_edge`).
-  - Keeps short-term memory and dispatches capabilities.
+## Models
 
-- **Capability Dispatch (`core/capability_dispatcher.py`)**
-  - Evaluates user intent, triggers registered handlers (weather, maps, automation).
-  - Plugins register additional handlers at runtime.
+Paste free provider keys in panel Settings. Keys go to the OS
+keychain and are never shown again. Routing is privacy-first:
 
-- **Automation (`automation/`)**
-  - `playwright_manager.py` manages persistent browsers.
-  - `gmail_actions.py` uses Playwright for compose/send.
-  - `core/intent_parser.py` extracts structured parameters from natural language.
+- Secret data stays local. Personal data never goes to NVIDIA;
+  that is a hard block with no toggle.
+- NVIDIA is public-only and fast; Lightning is the primary.
+- Gemini, Cloudflare, OpenRouter and SambaNova seeds, quotas and
+  privacy classes follow the December 2026 free-tier report in
+  the research notes. OpenRouter requests send
+  `data_collection: deny`. Cloudflare usage is tracked in Neurons
+  and paid-billing frontier models are blocklisted.
+- Local models run through llama.cpp v1.2 or Ollama on loopback
+  only. Tiers by RAM: 8GB Qwen3.5 4B, 16GB Qwen3.5 9B, 24GB
+  Gemma4 26B, 32GB Qwen3.8 27B. Embeddings use
+  EmbeddingGemma2 or Qwen3-Embedding with a Qwen3-Reranker;
+  hashing embeddings are only a labelled fallback.
+- There is no Groq anywhere in the product. Legacy Groq config is
+  ignored and stripped.
 
-- **Remote Server (`server/app.py`)**
-  - FastAPI app with `/health`, `/status`, `/commands` (API-key protected).
-  - Serves static HTML remote dashboard at `/`.
+Big-AI escalation uses sanctioned vendor CLIs (Claude, Codex,
+Gemini) when installed and signed in. Consumer-web GUI automation
+of those services is not the escalation lane.
 
-- **Dashboards**
-  - `ui/web_client/index.html`: WebSocket desktop UI for quick debugging.
-  - Electron renderer (`desktop_app/renderer/`) wraps the UI in a native shell with status panels and manual command input.
-  - React/Vite mobile dashboard polls `/status` and allows remote commands.
+## Safety
 
-- **Proactive Routines**
-  - `core/routine_scheduler.py` schedules tasks (daily briefing, battery reminders).
-  - Integrated in `main.JarvisAssistant` with voice + alert outputs.
+Nine broad toggles, an approvals inbox with exact-action binding,
+standing rules, and a kill switch that stops queued and running
+work. Payments need exact approval. CAPTCHA, 2FA and UAC pause for
+the human. Credential values are write-only and injected straight
+into login fields; the model never sees them.
 
----
+## Memory
 
-## Onboarding Checklist
+Tiered local memory with a Graphiti-style bi-temporal graph in
+SQLite, Letta-style core blocks with approval-gated diffs,
+mem0-style ADD-only extraction, HippoRAG personalized PageRank,
+hybrid FTS plus vector plus graph retrieval fused with RRF, a
+relevance gate that abstains instead of dumping, TTL classes with
+revalidation, and consolidation diffs that need approval. Recall
+is injected into commands and planning. Hypotheticals are labelled
+and excluded from factual recall.
 
-- **1. Install prerequisites**: Python 3.10+, Node.js 18+, npm, Git, Mic & speakers, Porcupine `.ppn` wake-word file (already in `wake_words/`).
-- **2. Populate `.env`** with API keys. For Weather/Maps/Porcupine, follow provider documentation.
-- **3. Run dependency installs** (pip/npm commands above).
-- **4. Test voice pipeline**: Start Jarvis, say “Jarvis, what’s the weather in <city>?”. Confirm voice response+UI updates.
-- **5. Test automation**: “Send email to test@example.com about project update body see you tomorrow.” Playwright browser should compose email after login.
-  - Additional desktop/browser commands now available:
-    - “Summarize the browser tab.”
-    - “Take a screenshot.” (files stored under `screenshots/`)
-    - “Focus the Chrome window.”
-    - “Type 'Hello there'.”
-  - Ensure Chrome is launched with remote debugging (`--remote-debugging-port=9222`) when using browser summaries.
-- **6. Explore desktops/dashboard**:
-  - Launch the Electron HUD via `npm start --prefix desktop_app` and confirm environment tiles update (system, window, browser, weather).
-  - Visit `http://127.0.0.1:8801/` in a browser, enter `REMOTE_API_KEY`, and verify quick actions/pending command lists for remote control.
-- **6. Verify dashboards**: Electron UI, web UI (`ui/web_client/index.html` served via WebSocket), JARVIS panel at `http://127.0.0.1:8801/panel`, mobile Vite app.
-- **7. Validate packaging**: Build backend executable + desktop installer to ensure distribution pipeline works end-to-end.
+## Voice
 
----
+LiveKit WakeWord 2.1.2, Silero VAD v6.3 ONNX, whisper.cpp v1.9.6
+with large-v3-turbo as primary speech-to-text, and Kokoro-82M via
+kokoro-onnx 0.6.1 file loader, through a sounddevice loop. Piper
+(GPL), pvporcupine and edge-tts are dropped. Models download in
+onboarding only with consent; unverified hashes are refused unless
+explicitly accepted.
 
-## Troubleshooting
+## Windows
 
-- **`npm` not found**: Install Node.js and reopen terminal. Use `npm --version` to verify.
-- **Execution policy blocks npm.ps1** (PowerShell): Run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` or use an elevated Command Prompt.
-- **PyInstaller missing modules**: Ensure `pip install -r requirements.txt` ran in the same environment; re-run with `--hidden-import` if plugins added later.
-- **Playwright login required**: First automation run opens Chromium. Manually log in once (credentials stored in `automation/storage/`).
-- **Porcupine fails**: Check `.env` for `PORCUPINE_ACCESS_KEY`, confirm wake-word `.ppn` path matches (`wake_words/jarvis_en_windows.ppn`).
-- **FastAPI errors**: Make sure `REMOTE_API_KEY` is set and included as `X-API-Key` header. Install dependencies (`fastapi`, `uvicorn`, `websockets`).
-- **High CPU**: Playwright/Chromium can spike resources; ensure headless mode is appropriate or close unused sessions.
+Real pywinauto, pywin32 and ctypes backends sit behind protocols:
+UIA tree and patterns, window and monitor enumeration, clipboard,
+Unicode SendInput, WASAPI volume, BitBlt capture, shell launch,
+registry, Task Scheduler and virtual desktops. Pins: pywin32 312,
+uiautomation 2.0.29, comtypes 1.5, Playwright 1.66, Tauri 2.13.1.
+Fake-backend tests run anywhere; real behaviour is PC-verified.
 
----
+## Installer
 
-## Remote Webhook (HMAC)
+```powershell
+python scripts/build_installer.py --dry-run
+```
 
-- Start the webhook:
-  ```powershell
-  python remote/webhook_server.py
-  ```
-- Ensure Jarvis is running (so the local remote server is available at `http://127.0.0.1:8801`).
-- The webhook forwards verified payloads to the local Jarvis `POST /execute` endpoint.
-- Health/status:
-  ```powershell
-  irm http://127.0.0.1:8811/health
-  irm http://127.0.0.1:8811/status
-  ```
-- Signed POST to /webhook:
-  - Set `WEBHOOK_SECRET` in `.env`.
-  - Set `REMOTE_API_KEY` in `.env` (must match the running Jarvis instance).
-  - Optionally set `REMOTE_SERVER_URL` (defaults to `http://127.0.0.1:8801`).
-  - Compute header `X-Signature: sha256=<hmac_sha256(raw_body, secret)>`.
-  - Example (PowerShell):
-    ```powershell
-    $secret='your_secret'; $body='{"text":"what''s the weather in Thane"}'
-    $bytes=[System.Text.Encoding]::UTF8.GetBytes($body)
-    $key=[System.Text.Encoding]::UTF8.GetBytes($secret)
-    $h=[System.Security.Cryptography.HMACSHA256]::new($key)
-    $sig='sha256=' + ([BitConverter]::ToString($h.ComputeHash($bytes)) -replace '-', '').ToLower()
-    Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8811/webhook -Body $body -ContentType 'application/json' -Headers @{ 'X-Signature'=$sig }
-    ```
+The dry run validates the entrypoint, PyInstaller spec, NSIS
+script, Tauri config and pins, forbidden dependencies, and flags
+the licence placeholder. The real build runs PyInstaller, Tauri
+and NSIS on Windows.
 
-## Telegram Relay
+## Development
 
-- Install and run:
-  ```powershell
-  pip install python-telegram-bot==20.6 requests
-  python remote/telegram_relay.py
-  ```
-- Configure in `.env`:
-  - `TELEGRAM_BOT_TOKEN=...`
-  - `TELEGRAM_ALLOWED_IDS=12345,67890` (optional; allowlist)
-  - `REMOTE_API_KEY=...` (required; must match the running Jarvis instance)
-  - `REMOTE_SERVER_URL=http://127.0.0.1:8801` (optional)
+```powershell
+python -m pytest tests -q
+```
 
-## Awareness Hints in Speech/UI
-
-- Browser awareness captures DOM snapshots periodically and derives hints (login form, consent dialog, modal).
-- Spoken responses append a concise hint when detected.
-- UI `conversation` payload includes `awareness_hints` for dashboards.
-
-## Automation Retry & Recovery
-
-- DevTools/browser automations use a 3-attempt retry with short backoff.
-- Telemetry events:
-  - `automation_attempt` per attempt
-  - `automation_retry` with error excerpt
-- Planner surfaces recovery guidance in responses on failure (e.g., suggests reload/refocus and retry).
-
----
-
-## Contributing
-
-- **Code style**: Follow existing formatting; use type hints where possible.
-- **Plugins**: Add `manifest.json` and `module.py`, register capabilities via `PluginLoader` runtime. Ensure patterns are specific to avoid misfires.
-- **Testing**: Introduce unit tests in a `tests/` directory (PyTest recommended) and use mock services for external APIs.
-- **Docs**: Update `README.md` and inline docstrings whenever adding new modules or build steps.
-
----
-
-## Roadmap Ideas
-
-- **Enhanced onboarding**: GUI wizard for API keys, default routine scheduling.
-- **Mobile deployment**: Package React app into native wrapper (React Native / Capacitor) for push notifications.
-- **Advanced automation**: Gmail inbox digests, calendar integration, Windows/MacOS app control modules.
-- **Personality & emotion**: Sentiment-driven responses, configurable voice skins.
-- **Telemetry & logging**: Persist conversation/system logs for analytics; optional cloud sync.
-
----
-
-## Support
-
-- **Issues**: File GitHub issues or contact maintainer.
-- **Logs**: Check console output from `main.py`, Electron dev tools, or FastAPI logs for diagnostics.
-- **Community**: Share automation ideas and plugins; Jarvis is built to be extendable.
-
-Enjoy building with Jarvis! 🚀
+Legacy trees that are not part of the product path are listed in
+`docs/legacy-quarantine.md`. The duplicate Electron shell, Groq
+modules and generated project-intelligence exports were deleted.

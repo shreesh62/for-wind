@@ -114,7 +114,7 @@ def locate_text_by_ocr(text: str, fuzzy: bool = True) -> Optional[tuple[int, int
     return None
 
 
-def handle_profile_selection(profile_name: str = "Shreesh") -> bool:
+def handle_profile_selection(profile_name: str = "") -> bool:
     """Handle Chrome profile selection screen.
     
     Args:

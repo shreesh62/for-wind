@@ -22,6 +22,22 @@ from pathlib import Path
 from typing import List, Optional
 
 APPS = ("whatsapp", "instagram", "messenger", "telegram", "other")
+DIRECTIONS = ("told_them", "they_told_me", "unknown")
+_DIRECTION_ALIASES = {"outgoing": "told_them", "sent": "told_them",
+                      "incoming": "they_told_me",
+                      "received": "they_told_me",
+                      "told": "told_them", "heard": "they_told_me"}
+
+
+def normalize_person(name: str) -> str:
+    """Case/space-insensitive identity; display name preserved."""
+    return " ".join((name or "").strip().lower().split())
+
+
+def normalize_direction(direction: str) -> str:
+    d = (direction or "unknown").strip().lower()
+    return _DIRECTION_ALIASES.get(d, d if d in DIRECTIONS
+                                  else "unknown")
 
 
 @dataclass
@@ -62,13 +78,26 @@ class PeopleGraph:
         if interaction.app not in APPS or not interaction.person \
                 or not interaction.summary:
             return None
-        ref = uuid.uuid4().hex[:12]
+        person_key = normalize_person(interaction.person)
+        direction = normalize_direction(interaction.direction)
+        ts = interaction.ts or time.time()
         with self._lock:
+            # Dedupe: same person/app/summary/direction same day.
+            existing = self._conn.execute(
+                "SELECT id FROM interactions WHERE "
+                "lower(person)=? AND app=? AND summary=? AND "
+                "direction=? AND abs(ts-?)<86400",
+                (person_key, interaction.app,
+                 interaction.summary[:2000], direction, ts)
+            ).fetchone()
+            if existing:
+                return existing[0]
+            ref = uuid.uuid4().hex[:12]
             self._conn.execute(
                 "INSERT INTO interactions VALUES (?,?,?,?,?,?,?)",
-                (ref, interaction.person[:120], interaction.app,
-                 interaction.summary[:2000], interaction.direction,
-                 interaction.ts or time.time(), interaction.source))
+                (ref, interaction.person.strip()[:120],
+                 interaction.app, interaction.summary[:2000],
+                 direction, ts, interaction.source))
             self._conn.commit()
         return ref
 
@@ -76,21 +105,24 @@ class PeopleGraph:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT person,app,summary,direction,ts,source "
-                "FROM interactions WHERE person=? ORDER BY ts",
-                (person,)).fetchall()
+                "FROM interactions WHERE lower(person)=? "
+                "ORDER BY ts",
+                (normalize_person(person),)).fetchall()
         return [Interaction(*r) for r in rows]
 
     def people(self) -> List[dict]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT person, count(*), max(ts) FROM interactions "
-                "GROUP BY person ORDER BY max(ts) DESC").fetchall()
+                "SELECT min(person), count(*), max(ts) FROM "
+                "interactions GROUP BY lower(person) "
+                "ORDER BY max(ts) DESC").fetchall()
         return [{"person": r[0], "interactions": r[1],
                  "last_ts": r[2]} for r in rows]
 
     def forget_person(self, person: str) -> int:
         with self._lock:
             cur = self._conn.execute(
-                "DELETE FROM interactions WHERE person=?", (person,))
+                "DELETE FROM interactions WHERE lower(person)=?",
+                (normalize_person(person),))
             self._conn.commit()
             return cur.rowcount

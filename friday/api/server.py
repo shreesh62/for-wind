@@ -80,7 +80,7 @@ def create_app():
                 "friday_session",
                 headless=False,
                 use_chrome_profile=True,
-                chrome_profile=os.getenv("FRIDAY_CHROME_PROFILE", "Default"),
+                chrome_profile=os.getenv("JARVIS_CHROME_PROFILE") or None,
                 auto_launch=os.getenv("FRIDAY_PLAYWRIGHT_AUTO_LAUNCH", "") == "1",
             )
             if playwright_manager.ensure_chrome_remote_debug():
@@ -346,11 +346,23 @@ def create_app():
             kernel = None
             use_kernel = False
 
+    # Production panel first: surface factory + paste-key router
+    # adapter power planner/bridge/operator (anti-nerf #1/#2).
+    # Legacy env-key router is demoted to adapter fallback only.
+    from friday.api.routes.panel import PanelState
+    panel = PanelState(model_router=model_router, production=True)
+    print(f"[panel] surface: {panel.surface_status}")
+    print(f"[panel] keyed providers: "
+          f"{panel.router_adapter.keyed_providers()}")
+    print(f"[panel] local models: {panel.local_models}")
+    print(f"[panel] cloud configured: "
+          f"{panel.cloud_client is not None}")
+    print(f"[panel] voice: {panel.voice_components['files']}")
     bridge = FridayBridge(
         automation_services=None,
         state_cache=None,
-        llm_callable=None,
-        model_router=model_router,
+        llm_callable=panel.router_adapter.llm_callable(),
+        model_router=panel.router_adapter,
         config=BridgeConfig(
             allow_legacy_fallback=False,
             use_kernel_execution=use_kernel,
@@ -370,7 +382,8 @@ def create_app():
     app = create_jarvis_api(
         bridge=bridge,
         memory=friday_memory,
-        model_router=model_router,
+        model_router=panel.router_adapter,
+        panel=panel,
         api_key=api_key,
     )
     if api_key:

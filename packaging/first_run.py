@@ -1,4 +1,4 @@
-"""FRIDAY First-Run Setup Wizard.
+"""JARVIS First-Run Setup Wizard.
 
 Interactive configuration for new installations. Handles:
 - Dependency validation
@@ -8,7 +8,7 @@ Interactive configuration for new installations. Handles:
 - Readiness check
 
 Run: python packaging/first_run.py
-Or bundled: friday-backend.exe --setup
+Or bundled: jarvis-daemon.exe --setup
 """
 
 from __future__ import annotations
@@ -42,12 +42,12 @@ def check_dependencies() -> tuple[bool, list]:
 def check_optional() -> dict:
     """Check optional dependencies and report status."""
     status = {}
-    optional = ["groq", "mss", "pytesseract", "pyautogui", "uiautomation"]
+    optional = ["mss", "pytesseract", "pyautogui", "uiautomation"]
     for module in optional:
         try:
             __import__(module)
             status[module] = True
-        except ImportError:
+        except Exception:
             status[module] = False
     return status
 
@@ -67,10 +67,8 @@ def ensure_env() -> Path:
     else:
         # Minimal template
         env_path.write_text(
-            "# FRIDAY Configuration\n"
-            "REMOTE_API_KEY=change-me\n"
-            "NVIDIA_API_KEY=\n"
-            "GROQ_API_KEY=\n",
+            "# JARVIS Configuration\n"
+            "REMOTE_API_KEY=change-me\n",
             encoding="utf-8",
         )
         print(f"[✓] Created minimal .env")
@@ -129,18 +127,16 @@ def test_connectivity() -> dict:
 
     results = {}
     nvidia_key = os.getenv("NVIDIA_API_KEY", "")
-    groq_key = os.getenv("GROQ_API_KEY", "")
 
     results["nvidia_configured"] = bool(nvidia_key)
-    results["groq_configured"] = bool(groq_key)
-    results["any_provider"] = bool(nvidia_key or groq_key)
+    results["any_provider"] = bool(nvidia_key)
     return results
 
 
 def run_wizard(interactive: bool = True) -> bool:
     """Run the full first-run wizard. Returns True if ready."""
     print("=" * 55)
-    print("  FRIDAY First-Run Setup")
+    print("  JARVIS First-Run Setup")
     print("=" * 55)
     print()
 
@@ -158,7 +154,6 @@ def run_wizard(interactive: bool = True) -> bool:
     optional = check_optional()
     print("\nOptional capabilities:")
     cap_map = {
-        "groq": "Groq fallback provider",
         "mss": "Fast screen capture",
         "pytesseract": "OCR text extraction",
         "pyautogui": "Desktop automation",
@@ -180,19 +175,16 @@ def run_wizard(interactive: bool = True) -> bool:
         providers = []
         if conn["nvidia_configured"]:
             providers.append("NVIDIA NIM")
-        if conn["groq_configured"]:
-            providers.append("Groq")
         print(f"[✓] Model providers configured: {', '.join(providers)}")
     else:
         print("[⚠] No model providers configured. JARVIS mode will be limited.")
-        print("    Add NVIDIA_API_KEY or GROQ_API_KEY to .env")
 
     # 5. Ready
     print()
     print("=" * 55)
     ready = ok and conn["any_provider"]
     if ready:
-        print("  Setup complete. Start FRIDAY with:")
+        print("  Setup complete. Start JARVIS with:")
         print("    python -m friday.api.server")
         print("  API docs: http://127.0.0.1:8801/docs")
     else:

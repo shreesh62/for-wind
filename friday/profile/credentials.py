@@ -122,6 +122,32 @@ class CredentialBroker:
         self._backend: CredentialBackend = backend or KeyringBackend()
         self._handles: Dict[str, CredentialHandle] = {}
         self.audit: List[AuditEvent] = []
+        self._index_path = None
+
+    def attach_index(self, path) -> None:
+        """Persist handle metadata (never values) so CRUD survives
+        restart; secrets stay in the keychain backend."""
+        import json
+        from pathlib import Path
+        self._index_path = Path(path)
+        if self._index_path.is_file():
+            try:
+                for item in json.loads(self._index_path.read_text(
+                        encoding="utf-8")):
+                    handle = CredentialHandle(
+                        item["id"], item["service"], item["username"])
+                    self._handles[handle.id] = handle
+            except Exception:
+                pass
+
+    def _save_index(self) -> None:
+        if self._index_path is None:
+            return
+        import json
+        self._index_path.parent.mkdir(parents=True, exist_ok=True)
+        self._index_path.write_text(json.dumps(
+            [h.to_dict() for h in self._handles.values()]),
+            encoding="utf-8")
 
     def store(self, service: str, username: str, secret: str) -> CredentialHandle:
         if not secret:
@@ -129,6 +155,7 @@ class CredentialBroker:
         self._backend.set(service, username, secret)
         handle = CredentialHandle(uuid.uuid4().hex[:12], service, username)
         self._handles[handle.id] = handle
+        self._save_index()
         self.audit.append(AuditEvent("store", service, username))
         return handle
 
@@ -165,6 +192,7 @@ class CredentialBroker:
     def delete(self, handle: CredentialHandle) -> bool:
         ok = self._backend.delete(handle.service, handle.username)
         self._handles.pop(handle.id, None)
+        self._save_index()
         self.audit.append(AuditEvent("delete", handle.service,
                                      handle.username))
         return ok

@@ -52,10 +52,9 @@ class InputAdapter:
     def _clip(self) -> Any:
         if self._clipboard is not None:
             return self._clipboard
-        if not is_windows():
-            raise SurfaceUnavailable("clipboard requires Windows")
-        raise SurfaceUnavailable(
-            "real clipboard binds via pywin32 on PC; fake in tests")
+        from friday.windows.real_backends import Pywin32Clipboard
+        self._clipboard = Pywin32Clipboard()
+        return self._clipboard
 
     def type_text(self, text: str) -> str:
         """Unicode injection plan; Devanagari-safe by construction."""
@@ -66,11 +65,9 @@ class InputAdapter:
             try:
                 if self._send_fn is not None:
                     return self._send_fn(text)
-                if not is_windows():
-                    raise SurfaceUnavailable(
-                        "SendInput requires Windows")
-                raise SurfaceUnavailable(
-                    "real SendInput binds via ctypes on PC")
+                from friday.windows.real_backends import (
+                    send_unicode_text)
+                return send_unicode_text(text)
             finally:
                 self._announce("foreground released; modifiers up")
 

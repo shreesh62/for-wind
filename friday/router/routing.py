@@ -184,6 +184,15 @@ class ModelRouter:
                               f"data not allowed on "
                               f"{spec.privacy.value} provider"})
                 continue
+            if spec.id.startswith("local-") and getattr(
+                    self.vault, "local_present", {}).get(
+                        spec.id) is False:
+                decision.rejected.append({
+                    "provider": spec.id, "model": "*",
+                    "reason": "local model server not detected "
+                              "(presence check); start llama.cpp/"
+                              "Ollama or use a cloud provider"})
+                continue
             if spec.needs_key and not self.vault.has_key(spec.id):
                 decision.rejected.append({
                     "provider": spec.id, "model": "*",
@@ -213,7 +222,8 @@ class ModelRouter:
                     continue
                 headroom, why = self.ledger.headroom(
                     spec, request.role,
-                    est_tokens=request.est_context_tokens, now=now)
+                    est_tokens=request.est_context_tokens,
+                    model_id=model.id, now=now)
                 if not headroom:
                     decision.rejected.append({
                         "provider": spec.id, "model": model.id,
@@ -271,7 +281,8 @@ class ModelRouter:
         latency_penalty = min(
             0.5, health.latency_ewma_s
             / max(1.0, float(budget["deadline_s"])) * 0.5)
-        scarcity = self.ledger.scarcity(spec, now) * 0.2
+        scarcity = self.ledger.scarcity(
+            spec, now, model_id=model.id) * 0.2
         failure = (1.0 - health.success_ewma) * 0.5
         tool_penalty = (1.0 - health.tool_valid_ewma) * 0.2 \
             if request.needs_tools else 0.0
@@ -285,6 +296,15 @@ class ModelRouter:
             reasons.append("pinned by user")
         if spec.privacy.value == "local":
             reasons.append("local")
+        # Lightning is the verified fast primary (Dec 2026 live).
+        if "lightning" in model.id.lower():
+            score += 0.08
+            reasons.append("lightning primary")
+        # Coder quota routing: NVIDIA primary (no daily cap),
+        # scarce 20/day reserves stay fallback.
+        if request.role is Role.CODER and spec.id == "nvidia":
+            score += 0.06
+            reasons.append("coder: nvidia primary (no daily cap)")
         return Candidate(spec.id, model.id, score, reasons)
 
     @staticmethod

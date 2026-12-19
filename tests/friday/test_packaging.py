@@ -31,7 +31,7 @@ class TestDependencyCheck:
     def test_check_optional_returns_dict(self):
         status = first_run.check_optional()
         assert isinstance(status, dict)
-        assert "groq" in status
+        assert "groq" not in status
         assert "mss" in status
 
 
@@ -62,7 +62,7 @@ class TestConnectivity:
     def test_test_connectivity_returns_dict(self):
         result = first_run.test_connectivity()
         assert "nvidia_configured" in result
-        assert "groq_configured" in result
+        assert "groq_configured" not in result
         assert "any_provider" in result
 
 

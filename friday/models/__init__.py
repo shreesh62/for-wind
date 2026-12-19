@@ -5,7 +5,6 @@ All model calls go through the router. Providers can be added
 without modifying agent logic.
 
 Providers:
-- Groq (primary reasoning)
 - NVIDIA NIM (free endpoints: vision, coding, summarization)
 - Future: local models, additional APIs
 

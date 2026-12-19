@@ -85,6 +85,8 @@ class KeyVault:
         self.toggle = toggle
         self._handles: Dict[str, CredentialHandle] = {}
         self._status: Dict[str, KeyStatus] = {}
+        # None/absent = unknown (assume), False = probed absent.
+        self.local_present: Dict[str, bool] = {}
         for spec in registry.all():
             if not spec.needs_key:
                 self._status[spec.id] = KeyStatus(
@@ -131,10 +133,23 @@ class KeyVault:
         self._status[provider_id] = KeyStatus(provider_id)
         return ok
 
+    def set_local_present(self, provider_id: str,
+                          present: bool) -> None:
+        self.local_present[provider_id] = bool(present)
+        if not present:
+            self._status[provider_id] = KeyStatus(
+                provider_id, state="local_absent",
+                detail="local model server not detected; start "
+                       "llama.cpp/Ollama")
+        else:
+            self._status[provider_id] = KeyStatus(
+                provider_id, state="local",
+                detail="local model detected")
+
     def has_key(self, provider_id: str) -> bool:
         spec = self.registry.get(provider_id)
         if not spec.needs_key:
-            return True
+            return self.local_present.get(provider_id) is not False
         return provider_id in self._handles
 
     def status(self, provider_id: str) -> KeyStatus:

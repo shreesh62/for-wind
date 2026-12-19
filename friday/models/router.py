@@ -94,7 +94,7 @@ class ModelProvider(Protocol):
 
     @property
     def name(self) -> str:
-        """Provider name (e.g., 'groq', 'nvidia_nim')."""
+        """Provider name (e.g. 'nvidia_nim')."""
         ...
 
     @property
@@ -130,7 +130,6 @@ class ModelRouter:
 
     Usage:
         router = ModelRouter()
-        router.register_provider(groq_provider)
         router.register_provider(nvidia_provider)
 
         response = await router.complete(

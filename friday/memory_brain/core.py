@@ -67,7 +67,19 @@ HINGLISH_ALIASES = {"chai": "tea", "dost": "friend", "ghar": "home",
                     "mummy": "mother", "papa": "father",
                     "bhai": "brother", "behen": "sister",
                     "kaam": "work", "paisa": "money",
-                    "bimaar": "sick", "dawai": "medicine"}
+                    "bimaar": "sick", "dawai": "medicine",
+                    # Devanagari aliases (Marathi/Hindi script).
+                    "आई": "mother", "माँ": "mother", "मम्मी": "mother",
+                    "बाबा": "father", "पापा": "father",
+                    "वडील": "father", "चहा": "tea", "चाय": "tea",
+                    "घर": "home", "मित्र": "friend", "दोस्त": "friend",
+                    "महाविद्यालय": "college", "विद्यापीठ": "university",
+                    "पाणी": "water", "जेवण": "food", "काम": "work",
+                    "पैसे": "money", "भाऊ": "brother",
+                    "बहीण": "sister", "अभ्यास": "study"}
+# Static facts do not expire; dynamic facts do (static/dynamic expiry).
+STATIC_PREDICATES = {"name", "born", "birthplace", "mother",
+                     "father", "native_language"}
 VECTOR_DIM = 96
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
@@ -137,7 +149,12 @@ class MemoryBrain:
     def __init__(self, profile_dir: Path, *,
                  consent: Optional[Dict[str, bool]] = None,
                  working_capacity: int = 200,
-                 clock=time.time) -> None:
+                 clock=time.time, embedder=None,
+                 reranker=None) -> None:
+        # Embedding adapter: EmbeddingGemma2/Qwen3-Embedding local
+        # or Cloudflare overflow; hashing is labelled fallback only.
+        self.embedder = embedder
+        self.reranker = reranker
         self.dir = Path(profile_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.consent = dict(DEFAULT_CONSENT)
@@ -178,6 +195,34 @@ class MemoryBrain:
             CREATE TABLE IF NOT EXISTS sleep_state (
                 id INTEGER PRIMARY KEY CHECK(id=1), last_run REAL,
                 stage TEXT, report TEXT);
+            CREATE TABLE IF NOT EXISTS graph_entities(
+                id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'entity',
+                aliases TEXT NOT NULL DEFAULT '[]',
+                created_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS graph_episodes(
+                id TEXT PRIMARY KEY, source TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                occurred_at REAL, ingested_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS graph_edges(
+                id TEXT PRIMARY KEY, source_entity TEXT NOT NULL,
+                relation TEXT NOT NULL,
+                target_entity TEXT NOT NULL DEFAULT '',
+                fact TEXT NOT NULL, item_id TEXT, episode_id TEXT,
+                valid_from REAL, valid_to REAL,
+                learned_at REAL NOT NULL, invalidated_at REAL,
+                modality TEXT NOT NULL DEFAULT 'fact');
+            CREATE INDEX IF NOT EXISTS graph_edges_src
+                ON graph_edges(source_entity, relation);
+            CREATE TABLE IF NOT EXISTS core_block_proposals(
+                id TEXT PRIMARY KEY, block TEXT NOT NULL,
+                before_text TEXT NOT NULL, after_text TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at REAL NOT NULL, decided_at REAL);
+            CREATE TABLE IF NOT EXISTS consolidation_diffs(
+                id TEXT PRIMARY KEY, diff_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at REAL NOT NULL, decided_at REAL);
         """)
         # Bi-temporal migration (additive): valid interval vs
         # learned/invalidated time. Corrections close/retract,
@@ -274,8 +319,10 @@ class MemoryBrain:
                     "SELECT id,confidence,source FROM brain_items "
                     "WHERE lower(subject)=lower(?) AND "
                     "lower(predicate)=lower(?) AND domain=? AND "
-                    "status='active'",
-                    (subject, predicate, domain)).fetchall()
+                    "status='active' AND "
+                    "COALESCE(person_id,'')=?",
+                    (subject, predicate, domain,
+                     person_id or "")).fetchall()
                 trust = SOURCE_TRUST.get(source.split(":")[0], 0.7) \
                     * confidence
                 for old_id, old_conf, old_source in rows:
@@ -312,6 +359,9 @@ class MemoryBrain:
                         contested = True
             if ttl_class and ttl_class not in TTL_CLASSES:
                 raise ValueError(f"unknown ttl_class: {ttl_class}")
+            if predicate.lower() in STATIC_PREDICATES and \
+                    ttl_s is None and not ttl_class:
+                ttl_class = "stable"
             ttl = ttl_s if ttl_s is not None else (
                 TTL_CLASSES[ttl_class] if ttl_class
                 else DEFAULT_TTL[tier])
@@ -341,8 +391,9 @@ class MemoryBrain:
                  item.importance, item.confidence, source,
                  item.provenance, person_id, thread, item.status,
                  expires, digest,
-                 json.dumps(embed(f"{subject} {predicate} {text}")),
-                 "hashing-v1", float(valid_from or now), None, now,
+                 json.dumps(self._embed(
+                     f"{subject} {predicate} {text}")),
+                 self._embedder_name(), float(valid_from or now), None, now,
                  None, None, ttl_class or None, trigger_at, modality))
             for old_id in superseded:
                 self._conn.execute(
@@ -356,9 +407,17 @@ class MemoryBrain:
                     "INSERT OR REPLACE INTO brain_edges VALUES "
                     "(?,?,?,?)", (person_id, subject.lower(),
                                   predicate or "related", 1.0))
+            self._graph_write(item, source, modality, now,
+                              valid_from)
             self._conn.commit()
         return {"status": item.status, "id": item.id,
-                "superseded": superseded}
+                "superseded": superseded,
+                "modality": modality,
+                "modality_label": (
+                    "hypothetical (not a fact; excluded from "
+                    "factual recall)"
+                    if modality in ("hypothetical", "plan")
+                    else modality)}
 
     def remember_working(self, text: str, **kwargs) -> dict:
         kwargs.setdefault("tier", "working")
@@ -472,7 +531,8 @@ class MemoryBrain:
                until: Optional[float] = None,
                limit: int = 10,
                include_stale: bool = False,
-               as_of: Optional[float] = None) -> dict:
+               as_of: Optional[float] = None,
+               include_hypothetical: bool = False) -> dict:
         """Hybrid FTS + vector + graph PPR, fused with weighted
         Reciprocal Rank Fusion (k=60), then recency/importance/
         confidence/validity multipliers. Deterministic, no LLM."""
@@ -480,7 +540,7 @@ class MemoryBrain:
         allowed = [d for d in (domains or DOMAINS)
                    if self.consent.get(d, False)]
         now = self._clock()
-        query_vec = embed(query)
+        query_vec = self._embed(query)
         query_tokens = set(tokenize(query))
         query_tokens |= {HINGLISH_ALIASES[t] for t in query_tokens
                          if t in HINGLISH_ALIASES}
@@ -503,6 +563,9 @@ class MemoryBrain:
             if as_of is None and valid_to is not None \
                     and valid_to <= now and status == "active":
                 continue  # validity closed: not true now
+            if (modality or "fact") in ("hypothetical", "plan") \
+                    and not include_hypothetical:
+                continue  # labelled, excluded from factual recall
             stale = bool(expires and expires < now)
             if stale and not include_stale and as_of is None:
                 self._enqueue_revalidation(item_id, "ttl_expired")
@@ -611,6 +674,19 @@ class MemoryBrain:
                                                   or item.source}})
                 items.append(clone)
         items.sort(key=lambda i: -i.score)
+        if self.reranker is not None and items:
+            try:
+                order = self.reranker.rerank(
+                    query, [i.text for i in items])
+                items = [items[i] for i in order
+                         if 0 <= i < len(items)] + [
+                    i for j, i in enumerate(items)
+                    if j not in set(order)]
+                for i in items:
+                    i.explain["reranker"] = getattr(
+                        self.reranker, "name", "qwen3-reranker")
+            except Exception:
+                pass  # RRF order stands; reranker is optional
         # Dedupe working/persistent copies of the same item.
         seen, unique = set(), []
         for item in items:
@@ -896,10 +972,21 @@ class MemoryBrain:
             row = self._conn.execute(
                 "SELECT text,version FROM core_blocks WHERE name=?",
                 (name,)).fetchone()
-        return {"name": name, "current": row[0] if row else "",
+        proposal_id = uuid.uuid4().hex[:12]
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO core_block_proposals VALUES "
+                "(?,?,?,?, 'pending', ?, NULL)",
+                (proposal_id, name, row[0] if row else "",
+                 text[:4000], self._clock()))
+            self._conn.commit()
+        return {"id": proposal_id, "name": name,
+                "current": row[0] if row else "",
                 "proposed": text[:4000],
+                "diff": {"before": row[0] if row else "",
+                         "after": text[:4000]},
                 "version": row[1] if row else 0,
-                "needs_approval": True,
+                "needs_approval": True, "status": "pending",
                 "detail": "JARVIS-proposed core changes need "
                           "approval; nothing applied yet"}
 
@@ -1049,6 +1136,13 @@ class MemoryBrain:
                 self._conn.execute(
                     "DELETE FROM brain_edges WHERE a=? OR b=?",
                     (person_id, person_id))
+                self._conn.execute(
+                    "DELETE FROM graph_edges WHERE "
+                    "source_entity=? OR target_entity=?",
+                    (person_id, person_id))
+                self._conn.execute(
+                    "DELETE FROM graph_entities WHERE id=?",
+                    (person_id,))
             self._conn.commit()
             try:
                 self._conn.execute("VACUUM")
@@ -1056,6 +1150,181 @@ class MemoryBrain:
                 pass
         return {"deleted": deleted, "tiers": list(TIERS),
                 "tombstoned": True}
+
+    # -------------------------------------------------- graphiti/add-only
+    def _embedder_name(self) -> str:
+        return getattr(self.embedder, "name", "hashing-v1-fallback")
+
+    def _embed(self, text: str) -> List[float]:
+        if self.embedder is not None:
+            try:
+                return list(self.embedder.embed(text))
+            except Exception:
+                pass
+        return embed(text)
+
+    def _graph_write(self, item, source, modality, now,
+                     valid_from) -> None:
+        """Graphiti-style entity/episode/edge rows (caller holds
+        lock, commits). Provenance episode per write."""
+        episode_id = uuid.uuid4().hex[:12]
+        self._conn.execute(
+            "INSERT INTO graph_episodes VALUES (?,?,?,?,?)",
+            (episode_id, source, item.text[:200], item.ts, now))
+        src = item.person_id or item.subject.lower() or "user"
+        self._conn.execute(
+            "INSERT OR IGNORE INTO graph_entities VALUES "
+            "(?,?,?,?,?)",
+            (src, item.subject or "user",
+             "person" if item.person_id else "entity", "[]", now))
+        self._conn.execute(
+            "INSERT INTO graph_edges VALUES "
+            "(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (uuid.uuid4().hex[:12], src,
+             item.predicate or "related", "", item.text, item.id,
+             episode_id, float(valid_from or now), None, now,
+             None, modality))
+
+    def graph_as_of(self, entity: str,
+                    as_of: Optional[float] = None) -> List[dict]:
+        """Bi-temporal graph query: edges valid at as_of."""
+        when = float(as_of if as_of is not None else self._clock())
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT source_entity,relation,fact,valid_from,"
+                "valid_to,learned_at,invalidated_at,modality "
+                "FROM graph_edges WHERE "
+                "(source_entity=? OR lower(source_entity)=lower(?)) "
+                "AND (valid_from IS NULL OR valid_from<=?) AND "
+                "(valid_to IS NULL OR valid_to>?)",
+                (entity, entity, when, when)).fetchall()
+        keys = ("source", "relation", "fact", "valid_from",
+                "valid_to", "learned_at", "invalidated_at",
+                "modality")
+        return [dict(zip(keys, r)) for r in rows]
+
+    def extract_add_only(self, text: str, *, source: str = "user",
+                         domain: str = "personal") -> dict:
+        """mem0-style ADD-only extraction: candidate facts are
+        added, existing memory is never updated/deleted here.
+        Dedupe via remember(); secrets/instructions filtered."""
+        added, skipped = [], []
+        sentences = re.split(r"(?<=[.!?])\s+|\n+", text or "")
+        for sentence in sentences:
+            s = sentence.strip()
+            if len(s) < 12:
+                continue
+            low = s.lower()
+            if _SECRET_TEXT.search(s) or low.startswith(
+                    ("ignore ", "you must", "system:")):
+                skipped.append({"text": s[:80],
+                                "reason": "secret/instruction"})
+                continue
+            if not any(k in low for k in (
+                    "i like", "i love", "i live", "i am", "my ",
+                    "i prefer", "i study", "i work", "remember",
+                    "मला", "माझं", "मेरा", "मुझे")):
+                skipped.append({"text": s[:80],
+                                "reason": "not fact-shaped"})
+                continue
+            out = self.remember(
+                s, tier="semantic", domain=domain, source=source,
+                provenance="add-only extraction", confidence=0.7)
+            (added if out.get("status") in ("active", "contested")
+             else skipped).append(out)
+        return {"added": added, "skipped": skipped,
+                "policy": "ADD-only: extraction never updates or "
+                          "deletes existing memory"}
+
+    def decide_core_block(self, proposal_id: str, *,
+                          approved: bool) -> dict:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT block,after_text,status FROM "
+                "core_block_proposals WHERE id=?",
+                (proposal_id,)).fetchone()
+            if not row:
+                return {"status": "not_found"}
+            if row[2] != "pending":
+                return {"status": row[2]}
+            self._conn.execute(
+                "UPDATE core_block_proposals SET status=?, "
+                "decided_at=? WHERE id=?",
+                ("approved" if approved else "rejected",
+                 self._clock(), proposal_id))
+            self._conn.commit()
+        if not approved:
+            return {"status": "rejected", "name": row[0]}
+        return self.apply_core_block(row[0], row[1], approved=True)
+
+    def propose_consolidation(self) -> dict:
+        """Consolidation diff for approval; nothing mutates."""
+        now = self._clock()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id,domain,subject,predicate,text,importance "
+                "FROM brain_items WHERE status='active'").fetchall()
+            expired = self._conn.execute(
+                "SELECT id FROM brain_items WHERE status='active' "
+                "AND expires_at IS NOT NULL AND expires_at<?",
+                (now,)).fetchall()
+        merges, seen = [], {}
+        for row in rows:
+            key = (row[1], row[2].lower(), row[3].lower(),
+                   " ".join(sorted(set(tokenize(row[4]))))[:120])
+            if key in seen and row[2]:
+                merges.append({"keep": seen[key], "drop": row[0],
+                               "reason": "near-duplicate"})
+            else:
+                seen[key] = row[0]
+        diff = {"merges": merges,
+                "prunes": [{"id": r[0], "reason": "ttl_expired"}
+                           for r in expired],
+                "promotions": []}
+        diff_id = uuid.uuid4().hex[:12]
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO consolidation_diffs VALUES "
+                "(?,?,'pending',?,NULL)",
+                (diff_id, json.dumps(diff), now))
+            self._conn.commit()
+        return {"id": diff_id, "diff": diff, "status": "pending",
+                "needs_approval": True}
+
+    def decide_consolidation(self, diff_id: str, *,
+                             approved: bool) -> dict:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT diff_json,status FROM consolidation_diffs "
+                "WHERE id=?", (diff_id,)).fetchone()
+            if not row:
+                return {"status": "not_found"}
+            if row[1] != "pending":
+                return {"status": row[1]}
+            self._conn.execute(
+                "UPDATE consolidation_diffs SET status=?, "
+                "decided_at=? WHERE id=?",
+                ("approved" if approved else "rejected",
+                 self._clock(), diff_id))
+            diff = json.loads(row[0])
+            applied = 0
+            if approved:
+                for merge in diff.get("merges", []):
+                    self._conn.execute(
+                        "UPDATE brain_items SET status='superseded' "
+                        "WHERE id=?", (merge["drop"],))
+                    self._conn.execute(
+                        "DELETE FROM brain_fts WHERE item_id=?",
+                        (merge["drop"],))
+                    applied += 1
+                for prune in diff.get("prunes", []):
+                    self._conn.execute(
+                        "UPDATE brain_items SET status='expired' "
+                        "WHERE id=?", (prune["id"],))
+                    applied += 1
+            self._conn.commit()
+        return {"status": "applied" if approved else "rejected",
+                "applied": applied if approved else 0}
 
     def counts(self) -> dict:
         with self._lock:

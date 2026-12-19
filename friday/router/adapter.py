@@ -112,6 +112,8 @@ class ChatResult:
     error_kind: str = ""        # taxonomy label, set by lifecycle
     detail: str = ""            # plain language, never payload/keys
     stripped_params: List[str] = field(default_factory=list)
+    response_model: str = ""
+    degraded: bool = False
 
 
 # Parameters a 400 may name as unsupported; stripped once, recorded.
@@ -159,6 +161,14 @@ class OpenAIAdapter:
             raise ValueError(
                 f"refused non-free model for {self.spec.id}: "
                 f"{model_id}")
+        if "paid_frontier_blocklist" in self.spec.quirks:
+            from friday.router.providers import (
+                CLOUDFLARE_PAID_BLOCKLIST)
+            if any(b in model_id.lower()
+                   for b in CLOUDFLARE_PAID_BLOCKLIST):
+                raise ValueError(
+                    f"refused paid-billing model for "
+                    f"{self.spec.id}: {model_id}")
         budget = ROLE_BUDGETS[role]
         payload: Dict[str, Any] = {
             "model": model_id,
@@ -173,14 +183,18 @@ class OpenAIAdapter:
             else:
                 payload["max_tokens"] = cap
         effort = reasoning or str(budget["reasoning"])
-        if "reasoning_effort_per_model" in self.spec.quirks:
+        # NV Qwen 400s on reasoning_effort (real test): never send.
+        if ("reasoning_effort_per_model" in self.spec.quirks
+                and "qwen" not in model_id.lower()):
             payload["reasoning_effort"] = effort
         # Real NVIDIA test 2026-12-20: reasoning_effort=low was
         # ignored and reasoning tokens ate max_tokens, returning
         # content=null. chat_template_kwargs enable_thinking=false
         # fixed it (classifier 0.51s, correct label).
+        # Thinking-off also at planner/coder medium: reasoning
+        # tokens ate max_tokens and returned empty content.
         if ("chat_template_thinking_off" in self.spec.quirks
-                and effort == "low"):
+                and effort in ("low", "medium")):
             payload["chat_template_kwargs"] = {
                 "enable_thinking": False}
         # Real OpenRouter test 2026-12-20: NVIDIA Lightning via
@@ -188,8 +202,10 @@ class OpenAIAdapter:
         # tokens ate max_tokens (content empty). reasoning
         # effort=none fixed it: classifier 0.54s correct.
         if ("openrouter_reasoning_none" in self.spec.quirks
-                and effort == "low"):
+                and effort in ("low", "medium")):
             payload["reasoning"] = {"effort": "none"}
+        if "data_collection_deny" in self.spec.quirks:
+            payload["provider"] = {"data_collection": "deny"}
         if tools:
             payload["tools"] = tools
             if tool_choice is not None:
@@ -232,9 +248,11 @@ class OpenAIAdapter:
                                self._headers(), payload, deadline)
         stripped: List[str] = []
         if resp.status == 400:
-            # Unsupported-parameter quirk: strip the named parameter
-            # once and retry; record what was learned.
+            # Strip named param; NV Qwen 400 often does not name
+            # reasoning_effort, so strip it unnamed once too.
             param = _unsupported_param(resp)
+            if param is None and "reasoning_effort" in payload:
+                param = "reasoning_effort" 
             if param and param in payload and param != "model":
                 payload = {k: v for k, v in payload.items()
                            if k != param}
@@ -244,7 +262,11 @@ class OpenAIAdapter:
                 resp = self._transport(
                     "POST", self._url("/chat/completions"),
                     self._headers(), payload, deadline)
-        return _parse_chat(resp, stripped)
+        return _parse_chat(resp, stripped,
+                           requested_model=model_id,
+                           detect_reroute=(
+                               "silent_reroute_detect"
+                               in self.spec.quirks))
 
     def embeddings(self, model_id: str, inputs: List[str], *,
                    input_type: str = "passage",
@@ -298,6 +320,12 @@ def _error_detail(resp: TransportResponse) -> str:
         err = resp.body.get("error")
         if isinstance(err, dict):
             detail = str(err.get("message", ""))
+            meta = err.get("metadata") or {}
+            raw = meta.get("raw") if isinstance(meta, dict) else ""
+            if raw:
+                # OpenRouter wraps upstream errors in metadata.raw
+                # (e.g. DEGRADED); surface it, redacted.
+                detail = (detail + " | " + str(raw)[:200]).strip(" |")
         elif isinstance(err, str):
             detail = err
         if not detail:
@@ -314,17 +342,33 @@ def redact(text: str) -> str:
     text = re.sub(r"(nvapi|gsk|sk-or|sk|AIza)[-_A-Za-z0-9]{8,}",
                   r"\1-[redacted]", text)
     text = re.sub(r"Bearer\s+\S+", "Bearer [redacted]", text)
+    text = re.sub(r'(?i)("?(?:user_id|account_id|api_key|token)"?'
+                  r'\s*[:=]\s*"?)[^"\s,}]+', r"\1[redacted]", text)
     return text
 
 
 def _parse_chat(resp: TransportResponse,
-                stripped: List[str]) -> ChatResult:
+                stripped: List[str], *,
+                requested_model: str = "",
+                detect_reroute: bool = False) -> ChatResult:
     result = ChatResult(ok=False, status=resp.status,
                         latency_s=resp.latency_s,
                         headers=dict(resp.headers),
                         stripped_params=list(stripped))
     if resp.status != 200 or not isinstance(resp.body, dict):
         result.detail = _error_detail(resp)
+        return result
+    result.response_model = str(resp.body.get("model") or "")
+    blob = str(resp.body).lower()
+    result.degraded = "degraded" in blob
+    if detect_reroute and requested_model and \
+            result.response_model and \
+            result.response_model != requested_model:
+        result.detail = (
+            f"silent reroute detected: requested "
+            f"{requested_model}, provider answered as "
+            f"{result.response_model}; result rejected")
+        result.error_kind = "silent_reroute"
         return result
     choices = resp.body.get("choices") or []
     if not choices:
@@ -355,5 +399,6 @@ def _parse_chat(resp: TransportResponse,
     result.tokens_out = int(usage.get("completion_tokens", 0))
     result.ok = bool(result.text or parsed)
     if not result.ok:
-        result.detail = "empty response"
+        result.detail = ("degraded upstream: empty response"
+                         if result.degraded else "empty response")
     return result

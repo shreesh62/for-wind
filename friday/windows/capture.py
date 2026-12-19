@@ -28,7 +28,11 @@ class CaptureAdapter:
     """backends: name -> callable(region) -> Frame, injectable."""
 
     def __init__(self, backends: Optional[Dict[str, Callable]] = None):
-        self._backends = backends or {}
+        if backends is None:
+            from friday.windows.real_backends import (
+                default_capture_backends)
+            backends = default_capture_backends()
+        self._backends = backends
 
     def capture(self, region: tuple = (),
                 occluded: bool = False) -> Frame:

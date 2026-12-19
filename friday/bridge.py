@@ -6,7 +6,7 @@ requiring a full rewrite.
 
 The bridge:
 1. Wraps existing AutomationServices with FridayEngine (verified actions)
-2. Wraps existing groq_llm/LLM with ModelRouter (NVIDIA-first)
+2. Paste-key router adapter powers LLM calls
 3. Routes via RequestRouter (JARVIS vs FRIDAY mode)
 4. Preserves ALLOW_LEGACY_FALLBACK=1 behavior
 
@@ -16,7 +16,7 @@ Usage in main.py:
     bridge = FridayBridge(
         automation_services=automation_services,
         state_cache=awareness_controller.state_cache,
-        llm_callable=query_groq,  # legacy fallback
+        llm_callable=router_adapter.llm_callable(),
     )
 
     # Replace orchestrator.process_command with:
@@ -128,7 +128,7 @@ class FridayBridge:
     - RequestRouter (JARVIS/FRIDAY mode classification)
     - FridayEngine (perception + verification for actions)
     - ModelRouter (NVIDIA-first inference)
-    - Legacy fallback (existing AutomationServices + groq_llm)
+    - No legacy LLM fallback; paste-key router only
     """
 
     def __init__(
@@ -222,7 +222,7 @@ class FridayBridge:
         """JARVIS mode handler — fast conversational response.
 
         Uses the model router (NVIDIA-first) for LLM calls.
-        Prefers fast models for low latency. Falls back to legacy groq_llm.
+        Prefers fast models for low latency.
         """
         # Try model router first (NVIDIA-primary). One bounded helper covers both
         # the "already inside an event loop" and "no loop" cases, so this no longer
@@ -236,7 +236,7 @@ class FridayBridge:
                         capability=ModelCapability.CONVERSATION,
                         max_tokens=512,
                         system_prompt=(
-                            "You are JARVIS, an intelligent AI assistant created by Shreesh. "
+                            "You are JARVIS, a personal AI assistant. "
                             "Be concise, helpful, and conversational. "
                             "Do not perform actions — only discuss, explain, and advise."
                         ),

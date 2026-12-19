@@ -2,7 +2,7 @@
 
 THE RELIABLE ANSWER for "any task, anytime":
 Google blocks --remote-debugging-port on a profile that is signed in with sync
-(security: stops cookie/token theft). So CDP fails on your real "Shreesh"
+(security: stops cookie/token theft). So CDP fails on your real profile
 profile but works on a fresh one. A fresh one has no logins, though.
 
 The fix used by every serious automation setup: CLONE the login-bearing state

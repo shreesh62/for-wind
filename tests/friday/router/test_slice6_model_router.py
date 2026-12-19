@@ -115,9 +115,11 @@ def test_registry_providers_and_privacy_defaults():
 
 
 def test_personal_toggle_overrides_nvidia_gemini_only_when_set():
+    # P0: NVIDIA personal is hard-blocked; toggle removed/ignored.
     reg = ProviderRegistry(settings={
-        "router.allow_personal_nvidia": True})
-    assert reg.privacy_allows("nvidia", Sensitivity.PERSONAL)
+        "router.allow_personal_nvidia": True,
+        "router.allow_personal_providers": "nvidia"})
+    assert not reg.privacy_allows("nvidia", Sensitivity.PERSONAL)
     assert not reg.privacy_allows("gemini", Sensitivity.PERSONAL)
     # Toggle never unlocks secret data.
     assert not reg.privacy_allows("nvidia", Sensitivity.SECRET)
@@ -411,11 +413,12 @@ def test_privacy_routing_personal_secret_public(tmp_path):
     public = svc.router.route(RouteRequest(
         role=Role.PLANNER, sensitivity=Sensitivity.PUBLIC))
     assert public.primary is not None
-    # Vision personal: local vision only (cloudflare seed has none).
+    # Vision personal: local or Cloudflare Gemma vision, never NV.
     vision = svc.router.route(RouteRequest(
         role=Role.VISION, sensitivity=Sensitivity.PERSONAL,
         modalities=("text", "image")))
-    assert vision.primary.provider == "local-ollama"
+    assert vision.primary.provider in (
+        "cloudflare", "local-llamacpp", "local-ollama")
     # Embeddings personal: local/cloudflare, never NVIDIA.
     emb = svc.router.route(RouteRequest(
         role=Role.EMBEDDINGS, sensitivity=Sensitivity.PERSONAL))
@@ -451,6 +454,21 @@ def test_quota_exhausted_everywhere_honest_failure(tmp_path):
     for spec in svc.registry.all():
         if spec.quota.rpd:
             for _ in range(spec.quota.rpd):
+                svc.ledger.record(spec, "m", Role.PLANNER, ok=True,
+                                  now=now)
+        for model in spec.models:
+            if model.rpd:
+                for _ in range(model.rpd):
+                    svc.ledger.record(spec, model.id, Role.PLANNER,
+                                      ok=True, now=now)
+        if spec.quota.neurons_per_day:
+            for _ in range(200):
+                svc.ledger.record(
+                    spec, spec.models[0].id, Role.PLANNER, ok=True,
+                    tokens_in=100000, tokens_out=100000, now=now)
+        if spec.id == "nvidia":
+            # No daily cap: exhaust RPM window instead.
+            for _ in range(spec.quota.rpm):
                 svc.ledger.record(spec, "m", Role.PLANNER, ok=True,
                                   now=now)
         # Local has no rpd: break it too.

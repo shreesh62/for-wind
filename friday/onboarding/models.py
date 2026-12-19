@@ -1,7 +1,7 @@
 """Voice model download-onboarding (slice 7).
 
 One voice path (plan v3): LiveKit hey_jarvis wake, Silero VAD,
-faster-whisper STT, Kokoro TTS. Models download once, only with
+whisper.cpp v1.9.6 large-v3-turbo STT, Kokoro-onnx 0.6.1 TTS. Models download once, only with
 explicit user consent in onboarding, into the profile/shared Models
 folder. Downloads are resumable, disk-space checked, size capped,
 and checksum-verified when a verified hash is pinned.
@@ -63,36 +63,41 @@ MANIFEST: List[ModelSpec] = [
             "latest/download/hey_jarvis.onnx",
         licence="Apache-2.0", approx_bytes=7_000_000,
         source="github.com/livekit/livekit-wakeword",
-        note="latest-release URL documented upstream; pin to a "
-             "versioned release + hash after first PC download"),
+        note="LiveKit WakeWord 2.1.2 dict API; pin versioned "
+             "release + hash after first PC download"),
     ModelSpec(
         id="silero_vad", role="vad", filename="silero_vad.onnx",
         url="https://github.com/snakers4/silero-vad/raw/master/"
             "src/silero_vad/data/silero_vad.onnx",
         licence="MIT", approx_bytes=2_300_000,
         source="github.com/snakers4/silero-vad",
-        note="master-branch raw file; pin to a tag/commit + hash "
-             "after first PC download"),
+        note="Silero v6.3 ONNX; pin tag/commit + hash after "
+             "first PC download"),
     ModelSpec(
-        id="faster_whisper_small", role="stt",
-        filename="faster-whisper-small/model.bin",
-        url="https://huggingface.co/Systran/faster-whisper-small/"
-            "resolve/main/model.bin",
-        licence="MIT (code and Whisper weights)",
-        approx_bytes=480_000_000,
-        source="huggingface.co/Systran/faster-whisper-small",
-        note="multi-file model: config.json/tokenizer/vocabulary "
-             "download with the same consent step; tier sized to "
-             "hardware, small is the default"),
+        id="whisper_cpp_large_v3_turbo", role="stt",
+        filename="ggml-large-v3-turbo.bin",
+        url="https://huggingface.co/ggerganov/whisper.cpp/resolve/"
+            "main/ggml-large-v3-turbo.bin",
+        licence="MIT", approx_bytes=1_600_000_000,
+        source="huggingface.co/ggerganov/whisper.cpp",
+        note="whisper.cpp v1.9.6 primary STT; faster-whisper is "
+             "fallback only"),
     ModelSpec(
-        id="kokoro_82m", role="tts", filename="kokoro-v1_0.pth",
-        url="https://huggingface.co/hexgrad/Kokoro-82M/resolve/main/"
-            "kokoro-v1_0.pth",
-        licence="Apache-2.0 (code and weights)",
-        approx_bytes=330_000_000,
-        source="huggingface.co/hexgrad/Kokoro-82M",
-        note="voices pack downloads alongside; bm_george/hm_omega "
-             "are the chosen voices"),
+        id="kokoro_82m", role="tts", filename="kokoro-v1.0.onnx",
+        url="https://github.com/thewh1teagle/kokoro-onnx/releases/"
+            "download/model-files-v1.0/kokoro-v1.0.onnx",
+        licence="Apache-2.0", approx_bytes=310_000_000,
+        source="github.com/thewh1teagle/kokoro-onnx",
+        note="kokoro-onnx 0.6.1 file loader"),
+    ModelSpec(
+        id="kokoro_voices", role="tts", filename="voices-v1.0.bin",
+        url="https://github.com/thewh1teagle/kokoro-onnx/releases/"
+            "download/model-files-v1.0/voices-v1.0.bin",
+        licence="Apache-2.0", approx_bytes=27_000_000,
+        source="github.com/thewh1teagle/kokoro-onnx",
+        note="bm_george/hm_omega voices"),
+    # Dropped: Piper (GPL), pvporcupine, edge-tts. Chatterbox
+    # demoted. No GPL voice path ships.
 ]
 
 

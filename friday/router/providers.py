@@ -95,13 +95,22 @@ class ModelSpec:
     structured: bool = True
     quality: float = 0.5        # prior 0..1, canary scores update it
     seed: bool = True           # shipped seed; lifecycle verifies live
+    # Per-model free quota (Gemini/SambaNova per-model, Dec 2026).
+    rpm: Optional[int] = None
+    rpd: Optional[int] = None
+    tpm: Optional[int] = None
+    tokens_per_day: Optional[int] = None
+    neurons_per_1k_in: float = 0.0
+    neurons_per_1k_out: float = 0.0
 
     def to_dict(self) -> dict:
         return {"id": self.id, "roles": [r.value for r in self.roles],
                 "context": self.context,
                 "modalities": list(self.modalities),
                 "tools": self.tools, "structured": self.structured,
-                "quality": self.quality, "seed": self.seed}
+                "quality": self.quality, "seed": self.seed,
+                "rpm": self.rpm, "rpd": self.rpd, "tpm": self.tpm,
+                "tokens_per_day": self.tokens_per_day}
 
 
 @dataclass(frozen=True)
@@ -112,6 +121,7 @@ class QuotaSpec:
     reset_tz: str = "UTC"       # IANA zone the daily window resets in
     failed_counts: bool = True  # failed attempts burn quota here?
     concurrency: int = 2
+    neurons_per_day: Optional[int] = None  # Cloudflare Workers AI
 
 
 @dataclass(frozen=True)
@@ -160,15 +170,34 @@ class ProviderSpec:
                       "tpm": self.quota.tpm,
                       "reset_tz": self.quota.reset_tz,
                       "failed_counts": self.quota.failed_counts,
-                      "concurrency": self.quota.concurrency},
+                      "concurrency": self.quota.concurrency,
+                      "neurons_per_day": self.quota.neurons_per_day},
             "models": [m.to_dict() for m in self.models],
         }
 
 
 def _m(mid, roles, ctx=131072, modalities=("text",), quality=0.6,
-       tools=True):
+       tools=True, rpm=None, rpd=None, tpm=None, tokens_per_day=None,
+       neurons_in=0.0, neurons_out=0.0):
     return ModelSpec(mid, tuple(roles), ctx, tuple(modalities),
-                     tools=tools, quality=quality)
+                     tools=tools, quality=quality, rpm=rpm, rpd=rpd,
+                     tpm=tpm, tokens_per_day=tokens_per_day,
+                     neurons_per_1k_in=neurons_in,
+                     neurons_per_1k_out=neurons_out)
+
+
+# Cloudflare frontier models requiring paid billing: hard blocklist.
+CLOUDFLARE_PAID_BLOCKLIST = ("glm-5.3", "deepseek-v4", "kimi",
+                             "inkling-2")
+LOCAL_MODEL_TIERS = (
+    (32, "qwen3.8:27b", 32768), (24, "gemma4:26b", 32768),
+    (16, "qwen3.5:9b", 16384), (8, "qwen3.5:4b", 8192))
+LOCAL_EMBEDDING_MODELS = ("embeddinggemma-2", "qwen3-embedding",
+                          "bge-m3")
+LOCAL_RERANKER = "qwen3-reranker"
+# P0: personal data NEVER goes to NVIDIA (trial terms + recording),
+# no toggle can unlock it. Same for secret everywhere cloud.
+PERSONAL_HARD_BLOCK = frozenset({"nvidia"})
 
 
 # Groq is intentionally not a JARVIS provider (owner decision
@@ -188,7 +217,7 @@ SEED_PROVIDERS: List[ProviderSpec] = [
         terms_note=("Trial/prototyping only. Input and output are "
                     "recorded to improve NVIDIA products, so personal "
                     "data stays off NVIDIA unless you allow it."),
-        quota=QuotaSpec(rpm=40, rpd=10000, reset_tz="UTC",
+        quota=QuotaSpec(rpm=40, rpd=None, reset_tz="UTC",  # no published daily cap
                         failed_counts=True, concurrency=2),
         quirks=("reasoning_effort_per_model",
                 "named_tool_choice_unenforced",
@@ -196,17 +225,19 @@ SEED_PROVIDERS: List[ProviderSpec] = [
                 "catalogue_overreports",
                 "chat_template_thinking_off", "degraded_400"),
         models=[
-            # Verified live 2026-12-20 with Shreesh's key (see
+            # Verified live 2026-12-20 with a real key (see
             # research real-nvidia-test): lightning is the fast
             # winner, ultra was DEGRADED, bolt/minimax/kimi timed
             # out >120s, GLM/Qwen correct but 64-77s queue.
             _m("nvidia/nemotron-3.5-lightning-30b-a3b",
-               [Role.CLASSIFIER, Role.EXECUTOR, Role.PLANNER],
-               262144, quality=0.85),
+               [Role.CLASSIFIER, Role.EXECUTOR, Role.PLANNER,
+                Role.CODER],
+               1048576, quality=0.9),
             _m("nvidia/nemotron-3.5-super-vl-120b-a12b",
                [Role.VISION], 1048576, ("text", "image", "video"), 0.6),  # image 503 live, text ok
-            _m("qwen/qwen4-35b-a3b", [Role.CODER, Role.PLANNER],
-               262144, quality=0.8),
+            _m("qwen/qwen4-35b-a3b",
+               [Role.CODER, Role.PLANNER, Role.VISION],
+               1048576, ("text", "image"), quality=0.88),
             _m("z-ai/glm-5.3-flash",
                [Role.EXECUTOR, Role.PLANNER], 1048576,
                ("text", "image"), 0.75),
@@ -230,20 +261,34 @@ SEED_PROVIDERS: List[ProviderSpec] = [
                   "/v1beta/openai"),
         auth="bearer",
         privacy=PrivacyClass.PUBLIC_ONLY, trains_on_data=True,
-        terms_note=("Free tier may use inputs to improve Google "
-                    "products, so personal data stays off Gemini "
-                    "unless you allow it."),
-        quota=QuotaSpec(rpm=15, rpd=1500,
+        terms_note=("Unpaid tier may improve Google products and "
+                    "human reviewers may read it; public only. "
+                    "Never link billing. Per-model quotas, reset "
+                    "midnight Pacific (Dec 2026 report)."),
+        quota=QuotaSpec(rpm=None, rpd=None,
                         reset_tz="America/Los_Angeles",
                         failed_counts=True, concurrency=2),
-        quirks=("reasoning_effort_per_model",),
+        quirks=("reasoning_effort_per_model",
+                "silent_reroute_detect"),
         models=[
-            _m("gemini-2.5-flash-lite",
-               [Role.PLANNER, Role.EXECUTOR, Role.VISION,
-                Role.CLASSIFIER], 1048576, ("text", "image"), 0.85),
-            _m("gemini-2.5-flash",
-               [Role.PLANNER, Role.CODER, Role.VISION], 1048576,
-               ("text", "image"), 0.9),
+            _m("gemini-3.5-flash-lite",
+               [Role.EXECUTOR, Role.CLASSIFIER, Role.VISION],
+               1048576, ("text", "image"), quality=0.85,
+               rpm=15, rpd=500, tpm=250000),
+            _m("gemini-helium", [Role.PLANNER, Role.CODER],
+               1048576, ("text", "image"), quality=0.92,
+               rpm=5, rpd=20, tpm=250000),
+            _m("gemini-3.8-flash",
+               [Role.PLANNER, Role.CODER, Role.EXECUTOR],
+               1048576, ("text", "image"), quality=0.88,
+               rpm=5, rpd=20, tpm=250000),
+            _m("gemma-4-31b-it", [Role.CLASSIFIER, Role.EXECUTOR],
+               262144, ("text", "image"), quality=0.72,
+               rpm=30, rpd=14400, tpm=16000),
+            _m("gemma-4-26b-a4b-it",
+               [Role.CLASSIFIER, Role.EXECUTOR],
+               262144, ("text", "image"), quality=0.70,
+               rpm=30, rpd=14400, tpm=16000),
         ]),
     ProviderSpec(
         id="cloudflare", name="Cloudflare Workers AI",
@@ -251,34 +296,55 @@ SEED_PROVIDERS: List[ProviderSpec] = [
                   "/{account_id}/ai/v1"),
         auth="bearer",
         privacy=PrivacyClass.PERSONAL_OK, trains_on_data=False,
-        terms_note=("No-train class: the personal-data cloud slot. "
-                    "Needs your Cloudflare account id in settings "
-                    "(not a secret) plus an API token as the key."),
-        quota=QuotaSpec(rpm=60, rpd=10000, reset_tz="UTC",
-                        failed_counts=False, concurrency=2),
-        quirks=("account_id_in_url",),
+        terms_note=("No training on Customer Content, zero "
+                    "retention standard inference. No AI Gateway "
+                    "(logs prompts). Account id + API token. "
+                    "Paid frontier models blocklisted."),
+        quota=QuotaSpec(rpm=300, rpd=None, reset_tz="UTC",
+                        failed_counts=False, concurrency=2,
+                        neurons_per_day=10000),
+        quirks=("account_id_in_url", "neuron_ledger",
+                "paid_frontier_blocklist"),
         models=[
-            _m("@cf/meta/llama-3.1-8b-instruct",
-               [Role.EXECUTOR, Role.CLASSIFIER], quality=0.65),
+            _m("@cf/google/gemma-4-26b-a4b-it",
+               [Role.PLANNER, Role.EXECUTOR, Role.VISION],
+               262144, ("text", "image"), quality=0.84,
+               neurons_in=4.0, neurons_out=25.0),
+            _m("@cf/zai-org/glm-4.7-flash",
+               [Role.EXECUTOR, Role.CLASSIFIER],
+               131072, quality=0.78,
+               neurons_in=4.5, neurons_out=27.0),
+            _m("@cf/openai/gpt-oss-120b",
+               [Role.PLANNER, Role.CODER],
+               131072, quality=0.82,
+               neurons_in=12.0, neurons_out=75.0),
+            _m("@cf/meta/llama-3.1-8b-instruct-fp8-fast",
+               [Role.CLASSIFIER], quality=0.62,
+               neurons_in=4.0, neurons_out=24.0),
             _m("@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-               [Role.PLANNER, Role.CODER], quality=0.8),
+               [Role.PLANNER], 24576, quality=0.45,
+               neurons_in=26.0, neurons_out=204.0),
+            _m("@cf/google/embeddinggemma-2", [Role.EMBEDDINGS],
+               8192, ("text", "image"), quality=0.8, tools=False,
+               neurons_in=0.154),
             _m("@cf/baai/bge-m3", [Role.EMBEDDINGS], 8192,
-               quality=0.75, tools=False),
+               quality=0.75, tools=False, neurons_in=1.075),
         ]),
     ProviderSpec(
         id="openrouter", name="OpenRouter (free models)",
         base_url="https://openrouter.ai/api/v1",
         auth="bearer", key_hint="sk-or-",
-        privacy=PrivacyClass.PUBLIC_ONLY, trains_on_data=False,
-        terms_note=("Free models route to third-party hosts; treat "
-                    "as public-only. Failed attempts count against "
-                    "the small daily free quota."),
+        privacy=PrivacyClass.PUBLIC_ONLY, trains_on_data=True,
+        terms_note=("Upstream free hosts may retain/train "
+                    "(privacy unknown): public-only, "
+                    "data_collection=deny on every request. "
+                    "Failed attempts count against 50/day."),
         quota=QuotaSpec(rpm=20, rpd=50, reset_tz="UTC",
                         failed_counts=True, concurrency=1),
-        quirks=("free_suffix_models",
+        quirks=("free_suffix_models", "data_collection_deny",
                 "openrouter_reasoning_none"),
         models=[
-            # Verified live 2026-12-20 with Shreesh's key:
+            # Verified live 2026-12-20 with a real key:
             # NVIDIA is integrated on OpenRouter. Lightning
             # reasoning=none classifier 0.54s/planner 1.65s/
             # coder 1.82s; Ultra DEGRADED 400 (same upstream);
@@ -286,11 +352,16 @@ SEED_PROVIDERS: List[ProviderSpec] = [
             # GLM/Gemma free 429 upstream shared pool.
             _m("nvidia/nemotron-3.5-lightning:free",
                [Role.CLASSIFIER, Role.EXECUTOR, Role.PLANNER,
-                Role.CODER], 262144, quality=0.85),
+                Role.CODER], 1048576, quality=0.9),
             _m("nvidia/nemotron-3.5-super-vl:free",
                [Role.VISION], 1048576, ("text", "image"), 0.6),
             _m("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
-               [Role.EXECUTOR, Role.CLASSIFIER], quality=0.7),
+               [Role.CLASSIFIER], quality=0.35),
+            _m("google/gemma-4-26b-a4b-it:free",
+               [Role.EXECUTOR, Role.CLASSIFIER], 262144,
+               ("text", "image"), quality=0.72),
+            _m("prime-intellect/intellect-4:free",
+               [Role.PLANNER, Role.CODER], 262144, quality=0.6),
             _m("z-ai/glm-5.3:free",
                [Role.CODER, Role.PLANNER], quality=0.6),
             _m("google/gemma-4-31b-it:free",
@@ -299,18 +370,23 @@ SEED_PROVIDERS: List[ProviderSpec] = [
                [Role.PLANNER], 1048576, quality=0.4),
         ]),
     ProviderSpec(
-        id="sambanova", name="SambaNova",
+        id="sambanova", name="SambaNova (free, no card linked)",
         base_url="https://api.sambanova.ai/v1",
         auth="bearer",
-        privacy=PrivacyClass.PUBLIC_ONLY, trains_on_data=False,
-        terms_note="Overflow slot; public-only until you classify it.",
-        quota=QuotaSpec(rpm=30, rpd=1000, reset_tz="UTC",
+        privacy=PrivacyClass.PUBLIC_ONLY, trains_on_data=True,
+        terms_note=("Free table only, never link a card. Preview "
+                    "models. DPA 30-day retention: public-only. "
+                    "20 RPD per model."),
+        quota=QuotaSpec(rpm=20, rpd=None, reset_tz="UTC",
                         failed_counts=True, concurrency=1),
+        quirks=("no_payment_method_guard",),
         models=[
-            _m("Meta-Llama-3.3-70B-Instruct",
-               [Role.EXECUTOR, Role.PLANNER, Role.CODER], quality=0.78),
-            _m("Meta-Llama-3.1-8B-Instruct", [Role.CLASSIFIER],
-               quality=0.62),
+            _m("gpt-oss-120b", [Role.PLANNER, Role.CODER],
+               131072, quality=0.8, rpm=20, rpd=20,
+               tokens_per_day=200000),
+            _m("gemma-4-31B-it", [Role.VISION, Role.EXECUTOR],
+               262144, ("text", "image"), quality=0.74,
+               rpm=20, rpd=20, tokens_per_day=200000),
         ]),
     ProviderSpec(
         id="local-llamacpp", name="Local model (llama.cpp)",
@@ -363,7 +439,8 @@ class ProviderRegistry:
         # Migration-safe: strip any existing groq settings/pins so
         # an old profile loads cleanly without resurrecting it.
         self.settings = {k: v for k, v in dict(settings or {}).items()
-                         if "groq" not in str(k).lower()
+                         if str(k).lower() != "router.allow_personal_nvidia"
+                         and "groq" not in str(k).lower()
                          and str(v).lower() != "groq"
                          and not str(v).lower().startswith("groq/")}
         for custom in self.settings.get("router.custom_providers",
@@ -436,11 +513,20 @@ class ProviderRegistry:
 
     def base_url(self, provider_id: str) -> str:
         cfg = self.url_config(provider_id)
+        if provider_id.startswith("local-") and "__base_url__" in cfg:
+            from urllib.parse import urlparse
+            host = urlparse(cfg["__base_url__"]).hostname or ""
+            if host not in ("127.0.0.1", "localhost", "::1"):
+                raise ValueError(
+                    "local model endpoint must be loopback-only; "
+                    "llama.cpp socket exposure is disabled")
         if "__base_url__" in cfg:
             return cfg["__base_url__"].rstrip("/")
         return self.get(provider_id).resolve_base_url(cfg)
 
     def personal_allowed(self, provider_id: str) -> bool:
+        if provider_id in PERSONAL_HARD_BLOCK:
+            return False  # P0 hard block, toggle removed
         """Explicit profile toggle allowing personal data to a
         provider that is public-only by default."""
         if bool(self.settings.get(
@@ -459,7 +545,9 @@ class ProviderRegistry:
             return True
         if sensitivity is Sensitivity.SECRET:
             return spec.privacy is PrivacyClass.LOCAL
-        # personal
+        # personal: NVIDIA hard-blocked, no toggle unlocks it.
+        if provider_id in PERSONAL_HARD_BLOCK:
+            return False
         if spec.privacy in (PrivacyClass.LOCAL,
                             PrivacyClass.PERSONAL_OK):
             return True

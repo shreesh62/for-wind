@@ -149,9 +149,6 @@ def core_registry() -> SettingsRegistry:
                     minimum=1, maximum=100000),
         # Model router (slice 6): privacy toggles are explicit and
         # default off; provider keys are secrets and never settings.
-        SettingSpec("router.allow_personal_nvidia", "bool", False,
-                    "Allow personal data to NVIDIA (trial terms, "
-                    "inputs recorded). Default off."),
         SettingSpec("router.allow_personal_gemini", "bool", False,
                     "Allow personal data to Gemini free tier (may "
                     "train on inputs). Default off."),
@@ -196,8 +193,7 @@ def core_registry() -> SettingsRegistry:
                     "desktop you created"),
         # Slice 8: big-AI escalation, memory import/brain, lanes.
         SettingSpec("escalation.enabled", "bool", True,
-                    "Ask a big AI (ChatGPT/Claude/Gemini/Muse in "
-                    "Chrome) only when own models realistically "
+                    "Ask a big AI via sanctioned CLI only when own models realistically "
                     "cannot do the task"),
         SettingSpec("escalation.allow_personal_context", "bool",
                     False,

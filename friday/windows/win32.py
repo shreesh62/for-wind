@@ -88,12 +88,9 @@ class Win32Adapter:
             return self._backend
         if not is_windows():
             raise SurfaceUnavailable("Win32 requires Windows")
-        try:
-            import win32gui  # noqa: F401  lazy pywin32
-        except ImportError as exc:
-            raise SurfaceUnavailable("pywin32 not installed") from exc
-        raise SurfaceUnavailable(
-            "real Win32 backend binds on PC install; fake in VM tests")
+        from friday.windows.real_backends import Pywin32Backend
+        self._backend = Pywin32Backend()
+        return self._backend
 
     @staticmethod
     def declare_dpi_awareness() -> str:

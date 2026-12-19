@@ -70,7 +70,42 @@ def create_jarvis_api(
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
-        yield
+        # Lifespan loops (#5/#13): scheduler, lifecycle poll,
+        # heartbeat. Kill-aware, clean shutdown, first tick after
+        # the interval so tests never fire real work.
+        import threading
+        stop = threading.Event()
+        panel = ctx.panel
+        def loop(interval, fn, name):
+            while not stop.wait(interval):
+                if panel.kill.tripped:
+                    continue
+                try:
+                    fn()
+                except Exception:
+                    pass
+        threads = [
+            threading.Thread(target=loop, daemon=True,
+                             name="jarvis-scheduler",
+                             args=(float(os.getenv(
+                                 "JARVIS_SCHEDULER_INTERVAL_S",
+                                 "30")),
+                                 panel.scheduler.run_due,
+                                 "scheduler")),
+            threading.Thread(target=loop, daemon=True,
+                             name="jarvis-heartbeat",
+                             args=(60.0, panel.heartbeat.beat,
+                                   "heartbeat")),
+        ]
+        for thread in threads:
+            thread.start()
+        panel.lifecycle_poller.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            panel.lifecycle_poller.stop()
+            panel.voice_loop.stop()
 
     app = FastAPI(
         title="JARVIS API",

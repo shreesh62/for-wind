@@ -100,8 +100,8 @@ class PromotedCapability(BaseCapability):
     ``procedure``, ``confidence``). Concrete, domain-specific capability classes
     arrive in later tasks; until then this provides a minimal executable wrapper.
     If a ``handler`` (async callable ``(params, world) -> ActionResult``) is
-    supplied it is delegated to; otherwise ``execute`` returns a success
-    placeholder recording that the capability was promoted from exploration.
+    supplied it is delegated to; otherwise ``execute`` fails honestly
+    as unwired. Promotion alone is never evidence of execution.
     """
 
     def __init__(self, candidate: Any, handler: Optional[Any] = None) -> None:
@@ -158,14 +158,17 @@ class PromotedCapability(BaseCapability):
     async def execute(self, params: Dict[str, Any], world: ObservedWorld) -> ActionResult:
         if self._handler is not None:
             return await self._handler(params, world)
-        return ActionResult.success(
+        return ActionResult.failed(
             action=self._id,
-            message="promoted capability executed (placeholder)",
-            metadata={"promoted": True},
+            error="promoted capability has no handler wired; "
+                  "not executed",
+            error_category="unwired",
+            metadata={"promoted": True, "executed": False},
         )
 
     def verify(self, result: ActionResult, world: ObservedWorld) -> bool:
-        return result.is_success
+        return bool(result.is_success
+                    and result.evidence.has_evidence)
 
     def recover(self, failure: ActionResult) -> Optional[CapabilityContract]:
         return None

@@ -3,7 +3,7 @@
 The semantic tier stores durable facts and knowledge with vector
 embeddings for similarity search. Unlike episodic memory (events),
 semantic memory holds generalized knowledge:
-- User facts ("Shreesh prefers DOM over screenshots")
+- User facts ("user prefers DOM over screenshots")
 - Learned facts about apps/sites ("Gmail compose button is top-left")
 - General knowledge the user wants remembered
 
@@ -93,7 +93,7 @@ class SemanticMemory:
 
     Usage:
         sem = SemanticMemory(embedding_provider=nvidia_provider)
-        sem.add_fact(Fact(content="Shreesh prefers DOM over screenshots",
+        sem.add_fact(Fact(content="user prefers DOM over screenshots",
                           category="preference"))
 
         # Semantic retrieval

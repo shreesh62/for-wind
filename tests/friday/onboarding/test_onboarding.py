@@ -24,12 +24,12 @@ def opener_ok(url, headers):
 def test_manifest_licences_and_honest_unverified_hashes():
     view = manifest_view()
     assert {m["id"] for m in view["models"]} == {
-        "hey_jarvis", "silero_vad", "faster_whisper_small",
+        "hey_jarvis", "silero_vad", "whisper_cpp_large_v3_turbo", "kokoro_voices",
         "kokoro_82m"}
     licences = {m["id"]: m["licence"] for m in view["models"]}
     assert "Apache-2.0" in licences["hey_jarvis"]
     assert "MIT" in licences["silero_vad"]
-    assert "MIT" in licences["faster_whisper_small"]
+    assert "MIT" in licences["whisper_cpp_large_v3_turbo"]
     assert "Apache-2.0" in licences["kokoro_82m"]
     # honesty: no invented hashes
     for m in MANIFEST:

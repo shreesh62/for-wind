@@ -113,12 +113,17 @@ class GoalPlanner:
                         "yet; add one in onboarding", needs_model=True)
 
         prompt = self._prompt(goal, observation_summary, memory_context)
-        response = await self.privacy_router.complete(
+        try:
+            response = await self.privacy_router.complete(
             prompt, privacy=privacy,
             capability=ModelCapability.REASONING,
             system_prompt="You plan laptop tasks as a human would do "
                           "them in a browser or app. Reply with JSON "
                           "only.")
+        except Exception as exc:
+            return Plan(goal, toggle, [], "none", privacy,
+                        f"no eligible model provider: {exc}",
+                        needs_model=True)
         steps, rationale = self._parse(response.text)
         if not steps:
             return Plan(goal, toggle, [], "none", privacy,

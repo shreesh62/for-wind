@@ -501,7 +501,7 @@ class AssistantOrchestrator:
         # a) System instructions
         parts = [
             "You are JARVIS — calm, precise, and highly intelligent.",
-            "You belong to Shreesh and live on his computer. Be formal, confident, concise.",
+            "You are the user's personal assistant on their computer. Be concise.",
             "Important: Use only real, verified capabilities. Do not guess or hallucinate.",
             "Prefer tools/automations when available; otherwise answer directly.",
             (

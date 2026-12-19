@@ -33,9 +33,9 @@ CAPABILITIES: List[Dict[str, str]] = [
     {"id": "models", "can": "Think with free-tier/local models, "
      "routed per task with privacy and quota rules",
      "needs": "a provider key pasted in Settings, or a local model"},
-    {"id": "escalation", "can": "Ask a big AI (ChatGPT/Claude/Gemini/"
-     "Muse in Chrome) only when own models realistically cannot",
-     "needs": "signed-in big-AI session; never for secret data"},
+    {"id": "escalation", "can": "Hand off to a big AI via its "
+     "sanctioned CLI only when own models realistically cannot",
+     "needs": "vendor CLI installed/signed in; never secret data"},
     {"id": "self_repair", "can": "Diagnose and patch itself behind "
      "tests in an isolated copy, promote only on proof",
      "needs": "approval for consequential patches"},
@@ -98,7 +98,10 @@ class Decision:
 
 def capability_registry(profile: Any = None,
                         router_providers: Optional[List[dict]] = None,
-                        surface_attached: bool = False) -> dict:
+                        surface_attached: bool = False,
+                        wiring: Optional[dict] = None) -> dict:
+    """Derived from actual wiring when provided: unavailable
+    capabilities are marked ready=False with the exact gap."""
     toggles = {}
     if profile is not None:
         try:
@@ -110,10 +113,26 @@ def capability_registry(profile: Any = None,
     keyed = [p.get("id") for p in providers
              if (p.get("key") or {}).get("saved")
              or (p.get("key") or {}).get("state") == "local"]
+    wiring = wiring or {}
+    ready_map = {
+        "browser": surface_attached,
+        "desktop": surface_attached,
+        "memory": True,
+        "schedule": True,
+        "voice": bool(wiring.get("voice_ready")),
+        "models": bool(keyed),
+        "escalation": wiring.get("escalation_lane") is not None,
+        "self_repair": bool(wiring.get("repair", True)),
+        "background": surface_attached,
+        "cloud_queue": bool(wiring.get("cloud_configured")),
+    }
+    capabilities = [{**c, "ready": ready_map.get(c["id"], False)}
+                    for c in CAPABILITIES]
     return {
         "assistant": getattr(profile, "assistant_name", "Jarvis"),
         "user": getattr(profile, "user_name", ""),
-        "capabilities": CAPABILITIES,
+        "capabilities": capabilities,
+        "wiring": wiring,
         "limits": LIMITS,
         "toggles": toggles,
         "surface_attached": surface_attached,

@@ -533,6 +533,80 @@ class GuiDelegationAdapter:
             detail=str(seen.get("detail", ""))[:500], elapsed_s=elapsed)
 
 
+class CliDelegationAdapter:
+    """Sanctioned big-AI handoff via official CLIs (P0).
+
+    Consumer-web GUI automation of ChatGPT/Claude/Gemini is demoted:
+    it risks account terms. The sanctioned lane is the vendor CLI
+    (claude / codex / gemini) already signed in by the user, prompt
+    on stdin, argv list, no shell, deadline + kill honoured.
+    Missing CLI = honest down, never a GUI fallback by default.
+    """
+
+    COMMANDS = {"claude": ["claude", "-p"],
+                "chatgpt": ["codex", "exec", "-"],
+                "gemini": ["gemini", "-p", ""],
+                "copilot": []}
+
+    def __init__(self, runner=None, which=None) -> None:
+        self._runner = runner
+        self._which = which
+
+    def available(self, service: str) -> bool:
+        import shutil
+        cmd = self.COMMANDS.get(service) or []
+        if not cmd:
+            return False
+        return bool((self._which or shutil.which)(cmd[0]))
+
+    def submit(self, packet: PromptPacket, *, deadline_s: float,
+               kill: Optional[Callable[[], bool]] = None
+               ) -> AdapterResult:
+        if kill and kill():
+            return AdapterResult("killed",
+                                 detail="kill switch tripped")
+        cmd = self.COMMANDS.get(packet.service) or []
+        if not cmd or not self.available(packet.service):
+            return AdapterResult(
+                "down",
+                detail=f"no sanctioned CLI for {packet.service} "
+                       "installed/signed in; consumer GUI "
+                       "automation is not used")
+        started = time.monotonic()
+        try:
+            if self._runner is not None:
+                out = self._runner(cmd, packet.prompt, deadline_s)
+                text, code = (out if isinstance(out, tuple)
+                              else (str(out), 0))
+            else:
+                import subprocess
+                proc = subprocess.run(
+                    cmd, input=packet.prompt, capture_output=True,
+                    text=True, timeout=max(1.0, deadline_s))
+                text, code = proc.stdout, proc.returncode
+                if code != 0 and not text.strip():
+                    text = proc.stderr
+        except Exception as exc:
+            return AdapterResult(
+                "timeout" if "Timeout" in type(exc).__name__
+                else "down",
+                detail=f"CLI handoff failed: {exc}"[:300],
+                elapsed_s=time.monotonic() - started)
+        elapsed = time.monotonic() - started
+        if kill and kill():
+            return AdapterResult("killed",
+                                 detail="kill switch tripped",
+                                 elapsed_s=elapsed)
+        if code != 0 or not str(text).strip():
+            return AdapterResult(
+                "down", detail=f"CLI exited {code}: "
+                               f"{str(text)[:200]}",
+                elapsed_s=elapsed)
+        return AdapterResult("ok", text=str(text)[:200_000],
+                             conversation_ref=f"cli:{cmd[0]}",
+                             elapsed_s=elapsed)
+
+
 # ---------------------------------------------------------------- verification
 _REFUSALS = ("i can't", "i cannot", "as an ai", "sign in to continue",
              "log in to continue", "something went wrong",

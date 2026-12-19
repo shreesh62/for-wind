@@ -19,7 +19,6 @@ if not load_dotenv(dotenv_path=_env_path, override=True):
 class Settings:
     """Settings resolved from environment variables with sensible defaults."""
 
-    groq_api_key: str = os.getenv("GROQ_API_KEY", "")
     weather_api_key: str = os.getenv("WEATHER_API_KEY", "")
     distance_api_key: str = os.getenv("DISTANCEMATRIX_API_KEY", "")
     geocoding_api_key: str = os.getenv("GEOCODING_API_KEY", "")

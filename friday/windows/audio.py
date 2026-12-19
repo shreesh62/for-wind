@@ -51,10 +51,11 @@ class AudioAdapter:
         self._backend = backend
 
     def _real(self) -> Any:
-        if self._backend is not None:
-            return self._backend
-        raise SurfaceUnavailable(
-            "WASAPI/GSMTC bind via pycaw/winsdk on PC; fake in tests")
+        if self._backend is None:
+            from friday.windows.real_backends import (
+                PycawAudioBackend)
+            self._backend = PycawAudioBackend()
+        return self._backend
 
     def set_volume(self, level: float) -> str:
         return self._real().set_volume(level)

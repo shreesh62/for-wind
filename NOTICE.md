@@ -34,8 +34,8 @@ components it relies on are the ones already listed above plus:
 |---|---|---|---|
 | SQLite FTS5 (Python stdlib sqlite3) | memory search/recall | public domain (SQLite) | stdlib |
 | NSIS | per-user Windows installer script (`packaging/installer.nsi`) | zlib/libpng-style licence | build-time only |
-| Chrome (user-installed) | big-AI GUI delegation + dedicated JARVIS profile | Google Chrome terms (not bundled) | user's install |
-| ChatGPT / Claude / Gemini / Muse web UIs | big-AI escalation surfaces, operated like a human | each service's terms (not bundled code) | n/a |
+| Chrome (user-installed) | dedicated JARVIS profile + dedicated JARVIS profile | Google Chrome terms (not bundled) | user's install |
+| Vendor CLIs (Claude/Codex/Gemini) | sanctioned big-AI handoff when installed | each vendor terms (not bundled) | user install |
 
 The hashing-embedding vector abstraction in the memory brain is
 original stdlib code; if a real local embedding model replaces it,
@@ -44,3 +44,22 @@ WhatsApp/Instagram/Gmail knowledge is export-file or GUI-observation
 only; no unofficial clients, internal APIs or connector libraries
 are used. Project licence: still the maintainer's decision; see
 the placeholder LICENSE file, which grants nothing until replaced.
+
+## December 2026 components
+
+| Component | Use | Licence | Pin |
+|---|---|---|---|
+| LiveKit WakeWord | wake word | Apache-2.0 | 2.1.2 |
+| Silero VAD ONNX | voice activity | MIT | v6.3 |
+| whisper.cpp + large-v3-turbo GGML | speech-to-text | MIT | v1.9.6 |
+| kokoro-onnx + Kokoro-82M | text-to-speech | Apache-2.0 | 0.6.1 |
+| llama.cpp | local models, loopback only | MIT | v1.2 |
+| EmbeddingGemma2 / Qwen3-Embedding / Qwen3-Reranker | memory vectors | per-model card, check before bundling | local download |
+| Playwright | browser lane incl. extension lane | Apache-2.0 | 1.66 |
+| pywin32 / uiautomation / comtypes | Windows backends | PSF / Apache-2.0 / MIT | 312 / 2.0.29 / 1.5 |
+| Tauri | desktop shell | MIT OR Apache-2.0 | 2.13.1 |
+| sounddevice | audio loop | MIT | >=0.5 |
+
+Dropped: Piper (GPL), pvporcupine, edge-tts, Groq. Chatterbox is
+demoted and not a JARVIS voice path. Project licence remains the
+owner's decision; LICENSE is a placeholder granting nothing.

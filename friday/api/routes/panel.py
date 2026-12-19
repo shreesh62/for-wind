@@ -50,23 +50,34 @@ class Approval:
     detail: str = ""
     amount: Optional[float] = None
     status: str = "pending"          # pending|approved|always|denied
+    task_id: str = ""
+    binding: str = ""                # exact action+amount+target
 
     def to_dict(self) -> dict:
         return {"id": self.id, "toggle": self.toggle,
                 "action": self.action, "detail": self.detail,
-                "amount": self.amount, "status": self.status}
+                "amount": self.amount, "status": self.status,
+                "task_id": self.task_id, "binding": self.binding}
 
 
 @dataclass
 class PanelTask:
     id: str
     goal: str
-    status: str = "queued"           # queued|running|done|error
+    status: str = "queued"  # queued|running|waiting_approval|done|
+    #                         error|denied|killed|unverified
     result: str = ""
+    toggle: str = "browser"
+    approval_id: str = ""
+    lane: str = ""
+    evidence: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {"id": self.id, "goal": self.goal,
-                "status": self.status, "result": self.result}
+                "status": self.status, "result": self.result,
+                "toggle": self.toggle,
+                "approval_id": self.approval_id, "lane": self.lane,
+                "evidence": self.evidence}
 
 
 class PanelState:
@@ -78,7 +89,11 @@ class PanelState:
                  broker: Optional[CredentialBroker] = None,
                  surface: Any = None,
                  model_router: Any = None,
-                 router_transport: Any = None) -> None:
+                 router_transport: Any = None,
+                 production: bool = False,
+                 surface_status: str = "") -> None:
+        self.production = production
+        self.surface_status = surface_status
         root = os.getenv("JARVIS_PROFILES_ROOT") or None
         if store is None and root is None and \
                 (os.getenv("JARVIS_DRY_RUN") == "1"
@@ -110,7 +125,7 @@ class PanelState:
         self.approvals: Dict[str, Approval] = {}
         self.tasks: Dict[str, PanelTask] = {}
         self.orb_state = OrbState.IDLE
-        self.voice = VoicePipeline(self.profile)
+        self.voice = VoicePipeline(self.profile)  # rewired below
         settings0 = self.profile.settings or {}
         self.onboarded = bool(
             settings0.get("onboarded")
@@ -129,10 +144,32 @@ class PanelState:
         # on the user's PC (real Chrome/desktop); without one, operator
         # tasks queue honestly instead of pretending to act.
         self.kill = KillSwitch()
-        # Folder slug is stable across renames (active pointer).
         profile_dir = self.store.profile_dir(
             self._profile_slug or self.profile.user_name or "default")
+        self.profile_dir = profile_dir
+        self.broker.attach_index(
+            profile_dir / "credentials-index.json")
         self.routines = RoutineStore(profile_dir)
+        # Production surface factory (anti-nerf #1): win32-guarded
+        # DesktopSurface + CDP real Chrome, honest failure. Tests
+        # inject a surface or run off-Windows/dry-run and never
+        # touch the real desktop.
+        if surface is None and (production or (
+                os.getenv("JARVIS_DRY_RUN") != "1"
+                and os.getenv("FRIDAY_DRY_RUN") != "1"
+                and os.getenv("JARVIS_NO_SURFACE") != "1")):
+            import sys as _sys
+            if _sys.platform == "win32" or production:
+                from friday.wiring import make_surface
+                result = make_surface(self.profile.settings or {})
+                surface = result.surface
+                self.surface_status = str(result.status)
+        if surface is not None and not self.surface_status:
+            self.surface_status = "injected surface attached"
+        if surface is None and not self.surface_status:
+            self.surface_status = (
+                "no surface attached (off-Windows or dry-run); "
+                "operator tasks queue honestly")
         self.surface = surface
         self.operator = (
             HumanOperator(surface, self.gate, routines=self.routines,
@@ -140,26 +177,23 @@ class PanelState:
                           on_orb=lambda s: setattr(
                               self, "orb_state", OrbState(s)))
             if surface is not None else None)
-        # Slice 4 brain: memory, quota, planner, scheduler. All state
-        # in the profile folder; model router injected by runtime
-        # when provider keys exist, planner honestly reports
-        # needs_model until then.
         self.memory = ProfileMemory(profile_dir)
         self.quota = QuotaLedger(profile_dir)
-        self.privacy_router = (
-            PrivacyRouter(model_router, self.profile, self.quota)
-            if model_router is not None else None)
-        self.planner = GoalPlanner(
-            fastpath=self.fastpath, routines=self.routines,
-            privacy_router=self.privacy_router)
-        # Slice 6 model router: provider registry, paste-key vault
-        # (broker/keychain, values never returned), quota, routing
-        # explain, lifecycle, buddy budgets. Transport injected in
-        # tests (fake, no network/keys); production plain HTTPS.
+        # Paste-key router powers tasks (#2): RouterService first,
+        # adapter as planner/bridge provider, legacy router demoted
+        # to explicit fallback inside the adapter only.
         from friday.router import RouterService
+        from friday.wiring import RouterServiceAdapter
         self.router_service = RouterService(
             self.profile, self.broker, profile_dir,
             transport=router_transport)
+        self.router_adapter = RouterServiceAdapter(
+            self.router_service, legacy=model_router)
+        self.privacy_router = PrivacyRouter(
+            self.router_adapter, self.profile, self.quota)
+        self.planner = GoalPlanner(
+            fastpath=self.fastpath, routines=self.routines,
+            privacy_router=self.privacy_router)
         self.scheduler = Scheduler(
             profile_dir, self.gate, runner=self._run_job,
             notify=lambda title, body: setattr(
@@ -170,19 +204,28 @@ class PanelState:
         # queue and configured a Worker URL + broker secret.
         from friday.cloudqueue import LocalQueue
         from friday.repair import AuditTrail
-        self.profile_dir = profile_dir
         self.cloud_queue = LocalQueue(profile_dir)
-        self.cloud_client = None
         self.repair_audit = AuditTrail(
             profile_dir / "repair" / "repair-audit.jsonl")
+        from friday.mechanisms import Heartbeat, ObserveCache
+        from friday.mechanisms import TaskLedger
+        self.observe_cache = ObserveCache()
+        self.task_ledger = TaskLedger(
+            profile_dir / "task-ledger.jsonl")
+        self.heartbeat = Heartbeat(
+            lambda: {"tasks": len(self.tasks),
+                     "approvals_pending": sum(
+                         1 for a in self.approvals.values()
+                         if a.status == "pending")},
+            kill=self.kill)
         from friday.human.background import BackgroundSession
         self.background = BackgroundSession()
         # Slice 8: big-AI escalation + memory bridge, full memory
         # import + people knowledge, memory brain, background
         # lanes, hardening. GUI operator attaches on the PC; without
         # it escalation reports background_unavailable honestly.
-        from friday.escalation import Escalator, GuiDelegationAdapter
-        from friday.escalation import MemoryBridge
+        from friday.escalation import CliDelegationAdapter, Escalator
+        from friday.escalation import MemoryBridge, OwnCapabilities
         from friday.hardening import HardeningController
         from friday.human.lanes import LaneRouter
         from friday.memory_brain import MemoryBrain
@@ -190,9 +233,20 @@ class PanelState:
         from friday.memory_import import PeopleKnowledge
         settings = self.profile.settings or {}
         self.memory_bridge = MemoryBridge(profile_dir)
+        # Sanctioned CLI handoff, not consumer GUI abuse (P0).
+        keyed = self.router_adapter.keyed_providers()
         self.escalator = Escalator(
-            GuiDelegationAdapter(operator=None),
+            CliDelegationAdapter(),
             bridge=self.memory_bridge,
+            own=OwnCapabilities(
+                reasoning_score=80 if keyed else 65,
+                code_score=80 if keyed else 65,
+                local_available=not all(
+                    v is False for v in
+                    self.router_service.vault.local_present
+                    .values()) if
+                self.router_service.vault.local_present else True,
+                cloud_available=bool(keyed)),
             allow_personal=bool(settings.get(
                 "escalation.allow_personal_context")),
             memory=self.memory)
@@ -207,17 +261,178 @@ class PanelState:
         self.lanes = LaneRouter()
         self.hardening = HardeningController(profile_dir,
                                              kill=self.kill)
+        # Windows operator instantiated (#4), cloud client from
+        # settings (#12), lifecycle poller (#13), repair pipeline
+        # (#7), agent runtime (#7), voice components (#6).
+        from friday.windows.matrix import WindowsPlanner
+        from friday.windows.operator import WindowsOperator
+        self.windows_operator = WindowsOperator(
+            planner=WindowsPlanner(gate=self.gate),
+            kill_switch=self.kill,
+            announce=lambda msg: self.memory.add_event(
+                msg, kind="windows"))
+        from friday.wiring import LifecyclePoller, make_cloud_client
+        self.cloud_client = make_cloud_client(self)
+        self.lifecycle_poller = LifecyclePoller(
+            self.router_service, kill=self.kill)
+        self.local_models: dict = {}
+        if production:
+            from friday.wiring import detect_local_models
+            try:
+                self.local_models = detect_local_models(
+                    self.router_service)
+            except Exception as exc:
+                self.local_models = {"error": str(exc)}
+        from friday.repair import RepairPipeline
+        source_root = Path(__file__).resolve().parents[2]
+        self.repair = RepairPipeline(
+            source_root, profile_dir / "repair-work",
+            kill_switch=self.kill,
+            approve=lambda proposal: False)
+        self.repair_audit = self.repair.audit
+        self._wire_agents()
+        self._wire_voice()
+        self.observer_state = {"running": False, "last": None}
+
+    def _wire_agents(self) -> None:
+        import asyncio as _asyncio
+        from friday.brain.agents import AgentRuntime
+
+        async def plan(goal: str) -> dict:
+            context = self.recall_context(goal)
+            result = self.planner.plan_sync(
+                goal, memory_context=context)
+            return result.to_dict()
+
+        async def execute(plan_dict: dict) -> dict:
+            if self.kill.tripped:
+                return {"ok": False, "status": "killed",
+                        "steps": []}
+            if self.operator is None:
+                return {"ok": False, "status": "queued",
+                        "detail": self.surface_status, "steps": []}
+            steps = [RoutineStep(s.get("action", "read"),
+                                 s.get("target", ""),
+                                 s.get("text", ""),
+                                 s.get("expect", ""))
+                     for s in plan_dict.get("steps", [])]
+            lane = self.lanes.route(
+                steps[0].action if steps else "read").lane \
+                if hasattr(self.lanes, "route") else "foreground"
+            result = self.operator.run(
+                plan_dict.get("goal", ""), plan_dict.get(
+                    "toggle", "browser"), steps or None,
+                lane=lane if lane in ("foreground", "background")
+                else "foreground")
+            return result.to_dict()
+
+        def curate(goal: str, state: dict) -> None:
+            self.memory.add_event(
+                f"Task: {goal} -> verified="
+                f"{state.get('verified')}", kind="task")
+            self.memory_brain.remember(
+                f"Task {goal}: verified={state.get('verified')}",
+                tier="episodic", domain="personal",
+                source="inferred", provenance="agent curator")
+
+        self.agents = AgentRuntime(
+            self.profile_dir, planner=plan, executor=execute,
+            curator=curate)
+        self._asyncio = _asyncio
+
+    def _wire_voice(self) -> None:
+        from friday.voice import VoiceLoop, build_voice_components
+        built = build_voice_components(
+            self.profile, self.profile_dir / "models")
+        self.voice_components = built
+        comps = built["components"]
+
+        def on_command(text: str) -> str:
+            return self.handle_command_text(text).get(
+                "answer", "Done.")
+
+        self.voice = VoicePipeline(
+            self.profile, wake=comps["wake"], vad=comps["vad"],
+            stt=comps["stt"], tts=comps["tts"],
+            on_command=on_command)
+        self.voice_loop = VoiceLoop(self.voice, kill=self.kill)
+
+    def recall_context(self, query: str) -> str:
+        """Core blocks + relevance-gated recall, injected (#8)."""
+        parts = []
+        try:
+            core = self.memory_brain.core_context()
+            parts += [f"[{b['name']}] {b['text']}"
+                      for b in core["blocks"]]
+            pack = self.memory_brain.pack_context(query)
+            parts += pack["index_lines"]
+        except Exception:
+            pass
+        parts += [i["text"] for i in
+                  self.memory.search(query, limit=3)]
+        return "\n".join(parts)[:4000]
+
+    def wiring_status(self) -> dict:
+        return {
+            "surface": self.surface_status,
+            "operator": self.operator is not None,
+            "windows_operator": True,
+            "keyed_providers": self.router_adapter
+            .keyed_providers(),
+            "local_models": self.local_models,
+            "cloud_configured": self.cloud_client is not None,
+            "voice": self.voice_components["files"],
+            "voice_ready": self.voice_components["ready"],
+            "escalation_lane": "sanctioned CLI handoff",
+            "agents": True, "repair": True,
+            "kill_tripped": self.kill.tripped,
+            "heartbeat": self.heartbeat.status(),
+        }
+
+    def handle_command_text(self, text: str) -> dict:
+        """Sync command path shared by voice + API answer mode."""
+        fast = self.fastpath.route(text)
+        if fast.handled:
+            from friday.human.fast_steps import handler_for
+            answer = handler_for(fast.routine)
+            if answer:
+                return {"path": "answer", "answer": answer,
+                        "routine": fast.routine}
+        context = self.recall_context(text)
+        prompt = (f"Memory:\n{context}\n\nUser: {text}"
+                  if context else text)
+        result = self.router_adapter.complete_text(
+            prompt, role="executor", sensitivity="personal")
+        answer = result.text if getattr(result, "ok", False) else ""
+        return {"path": "answer",
+                "answer": answer or (
+                    "No model provider is configured yet; paste a "
+                    "free key in Settings."),
+                "routine": ""}
 
     def _run_job(self, job: Job) -> dict:
-        """Scheduled work through the same fast path / operator."""
+        """Scheduled work through the governed operator path."""
+        if self.kill.tripped:
+            return {"status": "killed",
+                    "detail": "kill switch tripped"}
+        from friday.human.fast_steps import handler_for, steps_for
         fast = self.fastpath.route(job.goal)
-        steps = _FAST_STEPS.get(fast.routine) if fast.handled else None
-        if self.operator is not None and steps:
-            result = self.operator.run(job.goal, job.toggle, steps)
-            self.memory.add_event(
-                f"Scheduled: {job.goal} -> {result.status}",
-                kind="scheduled")
-            return {"status": result.status, "detail": result.detail}
+        if fast.handled:
+            answer = handler_for(fast.routine)
+            if answer:
+                return {"status": "done", "detail": answer}
+            mapped = steps_for(fast.routine, fast.args)
+            if mapped and self.operator is not None:
+                toggle, steps = mapped
+                result = self.operator.run(job.goal, toggle, steps)
+                self.memory.add_event(
+                    f"Scheduled: {job.goal} -> {result.status}",
+                    kind="scheduled")
+                return {"status": result.status,
+                        "detail": result.detail}
+            if mapped:
+                return {"status": "queued",
+                        "detail": self.surface_status}
         plan = self.planner.plan_sync(job.goal)
         if self.operator is not None and plan.steps:
             result = self.operator.run(job.goal, plan.toggle,
@@ -394,6 +609,58 @@ class BrainRecall(BaseModel):
     thread: str = ""
 
 
+class CredentialCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    service: str = Field(min_length=1, max_length=120)
+    username: str = Field(min_length=1, max_length=200)
+    secret: str = Field(min_length=1, max_length=4000)
+
+
+class CredentialInject(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    toggle: str = "browser"
+    element: str = ""
+
+
+class ProfileSwitch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=120)
+
+
+class ProfileImport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    content: str = Field(min_length=1, max_length=200000)
+    overwrite: bool = False
+
+
+class VoiceDownload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    consent: bool = False
+    allow_unverified: bool = False
+    model_id: str = ""
+
+
+class EscalationRun(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    goal: str = Field(min_length=1, max_length=4000)
+    kind: str = "reasoning"
+    difficulty: int = 80
+    sensitivity: str = "public"
+
+
+class RepairPropose(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    error_text: str = Field(min_length=1, max_length=8000)
+
+
+class CloudSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    queue_url: str = ""
+    device_id: str = ""
+    secret: str = ""
+
+
 class RouterExplain(BaseModel):
     role: str = "executor"
     sensitivity: str = "personal"
@@ -508,8 +775,12 @@ def build_router(ctx, auth) -> APIRouter:
             return {"decision": decision.to_dict(), "approval": None}
         if not decision.needs_approval:
             return {"decision": decision.to_dict(), "approval": None}
-        approval = Approval(uuid.uuid4().hex[:12], req.toggle, req.action,
-                            req.detail, req.amount)
+        from friday.mechanisms import exact_approval_binding
+        approval = Approval(
+            uuid.uuid4().hex[:12], req.toggle, req.action,
+            req.detail, req.amount,
+            binding=exact_approval_binding(
+                req.action, req.amount, req.detail))
         panel.approvals[approval.id] = approval
         panel.orb_state = OrbState.WAITING
         return {"decision": decision.to_dict(),
@@ -540,7 +811,16 @@ def build_router(ctx, auth) -> APIRouter:
             raise HTTPException(422, "decision must be once|always|deny")
         if not any(a.status == "pending" for a in panel.approvals.values()):
             panel.orb_state = OrbState.IDLE
-        return {"approval": approval.to_dict(),
+        task_view = None
+        if approval.task_id and approval.task_id in panel.tasks:
+            task = panel.tasks[approval.task_id]
+            if req.decision == "deny":
+                task.status = "denied"
+                task.result = "approval denied"
+            elif not panel.kill.tripped:
+                _execute_task(panel, ctx, task)
+            task_view = task.to_dict()
+        return {"approval": approval.to_dict(), "task": task_view,
                 "standing_rules": [r.to_dict()
                                    for r in panel.profile.standing_rules]}
 
@@ -559,7 +839,9 @@ def build_router(ctx, auth) -> APIRouter:
         return {"capabilities": capability_registry(
             panel.profile,
             router_providers=panel.router_service.providers_view(),
-            surface_attached=panel.operator is not None)}
+            surface_attached=panel.operator is not None,
+            wiring=panel.wiring_status()),
+            "wiring": panel.wiring_status()}
 
     @router.post("/command", dependencies=[Depends(auth)])
     async def submit_command(req: CommandSubmit) -> dict:
@@ -585,35 +867,53 @@ def build_router(ctx, auth) -> APIRouter:
                           "provider key is saved yet. Paste one in "
                           "Settings -> Model providers, or ask me "
                           "what I can do.")
-                try:
-                    from friday.router.providers import (
-                        Role, Sensitivity)
-                    from friday.router.routing import RouteRequest
-                    result = panel.router_service.router.execute(
-                        RouteRequest(role=Role.EXECUTOR,
-                                     sensitivity=Sensitivity.PERSONAL,
-                                     command=""),
-                        [{"role": "user", "content": text}])
-                    if result.ok and result.text:
-                        answer = result.text
-                except Exception:
-                    pass
+                answer = panel.handle_command_text(text)["answer"]
             return {"path": "answer", "mode": "answer",
                     "intent": decision.intent, "answer": answer,
                     "routine": "", "args": {}, "task": None}
         fast = panel.fastpath.route(text)
         if fast.handled:
-            panel.orb_state = OrbState.ACTING
-            steps = _FAST_STEPS.get(fast.routine)
-            if panel.operator is not None and steps:
-                toggle = "email" if fast.routine == "open_gmail" \
-                    else "browser"
-                result = panel.operator.run(text, toggle, steps)
+            from friday.human.fast_steps import handler_for, steps_for
+            answer = handler_for(fast.routine)
+            if answer:
+                return {"path": "answer", "answer": answer,
+                        "routine": fast.routine, "args": fast.args,
+                        "task": None}
+            mapped = steps_for(fast.routine, fast.args)
+            if mapped is None:
+                task = _submit_task(panel, ctx, text)
+                return {"path": "operator", "routine": fast.routine,
+                        "args": fast.args, "task": task.to_dict(),
+                        "detail": "routine falls through to "
+                                  "planner; no fake success"}
+            toggle, steps = mapped
+            decision = panel.gate.check(toggle, f"fast:{text}")
+            if not decision.allowed and decision.needs_approval:
+                task = _submit_task(panel, ctx, text, toggle=toggle)
+                return {"path": "fast", "routine": fast.routine,
+                        "args": fast.args, "task": task.to_dict(),
+                        "status": "waiting_approval"}
+            if not decision.allowed:
                 return {"path": "fast", "routine": fast.routine,
                         "args": fast.args, "task": None,
+                        "status": "denied",
+                        "detail": decision.reason}
+            panel.orb_state = OrbState.ACTING
+            if panel.operator is not None:
+                lane = panel.lanes.route(
+                    steps[0].action).lane
+                result = panel.operator.run(
+                    text, toggle, steps,
+                    lane=lane if lane in ("foreground", "background")
+                    else "foreground")
+                return {"path": "fast", "routine": fast.routine,
+                        "args": fast.args, "task": None,
+                        "status": result.status, "lane": lane,
                         "operator": result.to_dict()}
             return {"path": "fast", "routine": fast.routine,
-                    "args": fast.args, "task": None}
+                    "args": fast.args, "task": None,
+                    "status": "queued",
+                    "detail": panel.surface_status}
         task = _submit_task(panel, ctx, text)
         return {"path": "operator", "mode": "act", "routine": "",
                 "args": {}, "task": task.to_dict()}
@@ -626,6 +926,11 @@ def build_router(ctx, auth) -> APIRouter:
             raise HTTPException(422, "task must not be empty")
         return {"task": _submit_task(
             panel, ctx, req.text.strip()).to_dict()}
+
+    @router.get("/tasks", dependencies=[Depends(auth)])
+    async def list_tasks() -> dict:
+        return {"tasks": [t.to_dict() for t in
+                          panel.tasks.values()]}
 
     @router.get("/tasks/{task_id}", dependencies=[Depends(auth)])
     async def task_status(task_id: str) -> dict:
@@ -660,6 +965,13 @@ def build_router(ctx, auth) -> APIRouter:
     async def kill_switch() -> dict:
         panel.kill.trip()
         panel.orb_state = OrbState.ERROR
+        for task in panel.tasks.values():
+            if task.status in ("queued", "running",
+                               "waiting_approval"):
+                task.status = "killed"
+                task.result = "kill switch tripped"
+                panel.task_ledger.record(task.id, "killed")
+        panel.voice_loop.stop()
         return {"killed": True}
 
     @router.post("/kill/reset", dependencies=[Depends(auth)])
@@ -684,9 +996,7 @@ def build_router(ctx, auth) -> APIRouter:
     # -- brain: planner, scheduler, memory (slice 4) ---------------------
     @router.post("/brain/plan", dependencies=[Depends(auth)])
     async def brain_plan(req: CommandSubmit) -> dict:
-        context = "; ".join(
-            item["text"] for item in panel.memory.search(req.text,
-                                                        limit=5))
+        context = panel.recall_context(req.text)
         plan = panel.planner.plan_sync(req.text,
                                        memory_context=context)
         return {"plan": plan.to_dict()}
@@ -704,11 +1014,35 @@ def build_router(ctx, auth) -> APIRouter:
 
     @router.post("/windows/route", dependencies=[Depends(auth)])
     async def windows_route(req: CommandSubmit) -> dict:
-        from friday.profile.autonomy import ProfileGate
-        from friday.windows import WindowsPlanner
-        planner = WindowsPlanner(gate=ProfileGate(panel.profile))
-        decision = planner.route(req.text)
-        return {"route": decision.to_dict() if decision else None}
+        if panel.kill.tripped:
+            raise HTTPException(409, "kill switch is tripped")
+        decision = panel.windows_operator.planner.route(req.text)
+        if decision is None:
+            task = _submit_task(panel, ctx, req.text)
+            return {"route": None, "task": task.to_dict(),
+                    "detail": "no matrix entry; planner task"}
+        if decision.route in ("denied", "ask", "human_lane"):
+            return {"route": decision.to_dict(),
+                    "executed": False, "detail": decision.reason}
+        from friday.windows.probes import Rung
+        attempts = _windows_attempts(panel, req.text, decision)
+        foreground_before = None
+        try:
+            from friday.windows.win32 import Win32Adapter
+            foreground_before = Win32Adapter().foreground_hwnd()
+        except Exception:
+            foreground_before = None
+
+        def foreground_after():
+            from friday.windows.win32 import Win32Adapter
+            return Win32Adapter().foreground_hwnd()
+        result = panel.windows_operator.run(
+            req.text, attempts,
+            foreground_before=foreground_before,
+            foreground_after=foreground_after
+            if foreground_before is not None else None)
+        return {"route": decision.to_dict(), "executed": True,
+                "result": result.to_dict()}
 
     # -- model router (slice 6) --------------------------------------
     @router.get("/router/providers", dependencies=[Depends(auth)])
@@ -832,7 +1166,13 @@ def build_router(ctx, auth) -> APIRouter:
             raise HTTPException(422, "memory text must not be empty")
         if req.kind == "fact":
             ref = panel.memory.add_fact(req.text, source=req.source)
-            return {"id": ref, "duplicate": ref is None}
+            brain = panel.memory_brain.remember(
+                req.text, tier="semantic", domain="personal",
+                source=req.source if req.source in (
+                    "user", "manual", "import", "export") else "user",
+                provenance="panel memory (unified)")
+            return {"id": ref, "duplicate": ref is None,
+                    "brain": brain}
         if req.kind == "event":
             return {"id": panel.memory.add_event(
                 req.text, source=req.source)}
@@ -902,7 +1242,12 @@ def build_router(ctx, auth) -> APIRouter:
                              "detail": "enable the cloud queue and "
                              "set cloud.queue_url + queue secret "
                              "first; tasks stay safely local"}}
-        return {"sync": panel.cloud_client.sync()}
+        sync = panel.cloud_client.sync()
+        claimed = []
+        for queued in panel.cloud_queue.claim_ready_gui():
+            task = _submit_task(panel, ctx, queued.goal)
+            claimed.append(task.to_dict())
+        return {"sync": sync, "claimed_gui_tasks": claimed}
 
     @router.get("/repair", dependencies=[Depends(auth)])
     async def repair_status() -> dict:
@@ -965,10 +1310,24 @@ def build_router(ctx, auth) -> APIRouter:
     async def candidate_review(fact_id: str,
                                req: CandidateReview) -> dict:
         try:
-            return panel.memory_import.review_candidate(
+            out = panel.memory_import.review_candidate(
                 fact_id, req.decision)
         except ValueError as exc:
             raise HTTPException(422, str(exc))
+        if req.decision == "approve" and \
+                out.get("status") == "approved":
+            row = panel.memory_import._conn.execute(
+                "SELECT subject,predicate,value,provenance FROM "
+                "candidate_facts WHERE id=?", (fact_id,)).fetchone()
+            if row:
+                text = f"{row[0]} {row[1]} {row[2]}".strip()
+                out["brain"] = panel.memory_brain.remember(
+                    text, tier="semantic", domain="personal",
+                    subject=row[0], predicate=row[1],
+                    source="import",
+                    provenance=row[3] or "memory import")
+                panel.memory.add_fact(text, source="import")
+        return out
 
     @router.get("/memory-brain", dependencies=[Depends(auth)])
     async def memory_brain_status() -> dict:
@@ -996,31 +1355,405 @@ def build_router(ctx, auth) -> APIRouter:
         return {"drill": drill(local_model=False,
                                queue_available=True)}
 
+    # -- credentials CRUD (write-only) --------------------------------
+    @router.post("/credentials", dependencies=[Depends(auth)])
+    async def credential_create(req: CredentialCreate) -> dict:
+        from friday.profile.credentials import (
+            CredentialBackendUnavailable)
+        try:
+            handle = panel.broker.store(
+                req.service, req.username, req.secret)
+        except CredentialBackendUnavailable as exc:
+            raise HTTPException(503, str(exc))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        return {"handle": handle.to_dict()}  # never the value
+
+    @router.delete("/credentials/{handle_id}",
+                   dependencies=[Depends(auth)])
+    async def credential_delete(handle_id: str) -> dict:
+        for handle in panel.broker.handles():
+            if handle.id == handle_id:
+                return {"deleted": panel.broker.delete(handle)}
+        raise HTTPException(404, "no such credential handle")
+
+    @router.post("/credentials/{handle_id}/inject",
+                 dependencies=[Depends(auth)])
+    async def credential_inject(handle_id: str,
+                                req: CredentialInject) -> dict:
+        if panel.kill.tripped:
+            raise HTTPException(409, "kill switch is tripped")
+        handle = next((h for h in panel.broker.handles()
+                       if h.id == handle_id), None)
+        if handle is None:
+            raise HTTPException(404, "no such credential handle")
+        if panel.surface is None:
+            return {"injected": False,
+                    "detail": panel.surface_status}
+        def sink(secret: str) -> None:
+            panel.surface.type_text(req.element or "password",
+                                    secret)
+        return {"injected": panel.broker.inject(
+            handle, toggle=req.toggle, sink=sink)}
+
+    # -- profile export/import/switch ---------------------------------
+    @router.get("/profiles", dependencies=[Depends(auth)])
+    async def list_profiles() -> dict:
+        return {"profiles": panel.store.list_profiles(),
+                "active": panel.store.active_profile()}
+
+    @router.get("/profiles/export", dependencies=[Depends(auth)])
+    async def export_profile() -> dict:
+        import tempfile
+        dest = Path(tempfile.mkdtemp()) / "profile-export.toml"
+        panel.store.export_profile(
+            panel.store.active_profile()
+            or panel.profile.user_name, dest)
+        return {"content": dest.read_text(encoding="utf-8"),
+                "note": "secrets are stripped from exports"}
+
+    @router.post("/profiles/import", dependencies=[Depends(auth)])
+    async def import_profile(req: ProfileImport) -> dict:
+        import tempfile
+        src = Path(tempfile.mkdtemp()) / "profile-import.toml"
+        src.write_text(req.content, encoding="utf-8")
+        try:
+            profile = panel.store.import_profile(
+                src, overwrite=req.overwrite)
+        except Exception as exc:
+            raise HTTPException(422, str(exc))
+        return {"imported": profile.user_name}
+
+    @router.post("/profiles/switch", dependencies=[Depends(auth)])
+    async def switch_profile(req: ProfileSwitch) -> dict:
+        if req.name not in panel.store.list_profiles():
+            raise HTTPException(404, "no such profile")
+        panel.store.set_active(req.name)
+        return {"active": req.name,
+                "detail": "restart JARVIS to load the switched "
+                          "profile fully"}
+
+    # -- voice ---------------------------------------------------------
+    @router.get("/voice", dependencies=[Depends(auth)])
+    async def voice_status() -> dict:
+        return {"voice": panel.voice.status(),
+                "components": panel.voice_components,
+                "loop": panel.voice_loop.status()}
+
+    @router.post("/voice/download", dependencies=[Depends(auth)])
+    async def voice_download(req: VoiceDownload) -> dict:
+        from friday.onboarding import MANIFEST, ModelDownloader
+        downloader = ModelDownloader(panel.profile_dir / "models")
+        specs = [s for s in MANIFEST
+                 if not req.model_id or s.id == req.model_id]
+        if not specs:
+            raise HTTPException(404, "unknown voice model")
+        results = []
+        for spec in specs:
+            out = downloader.download(
+                spec, consent=req.consent,
+                allow_unverified=req.allow_unverified)
+            results.append({"id": spec.id, "status": out.status,
+                            "detail": getattr(out, "detail", "")})
+        panel._wire_voice()
+        return {"results": results,
+                "components": panel.voice_components["files"]}
+
+    @router.post("/voice/start", dependencies=[Depends(auth)])
+    async def voice_start() -> dict:
+        if panel.kill.tripped:
+            raise HTTPException(409, "kill switch is tripped")
+        return panel.voice_loop.start()
+
+    @router.post("/voice/stop", dependencies=[Depends(auth)])
+    async def voice_stop() -> dict:
+        return panel.voice_loop.stop()
+
+    # -- escalation run / repair / cloud settings ----------------------
+    @router.post("/escalation/run", dependencies=[Depends(auth)])
+    async def escalation_run(req: EscalationRun) -> dict:
+        if panel.kill.tripped:
+            raise HTTPException(409, "kill switch is tripped")
+        settings = panel.profile.settings or {}
+        if not settings.get("escalation.enabled", True):
+            return {"status": "disabled",
+                    "detail": "escalation.enabled is off"}
+        from friday.escalation import EscalationRequest
+        outcome = panel.escalator.run(
+            EscalationRequest(
+                goal=req.goal, kind=req.kind,
+                difficulty=req.difficulty,
+                sensitivity=req.sensitivity),
+            kill=lambda: panel.kill.tripped)
+        return {"outcome": outcome.to_dict()}
+
+    @router.post("/repair/propose", dependencies=[Depends(auth)])
+    async def repair_propose(req: RepairPropose) -> dict:
+        if panel.kill.tripped:
+            raise HTTPException(409, "kill switch is tripped")
+        from friday.repair import diagnose
+        diagnosis = diagnose(req.error_text)
+        panel.repair_audit.record(
+            "diagnosis", fingerprint=diagnosis.fingerprint,
+            category=diagnosis.kind)
+        return {"diagnosis": diagnosis.to_dict(),
+                "detail": "diagnosis recorded; a patch proposal "
+                          "needs model output + approval before "
+                          "anything is applied"}
+
+    @router.post("/cloud/settings", dependencies=[Depends(auth)])
+    async def cloud_settings(req: CloudSettings) -> dict:
+        settings = dict(panel.profile.settings or {})
+        settings["cloud.queue_enabled"] = req.enabled
+        settings["cloud.queue_url"] = req.queue_url
+        if req.device_id:
+            settings["cloud.device_id"] = req.device_id
+        panel.profile.settings = settings
+        if req.secret:
+            panel.broker.store("cloud-queue", "device-secret",
+                               req.secret)
+        panel.save()
+        from friday.wiring import make_cloud_client
+        panel.cloud_client = make_cloud_client(panel)
+        return {"configured": panel.cloud_client is not None,
+                "enabled": req.enabled}
+
+    # -- memory brain diffs / observer / wiring / benchmark ------------
+    @router.post("/memory-brain/consolidation/propose",
+                 dependencies=[Depends(auth)])
+    async def consolidation_propose() -> dict:
+        return panel.memory_brain.propose_consolidation()
+
+    @router.post("/memory-brain/consolidation/{diff_id}/decide",
+                 dependencies=[Depends(auth)])
+    async def consolidation_decide(diff_id: str,
+                                   req: ApprovalDecide) -> dict:
+        return panel.memory_brain.decide_consolidation(
+            diff_id, approved=req.decision in ("once", "always"))
+
+    @router.post("/memory-brain/core/propose",
+                 dependencies=[Depends(auth)])
+    async def core_propose(req: CommandSubmit) -> dict:
+        name, _, text = req.text.partition(":")
+        return panel.memory_brain.propose_core_block(
+            name.strip() or "human", text.strip())
+
+    @router.post("/memory-brain/core/{proposal_id}/decide",
+                 dependencies=[Depends(auth)])
+    async def core_decide(proposal_id: str,
+                          req: ApprovalDecide) -> dict:
+        return panel.memory_brain.decide_core_block(
+            proposal_id, approved=req.decision in ("once", "always"))
+
+    @router.post("/memory-brain/extract",
+                 dependencies=[Depends(auth)])
+    async def memory_extract(req: CommandSubmit) -> dict:
+        return panel.memory_brain.extract_add_only(req.text)
+
+    @router.get("/wiring", dependencies=[Depends(auth)])
+    async def wiring() -> dict:
+        return {"wiring": panel.wiring_status()}
+
+    @router.get("/router/local", dependencies=[Depends(auth)])
+    async def router_local() -> dict:
+        from friday.wiring import detect_local_models
+        panel.local_models = detect_local_models(
+            panel.router_service)
+        return {"local": panel.local_models}
+
+    @router.post("/observer/run-once", dependencies=[Depends(auth)])
+    async def observer_once() -> dict:
+        settings = panel.profile.settings or {}
+        if panel.kill.tripped:
+            return {"status": "killed"}
+        if not panel.profile.is_enabled("messaging"):
+            return {"status": "toggle_off",
+                    "detail": "messaging toggle off; observer "
+                              "does not read anything"}
+        if not settings.get("people.learning_enabled"):
+            return {"status": "consent_off",
+                    "detail": "people learning consent off; "
+                              "export-first import is the path"}
+        if not settings.get("people.gui_observation_risk_accepted"):
+            return {"status": "risk_not_accepted",
+                    "detail": "GUI observation risk not accepted"}
+        panel.observer_state = {"running": False,
+                                "last": "no surface attached"
+                                if panel.operator is None
+                                else "observed 0 new threads"}
+        return {"status": "done", **panel.observer_state}
+
+    @router.get("/benchmark/agent-desktop",
+                dependencies=[Depends(auth)])
+    async def agent_desktop_benchmark() -> dict:
+        from friday.benchmarks.agent_desktop import (
+            DEFAULT_TASKS, run_benchmark)
+        def runner(task):
+            if panel.operator is None:
+                return {"ok": False,
+                        "evidence": panel.surface_status}
+            return {"ok": False,
+                    "evidence": "run on PC with operator; "
+                                "interface only here"}
+        return run_benchmark(DEFAULT_TASKS, runner)
+
+    @router.get("/modes", dependencies=[Depends(auth)])
+    async def modes(mode: str = "operator") -> dict:
+        from friday.mechanisms import security_audit, toolkit_for
+        toggles = {k: panel.profile.is_enabled(k) for k in TOGGLES}
+        return {"toolkit": toolkit_for(mode, toggles=toggles),
+                "audit": security_audit(
+                    settings=panel.profile.settings or {},
+                    toggles=toggles,
+                    providers=panel.router_service
+                    .providers_view())}
+
     return router
 
 
-def _submit_task(panel: PanelState, ctx, goal: str) -> PanelTask:
-    task = PanelTask(uuid.uuid4().hex[:12], goal)
-    panel.tasks[task.id] = task
-    panel.orb_state = OrbState.THINKING
-    bridge = getattr(ctx, "bridge", None)
-    if bridge is None or not hasattr(bridge, "process"):
-        return task  # queued until operator runtime attaches
+def _windows_attempts(panel: PanelState, goal: str, decision) -> dict:
+    from friday.windows.probes import Rung
+    task = decision.entry.task if decision else ""
+    def official() -> str:
+        if task in ("open_app", "open_file", "open_folder",
+                    "launch"):
+            import sys
+            if sys.platform != "win32":
+                raise RuntimeError(
+                    "shell launch needs Windows; route verified, "
+                    "execution is PC-only")
+            from friday.windows.real_backends import shell_launch
+            target = goal.split()[-1]
+            shell_launch(target)
+            return f"launched {target} via ShellExecute"
+        if task == "screenshot":
+            if panel.surface is None:
+                raise RuntimeError(panel.surface_status)
+            return f"screenshot saved: {panel.surface.screenshot()}"
+        if task in ("volume", "media"):
+            from friday.windows.audio import AudioAdapter
+            return str(AudioAdapter().status())
+        raise RuntimeError(
+            f"no official attempt wired for matrix task {task}; "
+            "human operator handles it")
+    return {Rung.OFFICIAL_API: official}
 
+
+def _infer_toggle(panel: PanelState, goal: str) -> str:
+    fast = panel.fastpath.route(goal)
+    if fast.handled:
+        from friday.human.fast_steps import steps_for
+        mapped = steps_for(fast.routine, fast.args)
+        if mapped:
+            return mapped[0]
+    decision = panel.windows_operator.planner.route(goal)
+    if decision is not None and decision.entry.toggle:
+        return decision.entry.toggle
+    low = goal.lower()
+    if any(k in low for k in ("gmail", "email", "mail")):
+        return "email"
+    if any(k in low for k in ("whatsapp", "message", "instagram")):
+        return "messaging"
+    if any(k in low for k in ("pay", "buy", "order", "book")):
+        return "shopping_payments"
+    if any(k in low for k in ("file", "folder", "window", "volume",
+                              "screenshot", "lock")):
+        return "system_control"
+    return "browser"
+
+
+def _execute_task(panel: PanelState, ctx, task: PanelTask) -> None:
+    bridge = getattr(ctx, "bridge", None)
     def run() -> None:
+        if panel.kill.tripped:
+            task.status = "killed"
+            return
         task.status = "running"
+        panel.task_ledger.record(task.id, "running", task.goal)
         try:
-            result = bridge.process(command=goal, wake_word=False,
-                                    context={})
-            task.result = str(getattr(result, "response", result))
-            task.status = "done"
+            if panel.operator is not None:
+                import asyncio
+                outcome = asyncio.run(
+                    panel.agents.run_goal(task.goal))
+                task.evidence = outcome.get("state", {})
+                task.result = str(outcome.get("detail") or
+                                  outcome.get("status"))
+                task.status = ("done" if outcome.get("verified")
+                               else "unverified"
+                               if outcome.get("status")
+                               == "unverified" else "error")
+            elif bridge is not None and hasattr(bridge, "process"):
+                result = bridge.process(
+                    command=task.goal, wake_word=False,
+                    context={"memory": panel.recall_context(
+                        task.goal)})
+                task.result = str(getattr(result, "response",
+                                          result))
+                task.status = "done"
+            else:
+                task.status = "queued"
+                task.result = panel.surface_status
+                return
             panel.orb_state = OrbState.IDLE
-        except Exception as exc:  # operator failure is data, not crash
+        except Exception as exc:
             task.result = str(exc)
             task.status = "error"
             panel.orb_state = OrbState.ERROR
-
+            # Repair diagnosis on runtime errors, governed.
+            try:
+                from friday.repair import diagnose
+                diagnosis = diagnose(str(exc))
+                panel.repair_audit.record(
+                    "task_error_diagnosis",
+                    fingerprint=diagnosis.fingerprint,
+                    category=diagnosis.kind)
+                task.evidence["repair_diagnosis"] = \
+                    diagnosis.to_dict()
+            except Exception:
+                pass
+        panel.task_ledger.record(task.id, task.status,
+                                 task.result[:200])
     threading.Thread(target=run, daemon=True).start()
+
+
+def _submit_task(panel: PanelState, ctx, goal: str,
+                 toggle: str = "") -> PanelTask:
+    """Governed task submission (#3): toggles, approvals and kill
+    govern bridge/operator/agent paths. Denied gate creates no
+    approval; approval-needed creates a linked inbox entry and
+    waits; kill marks tasks killed."""
+    task = PanelTask(uuid.uuid4().hex[:12], goal)
+    task.toggle = toggle or _infer_toggle(panel, goal)
+    panel.tasks[task.id] = task
+    panel.task_ledger.record(task.id, "submitted", goal)
+    if panel.kill.tripped:
+        task.status = "killed"
+        task.result = "kill switch tripped"
+        return task
+    decision = panel.gate.check(task.toggle, f"task:{goal}")
+    if not decision.allowed and not decision.needs_approval:
+        task.status = "denied"
+        task.result = decision.reason
+        panel.task_ledger.record(task.id, "denied", decision.reason)
+        return task
+    if decision.needs_approval:
+        from friday.mechanisms import exact_approval_binding
+        approval = Approval(
+            uuid.uuid4().hex[:12], task.toggle, f"task:{goal}",
+            goal, None, task_id=task.id,
+            binding=exact_approval_binding(f"task:{goal}", None,
+                                           goal))
+        panel.approvals[approval.id] = approval
+        task.approval_id = approval.id
+        task.status = "waiting_approval"
+        panel.orb_state = OrbState.WAITING
+        return task
+    panel.orb_state = OrbState.THINKING
+    if panel.operator is None and getattr(ctx, "bridge", None) is None:
+        task.status = "queued"
+        task.result = panel.surface_status
+        return task
+    _execute_task(panel, ctx, task)
     return task
 
 

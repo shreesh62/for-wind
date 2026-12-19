@@ -115,9 +115,18 @@ class BrowserSurface:
         page = self._require_page()
         shot = getattr(page, "screenshot", None)
         if shot is None:
-            return ""
-        data = shot()
-        return f"browser-screenshot:{len(data)}bytes"
+            raise SurfaceUnavailable(
+                "browser page has no screenshot capability")
+        import tempfile, time
+        from pathlib import Path
+        path = Path(tempfile.gettempdir()) / \
+            f"jarvis-browser-{int(time.time()*1000)}.png"
+        data = shot(path=str(path))
+        if not path.is_file() and data:
+            path.write_bytes(data)
+        if not path.is_file() or path.stat().st_size == 0:
+            raise SurfaceUnavailable("browser screenshot empty")
+        return str(path)
 
 
 # ---------------------------------------------------------------- desktop
@@ -167,8 +176,14 @@ class DesktopSurface:
         return observation_from_uia(win.window_text(), rows)
 
     def open(self, target: str) -> None:
-        from pywinauto import Application
-        Application(backend="uia").start(target)
+        if target.startswith(("http://", "https://", "ms-settings:")) \
+                or "\\" in target or target.endswith(
+                    (".exe", ".lnk", ".pdf", ".docx", ".xlsx")):
+            from friday.windows.real_backends import shell_launch
+            shell_launch(target)
+        else:
+            from pywinauto import Application
+            Application(backend="uia").start(target)
         self._window = None
 
     def click(self, element: Element) -> None:
@@ -187,7 +202,16 @@ class DesktopSurface:
         self._win().scroll(direction, "line", amount)
 
     def screenshot(self) -> str:
-        return ""  # captured via panel/OS layer when needed
+        from friday.windows.real_backends import bitblt_capture
+        import tempfile, time
+        from pathlib import Path
+        path = Path(tempfile.gettempdir()) / \
+            f"jarvis-desktop-{int(time.time()*1000)}.png"
+        frame = bitblt_capture(out_path=str(path))
+        if not path.is_file() or path.stat().st_size == 0:
+            raise SurfaceUnavailable(
+                f"desktop capture empty ({frame.source})")
+        return str(path)
 
 
 # ------------------------------------------------------- OCR/vision fallback
@@ -203,15 +227,42 @@ class OcrFallback:
         if self._engine is None:
             try:
                 from rapidocr_onnxruntime import RapidOCR
-            except ImportError as exc:
-                raise SurfaceUnavailable(
-                    "rapidocr-onnxruntime not installed; OCR fallback "
-                    "unavailable") from exc
-            self._engine = RapidOCR()
+                self._engine = RapidOCR()
+            except ImportError:
+                return self._tesseract(image_path)
         result, _ = self._engine(image_path)
         rows = [{"ref": f"o{i}", "role": "text", "name": line[1],
                  "bounds": (line[0][0][0], line[0][0][1], 0, 0)}
                 for i, line in enumerate(result or [])]
+        obs = observation_from_uia("ocr", rows)
+        return Observation(surface=obs.surface, title=obs.title,
+                           elements=obs.elements, text=obs.text,
+                           source="ocr")
+
+
+    def _tesseract(self, image_path: str) -> Observation:
+        """Real OCR fallback #2: pytesseract + Tesseract binary."""
+        try:
+            import pytesseract
+            from PIL import Image
+        except ImportError as exc:
+            raise SurfaceUnavailable(
+                "no OCR backend: install rapidocr-onnxruntime or "
+                "pytesseract+Tesseract; structure-first surfaces "
+                "remain primary") from exc
+        try:
+            data = pytesseract.image_to_data(
+                Image.open(image_path),
+                output_type=pytesseract.Output.DICT)
+        except Exception as exc:
+            raise SurfaceUnavailable(f"tesseract OCR failed: {exc}")
+        rows = []
+        for i, text in enumerate(data.get("text", [])):
+            if str(text).strip():
+                rows.append({
+                    "ref": f"o{i}", "role": "text", "name": text,
+                    "bounds": (data["left"][i], data["top"][i],
+                               data["width"][i], data["height"][i])})
         obs = observation_from_uia("ocr", rows)
         return Observation(surface=obs.surface, title=obs.title,
                            elements=obs.elements, text=obs.text,
