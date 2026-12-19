@@ -29,6 +29,10 @@ from friday.profile import (
     ProfileGate,
     ProfileStore,
 )
+from friday.brain import (
+    GoalPlanner, Job, PrivacyRouter, ProfileMemory, QuotaLedger,
+    Scheduler, slots_from_profile,
+)
 from friday.human import (
     HumanOperator, KillSwitch, RoutineStep, RoutineStore,
 )
@@ -71,7 +75,8 @@ class PanelState:
     def __init__(self, profile: Optional[Profile] = None,
                  store: Optional[ProfileStore] = None,
                  broker: Optional[CredentialBroker] = None,
-                 surface: Any = None) -> None:
+                 surface: Any = None,
+                 model_router: Any = None) -> None:
         root = os.getenv("JARVIS_PROFILES_ROOT") or None
         if store is None and root is None and \
                 os.getenv("FRIDAY_DRY_RUN") == "1":
@@ -111,6 +116,44 @@ class PanelState:
                           on_orb=lambda s: setattr(
                               self, "orb_state", OrbState(s)))
             if surface is not None else None)
+        # Slice 4 brain: memory, quota, planner, scheduler. All state
+        # in the profile folder; model router injected by runtime
+        # when provider keys exist, planner honestly reports
+        # needs_model until then.
+        self.memory = ProfileMemory(profile_dir)
+        self.quota = QuotaLedger(profile_dir)
+        self.privacy_router = (
+            PrivacyRouter(model_router, self.profile, self.quota)
+            if model_router is not None else None)
+        self.planner = GoalPlanner(
+            fastpath=self.fastpath, routines=self.routines,
+            privacy_router=self.privacy_router)
+        self.scheduler = Scheduler(
+            profile_dir, self.gate, runner=self._run_job,
+            notify=lambda title, body: setattr(
+                self, "orb_state", OrbState.WAITING))
+
+    def _run_job(self, job: Job) -> dict:
+        """Scheduled work through the same fast path / operator."""
+        fast = self.fastpath.route(job.goal)
+        steps = _FAST_STEPS.get(fast.routine) if fast.handled else None
+        if self.operator is not None and steps:
+            result = self.operator.run(job.goal, job.toggle, steps)
+            self.memory.add_event(
+                f"Scheduled: {job.goal} -> {result.status}",
+                kind="scheduled")
+            return {"status": result.status, "detail": result.detail}
+        plan = self.planner.plan_sync(job.goal)
+        if self.operator is not None and plan.steps:
+            result = self.operator.run(job.goal, plan.toggle,
+                                       plan.steps)
+            self.memory.add_event(
+                f"Scheduled: {job.goal} -> {result.status}",
+                kind="scheduled")
+            return {"status": result.status, "detail": result.detail}
+        return {"status": "queued",
+                "detail": plan.rationale or
+                "no surface attached on this machine yet"}
 
     def save(self) -> None:
         self.store.save(self.profile)
@@ -181,6 +224,27 @@ class OperatorRun(BaseModel):
     goal: str
     toggle: str = "browser"
     steps: Optional[List[OperatorStep]] = None
+
+
+class JobCreate(BaseModel):
+    goal: str
+    toggle: str = "browser"
+    kind: str = "once"
+    run_at: Optional[float] = None
+    interval_seconds: Optional[int] = None
+    daily_time: str = ""
+    watch_path: str = ""
+    missed_policy: str = "run_once"
+
+
+class MemoryCreate(BaseModel):
+    kind: str = "fact"               # fact | event | preference
+    text: str
+    source: str = "user"
+
+
+class MemoryUpdate(BaseModel):
+    text: str
 
 
 # Fast-path routines as human GUI steps: open the site in the real
@@ -308,6 +372,8 @@ def build_router(ctx, auth) -> APIRouter:
     # -- commands & operator tasks ---------------------------------------
     @router.post("/command", dependencies=[Depends(auth)])
     async def submit_command(req: CommandSubmit) -> dict:
+        panel.memory.add_event(f"Command: {req.text}", kind="command",
+                               source="user")
         fast = panel.fastpath.route(req.text)
         if fast.handled:
             panel.orb_state = OrbState.ACTING
@@ -378,6 +444,106 @@ def build_router(ctx, auth) -> APIRouter:
         except ValueError:
             raise HTTPException(422, f"unknown orb state: {update.state}")
         return {"state": panel.orb_state.value}
+
+    # -- brain: planner, scheduler, memory (slice 4) ---------------------
+    @router.post("/brain/plan", dependencies=[Depends(auth)])
+    async def brain_plan(req: CommandSubmit) -> dict:
+        context = "; ".join(
+            item["text"] for item in panel.memory.search(req.text,
+                                                        limit=5))
+        plan = panel.planner.plan_sync(req.text,
+                                       memory_context=context)
+        return {"plan": plan.to_dict()}
+
+    @router.get("/brain/quota", dependencies=[Depends(auth)])
+    async def brain_quota() -> dict:
+        return {"quota": panel.quota.view(
+            slots_from_profile(panel.profile))}
+
+    @router.get("/jobs", dependencies=[Depends(auth)])
+    async def list_jobs() -> dict:
+        return {"jobs": [j.to_dict() for j in panel.scheduler.list(
+            include_done=True)]}
+
+    @router.post("/jobs", dependencies=[Depends(auth)])
+    async def create_job(req: JobCreate) -> dict:
+        try:
+            job = panel.scheduler.create(Job(
+                goal=req.goal, toggle=req.toggle, kind=req.kind,
+                run_at=req.run_at,
+                interval_seconds=req.interval_seconds,
+                daily_time=req.daily_time, watch_path=req.watch_path,
+                missed_policy=req.missed_policy))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        return {"job": job.to_dict()}
+
+    @router.delete("/jobs/{job_id}", dependencies=[Depends(auth)])
+    async def cancel_job(job_id: str) -> dict:
+        if not panel.scheduler.cancel(job_id):
+            raise HTTPException(404, "no such active job")
+        return {"cancelled": job_id}
+
+    @router.post("/jobs/run-due", dependencies=[Depends(auth)])
+    async def run_due_jobs() -> dict:
+        return {"results": panel.scheduler.run_due()}
+
+    @router.get("/notifications", dependencies=[Depends(auth)])
+    async def list_notifications() -> dict:
+        return {"notifications": panel.scheduler.notifications()}
+
+    @router.post("/notifications/{ref}/read",
+                 dependencies=[Depends(auth)])
+    async def read_notification(ref: str) -> dict:
+        if not panel.scheduler.mark_read(ref):
+            raise HTTPException(404, "no such notification")
+        return {"read": ref}
+
+    @router.get("/memory", dependencies=[Depends(auth)])
+    async def memory_view(q: str = "", kind: str = "fact") -> dict:
+        if q:
+            return {"results": panel.memory.search(q),
+                    "counts": panel.memory.counts()}
+        if kind not in ("fact", "event", "preference"):
+            raise HTTPException(422, f"unknown memory kind: {kind}")
+        return {"items": panel.memory.list_items(kind),
+                "counts": panel.memory.counts()}
+
+    @router.post("/memory", dependencies=[Depends(auth)])
+    async def memory_add(req: MemoryCreate) -> dict:
+        if req.kind == "fact":
+            ref = panel.memory.add_fact(req.text, source=req.source)
+            return {"id": ref, "duplicate": ref is None}
+        if req.kind == "event":
+            return {"id": panel.memory.add_event(
+                req.text, source=req.source)}
+        if req.kind == "preference":
+            if "=" not in req.text:
+                raise HTTPException(
+                    422, "preference text must be key=value")
+            key, value = req.text.split("=", 1)
+            panel.memory.set_preference(key.strip(), value.strip(),
+                                        source=req.source)
+            return {"id": key.strip()}
+        raise HTTPException(422, f"unknown memory kind: {req.kind}")
+
+    @router.put("/memory/{kind}/{ref}", dependencies=[Depends(auth)])
+    async def memory_update(kind: str, ref: str,
+                            req: MemoryUpdate) -> dict:
+        if kind not in ("fact", "event", "preference"):
+            raise HTTPException(422, f"unknown memory kind: {kind}")
+        if not panel.memory.update(kind, ref, req.text):
+            raise HTTPException(404, "no such memory item")
+        return {"updated": ref}
+
+    @router.delete("/memory/{kind}/{ref}",
+                   dependencies=[Depends(auth)])
+    async def memory_delete(kind: str, ref: str) -> dict:
+        if kind not in ("fact", "event", "preference"):
+            raise HTTPException(422, f"unknown memory kind: {kind}")
+        if not panel.memory.delete(kind, ref):
+            raise HTTPException(404, "no such memory item")
+        return {"deleted": ref}
 
     return router
 

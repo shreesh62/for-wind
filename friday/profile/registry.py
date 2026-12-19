@@ -133,5 +133,22 @@ def core_registry() -> SettingsRegistry:
                     "Local model name; empty = auto-tuned to this laptop"),
         SettingSpec("cloud.queue_enabled", "bool", False,
                     "Queue work in the cloud while the laptop is off"),
+        # Brain provider slots (slice 4): personal data goes to the
+        # personal slot (local / no-train free tier), public research
+        # to the public slot. Keys live in the credential broker.
+        SettingSpec("brain.personal_provider", "str", "local",
+                    "Provider for personal tasks (local or no-train)"),
+        SettingSpec("brain.public_provider", "str", "gemini",
+                    "Provider for public research tasks"),
+        SettingSpec("brain.personal_model", "str", "",
+                    "Personal-slot model; empty = provider default"),
+        SettingSpec("brain.public_model", "str", "",
+                    "Public-slot model; empty = provider default"),
+        SettingSpec("brain.personal_daily_quota", "int", 200,
+                    "Personal provider requests per day (free tier)",
+                    minimum=1, maximum=100000),
+        SettingSpec("brain.public_daily_quota", "int", 500,
+                    "Public provider requests per day (free tier)",
+                    minimum=1, maximum=100000),
     ])
     return reg

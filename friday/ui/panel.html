@@ -98,6 +98,24 @@
        Passwords live in Windows Credential Manager; Jarvis uses them
        without ever seeing them.</p>
   </section>
+
+  <section>
+    <h2>Scheduled &amp; proactive</h2>
+    <div id="jobs" class="muted">No scheduled jobs yet.</div>
+    <div id="notifications"></div>
+  </section>
+
+  <section>
+    <h2>Memory</h2>
+    <div class="row">
+      <input id="memq" placeholder="Search what Jarvis remembers…"
+             autocomplete="off">
+      <button id="memsearch" class="ghost">Search</button>
+    </div>
+    <div id="memory" class="muted"></div>
+    <p class="muted">Everything Jarvis knows is listed here, editable
+       and deletable. If it is not here, Jarvis does not know it.</p>
+  </section>
 </main>
 
 <div id="wizard"><div class="box">
@@ -189,8 +207,45 @@ async function refresh() {
       await api(`/api/panel/approvals/${el.dataset.id}/decide`,
         {method:"POST", body: JSON.stringify({decision: el.dataset.decide})});
       refresh(); });
+  const {jobs} = await api("/api/panel/jobs");
+  const active = jobs.filter(j => j.status === "active");
+  $("jobs").innerHTML = active.length ? active.map(j =>
+    `<div class="toggle"><span>${j.goal}
+       <span class="muted">${j.kind}${j.daily_time ? " " + j.daily_time : ""}</span></span>
+     <button class="ghost" data-cancel-job="${j.id}">Cancel</button></div>`
+    ).join("") : "No scheduled jobs yet.";
+  document.querySelectorAll("[data-cancel-job]").forEach(el =>
+    el.onclick = async () => {
+      await api("/api/panel/jobs/" + el.dataset.cancelJob,
+        {method: "DELETE"}); refresh(); });
+  const {notifications} = await api("/api/panel/notifications");
+  $("notifications").innerHTML = notifications.filter(n => !n.read)
+    .map(n => `<div class="approval"><span><b>${n.title}</b>
+       <span class="muted">${n.body || ""}</span></span>
+     <button class="ghost" data-read="${n.id}">Done</button></div>`).join("");
+  document.querySelectorAll("[data-read]").forEach(el =>
+    el.onclick = async () => {
+      await api(`/api/panel/notifications/${el.dataset.read}/read`,
+        {method: "POST"}); refresh(); });
   if (!profile.onboarded) startWizard();
 }
+
+$("memsearch").onclick = async () => {
+  const q = $("memq").value.trim();
+  const r = await api("/api/panel/memory" +
+    (q ? "?q=" + encodeURIComponent(q) : ""));
+  const items = r.results || r.items || [];
+  $("memory").innerHTML = items.length ? items.map(i =>
+    `<div class="toggle"><span>${i.text}
+       <span class="muted">${i.kind} · ${i.source}</span></span>
+     <button class="ghost" data-forget="${i.kind}:${i.id}">Forget</button></div>`
+    ).join("") : "Nothing remembered yet.";
+  document.querySelectorAll("[data-forget]").forEach(el =>
+    el.onclick = async () => {
+      const [kind, id] = el.dataset.forget.split(":");
+      await api(`/api/panel/memory/${kind}/${id}`, {method: "DELETE"});
+      $("memsearch").click(); });
+};
 
 $("send").onclick = async () => {
   const text = $("cmd").value.trim(); if (!text) return;

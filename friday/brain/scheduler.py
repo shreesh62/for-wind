@@ -1,0 +1,297 @@
+"""Scheduler + watchers: proactive work through the same operator.
+
+Jobs live in the profile folder (SQLite). One-time, recurring
+interval, daily-at-time, and file-change watcher jobs. Missed jobs
+(laptop was off/asleep) catch up once or skip, per job policy --
+never burst-fire ten missed runs at wake.
+
+Every run goes through the same nine toggles and gateway as a
+command typed by the user: proactive_scheduled governs whether
+JARVIS may act unprompted at all, and the job's own toggle governs
+the capability. Notifications land in the panel/orb inbox; no
+third-party app is required to hear about finished work.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from friday.profile.autonomy import ProfileGate
+from friday.profile.model import TOGGLES
+
+JOB_KINDS = ("once", "interval", "daily", "watch_file")
+MISSED_POLICIES = ("run_once", "skip")
+
+
+@dataclass
+class Job:
+    goal: str
+    toggle: str = "browser"
+    kind: str = "once"
+    run_at: Optional[float] = None        # once: epoch
+    interval_seconds: Optional[int] = None
+    daily_time: str = ""                  # daily: "HH:MM" local
+    watch_path: str = ""                  # watch_file: path to watch
+    missed_policy: str = "run_once"
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    next_run: Optional[float] = None
+    last_run: Optional[float] = None
+    last_status: str = ""
+    status: str = "active"                # active|cancelled|done
+    watch_state: str = ""                 # last seen file fingerprint
+    created_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict:
+        return {k: getattr(self, k) for k in (
+            "id", "goal", "toggle", "kind", "run_at", "interval_seconds",
+            "daily_time", "watch_path", "missed_policy", "next_run",
+            "last_run", "last_status", "status", "created_at")}
+
+
+def _next_daily(daily_time: str, now: float) -> float:
+    hour, minute = (int(x) for x in daily_time.split(":"))
+    dt = datetime.fromtimestamp(now).replace(
+        hour=hour, minute=minute, second=0, microsecond=0)
+    if dt.timestamp() <= now:
+        dt += timedelta(days=1)
+    return dt.timestamp()
+
+
+def _fingerprint(path: str) -> str:
+    p = Path(path)
+    try:
+        stat = p.stat()
+        head = p.read_bytes()[:65536] if p.is_file() else b""
+    except OSError:
+        return "missing"
+    digest = hashlib.sha256(head).hexdigest()[:16]
+    return f"{stat.st_mtime:.0f}:{stat.st_size}:{digest}"
+
+
+class Scheduler:
+    def __init__(self, profile_dir: Path, gate: ProfileGate, *,
+                 runner: Optional[Callable[[Job], Dict[str, Any]]] = None,
+                 notify: Optional[Callable[[str, str], None]] = None,
+                 clock: Callable[[], float] = time.time,
+                 missed_grace_seconds: float = 900) -> None:
+        self.path = Path(profile_dir) / "brain.db"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.gate = gate
+        self.runner = runner
+        self.notify = notify or (lambda title, body: None)
+        self.clock = clock
+        self.missed_grace = missed_grace_seconds
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(str(self.path),
+                                     check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY, goal TEXT, toggle TEXT, kind TEXT,
+                run_at REAL, interval_seconds INTEGER, daily_time TEXT,
+                watch_path TEXT, missed_policy TEXT, next_run REAL,
+                last_run REAL, last_status TEXT, status TEXT,
+                watch_state TEXT, created_at REAL);
+            CREATE TABLE IF NOT EXISTS notifications (
+                id TEXT PRIMARY KEY, ts REAL, title TEXT, body TEXT,
+                read INTEGER DEFAULT 0);
+            """)
+        self._conn.commit()
+
+    # -- CRUD ---------------------------------------------------------------
+    def create(self, job: Job) -> Job:
+        if job.toggle not in TOGGLES:
+            raise ValueError(f"unknown toggle: {job.toggle}")
+        if job.kind not in JOB_KINDS:
+            raise ValueError(f"unknown job kind: {job.kind}")
+        if job.missed_policy not in MISSED_POLICIES:
+            raise ValueError(f"unknown missed policy: {job.missed_policy}")
+        now = self.clock()
+        if job.kind == "once":
+            if job.run_at is None:
+                raise ValueError("once job needs run_at")
+            job.next_run = job.run_at
+        elif job.kind == "interval":
+            if not job.interval_seconds or job.interval_seconds < 60:
+                raise ValueError("interval job needs interval_seconds>=60")
+            job.next_run = job.run_at or (now + job.interval_seconds)
+        elif job.kind == "daily":
+            if not job.daily_time:
+                raise ValueError("daily job needs daily_time HH:MM")
+            job.next_run = _next_daily(job.daily_time, now)
+        elif job.kind == "watch_file":
+            if not job.watch_path:
+                raise ValueError("watch_file job needs watch_path")
+            job.watch_state = _fingerprint(job.watch_path)
+            job.next_run = None
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (job.id, job.goal, job.toggle, job.kind, job.run_at,
+                 job.interval_seconds, job.daily_time, job.watch_path,
+                 job.missed_policy, job.next_run, job.last_run,
+                 job.last_status, job.status, job.watch_state,
+                 job.created_at))
+            self._conn.commit()
+        return job
+
+    def _row_job(self, row: sqlite3.Row) -> Job:
+        return Job(goal=row["goal"], toggle=row["toggle"],
+                   kind=row["kind"], run_at=row["run_at"],
+                   interval_seconds=row["interval_seconds"],
+                   daily_time=row["daily_time"] or "",
+                   watch_path=row["watch_path"] or "",
+                   missed_policy=row["missed_policy"], id=row["id"],
+                   next_run=row["next_run"], last_run=row["last_run"],
+                   last_status=row["last_status"] or "",
+                   status=row["status"],
+                   watch_state=row["watch_state"] or "",
+                   created_at=row["created_at"])
+
+    def list(self, *, include_done: bool = False) -> List[Job]:
+        sql = "SELECT * FROM jobs"
+        if not include_done:
+            sql += " WHERE status='active'"
+        sql += " ORDER BY COALESCE(next_run, created_at)"
+        return [self._row_job(r) for r in self._conn.execute(sql)]
+
+    def get(self, job_id: str) -> Optional[Job]:
+        row = self._conn.execute(
+            "SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        return self._row_job(row) if row else None
+
+    def cancel(self, job_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE jobs SET status='cancelled'"
+                " WHERE id=? AND status='active'", (job_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def _save(self, job: Job) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE jobs SET next_run=?, last_run=?, last_status=?,"
+                " status=?, watch_state=? WHERE id=?",
+                (job.next_run, job.last_run, job.last_status,
+                 job.status, job.watch_state, job.id))
+            self._conn.commit()
+
+    # -- notifications --------------------------------------------------------
+    def add_notification(self, title: str, body: str = "") -> str:
+        ref = uuid.uuid4().hex[:12]
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO notifications VALUES(?,?,?,?,0)",
+                (ref, self.clock(), title, body))
+            self._conn.commit()
+        self.notify(title, body)
+        return ref
+
+    def notifications(self, *, unread_only: bool = False) -> List[dict]:
+        sql = "SELECT * FROM notifications"
+        if unread_only:
+            sql += " WHERE read=0"
+        sql += " ORDER BY ts DESC LIMIT 50"
+        return [{"id": r["id"], "ts": r["ts"], "title": r["title"],
+                 "body": r["body"], "read": bool(r["read"])}
+                for r in self._conn.execute(sql)]
+
+    def mark_read(self, ref: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE notifications SET read=1 WHERE id=?", (ref,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # -- running ---------------------------------------------------------------
+    def due(self, now: Optional[float] = None) -> List[Job]:
+        now = self.clock() if now is None else now
+        return [j for j in self.list()
+                if j.kind != "watch_file" and j.next_run is not None
+                and j.next_run <= now]
+
+    def run_due(self, now: Optional[float] = None) -> List[dict]:
+        """Run everything due (incl. file watchers). Returns results.
+
+        Governance: proactive_scheduled toggle first (may JARVIS act
+        unprompted at all?), then the job's own toggle. Denied or
+        approval-needed jobs are reported + notified, never forced.
+        """
+        now = self.clock() if now is None else now
+        results: List[dict] = []
+        for job in self.list():
+            trigger = ""
+            if job.kind == "watch_file":
+                current = _fingerprint(job.watch_path)
+                if current != job.watch_state:
+                    trigger = "file changed"
+                    job.watch_state = current
+                    self._save(job)
+                else:
+                    continue
+            elif job.next_run is None or job.next_run > now:
+                continue
+            else:
+                trigger = "due"
+                missed = now - job.next_run > self.missed_grace
+                if missed and job.missed_policy == "skip":
+                    self._advance(job, now, "skipped (missed)")
+                    results.append({"job": job.id, "goal": job.goal,
+                                    "status": "skipped_missed"})
+                    continue
+            results.append(self._run_one(job, now, trigger))
+        return results
+
+    def _run_one(self, job: Job, now: float, trigger: str) -> dict:
+        for toggle, action in (
+                ("proactive_scheduled", f"scheduled:{job.goal}"),
+                (job.toggle, f"operator:{job.goal}")):
+            decision = self.gate.check(toggle, action)
+            if not decision.allowed:
+                status = ("needs_approval" if decision.needs_approval
+                          else "denied")
+                self.add_notification(
+                    f"Scheduled task {status}: {job.goal}",
+                    decision.reason)
+                self._advance(job, now, status)
+                return {"job": job.id, "goal": job.goal,
+                        "status": status, "detail": decision.reason}
+        if self.runner is None:
+            self._advance(job, now, "queued")
+            return {"job": job.id, "goal": job.goal, "status": "queued",
+                    "detail": "no operator runtime attached yet"}
+        try:
+            outcome = self.runner(job) or {}
+            status = str(outcome.get("status", "done"))
+            detail = str(outcome.get("detail", ""))
+        except Exception as exc:  # job failure is data, not a crash
+            status, detail = "error", f"{type(exc).__name__}: {exc}"
+        self.add_notification(f"Scheduled task {status}: {job.goal}",
+                              detail)
+        self._advance(job, now, status)
+        return {"job": job.id, "goal": job.goal, "status": status,
+                "detail": detail, "trigger": trigger}
+
+    def _advance(self, job: Job, now: float, status: str) -> None:
+        job.last_run = now
+        job.last_status = status
+        if job.kind == "once":
+            job.status = "done"
+            job.next_run = None
+        elif job.kind == "interval":
+            # From now, never burst-fire missed intervals.
+            job.next_run = now + (job.interval_seconds or 3600)
+        elif job.kind == "daily":
+            job.next_run = _next_daily(job.daily_time, now)
+        self._save(job)

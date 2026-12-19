@@ -95,3 +95,15 @@ JARVIS just uses Gmail in Chrome. Kill switch: `POST /api/panel/kill`.
 Operator API: `POST /api/panel/operator/run`, `GET /api/panel/routines`.
 On your PC the runtime attaches the real Chrome/desktop surface; until
 then operator tasks queue honestly instead of pretending to act.
+
+## Brain, scheduler, memory (slice 4)
+
+Novel goals are decomposed by the planner only after fast path and
+learned routines miss; model access is privacy-routed (personal
+slot vs public slot) with a free-tier quota ledger. Scheduled and
+proactive jobs (once, recurring, daily, file-change watchers) run
+through the same operator and toggles, with missed-job catch-up.
+Memory is one SQLite file in your profile: events, facts with
+source/date, preferences, full-text search including Hindi/Marathi,
+nightly consolidation, and a Memory screen where everything is
+visible, editable and deletable. See `docs/brain.md`.
