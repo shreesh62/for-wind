@@ -5,7 +5,7 @@ Two routers, one coherent surface:
 - Request router (original): classifies intent, JARVIS vs FRIDAY
   mode, complexity levels. Default to JARVIS.
 - Model router (slice 6): which thinking model serves a role --
-  provider registry (NVIDIA, Groq, Gemini, Cloudflare, OpenRouter,
+  provider registry (NVIDIA, Gemini, Cloudflare, OpenRouter,
   SambaNova, local llama.cpp/Ollama), paste-key vault via the
   credential broker, quota ledger, circuit breaker, privacy ->
   capability -> quota -> score routing, auto model lifecycle, and

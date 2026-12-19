@@ -152,6 +152,13 @@ class OpenAIAdapter:
                            max_tokens: Optional[int] = None,
                            reasoning: Optional[str] = None,
                            structured: bool = False) -> Dict[str, Any]:
+        # HARD free guard (owner rule: always free models).
+        # OpenRouter paid ids never leave this process.
+        if ("free_suffix_models" in self.spec.quirks
+                and not model_id.endswith(":free")):
+            raise ValueError(
+                f"refused non-free model for {self.spec.id}: "
+                f"{model_id}")
         budget = ROLE_BUDGETS[role]
         payload: Dict[str, Any] = {
             "model": model_id,
@@ -176,6 +183,13 @@ class OpenAIAdapter:
                 and effort == "low"):
             payload["chat_template_kwargs"] = {
                 "enable_thinking": False}
+        # Real OpenRouter test 2026-12-20: NVIDIA Lightning via
+        # OpenRouter ignored reasoning exclude/low and reasoning
+        # tokens ate max_tokens (content empty). reasoning
+        # effort=none fixed it: classifier 0.54s correct.
+        if ("openrouter_reasoning_none" in self.spec.quirks
+                and effort == "low"):
+            payload["reasoning"] = {"effort": "none"}
         if tools:
             payload["tools"] = tools
             if tool_choice is not None:
@@ -235,6 +249,11 @@ class OpenAIAdapter:
     def embeddings(self, model_id: str, inputs: List[str], *,
                    input_type: str = "passage",
                    timeout_s: float = 10.0) -> ChatResult:
+        if ("free_suffix_models" in self.spec.quirks
+                and not model_id.endswith(":free")):
+            raise ValueError(
+                f"refused non-free model for {self.spec.id}: "
+                f"{model_id}")
         payload: Dict[str, Any] = {"model": model_id, "input": inputs}
         if "input_type_embeddings" in self.spec.quirks:
             payload["input_type"] = input_type

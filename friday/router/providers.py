@@ -275,10 +275,28 @@ SEED_PROVIDERS: List[ProviderSpec] = [
                     "the small daily free quota."),
         quota=QuotaSpec(rpm=20, rpd=50, reset_tz="UTC",
                         failed_counts=True, concurrency=1),
-        quirks=("free_suffix_models",),
+        quirks=("free_suffix_models",
+                "openrouter_reasoning_none"),
         models=[
-            _m("meta-llama/llama-3.3-70b-instruct:free",
-               [Role.EXECUTOR, Role.PLANNER], quality=0.75),
+            # Verified live 2026-12-20 with Shreesh's key:
+            # NVIDIA is integrated on OpenRouter. Lightning
+            # reasoning=none classifier 0.54s/planner 1.65s/
+            # coder 1.82s; Ultra DEGRADED 400 (same upstream);
+            # Super VL text ok, image 503 safety screening;
+            # GLM/Gemma free 429 upstream shared pool.
+            _m("nvidia/nemotron-3.5-lightning:free",
+               [Role.CLASSIFIER, Role.EXECUTOR, Role.PLANNER,
+                Role.CODER], 262144, quality=0.85),
+            _m("nvidia/nemotron-3.5-super-vl:free",
+               [Role.VISION], 1048576, ("text", "image"), 0.6),
+            _m("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+               [Role.EXECUTOR, Role.CLASSIFIER], quality=0.7),
+            _m("z-ai/glm-5.3:free",
+               [Role.CODER, Role.PLANNER], quality=0.6),
+            _m("google/gemma-4-31b-it:free",
+               [Role.PLANNER, Role.EXECUTOR], quality=0.6),
+            _m("nvidia/nemotron-3-ultra-550b-a55b:free",
+               [Role.PLANNER], 1048576, quality=0.4),
         ]),
     ProviderSpec(
         id="sambanova", name="SambaNova",
