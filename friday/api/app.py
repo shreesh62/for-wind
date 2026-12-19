@@ -1,10 +1,10 @@
-"""FRIDAY API — FastAPI backend for desktop and mobile clients.
+"""JARVIS API — FastAPI backend for desktop and mobile clients.
 
 API-first architecture (ADR-017). All business logic in the backend.
 Frontends are thin clients that consume these contracts.
 
 Structure:
-    friday/api/
+    friday/api/  (historical package name; product is JARVIS)
     ├── app.py            ← this file (assembly)
     ├── dependencies.py   ← AppContext, auth
     ├── schemas/          ← Pydantic contracts
@@ -41,18 +41,18 @@ from friday.api.routes import (
 )
 
 
-def create_friday_api(
+def create_jarvis_api(
     bridge=None,
     memory=None,
     model_router=None,
     api_key: Optional[str] = None,
     panel=None,
 ) -> FastAPI:
-    """Create the FRIDAY FastAPI application.
+    """Create the JARVIS FastAPI application.
 
     Args:
-        bridge: FridayBridge for command execution
-        memory: FridayMemory for memory access
+        bridge: command execution bridge
+        memory: memory access
         model_router: ModelRouter for model info
         api_key: Required API key (defaults to REMOTE_API_KEY env)
 
@@ -73,15 +73,16 @@ def create_friday_api(
         yield
 
     app = FastAPI(
-        title="FRIDAY API",
-        description="AI Operating System — backend platform for desktop and mobile clients",
+        title="JARVIS API",
+        description="JARVIS personal assistant — backend for desktop and mobile clients",
         version="0.1.0",
         lifespan=lifespan,
     )
 
     # CORS: localhost/Tauri origins by default; widen only via explicit env
     # list (comma-separated) for e.g. a mobile dashboard on the LAN.
-    _cors_env = os.getenv("FRIDAY_CORS_ORIGINS", "").strip()
+    _cors_env = (os.getenv("JARVIS_CORS_ORIGINS", "")
+                 or os.getenv("FRIDAY_CORS_ORIGINS", "")).strip()
     _cors_origins = (
         [o.strip() for o in _cors_env.split(",") if o.strip()]
         if _cors_env
@@ -119,4 +120,23 @@ def create_friday_api(
     app.include_router(panel_routes.build_router(ctx, auth))
     app.include_router(panel_routes.build_ui_router())
 
+    @app.middleware("http")
+    async def _guard(request, call_next):
+        length = request.headers.get("content-length")
+        if length and length.isdigit() and int(length) > 1_000_000:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(
+                {"detail": "request body too large (1 MB limit)"},
+                status_code=413)
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options",
+                                    "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
+
     return app
+
+
+# Migration-safe alias: old imports keep working.
+create_friday_api = create_jarvis_api

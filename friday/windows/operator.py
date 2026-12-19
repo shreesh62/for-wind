@@ -53,8 +53,8 @@ class WindowsOperator:
             attempts: Dict[Rung, Callable[[], str]],
             *, locked: bool = False, captcha: bool = False,
             payment: bool = False, elevated_target: bool = False,
-            foreground_before: int = 0,
-            foreground_after: Callable[[], int] = lambda: 0
+            foreground_before: Optional[int] = None,
+            foreground_after: Optional[Callable[[], int]] = None
             ) -> WindowsTaskResult:
         if self.kill_switch.tripped:
             return WindowsTaskResult(
@@ -87,9 +87,20 @@ class WindowsOperator:
             else:
                 wrapped[rung] = fn
         result: LadderResult = walk_ladder(wrapped)
-        disturbed = (foreground_before != 0
-                     and foreground_after() not in (0, foreground_before)
-                     and result.rung is not Rung.FOREGROUND)
+        if result.rung is Rung.FOREGROUND:
+            disturbed = False
+        elif foreground_before is None or foreground_after is None:
+            # No snapshot source: cannot claim zero disturbance.
+            return WindowsTaskResult(
+                goal, False, route=route,
+                evidence="background disturbance unverified: no "
+                "foreground snapshot source attached; result not "
+                "trusted as background-safe",
+                attempts=result.attempts,
+                human_lane=result.human_lane,
+                foreground_disturbed=False)
+        else:
+            disturbed = foreground_after() != foreground_before
         return WindowsTaskResult(
             goal, result.ok and not disturbed, route=route,
             evidence=(result.evidence if not disturbed else

@@ -29,7 +29,9 @@ class AppContext:
 
 def _unauthenticated_local_allowed() -> bool:
     """Explicit opt-in for local-only development without an API key."""
-    return os.getenv("FRIDAY_ALLOW_UNAUTHENTICATED_LOCAL", "") == "1"
+    return (os.getenv("JARVIS_ALLOW_UNAUTHENTICATED_LOCAL", "") == "1"
+            or os.getenv("FRIDAY_ALLOW_UNAUTHENTICATED_LOCAL", "")
+            == "1")
 
 
 def make_auth_dependency(api_key: str):
@@ -37,7 +39,7 @@ def make_auth_dependency(api_key: str):
 
     Fail closed: with no key configured, requests are rejected unless the
     operator explicitly opts in to unauthenticated local use via
-    FRIDAY_ALLOW_UNAUTHENTICATED_LOCAL=1. An unconfigured key is never an
+    JARVIS_ALLOW_UNAUTHENTICATED_LOCAL=1. An unconfigured key is never an
     implicit approval.
     """
 

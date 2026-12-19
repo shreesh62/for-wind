@@ -1,4 +1,4 @@
-# FRIDAY — Quick Start
+# JARVIS — Quick Start
 
 ## Start the server
 
@@ -26,7 +26,7 @@ The API is at `http://127.0.0.1:8801` with interactive docs at `http://127.0.0.1
    ```bash
    chrome --remote-debugging-port=9222
    ```
-   Without this, FRIDAY falls back to fresh Chromium (no logins/extensions).
+   Without this, JARVIS falls back to fresh Chromium (no logins/extensions).
 
 ## Send a command
 
@@ -37,7 +37,7 @@ curl -X POST http://127.0.0.1:8801/api/command \
   -H "Content-Type: application/json" \
   -d '{"text": "What is quantum computing?"}'
 
-# Action (FRIDAY mode — researches, creates files, ~60-100s)
+# Action (JARVIS action mode — researches, creates files, ~60-100s)
 curl -X POST http://127.0.0.1:8801/api/command \
   -H "X-API-Key: your-api-key-here" \
   -H "Content-Type: application/json" \
@@ -47,7 +47,7 @@ curl -X POST http://127.0.0.1:8801/api/command \
 ## What happens
 
 - **Questions** route to JARVIS mode: fast LLM response, ~1s
-- **Actions** route to FRIDAY mode through the cognitive kernel:
+- **Actions** route to JARVIS action mode through the cognitive kernel:
   1. Requirements discovered (what must be true when done?)
   2. Capabilities planned (what steps achieve it?)
   3. Steps executed (search, navigate, generate, create files)
@@ -59,7 +59,7 @@ curl -X POST http://127.0.0.1:8801/api/command \
 ```
 User → POST /api/command → FridayBridge
   ├── JARVIS mode (questions) → LLM → response
-  └── FRIDAY mode (actions) → CognitiveKernel
+  └── JARVIS action mode (actions) → CognitiveKernel
        → GoalExecutionRuntime → Operator
             → RequirementsDiscovery (LLM: what must be true?)
             → OperatorPlanner (LLM: what capabilities needed?)
@@ -81,7 +81,7 @@ User → POST /api/command → FridayBridge
 
 ## Rollback
 
-Set `FRIDAY_USE_KERNEL_EXECUTION=0` in the environment to route goals through the
+Set `JARVIS_USE_KERNEL_EXECUTION=0` in the environment to route goals through the
 legacy Operator path (no kernel, no event log). Zero code change, instant.
 
 ## Run tests

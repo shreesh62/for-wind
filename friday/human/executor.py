@@ -110,9 +110,21 @@ class HumanOperator:
             return TaskResult(goal, False, status=status,
                               detail=decision.reason)
 
+        if self.kill.tripped:
+            return TaskResult(goal, False, status="killed",
+                              detail="kill switch tripped")
         lock = (self._foreground if lane == "foreground"
                 else self._background)
         with lock:
+            if self.kill.tripped:
+                return TaskResult(goal, False, status="killed",
+                                  detail="kill switch tripped")
+            decision = self.gate.check(toggle, f"operator:{goal}")
+            if not decision.allowed:
+                status = ("needs_approval" if decision.needs_approval
+                          else "denied")
+                return TaskResult(goal, False, status=status,
+                                  detail=decision.reason)
             return self._run_locked(goal, toggle, steps, replan)
 
     def _run_locked(self, goal, toggle, steps, replan) -> TaskResult:
@@ -174,6 +186,18 @@ class HumanOperator:
             if self.kill.tripped:
                 return StepResult(step, False, "killed", attempt), ""
             before = self.surface.observe()       # fresh eyes, always
+            if step.layout_hash and \
+                    step.layout_hash != before.layout_hash:
+                # Layout changed since routine was learned: do not
+                # blindly replay; fail so re-plan/invalidation runs.
+                last_evidence = (
+                    "layout changed since routine was learned "
+                    f"({step.layout_hash} != {before.layout_hash}); "
+                    "re-plan required")
+                if attempt == self.max_attempts:
+                    break
+                self._sleep(self.pace)
+                continue
             if not step.layout_hash:
                 step.layout_hash = before.layout_hash
             try:
@@ -251,12 +275,29 @@ class HumanOperator:
             return changed, ("evidence: surface changed to "
                              f"{after.title!r}") if changed else \
                 "open produced no observable change"
-        if step.action in ("read", "screenshot"):
-            return bool(output is not None), "evidence: output captured"
-        # click/type/key/scroll: observable change or typed value present
-        if step.action == "type" and step.text and \
-                after.contains(step.text):
-            return True, "evidence: typed text present"
-        changed = diff(before, after).changed
+        if step.action == "read":
+            ok = bool(output and str(output).strip())
+            return ok, ("evidence: text read" if ok
+                        else "read returned empty text")
+        if step.action == "screenshot":
+            return bool(output), "evidence: screenshot captured"
+        if step.action == "type" and step.text:
+            # Pre-existing text is not evidence: require it to be
+            # newly present or the surface to have changed.
+            newly = after.contains(step.text) and \
+                not before.contains(step.text)
+            changed = diff(before, after).changed
+            ok = newly or changed
+            return ok, ("evidence: typed text newly present"
+                        if newly else
+                        "evidence: surface changed after typing"
+                        if changed else
+                        "typed text was already present and nothing "
+                        "changed; no evidence typing landed")
+        # click/key/scroll: structural change (labels/title/url),
+        # not mere clock/notification text churn.
+        d = diff(before, after)
+        changed = bool(d.appeared or d.disappeared
+                       or d.title_changed or d.url_changed)
         return changed, ("evidence: layout changed" if changed
                          else "no observable change after action")

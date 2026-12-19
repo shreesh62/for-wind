@@ -38,25 +38,39 @@ HUMAN_ONLY_REASONS = ("captcha", "two_factor", "payment", "uac",
 # Terminal/PowerShell allowlist: read/query + safe machine verbs.
 # Anything else (delete, format, credential access, network exfil)
 # is refused here and must go through approval-gated routes.
+# Read/query verbs only. Process launch, clipboard writes and any
+# credential verb are NOT terminal-allowlisted: they go through the
+# approval-gated GUI/API routes. Get-Credential is explicitly out.
 TERMINAL_ALLOWLIST = (
-    r"^Get-[A-Za-z]+(\s|$)", r"^Test-Path\s", r"^winget\s+(list|show|search)\b",
-    r"^git\s+(status|log|diff|branch)\b", r"^ipconfig\b",
-    r"^ping\s", r"^where\.exe\s", r"^tasklist\b",
-    r"^Start-Process\s", r"^Set-Clipboard\s",
+    r"^Get-(Date|ChildItem|Item|Content|Process|Service|ComputerInfo|"
+    r"Location|Host|Uptime|Volume|Disk|NetAdapter|IPAddress)(\s|$)",
+    r"^Test-Path\s", r"^winget\s+(list|show|search)(\s|$)",
+    r"^git\s+(status|log|diff|branch)(\s|$)",
+    r"^ipconfig(\s+/all)?$", r"^ping\s+[A-Za-z0-9._-]+$",
+    r"^where\.exe\s+[A-Za-z0-9._-]+$", r"^tasklist(\s|$)",
 )
 _TERMINAL_DENY = re.compile(
     r"(?i)\b(remove-item|del|erase|format|shutdown|restart-computer|"
     r"invoke-expression|iex|downloadstring|net\s+user|reg\s+delete|"
-    r"cipher|vssadmin|bcdedit)\b")
+    r"cipher|vssadmin|bcdedit|get-credential|start-process|"
+    r"set-clipboard|invoke-command|invoke-webrequest|"
+    r"invoke-restmethod|curl|wget|powershell|cmd)\b")
+# Shell chaining / substitution / redirection anywhere = refused.
+_TERMINAL_META = re.compile(r"[;|&<>`$\n\r]|\$\(|\|\||&&")
 
 
 def terminal_allowed(command: str) -> dict:
     cmd = (command or "").strip()
+    if not cmd or _TERMINAL_META.search(cmd):
+        return {"allowed": False,
+                "reason": "empty or chained/substituted terminal "
+                          "command refused; one allowlisted verb only"}
     if _TERMINAL_DENY.search(cmd):
         return {"allowed": False,
                 "reason": "destructive/credential terminal verb "
                           "refused; use approval-gated route"}
-    if any(re.search(p, cmd) for p in TERMINAL_ALLOWLIST):
+    if any(re.search(p, cmd, re.IGNORECASE)
+           for p in TERMINAL_ALLOWLIST):
         return {"allowed": True, "reason": "allowlisted terminal verb"}
     return {"allowed": False,
             "reason": "not on terminal allowlist; GUI/API route "

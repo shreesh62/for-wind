@@ -135,7 +135,7 @@ class ProfileMemory:
         try:
             rows = self._conn.execute(
                 "SELECT kind, ref_id, text FROM memory_fts"
-                " WHERE memory_fts MATCH ? LIMIT ?",
+                " WHERE memory_fts MATCH ? ORDER BY rank LIMIT ?",
                 (match, limit * 2)).fetchall()
         except sqlite3.Error:
             rows = []
@@ -149,12 +149,13 @@ class ProfileMemory:
         # Substring fallback: catches Devanagari combining-mark and
         # partial-word cases FTS tokenisation misses.
         if len(results) < limit:
-            like = f"%{q}%"
+            like = "%" + q.replace("\\", "\\\\").replace(
+                "%", "\\%").replace("_", "\\_") + "%"
             for kind, table, idcol in (("event", "events", "id"),
                                        ("fact", "facts", "id")):
                 for row in self._conn.execute(
                         f"SELECT {idcol} AS ref, text, source FROM {table}"
-                        " WHERE text LIKE ? LIMIT ?",
+                        " WHERE text LIKE ? ESCAPE '\\' LIMIT ?",
                         (like, limit)).fetchall():
                     results.setdefault(
                         (kind, row["ref"]),
@@ -162,7 +163,7 @@ class ProfileMemory:
                          "text": row["text"], "source": row["source"]})
             for row in self._conn.execute(
                     "SELECT key, value, source FROM preferences"
-                    " WHERE key LIKE ? OR value LIKE ? LIMIT ?",
+                    " WHERE key LIKE ? ESCAPE '\\' OR value LIKE ? ESCAPE '\\' LIMIT ?",
                     (like, like, limit)).fetchall():
                 results.setdefault(
                     ("preference", row["key"]),
@@ -213,6 +214,10 @@ class ProfileMemory:
 
     # -- edit / delete (Memory screen) ------------------------------------
     def update(self, kind: str, ref: str, text: str) -> bool:
+        if kind not in KINDS:
+            raise ValueError(f"unknown memory kind: {kind}")
+        if not normalise(text):
+            raise ValueError("memory text must not be empty")
         with self._lock:
             if kind == "preference":
                 if self.get_preference(ref) is None:
@@ -221,9 +226,14 @@ class ProfileMemory:
                 return True
             table = "events" if kind == "event" else "facts"
             if kind == "fact":
-                cur = self._conn.execute(
-                    "UPDATE facts SET text=?, norm=? WHERE id=?",
-                    (text, normalise(text).lower(), ref))
+                try:
+                    cur = self._conn.execute(
+                        "UPDATE facts SET text=?, norm=? WHERE id=?",
+                        (text, normalise(text).lower(), ref))
+                except sqlite3.IntegrityError:
+                    self._conn.rollback()
+                    raise ValueError(
+                        "another fact already has that text")
             else:
                 cur = self._conn.execute(
                     f"UPDATE {table} SET text=? WHERE id=?", (text, ref))
@@ -234,6 +244,8 @@ class ProfileMemory:
             return True
 
     def delete(self, kind: str, ref: str) -> bool:
+        if kind not in KINDS:
+            raise ValueError(f"unknown memory kind: {kind}")
         with self._lock:
             table = {"event": "events", "fact": "facts",
                      "preference": "preferences"}[kind]

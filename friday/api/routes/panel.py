@@ -1,9 +1,10 @@
-"""Panel API (slice 2): profile, nine toggles, approvals, commands.
+"""JARVIS panel API: profile, nine toggles, approvals, commands.
 
 Everything the orb/panel UI needs, nothing more. Auth is the existing
 fail-closed dependency; local dev opt-in only via
-FRIDAY_ALLOW_UNAUTHENTICATED_LOCAL=1. Credential endpoints return
-handles and audit events only -- values never leave the broker.
+JARVIS_ALLOW_UNAUTHENTICATED_LOCAL=1 (legacy FRIDAY_ alias accepted).
+Credential endpoints return handles and audit events only -- values
+never leave the broker.
 """
 
 from __future__ import annotations
@@ -15,9 +16,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from friday.profile import (
     PRESETS,
@@ -80,20 +81,29 @@ class PanelState:
                  router_transport: Any = None) -> None:
         root = os.getenv("JARVIS_PROFILES_ROOT") or None
         if store is None and root is None and \
-                os.getenv("FRIDAY_DRY_RUN") == "1":
+                (os.getenv("JARVIS_DRY_RUN") == "1"
+                 or os.getenv("FRIDAY_DRY_RUN") == "1"):
             # Tests/dev dry-run: never touch the real profile folder.
             import tempfile
             store = ProfileStore(Path(tempfile.mkdtemp(
                 prefix="jarvis-panel-")))
         self.store = store or ProfileStore(Path(root) if root else None)
+        self._profile_slug = None
         if profile is not None:
             self.profile = profile
         else:
+            # Active-profile pointer survives rename + restart;
+            # fall back to first profile only for legacy roots.
+            active = self.store.active_profile()
             existing = self.store.list_profiles()
-            self.profile = (self.store.load(existing[0]) if existing
+            chosen = active or (existing[0] if existing else None)
+            self._profile_slug = chosen
+            self.profile = (self.store.load(chosen) if chosen
                             else Profile(user_name="default"))
             if not existing:
                 self.store.create(self.profile)
+            elif active is None:
+                self.store.set_active(self.profile.user_name)
         self.gate = ProfileGate(self.profile)
         self.broker = broker or CredentialBroker(self.profile)
         self.fastpath = FastPathRouter()
@@ -101,14 +111,27 @@ class PanelState:
         self.tasks: Dict[str, PanelTask] = {}
         self.orb_state = OrbState.IDLE
         self.voice = VoicePipeline(self.profile)
-        self.onboarded = bool(self.profile.user_name
-                              and self.profile.user_name != "default")
+        settings0 = self.profile.settings or {}
+        self.onboarded = bool(
+            settings0.get("onboarded")
+            or (self.profile.user_name
+                and self.profile.user_name != "default"
+                and settings0.get("onboarded") is not False
+                and bool(settings0.get("onboarding_completed"))))
+        # Legacy profiles with a real name but no flag: treat as
+        # onboarded only if they were saved after onboarding existed
+        # is unknowable; a named profile from the wizard completed
+        # step 2 at minimum, so keep wizard away (rename bug fix).
+        if self.profile.user_name and \
+                self.profile.user_name != "default":
+            self.onboarded = bool(settings0.get("onboarded", True))
         # Slice 3: human operator. Surface is injected by the runtime
         # on the user's PC (real Chrome/desktop); without one, operator
         # tasks queue honestly instead of pretending to act.
         self.kill = KillSwitch()
+        # Folder slug is stable across renames (active pointer).
         profile_dir = self.store.profile_dir(
-            self.profile.user_name or "default")
+            self._profile_slug or self.profile.user_name or "default")
         self.routines = RoutineStore(profile_dir)
         self.surface = surface
         self.operator = (
@@ -208,6 +231,35 @@ class PanelState:
                 "no surface attached on this machine yet"}
 
     def save(self) -> None:
+        # Persist onboarded flag with the profile itself.
+        self.profile.settings = dict(self.profile.settings or {})
+        self.profile.settings["onboarded"] = bool(self.onboarded)
+        # Stable home: first save fixes profile_dir; a rename writes
+        # profile.toml into the SAME folder (pointer updated), so
+        # memory/jobs/DBs never split from the profile.
+        target_dir = getattr(self, "profile_dir", None)
+        if target_dir is not None and \
+                self.store.profile_dir(
+                    self.profile.user_name or "default") != target_dir:
+            import tempfile as _tf
+            from friday.profile.store import dumps_toml
+            problems = self.profile.validate()
+            if problems:
+                raise ValueError("invalid profile: "
+                                 + "; ".join(problems))
+            target_dir.mkdir(parents=True, exist_ok=True)
+            fd, tmp = _tf.mkstemp(dir=str(target_dir), suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(dumps_toml(self.profile.to_dict()))
+                os.replace(tmp, target_dir / "profile.toml")
+            except BaseException:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+                raise
+            # Pointer names the folder slug, not the display name.
+            self.store.set_active(target_dir.name)
+            return
         self.store.save(self.profile)
 
     def profile_view(self) -> dict:
@@ -238,6 +290,7 @@ class ProfileUpdate(BaseModel):
 
 
 class ToggleUpdate(BaseModel):
+    model_config = ConfigDict(strict=True)
     enabled: bool
 
 
@@ -247,18 +300,18 @@ class PresetUpdate(BaseModel):
 
 class ApprovalCreate(BaseModel):
     toggle: str
-    action: str
-    detail: str = ""
-    amount: Optional[float] = None
+    action: str = Field(min_length=1, max_length=500)
+    detail: str = Field(default="", max_length=2000)
+    amount: Optional[float] = Field(default=None, gt=0)
 
 
 class ApprovalDecide(BaseModel):
     decision: str                    # once | always | deny
-    cap: Optional[float] = None
+    cap: Optional[float] = Field(default=None, gt=0)
 
 
 class CommandSubmit(BaseModel):
-    text: str
+    text: str = Field(min_length=1, max_length=20000)
 
 
 class OrbUpdate(BaseModel):
@@ -273,13 +326,13 @@ class OperatorStep(BaseModel):
 
 
 class OperatorRun(BaseModel):
-    goal: str
+    goal: str = Field(min_length=1, max_length=20000)
     toggle: str = "browser"
     steps: Optional[List[OperatorStep]] = None
 
 
 class JobCreate(BaseModel):
-    goal: str
+    goal: str = Field(min_length=1, max_length=2000)
     toggle: str = "browser"
     kind: str = "once"
     run_at: Optional[float] = None
@@ -291,12 +344,12 @@ class JobCreate(BaseModel):
 
 class MemoryCreate(BaseModel):
     kind: str = "fact"               # fact | event | preference
-    text: str
+    text: str = Field(min_length=1, max_length=10000)
     source: str = "user"
 
 
 class MemoryUpdate(BaseModel):
-    text: str
+    text: str = Field(min_length=1, max_length=10000)
 
 
 class ProviderKeySubmit(BaseModel):
@@ -305,7 +358,7 @@ class ProviderKeySubmit(BaseModel):
 
 
 class QueueCreate(BaseModel):
-    goal: str
+    goal: str = Field(min_length=1, max_length=2000)
     kind: str = "gui"                # prepare | research | gui
     payload: Optional[Dict[str, Any]] = None
     idempotency_key: Optional[str] = None
@@ -313,14 +366,15 @@ class QueueCreate(BaseModel):
 
 
 class EscalationAssess(BaseModel):
-    goal: str
+    goal: str = Field(min_length=1, max_length=4000)
     kind: str = "general"
-    difficulty: int = 50
-    quality_needed: int = 70
-    context_tokens: int = 4000
-    sources_needed: int = 0
+    difficulty: int = Field(default=50, ge=0, le=100)
+    quality_needed: int = Field(default=70, ge=0, le=100)
+    context_tokens: int = Field(default=4000, ge=0)
+    sources_needed: int = Field(default=0, ge=0)
     stakes: str = "normal"
-    deadline_s: float = 600.0
+    deadline_s: float = Field(default=600.0, gt=0)
+    sensitivity: str = "public"
 
 
 class MemoryImportPreview(BaseModel):
@@ -334,8 +388,8 @@ class CandidateReview(BaseModel):
 
 
 class BrainRecall(BaseModel):
-    query: str
-    token_budget: int = 1200
+    query: str = Field(min_length=1, max_length=2000)
+    token_budget: int = Field(default=1200, ge=1, le=100000)
     person_id: str = ""
     thread: str = ""
 
@@ -372,8 +426,31 @@ def build_router(ctx, auth) -> APIRouter:
 
     @router.put("/profile", dependencies=[Depends(auth)])
     async def update_profile(update: ProfileUpdate) -> dict:
+        import copy as _copy
+        candidate = _copy.deepcopy(panel.profile)
         for key, value in update.model_dump(exclude_none=True).items():
-            setattr(panel.profile, key, value)
+            setattr(candidate, key,
+                    value.strip() if isinstance(value, str) else value)
+        if not candidate.user_name:
+            raise HTTPException(422, "user_name must not be empty")
+        problems = candidate.validate()
+        if problems:
+            # No mutation on rejection: live profile untouched.
+            raise HTTPException(422, "; ".join(problems))
+        panel.profile = candidate
+        panel.gate.profile = candidate
+        panel.broker._profile = candidate
+        panel.voice.profile = candidate
+        panel.router_service.profile = candidate
+        panel.save()
+        return panel.profile_view()
+
+    @router.post("/onboarding/complete", dependencies=[Depends(auth)])
+    async def onboarding_complete() -> dict:
+        if not panel.profile.user_name or \
+                panel.profile.user_name == "default":
+            raise HTTPException(
+                422, "set your name before finishing onboarding")
         problems = panel.profile.validate()
         if problems:
             raise HTTPException(422, "; ".join(problems))
@@ -450,11 +527,14 @@ def build_router(ctx, auth) -> APIRouter:
         elif req.decision == "once":
             approval.status = "approved"
         elif req.decision == "always":
+            cap = req.cap if req.cap is not None else approval.amount
+            try:
+                panel.gate.approve_once(
+                    approval.toggle, approval.action,
+                    always=True, cap=cap)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc))
             approval.status = "always"
-            panel.gate.approve_once(approval.toggle, approval.action,
-                                    always=True,
-                                    cap=req.cap if req.cap is not None
-                                    else approval.amount)
             panel.save()
         else:
             raise HTTPException(422, "decision must be once|always|deny")
@@ -473,30 +553,79 @@ def build_router(ctx, auth) -> APIRouter:
         }
 
     # -- commands & operator tasks ---------------------------------------
+    @router.get("/capabilities", dependencies=[Depends(auth)])
+    async def capabilities() -> dict:
+        from friday.self_awareness import capability_registry
+        return {"capabilities": capability_registry(
+            panel.profile,
+            router_providers=panel.router_service.providers_view(),
+            surface_attached=panel.operator is not None)}
+
     @router.post("/command", dependencies=[Depends(auth)])
     async def submit_command(req: CommandSubmit) -> dict:
-        panel.memory.add_event(f"Command: {req.text}", kind="command",
+        if panel.kill.tripped:
+            raise HTTPException(
+                409, "kill switch is tripped; reset it to continue")
+        text = req.text.strip()
+        if not text:
+            raise HTTPException(422, "command must not be empty")
+        from friday.self_awareness import decide
+        decision = decide(
+            text, profile=panel.profile, memory=panel.memory,
+            router_providers=panel.router_service.providers_view(),
+            surface_attached=panel.operator is not None)
+        panel.memory.add_event(f"Command: {text}", kind="command",
                                source="user")
-        fast = panel.fastpath.route(req.text)
+        if decision.mode == "answer":
+            panel.orb_state = OrbState.IDLE
+            answer = decision.answer
+            if not answer:
+                # General question: model if configured, else honest.
+                answer = ("I can answer that with a model, but no "
+                          "provider key is saved yet. Paste one in "
+                          "Settings -> Model providers, or ask me "
+                          "what I can do.")
+                try:
+                    from friday.router.providers import (
+                        Role, Sensitivity)
+                    from friday.router.routing import RouteRequest
+                    result = panel.router_service.router.execute(
+                        RouteRequest(role=Role.EXECUTOR,
+                                     sensitivity=Sensitivity.PERSONAL,
+                                     command=""),
+                        [{"role": "user", "content": text}])
+                    if result.ok and result.text:
+                        answer = result.text
+                except Exception:
+                    pass
+            return {"path": "answer", "mode": "answer",
+                    "intent": decision.intent, "answer": answer,
+                    "routine": "", "args": {}, "task": None}
+        fast = panel.fastpath.route(text)
         if fast.handled:
             panel.orb_state = OrbState.ACTING
             steps = _FAST_STEPS.get(fast.routine)
             if panel.operator is not None and steps:
                 toggle = "email" if fast.routine == "open_gmail" \
                     else "browser"
-                result = panel.operator.run(req.text, toggle, steps)
+                result = panel.operator.run(text, toggle, steps)
                 return {"path": "fast", "routine": fast.routine,
                         "args": fast.args, "task": None,
                         "operator": result.to_dict()}
             return {"path": "fast", "routine": fast.routine,
                     "args": fast.args, "task": None}
-        task = _submit_task(panel, ctx, req.text)
-        return {"path": "operator", "routine": "", "args": {},
-                "task": task.to_dict()}
+        task = _submit_task(panel, ctx, text)
+        return {"path": "operator", "mode": "act", "routine": "",
+                "args": {}, "task": task.to_dict()}
 
     @router.post("/tasks", dependencies=[Depends(auth)])
     async def submit_task(req: CommandSubmit) -> dict:
-        return {"task": _submit_task(panel, ctx, req.text).to_dict()}
+        if panel.kill.tripped:
+            raise HTTPException(409, "kill switch is tripped")
+        if not req.text.strip():
+            raise HTTPException(422, "task must not be empty")
+        return {"task": _submit_task(
+            panel, ctx, req.text.strip()).to_dict()}
 
     @router.get("/tasks/{task_id}", dependencies=[Depends(auth)])
     async def task_status(task_id: str) -> dict:
@@ -508,6 +637,10 @@ def build_router(ctx, auth) -> APIRouter:
     # -- human operator (slice 3) ---------------------------------------
     @router.post("/operator/run", dependencies=[Depends(auth)])
     async def operator_run(req: OperatorRun) -> dict:
+        if panel.kill.tripped:
+            raise HTTPException(409, "kill switch is tripped")
+        if not req.goal.strip():
+            raise HTTPException(422, "goal must not be empty")
         if req.toggle not in TOGGLES:
             raise HTTPException(404, f"unknown toggle: {req.toggle}")
         if panel.operator is None:
@@ -586,11 +719,15 @@ def build_router(ctx, auth) -> APIRouter:
                  dependencies=[Depends(auth)])
     async def router_store_key(provider_id: str,
                                req: ProviderKeySubmit) -> dict:
+        from friday.profile.credentials import (
+            CredentialBackendUnavailable)
         try:
             status = panel.router_service.store_key(
                 provider_id, req.api_key)
         except KeyError:
             raise HTTPException(404, f"unknown provider: {provider_id}")
+        except CredentialBackendUnavailable as exc:
+            raise HTTPException(503, str(exc))
         except ValueError as exc:
             raise HTTPException(422, str(exc))
         return {"key": status}   # status only, never the value
@@ -598,18 +735,26 @@ def build_router(ctx, auth) -> APIRouter:
     @router.post("/router/providers/{provider_id}/test",
                  dependencies=[Depends(auth)])
     async def router_test_key(provider_id: str) -> dict:
+        from friday.profile.credentials import (
+            CredentialBackendUnavailable)
         try:
             return {"key": panel.router_service.test_key(provider_id)}
         except KeyError:
             raise HTTPException(404, f"unknown provider: {provider_id}")
+        except CredentialBackendUnavailable as exc:
+            raise HTTPException(503, str(exc))
 
     @router.delete("/router/providers/{provider_id}/key",
                    dependencies=[Depends(auth)])
     async def router_delete_key(provider_id: str) -> dict:
+        from friday.profile.credentials import (
+            CredentialBackendUnavailable)
         try:
             return panel.router_service.delete_key(provider_id)
         except KeyError:
             raise HTTPException(404, f"unknown provider: {provider_id}")
+        except CredentialBackendUnavailable as exc:
+            raise HTTPException(503, str(exc))
 
     @router.get("/router/models", dependencies=[Depends(auth)])
     async def router_models() -> dict:
@@ -683,6 +828,8 @@ def build_router(ctx, auth) -> APIRouter:
 
     @router.post("/memory", dependencies=[Depends(auth)])
     async def memory_add(req: MemoryCreate) -> dict:
+        if not req.text.strip():
+            raise HTTPException(422, "memory text must not be empty")
         if req.kind == "fact":
             ref = panel.memory.add_fact(req.text, source=req.source)
             return {"id": ref, "duplicate": ref is None}
@@ -694,6 +841,9 @@ def build_router(ctx, auth) -> APIRouter:
                 raise HTTPException(
                     422, "preference text must be key=value")
             key, value = req.text.split("=", 1)
+            if not key.strip() or not value.strip():
+                raise HTTPException(
+                    422, "preference text must be key=value")
             panel.memory.set_preference(key.strip(), value.strip(),
                                         source=req.source)
             return {"id": key.strip()}
@@ -704,7 +854,13 @@ def build_router(ctx, auth) -> APIRouter:
                             req: MemoryUpdate) -> dict:
         if kind not in ("fact", "event", "preference"):
             raise HTTPException(422, f"unknown memory kind: {kind}")
-        if not panel.memory.update(kind, ref, req.text):
+        if not req.text.strip():
+            raise HTTPException(422, "memory text must not be empty")
+        try:
+            updated = panel.memory.update(kind, ref, req.text.strip())
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        if not updated:
             raise HTTPException(404, "no such memory item")
         return {"updated": ref}
 
@@ -785,7 +941,8 @@ def build_router(ctx, auth) -> APIRouter:
                 quality_needed=req.quality_needed,
                 context_tokens=req.context_tokens,
                 sources_needed=req.sources_needed,
-                stakes=req.stakes, deadline_s=req.deadline_s),
+                stakes=req.stakes, deadline_s=req.deadline_s,
+                sensitivity=req.sensitivity),
                 panel.escalator.own)
         except ValueError as exc:
             raise HTTPException(422, str(exc))
@@ -872,8 +1029,23 @@ def build_ui_router() -> APIRouter:
     (or explicit local-only opt-in); the page contains no secrets."""
     router = APIRouter(tags=["panel-ui"])
 
+    @router.get("/")
+    async def root() -> JSONResponse:
+        return JSONResponse(
+            {"name": "JARVIS", "panel": "/panel",
+             "docs": "/docs", "health": "/api/health"})
+
     @router.get("/panel")
     async def panel_page() -> FileResponse:
-        return FileResponse(UI_FILE, media_type="text/html")
+        return FileResponse(UI_FILE, media_type="text/html", headers={
+            "Content-Security-Policy": (
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                "connect-src 'self'; object-src 'none'; "
+                "base-uri 'none'; frame-ancestors 'none'"),
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Referrer-Policy": "no-referrer",
+        })
 
     return router

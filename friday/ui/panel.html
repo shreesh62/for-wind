@@ -47,6 +47,11 @@
     border-radius:22px;padding:28px;max-width:520px;width:100%}
   #wizard input,#wizard select{width:100%;margin:8px 0}
   .dots{color:var(--muted);letter-spacing:.3em}
+  .err{color:var(--err)} .ok{color:var(--ok)}
+  #answer{white-space:pre-wrap;background:#0d1222;border:1px solid var(--line);
+    border-radius:12px;padding:12px;margin-top:10px;display:none}
+  .switch:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid var(--accent2)}
+  label{font-size:13px;color:var(--muted)}
 </style>
 </head>
 <body>
@@ -62,11 +67,25 @@
   <section>
     <h2>Ask Jarvis</h2>
     <div class="row">
-      <input id="cmd" placeholder="Open Gmail, research this, organise my downloads…"
+      <label for="cmd">Ask or tell Jarvis</label><input id="cmd" placeholder="Open Gmail, research this, organise my downloads…"
              autocomplete="off">
       <button id="send">Do it</button>
     </div>
-    <p id="log"></p>
+    <p id="log" role="status"></p>
+    <div id="answer" aria-live="polite"></div>
+  </section>
+
+  <section id="authBox" hidden>
+    <h2>Connect to Jarvis</h2>
+    <p class="muted">This Jarvis needs its API key (REMOTE_API_KEY from
+       setup). Paste it once; it stays in this browser only.</p>
+    <div class="row">
+      <label for="apiKey">API key</label>
+      <input id="apiKey" type="password" autocomplete="off"
+             placeholder="Paste API key">
+      <button id="saveKey">Connect</button>
+    </div>
+    <p id="authErr" class="err"></p>
   </section>
 
   <section id="approvalsBox" hidden>
@@ -83,10 +102,10 @@
   <section>
     <h2>Profile</h2>
     <div class="row">
-      <input id="user_name" placeholder="Your name">
-      <input id="assistant_name" placeholder="Assistant name">
-      <input id="wake_phrase" placeholder="Wake phrase">
-      <select id="language">
+      <label for="user_name">Your name</label><input id="user_name" placeholder="Your name">
+      <label for="assistant_name">Assistant name</label><input id="assistant_name" placeholder="Assistant name">
+      <label for="wake_phrase">Wake phrase</label><input id="wake_phrase" placeholder="Wake phrase">
+      <label for="language">Language</label><select id="language">
         <option value="en">English</option>
         <option value="hi">Hindi</option>
         <option value="mr">Marathi</option>
@@ -100,6 +119,21 @@
   </section>
 
   <section>
+    <h2>Model providers</h2>
+    <p class="muted">Paste a free provider key once; it is stored in
+       your OS keychain, never shown again. Jarvis routes each task
+       to the best available model automatically.</p>
+    <div id="providers" class="muted">Loading providers…</div>
+    <p id="routerMsg" role="status"></p>
+  </section>
+
+  <section>
+    <h2>Standing rules</h2>
+    <div id="rules" class="muted">No standing rules. Approvals you
+      mark "Always allow" appear here and can be deleted.</div>
+  </section>
+
+  <section>
     <h2>Scheduled &amp; proactive</h2>
     <div id="jobs" class="muted">No scheduled jobs yet.</div>
     <div id="notifications"></div>
@@ -108,13 +142,13 @@
   <section>
     <h2>Memory</h2>
     <div class="row">
-      <input id="memq" placeholder="Search what Jarvis remembers…"
+      <label for="memq">Search memory</label><input id="memq" placeholder="Search what Jarvis remembers…"
              autocomplete="off">
       <button id="memsearch" class="ghost">Search</button>
     </div>
     <div id="memory" class="muted"></div>
-    <p class="muted">Everything Jarvis knows is listed here, editable
-       and deletable. If it is not here, Jarvis does not know it.</p>
+    <p class="muted">Search facts, events and preferences. Every item
+       can be edited or forgotten here.</p>
   </section>
 </main>
 
@@ -130,11 +164,20 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const key = localStorage.getItem("jarvis_api_key") || "";
+let key = sessionStorage.getItem("jarvis_api_key") || "";
+localStorage.removeItem("jarvis_api_key"); // never persist the key
+const esc = v => String(v ?? "").replace(/[&<>"']/g,
+  c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 async function api(path, opts = {}) {
   const r = await fetch(path, {headers: {"Content-Type": "application/json",
     ...(key ? {"X-API-Key": key} : {})}, ...opts});
-  if (!r.ok) throw new Error(path + " -> " + r.status);
+  if (!r.ok) {
+    let detail = "";
+    try { detail = (await r.json()).detail || ""; } catch (e) {}
+    const err = new Error(detail || (path + " -> " + r.status));
+    err.status = r.status;
+    throw err;
+  }
   return r.json();
 }
 let profile = null, orbState = "idle";
@@ -176,15 +219,17 @@ async function refresh() {
     $(f).value = profile[f];
   $("presets").innerHTML = profile.presets.map(p =>
     `<button class="preset ghost ${p===profile.autonomy_preset?"active":""}"
-       data-preset="${p}">${p}</button>`).join("");
+       data-preset="${esc(p)}">${esc(p)}</button>`).join("");
   document.querySelectorAll("[data-preset]").forEach(el =>
     el.onclick = async () => { await api("/api/panel/preset",
       {method:"POST", body: JSON.stringify({preset: el.dataset.preset})});
       refresh(); });
   $("toggles").innerHTML = profile.toggles.map(t =>
-    `<div class="toggle"><span>${t.label}</span>
-     <span class="switch ${t.enabled?"on":""}" data-toggle="${t.key}"
-       role="switch" aria-checked="${t.enabled}"></span></div>`).join("");
+    `<div class="toggle"><span>${esc(t.label)}
+       <span class="muted">level ${esc(t.level)}/3</span></span>
+     <span class="switch ${t.enabled?"on":""}" data-toggle="${esc(t.key)}"
+       role="switch" tabindex="0" aria-label="${esc(t.label)}"
+       aria-checked="${t.enabled}"></span></div>`).join("");
   document.querySelectorAll("[data-toggle]").forEach(el =>
     el.onclick = async () => {
       const on = !el.classList.contains("on");
@@ -195,12 +240,12 @@ async function refresh() {
   $("approvalsBox").hidden = !approvals.length;
   if (approvals.length) setState("waiting");
   $("approvals").innerHTML = approvals.map(a =>
-    `<div class="approval"><span><b>${a.action}</b>
-       <span class="muted">${a.detail || a.toggle}</span></span>
+    `<div class="approval"><span><b>${esc(a.action)}</b>
+       <span class="muted">${esc(a.detail || a.toggle)}${a.amount ? " · amount " + esc(a.amount) : ""}</span></span>
      <span class="row">
-       <button data-decide="once" data-id="${a.id}">Approve once</button>
-       <button class="ghost" data-decide="always" data-id="${a.id}">Always allow</button>
-       <button class="ghost" data-decide="deny" data-id="${a.id}">Deny</button>
+       <button data-decide="once" data-id="${esc(a.id)}">Approve once</button>
+       <button class="ghost" data-decide="always" data-id="${esc(a.id)}">Always allow</button>
+       <button class="ghost" data-decide="deny" data-id="${esc(a.id)}">Deny</button>
      </span></div>`).join("");
   document.querySelectorAll("[data-decide]").forEach(el =>
     el.onclick = async () => {
@@ -208,11 +253,11 @@ async function refresh() {
         {method:"POST", body: JSON.stringify({decision: el.dataset.decide})});
       refresh(); });
   const {jobs} = await api("/api/panel/jobs");
-  const active = jobs.filter(j => j.status === "active");
+  const active = jobs.filter(j => j.status === "active" || j.status === "done");
   $("jobs").innerHTML = active.length ? active.map(j =>
-    `<div class="toggle"><span>${j.goal}
-       <span class="muted">${j.kind}${j.daily_time ? " " + j.daily_time : ""}</span></span>
-     <button class="ghost" data-cancel-job="${j.id}">Cancel</button></div>`
+    `<div class="toggle"><span>${esc(j.goal)}
+       <span class="muted">${esc(j.kind)}${j.daily_time ? " " + esc(j.daily_time) : ""} · ${esc(j.status)}</span></span>
+     <button class="ghost" data-cancel-job="${esc(j.id)}">Cancel</button></div>`
     ).join("") : "No scheduled jobs yet.";
   document.querySelectorAll("[data-cancel-job]").forEach(el =>
     el.onclick = async () => {
@@ -220,51 +265,176 @@ async function refresh() {
         {method: "DELETE"}); refresh(); });
   const {notifications} = await api("/api/panel/notifications");
   $("notifications").innerHTML = notifications.filter(n => !n.read)
-    .map(n => `<div class="approval"><span><b>${n.title}</b>
-       <span class="muted">${n.body || ""}</span></span>
-     <button class="ghost" data-read="${n.id}">Done</button></div>`).join("");
+    .map(n => `<div class="approval"><span><b>${esc(n.title)}</b>
+       <span class="muted">${esc(n.body || "")}</span></span>
+     <button class="ghost" data-read="${esc(n.id)}">Done</button></div>`).join("")
+    || '<p class="muted">No notifications.</p>';
   document.querySelectorAll("[data-read]").forEach(el =>
     el.onclick = async () => {
       await api(`/api/panel/notifications/${el.dataset.read}/read`,
         {method: "POST"}); refresh(); });
+  document.querySelectorAll("[data-toggle]").forEach(el =>
+    el.onkeydown = e => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); el.click(); }
+    });
+  const rules = profile.standing_rules || [];
+  $("rules").innerHTML = rules.length ? rules.map(r =>
+    `<div class="toggle"><span>${esc(r.toggle)}: ${esc(r.action_pattern)}
+       <span class="muted">${r.cap ? "cap " + esc(r.cap) : "no cap"}</span></span>
+     <button class="ghost" data-del-rule="${esc(r.id)}">Delete</button></div>`
+    ).join("") : "No standing rules.";
+  document.querySelectorAll("[data-del-rule]").forEach(el =>
+    el.onclick = async () => {
+      await api("/api/panel/standing-rules/" + el.dataset.delRule,
+        {method: "DELETE"});
+      refresh();
+    });
+  await refreshProviders();
   if (!profile.onboarded) startWizard();
+}
+
+async function refreshProviders() {
+  try {
+    const {providers} = await api("/api/panel/router/providers");
+    $("providers").innerHTML = providers.map(p => {
+      const st = (p.key || {}).state || "no_key";
+      const needs = p.needs_key;
+      return `<div class="toggle"><span><b>${esc(p.name)}</b>
+        <span class="muted">${esc(st)}${p.personal_allowed ? " · personal ok" : " · public only"}</span></span>
+        ${needs ? `<span class="row">
+          <input type="password" autocomplete="off"
+            placeholder="Paste key" data-key-for="${esc(p.id)}"
+            aria-label="${esc(p.name)} API key">
+          <button class="ghost" data-save-key="${esc(p.id)}">Save key</button>
+          <button class="ghost" data-test-key="${esc(p.id)}">Test</button>
+          <button class="ghost" data-del-key="${esc(p.id)}">Delete</button>
+        </span>` : '<span class="muted">local, no key needed</span>'}
+      </div>`;
+    }).join("");
+    const msg = t => { $("routerMsg").textContent = t; };
+    document.querySelectorAll("[data-save-key]").forEach(el =>
+      el.onclick = async () => {
+        const input = document.querySelector(
+          `[data-key-for="${el.dataset.saveKey}"]`);
+        const value = input.value.trim();
+        if (!value) { msg("Paste a key first."); return; }
+        try {
+          await api(`/api/panel/router/providers/${el.dataset.saveKey}/key`,
+            {method: "POST", body: JSON.stringify({api_key: value})});
+          input.value = "";
+          msg("Key saved to OS keychain. Run Test to verify.");
+          refreshProviders();
+        } catch (e) { msg("Could not save key: " + e.message); }
+      });
+    document.querySelectorAll("[data-test-key]").forEach(el =>
+      el.onclick = async () => {
+        try {
+          const r = await api(
+            `/api/panel/router/providers/${el.dataset.testKey}/test`,
+            {method: "POST"});
+          msg(el.dataset.testKey + ": " + (r.key.detail || r.key.state));
+          refreshProviders();
+        } catch (e) { msg("Test failed: " + e.message); }
+      });
+    document.querySelectorAll("[data-del-key]").forEach(el =>
+      el.onclick = async () => {
+        try {
+          await api(`/api/panel/router/providers/${el.dataset.delKey}/key`,
+            {method: "DELETE"});
+          msg("Key deleted.");
+          refreshProviders();
+        } catch (e) { msg("Could not delete key: " + e.message); }
+      });
+  } catch (e) {
+    $("providers").textContent = "Providers unavailable: " + e.message;
+  }
 }
 
 $("memsearch").onclick = async () => {
   const q = $("memq").value.trim();
-  const r = await api("/api/panel/memory" +
-    (q ? "?q=" + encodeURIComponent(q) : ""));
+  let items0 = [];
+  if (q) {
+    const r = await api("/api/panel/memory?q=" + encodeURIComponent(q));
+    items0 = r.results || [];
+  } else {
+    for (const kind of ["fact", "event", "preference"]) {
+      const r = await api("/api/panel/memory?kind=" + kind);
+      items0 = items0.concat(r.items || []);
+    }
+  }
+  const r = {results: items0};
   const items = r.results || r.items || [];
   $("memory").innerHTML = items.length ? items.map(i =>
-    `<div class="toggle"><span>${i.text}
-       <span class="muted">${i.kind} · ${i.source}</span></span>
-     <button class="ghost" data-forget="${i.kind}:${i.id}">Forget</button></div>`
-    ).join("") : "Nothing remembered yet.";
+    `<div class="toggle"><span>${esc(i.text)}
+       <span class="muted">${esc(i.kind)} · ${esc(i.source)}</span></span>
+     <span class="row"><button class="ghost" data-edit="${esc(i.kind)}:${esc(i.id)}">Edit</button>
+     <button class="ghost" data-forget="${esc(i.kind)}:${esc(i.id)}">Forget</button></span></div>`
+    ).join("") : (q ? "No memory matches that search." : "Nothing remembered yet.");
   document.querySelectorAll("[data-forget]").forEach(el =>
     el.onclick = async () => {
       const [kind, id] = el.dataset.forget.split(":");
       await api(`/api/panel/memory/${kind}/${id}`, {method: "DELETE"});
       $("memsearch").click(); });
+  document.querySelectorAll("[data-edit]").forEach(el =>
+    el.onclick = async () => {
+      const [kind, id] = el.dataset.edit.split(":");
+      const item = items.find(i => i.kind === kind && String(i.id) === id);
+      const text = prompt("Edit memory", item ? item.text : "");
+      if (!text || !text.trim()) return;
+      try {
+        await api(`/api/panel/memory/${kind}/${id}`,
+          {method: "PUT", body: JSON.stringify({text: text.trim()})});
+        $("memsearch").click();
+      } catch (e) { log("Could not edit memory: " + e.message); }
+    });
 };
 
+let sending = false;
 $("send").onclick = async () => {
-  const text = $("cmd").value.trim(); if (!text) return;
+  const text = $("cmd").value.trim(); if (!text || sending) return;
+  sending = true; $("send").disabled = true;
   setState("thinking"); log("Working on: " + text);
+  $("answer").style.display = "none";
   try {
     const r = await api("/api/panel/command",
       {method:"POST", body: JSON.stringify({text})});
-    log(r.path === "fast" ? "Fast path: " + r.routine
-                          : "Operator task queued: " + r.task.id);
-    setState(r.path === "fast" ? "acting" : "thinking");
-    setTimeout(refresh, 1200);
-  } catch (e) { setState("error"); log(String(e)); }
+    $("cmd").value = "";
+    if (r.path === "answer") {
+      $("answer").textContent = r.answer;
+      $("answer").style.display = "block";
+      log("Answered directly (no laptop action needed).");
+      setState("idle");
+    } else {
+      log(r.path === "fast" ? "Fast path: " + r.routine
+                            : "Operator task queued: " + r.task.id);
+      setState(r.path === "fast" ? "acting" : "thinking");
+      setTimeout(() => { refresh().catch(() => {}); setState("idle"); }, 1500);
+    }
+  } catch (e) { setState("error"); log(e.message || String(e)); }
+  sending = false; $("send").disabled = false;
 };
+$("memq").addEventListener("keydown", e => { if (e.key === "Enter") $("memsearch").click(); });
 $("cmd").addEventListener("keydown", e => { if (e.key === "Enter") $("send").click(); });
 $("saveProfile").onclick = async () => {
-  await api("/api/panel/profile", {method:"PUT", body: JSON.stringify({
-    user_name: $("user_name").value, assistant_name: $("assistant_name").value,
-    wake_phrase: $("wake_phrase").value, language: $("language").value})});
-  refresh();
+  try {
+    await api("/api/panel/profile", {method:"PUT", body: JSON.stringify({
+      user_name: $("user_name").value, assistant_name: $("assistant_name").value,
+      wake_phrase: $("wake_phrase").value, language: $("language").value})});
+    log("Profile saved.");
+    refresh();
+  } catch (e) { log("Profile not saved: " + e.message); }
+};
+$("saveKey").onclick = async () => {
+  key = $("apiKey").value.trim();
+  if (!key) { $("authErr").textContent = "Paste the API key first."; return; }
+  sessionStorage.setItem("jarvis_api_key", key);
+  try {
+    await refresh();
+    $("authBox").hidden = true;
+    log("Connected.");
+  } catch (e) {
+    $("authErr").textContent = "That key was rejected. Check it and try again.";
+  }
 };
 
 /* --- onboarding wizard: 5 steps, everything stored to profile --- */
@@ -284,11 +454,16 @@ const steps = [
        <input type="radio" name="w_preset" value="${p}"
          ${p==="balanced"?"checked":""}></label>`).join("")}
     <p class="muted">Payments always ask first. Change anytime.</p>`,
-  () => `<h2>Voice</h2><p class="muted">Say your wake phrase after setup.
-    Voice models download once, free, and run on this laptop.
-    (Microphone test arrives with the voice slice.)</p>`,
+  () => `<h2>Model provider</h2><p class="muted">Paste a free
+    provider key (for example NVIDIA) so Jarvis can think about
+    novel tasks. You can skip and add it later in Model providers.</p>
+    <input id="w_provider" placeholder="Provider id (nvidia)" value="nvidia">
+    <input id="w_key" type="password" autocomplete="off"
+      placeholder="Paste API key (optional)">
+    <p class="muted" id="w_err"></p>`,
   () => `<h1>Done</h1><p class="muted">Ask it anything, schedule anything.
-    Approvals you grant once are remembered, so it asks less over time.</p>`,
+    Approvals you grant once are remembered, so it asks less over time.</p>
+    <p class="err" id="w_err"></p>`,
 ];
 function startWizard() { $("wizard").style.display = "grid"; renderStep(); }
 function renderStep() {
@@ -299,19 +474,52 @@ function renderStep() {
 }
 $("wback").onclick = () => { step = Math.max(0, step - 1); renderStep(); };
 $("wnext").onclick = async () => {
-  if (step === 1) await api("/api/panel/profile", {method:"PUT",
-    body: JSON.stringify({user_name: $("w_user").value,
-      assistant_name: $("w_assistant").value, wake_phrase: $("w_wake").value,
-      language: $("w_lang").value})});
-  if (step === 2) await api("/api/panel/preset", {method:"POST",
-    body: JSON.stringify({preset:
-      document.querySelector("input[name=w_preset]:checked").value})});
-  if (step === steps.length - 1) {
-    $("wizard").style.display = "none"; refresh(); return; }
-  step++; renderStep();
+  try {
+    if (step === 1) {
+      if (!$("w_user").value.trim() || !$("w_assistant").value.trim()
+          || !$("w_wake").value.trim()) {
+        $("wbody").insertAdjacentHTML("beforeend",
+          '<p class="err">Your name, assistant name and wake phrase are required.</p>');
+        return;
+      }
+      await api("/api/panel/profile", {method:"PUT",
+        body: JSON.stringify({user_name: $("w_user").value.trim(),
+          assistant_name: $("w_assistant").value.trim(),
+          wake_phrase: $("w_wake").value.trim(),
+          language: $("w_lang").value})});
+    }
+    if (step === 2) await api("/api/panel/preset", {method:"POST",
+      body: JSON.stringify({preset:
+        document.querySelector("input[name=w_preset]:checked").value})});
+    if (step === 3 && $("w_key").value.trim()) {
+      await api(`/api/panel/router/providers/${$("w_provider").value.trim() || "nvidia"}/key`,
+        {method: "POST",
+         body: JSON.stringify({api_key: $("w_key").value.trim()})});
+    }
+    if (step === steps.length - 1) {
+      await api("/api/panel/onboarding/complete", {method: "POST"});
+      $("wizard").style.display = "none";
+      await refresh();
+      return;
+    }
+    step++; renderStep();
+  } catch (e) {
+    const err = $("w_err");
+    if (err) err.textContent = e.message;
+    else log("Onboarding: " + e.message);
+  }
 };
 
-refresh().catch(e => { setState("offline"); log("Cannot reach Jarvis API: " + e); });
+refresh().catch(e => {
+  if (e.status === 401) {
+    setState("offline");
+    $("authBox").hidden = false;
+    log("Jarvis needs its API key to connect.");
+  } else {
+    setState("offline");
+    log("Cannot reach Jarvis API: " + e.message);
+  }
+});
 setInterval(() => api("/api/panel/orb").then(r => setState(r.state)).catch(() => {}), 4000);
 </script>
 </body>

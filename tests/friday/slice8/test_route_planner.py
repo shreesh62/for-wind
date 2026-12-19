@@ -104,7 +104,7 @@ def test_mode_switch_mid_task_to_human():
 
 
 def test_terminal_allowlist():
-    assert terminal_allowed("Get-Process | Select-Object Name")["allowed"]
+    assert not terminal_allowed("Get-Process | Select-Object Name")["allowed"]  # chaining refused (QA)
     assert terminal_allowed("winget list")["allowed"]
     assert not terminal_allowed("Remove-Item C:\\important")["allowed"]
     assert not terminal_allowed("iex (DownloadString evil)")["allowed"]

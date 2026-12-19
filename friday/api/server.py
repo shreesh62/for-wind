@@ -1,10 +1,7 @@
-"""FRIDAY API Server — standalone launcher for the FRIDAY API.
-
-This can run independently of the legacy main.py, serving the
-FRIDAY API at localhost for the Tauri desktop app and mobile.
+"""JARVIS API Server — standalone launcher.
 
 Usage:
-    python -m friday.api.server
+    python -m jarvis.api.server   (legacy: python -m friday.api.server)
 
 Or programmatically:
     from friday.api.server import start_server
@@ -22,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 
 def create_app():
-    """Create the FRIDAY API app with all dependencies wired."""
+    """Create the JARVIS API app with all dependencies wired."""
     import sys as _sys
     # Windows consoles default to cp1252 which cannot encode the ✓/⚠ chars used in
     # startup messages. Reconfigure once at app creation rather than requiring every
@@ -40,31 +37,26 @@ def create_app():
     # remains a transparent fallback for anything not seeded).
     from friday.models.credentials import seed_vault_from_env
     seeded = seed_vault_from_env(
-        ("NVIDIA_API_KEY", "GROQ_API_KEY", "REMOTE_API_KEY")
+        ("NVIDIA_API_KEY", "REMOTE_API_KEY")
     )
     if seeded:
         print(f"[✓] Vault: {seeded} secret(s) migrated from environment")
 
-    from friday.api.app import create_friday_api
+    from friday.api.app import create_jarvis_api
     from friday.bridge import FridayBridge
     from friday.memory import FridayMemory
     from friday.models.router import ModelRouter
     from friday.models.providers.nvidia_provider import NvidiaProvider
-    from friday.models.providers.groq_provider import GroqProvider
 
     # Initialize model router
     model_router = ModelRouter()
     nvidia = NvidiaProvider()
-    groq = GroqProvider()
     if nvidia.available:
         model_router.register_provider(nvidia)
         print(f"[✓] NVIDIA NIM: {len(nvidia.models)} models")
-    if groq.available:
-        model_router.register_provider(groq)
-        print(f"[✓] Groq: {len(groq.models)} models (fallback)")
 
     if not model_router.get_available_providers():
-        print("[⚠] No model providers available. Set NVIDIA_API_KEY or GROQ_API_KEY in .env")
+        print("[⚠] No model providers available. Paste a provider key in JARVIS Settings (or set NVIDIA_API_KEY)")
 
     # Initialize memory (with NVIDIA embeddings for semantic tier)
     embedding_provider = nvidia if nvidia.available else None
@@ -371,11 +363,11 @@ def create_app():
     if playwright_manager:
         bridge._playwright_manager = playwright_manager
 
-    print("[✓] Bridge: JARVIS/FRIDAY routing active")
+    print("[✓] Bridge: JARVIS routing active")
 
     # Create API
     api_key = os.getenv("REMOTE_API_KEY", "")
-    app = create_friday_api(
+    app = create_jarvis_api(
         bridge=bridge,
         memory=friday_memory,
         model_router=model_router,
@@ -383,7 +375,7 @@ def create_app():
     )
     if api_key:
         print("[✓] API: ready (auth=enabled)")
-    elif os.getenv("FRIDAY_ALLOW_UNAUTHENTICATED_LOCAL", "") == "1":
+    elif os.getenv("JARVIS_ALLOW_UNAUTHENTICATED_LOCAL", "") == "1":
         print("[⚠] API: ready (auth=DISABLED by explicit local-only opt-in; "
               "set REMOTE_API_KEY in .env to enable auth)")
     else:
@@ -394,7 +386,7 @@ def create_app():
 
 
 def start_server(host: str = "127.0.0.1", port: int = 8801):
-    """Start the FRIDAY API server."""
+    """Start the JARVIS API server."""
     import uvicorn
 
     # Fail closed on exposure: never bind beyond localhost without a key.
@@ -405,7 +397,7 @@ def start_server(host: str = "127.0.0.1", port: int = 8801):
         )
 
     print("=" * 50)
-    print("  FRIDAY API Server")
+    print("  JARVIS API Server")
     print("=" * 50)
     print()
 
@@ -420,6 +412,6 @@ def start_server(host: str = "127.0.0.1", port: int = 8801):
 
 
 if __name__ == "__main__":
-    host = os.getenv("FRIDAY_HOST", "127.0.0.1")
-    port = int(os.getenv("FRIDAY_PORT", "8801"))
+    host = os.getenv("JARVIS_HOST") or os.getenv("FRIDAY_HOST", "127.0.0.1")
+    port = int(os.getenv("JARVIS_PORT") or os.getenv("FRIDAY_PORT", "8801"))
     start_server(host=host, port=port)

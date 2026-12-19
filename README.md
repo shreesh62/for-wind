@@ -33,13 +33,12 @@ uninstall. Development: `python -m pytest tests/friday -q`.
   git clone <repo-url>
   cd "JARVIS VERSIONS/for wind"
   ```
-- **Create `.env`** (copy `example.env` when available) and provide API keys. Required variables today:
+- **Create `.env`** (copy `.env.example`) and provide API keys. Required variables today:
   ```env
   WEATHER_API_KEY=...
   PORCUPINE_ACCESS_KEY=...
   DISTANCEMATRIX_API_KEY=...
   GEOCODING_API_KEY=...
-  GROQ_API_KEY=...
   REMOTE_API_KEY=choose-a-strong-token
   ```
 - **Install Python dependencies**
@@ -70,7 +69,7 @@ uninstall. Development: `python -m pytest tests/friday -q`.
   - Desktop UI opens automatically (Electron).
   - Mobile dashboard served at `http://127.0.0.1:5173/`.
   - Remote REST endpoints live at `http://127.0.0.1:8801/` requiring `X-API-Key: REMOTE_API_KEY`.
-  - Remote dashboard (web) available at `http://127.0.0.1:8801/` after entering the same API key. Quick action buttons trigger common commands (browser summary, screenshot, window focus, weather) and display queued remote commands.
+  - JARVIS panel (web) available at `http://127.0.0.1:8801/panel` after entering the same API key. Quick action buttons trigger common commands (browser summary, screenshot, window focus, weather) and display queued remote commands.
 
 ---
 
@@ -151,7 +150,7 @@ jarvis_backend.spec      PyInstaller recipe for backend bundling
 ## Onboarding Checklist
 
 - **1. Install prerequisites**: Python 3.10+, Node.js 18+, npm, Git, Mic & speakers, Porcupine `.ppn` wake-word file (already in `wake_words/`).
-- **2. Populate `.env`** with API keys. For Groq/Weather/Maps/Porcupine, follow provider documentation.
+- **2. Populate `.env`** with API keys. For Weather/Maps/Porcupine, follow provider documentation.
 - **3. Run dependency installs** (pip/npm commands above).
 - **4. Test voice pipeline**: Start Jarvis, say “Jarvis, what’s the weather in <city>?”. Confirm voice response+UI updates.
 - **5. Test automation**: “Send email to test@example.com about project update body see you tomorrow.” Playwright browser should compose email after login.
@@ -164,7 +163,7 @@ jarvis_backend.spec      PyInstaller recipe for backend bundling
 - **6. Explore desktops/dashboard**:
   - Launch the Electron HUD via `npm start --prefix desktop_app` and confirm environment tiles update (system, window, browser, weather).
   - Visit `http://127.0.0.1:8801/` in a browser, enter `REMOTE_API_KEY`, and verify quick actions/pending command lists for remote control.
-- **6. Verify dashboards**: Electron UI, web UI (`ui/web_client/index.html` served via WebSocket), remote dashboard at `http://127.0.0.1:8801/`, mobile Vite app.
+- **6. Verify dashboards**: Electron UI, web UI (`ui/web_client/index.html` served via WebSocket), JARVIS panel at `http://127.0.0.1:8801/panel`, mobile Vite app.
 - **7. Validate packaging**: Build backend executable + desktop installer to ensure distribution pipeline works end-to-end.
 
 ---

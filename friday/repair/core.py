@@ -27,7 +27,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Dict, List, Optional
 
 CONSEQUENTIAL_MARKERS = (
@@ -121,7 +121,12 @@ class PatchProposal:
         total = 0
         for rel, content in self.files.items():
             p = PurePosixPath(rel.replace("\\", "/"))
-            if p.is_absolute() or ".." in p.parts or not p.parts:
+            w = PureWindowsPath(rel)
+            # Windows drive/UNC paths are not absolute under POSIX
+            # rules but escape the tree on Windows: refuse both.
+            if p.is_absolute() or w.is_absolute() or w.drive or \
+                    ".." in p.parts or ".." in w.parts or not p.parts \
+                    or ":" in rel.split("/")[0].split("\\")[0]:
                 problems.append(f"unsafe path: {rel}")
             if ".git" in p.parts:
                 problems.append(f"refuses to patch .git: {rel}")

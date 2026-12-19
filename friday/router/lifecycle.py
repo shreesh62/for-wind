@@ -127,6 +127,12 @@ def classify_error(status: int, headers: Optional[Dict[str, str]] = None,
         return ErrorClass("rate_limited", "cooldown",
                           retry_after_s=parsed["retry_after_s"],
                           sunset_at=sunset, successor=successor)
+    if status == 400 and "degraded" in detail.lower():
+        # Real NVIDIA test 2026-12-20: nemotron-3-ultra returned
+        # 400 DEGRADED function cannot be invoked. Not a param
+        # quirk; breaker + fallback, never strip-and-retry.
+        return ErrorClass("degraded", "breaker_and_fallback",
+                          sunset_at=sunset, successor=successor)
     if status == 400:
         return ErrorClass("quirk", "strip_param_once",
                           sunset_at=sunset, successor=successor)

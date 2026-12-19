@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional
 from friday.profile.model import Profile, slugify
 
 PROFILE_FILE = "profile.toml"
+ACTIVE_FILE = "active-profile.txt"
 _SECRET_HINTS = ("password", "secret", "token", "api_key", "apikey", "credential")
 
 
@@ -102,6 +103,21 @@ class ProfileStore:
     def exists(self, name: str) -> bool:
         return (self.profile_dir(name) / PROFILE_FILE).is_file()
 
+    def active_profile(self) -> Optional[str]:
+        """Slug recorded at last save; survives rename + restart."""
+        try:
+            slug = (self.root / ACTIVE_FILE).read_text(
+                encoding="utf-8").strip()
+        except OSError:
+            return None
+        return slug if slug and self.exists(slug) else None
+
+    def set_active(self, name: str) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        tmp = self.root / (ACTIVE_FILE + ".tmp")
+        tmp.write_text(slugify(name), encoding="utf-8")
+        os.replace(tmp, self.root / ACTIVE_FILE)
+
     def list_profiles(self) -> List[str]:
         if not self.root.is_dir():
             return []
@@ -131,6 +147,7 @@ class ProfileStore:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(dumps_toml(profile.to_dict()))
             os.replace(tmp, target)
+            self.set_active(profile.user_name or "default")
         except BaseException:
             if os.path.exists(tmp):
                 os.unlink(tmp)

@@ -229,6 +229,15 @@ class Profile:
     def validate(self) -> List[str]:
         """Human-readable problems; empty list means valid."""
         problems: List[str] = []
+        if self.user_name != self.user_name.strip() or \
+                any(c in self.user_name for c in "<>\\/") or \
+                ".." in self.user_name:
+            problems.append("user_name contains invalid characters")
+        if len(self.user_name) > 80 or len(self.assistant_name) > 80 \
+                or len(self.wake_phrase) > 80:
+            problems.append("names and wake phrase must be <= 80 chars")
+        if self.language not in ("en", "hi", "mr", "hinglish"):
+            problems.append(f"unknown language: {self.language}")
         if not self.assistant_name.strip():
             problems.append("assistant_name must not be empty")
         if not self.wake_phrase.strip():
@@ -241,4 +250,10 @@ class Profile:
         for rule in self.standing_rules:
             if rule.toggle not in TOGGLES:
                 problems.append(f"standing rule for unknown toggle: {rule.toggle}")
+            if rule.cap is not None and rule.cap <= 0:
+                problems.append("standing rule cap must be positive")
+            if rule.toggle == "shopping_payments" and \
+                    (rule.cap is None or rule.cap <= 0):
+                problems.append(
+                    "payment standing rule needs a positive cap")
         return problems

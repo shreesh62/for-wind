@@ -122,6 +122,7 @@ class KeyVault:
             detail="saved in OS keychain")
 
     def delete_key(self, provider_id: str) -> bool:
+        self.registry.get(provider_id)  # unknown provider -> KeyError
         handle = self._handles.pop(provider_id, None)
         if handle is None:
             handle = self.broker.handle_for(

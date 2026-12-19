@@ -115,6 +115,14 @@ class ExecuteResult:
                 if self.decision else None}
 
 
+# Routines the fast path can actually perform. An arbitrary string
+# is not a known routine and must never report false success.
+KNOWN_ROUTINES = frozenset({
+    "open_gmail", "open_maps", "open_youtube", "open_app",
+    "web_search", "tell_time", "tell_date", "screenshot",
+    "lock_screen"})
+
+
 class ModelRouter:
     def __init__(self, registry: ProviderRegistry, vault: KeyVault,
                  ledger: QuotaLedger, health: HealthStore,
@@ -126,6 +134,9 @@ class ModelRouter:
         self.health = health
         self.lifecycle = lifecycle or Lifecycle()
         self.fastpath = fastpath or FastPathRouter()
+        # Learned routines register here explicitly; anything else
+        # claiming to be a routine is not a bypass.
+        self.known_routines = set(KNOWN_ROUTINES)
         self._concurrency: Dict[str, threading.Semaphore] = {}
         self._lock = threading.Lock()
 
@@ -137,13 +148,18 @@ class ModelRouter:
         decision = RouteDecision(
             deadline_s=float(ROLE_BUDGETS[request.role]["deadline_s"]))
         # 1. fastpath / routine bypass: no model at all.
-        if request.routine:
+        if request.routine and request.routine in self.known_routines:
             decision.bypass = True
             decision.bypass_routine = request.routine
             decision.explain = (
                 f"known routine {request.routine!r}: no model call")
             decision.decision_ms = (time.perf_counter() - started) * 1000
             return decision
+        if request.routine:
+            decision.rejected.append({
+                "provider": "*", "model": "*",
+                "reason": f"unknown routine {request.routine!r}: "
+                          "not a bypass, routing to a model"})
         if request.command:
             fast = self.fastpath.route(request.command)
             if fast.handled:
@@ -206,7 +222,10 @@ class ModelRouter:
                 candidates.append(self._score(
                     spec, model, request, pins, now))
 
-        candidates.sort(key=lambda c: (-c.score, c.provider, c.model))
+        candidates.sort(key=lambda c: (
+            -c.score,
+            self.health.health(c.provider, c.model).latency_ewma_s,
+            c.provider, c.model))
         if candidates:
             decision.primary = candidates[0]
         if len(candidates) > 1:
@@ -312,11 +331,19 @@ class ModelRouter:
         if decision.fallback is not None:
             attempts.append(decision.fallback)   # exactly one fallback
         last_detail = ""
+        # One shared deadline for semaphore wait + primary +
+        # fallback: never 4x the role deadline.
+        budget_end = time.monotonic() + decision.deadline_s
         for index, candidate in enumerate(attempts):
+            remaining = budget_end - time.monotonic()
+            if remaining <= 0:
+                last_detail = "role deadline exhausted"
+                break
             result = self._attempt(candidate, request, messages,
                                    tools=tools,
                                    tool_choice=tool_choice,
-                                   structured=structured, now=now)
+                                   structured=structured, now=now,
+                                   timeout_s=remaining)
             if result.ok:
                 return ExecuteResult(
                     ok=True, text=result.text,
@@ -331,7 +358,10 @@ class ModelRouter:
 
     def _attempt(self, candidate: Candidate, request: RouteRequest,
                  messages: List[dict], *, tools, tool_choice,
-                 structured, now) -> ChatResult:
+                 structured, now,
+                 timeout_s: Optional[float] = None) -> ChatResult:
+        timeout_s = decision_timeout(request) \
+            if timeout_s is None else max(0.0, timeout_s)
         spec = self.registry.get(candidate.provider)
         breaker = self.health.breaker(spec.id, candidate.model)
         allowed, why = breaker.allows(now)
@@ -339,10 +369,20 @@ class ModelRouter:
             return ChatResult(ok=False, status=0, error_kind=why,
                               detail=f"breaker {why}")
         semaphore = self._semaphore(spec)
-        if not semaphore.acquire(timeout=decision_timeout(request)):
+        wait_started = time.monotonic()
+        if not semaphore.acquire(timeout=timeout_s):
+            breaker.release_probe()
             return ChatResult(ok=False, status=0,
                               error_kind="concurrency",
                               detail="provider concurrency cap reached")
+        timeout_s = max(0.0, timeout_s
+                        - (time.monotonic() - wait_started))
+        if timeout_s <= 0:
+            semaphore.release()
+            breaker.release_probe()
+            return ChatResult(ok=False, status=0,
+                              error_kind="deadline",
+                              detail="role deadline exhausted waiting")
         try:
             adapter = self.vault.adapter(spec.id)
             reasoning = "high" if request.hard else None
@@ -350,14 +390,13 @@ class ModelRouter:
                 text = "\n".join(str(m.get("content", ""))
                                  for m in messages)
                 result = adapter.embeddings(
-                    candidate.model, [text],
-                    timeout_s=decision_timeout(request))
+                    candidate.model, [text], timeout_s=timeout_s)
             else:
                 result = adapter.chat(
                     candidate.model, messages, role=request.role,
                     tools=tools, tool_choice=tool_choice,
                     reasoning=reasoning, structured=structured,
-                    timeout_s=decision_timeout(request))
+                    timeout_s=timeout_s)
         except Exception as exc:  # transport must never crash routing
             result = ChatResult(
                 ok=False, status=0,

@@ -168,6 +168,14 @@ class OpenAIAdapter:
         effort = reasoning or str(budget["reasoning"])
         if "reasoning_effort_per_model" in self.spec.quirks:
             payload["reasoning_effort"] = effort
+        # Real NVIDIA test 2026-12-20: reasoning_effort=low was
+        # ignored and reasoning tokens ate max_tokens, returning
+        # content=null. chat_template_kwargs enable_thinking=false
+        # fixed it (classifier 0.51s, correct label).
+        if ("chat_template_thinking_off" in self.spec.quirks
+                and effort == "low"):
+            payload["chat_template_kwargs"] = {
+                "enable_thinking": False}
         if tools:
             payload["tools"] = tools
             if tool_choice is not None:

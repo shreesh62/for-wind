@@ -27,6 +27,13 @@ class CredentialBackend(Protocol):
     def delete(self, service: str, username: str) -> bool: ...
 
 
+class CredentialBackendUnavailable(RuntimeError):
+    """OS keychain unavailable (e.g. keyring package missing).
+
+    Callers must surface this as a clean setup state (503), never a
+    bare 500, and never fall back to plaintext storage."""
+
+
 class InMemoryBackend:
     """Test/dev backend. Never use for real credentials."""
 
@@ -52,7 +59,14 @@ class KeyringBackend:
         self._namespace = namespace
 
     def _keyring(self) -> Any:
-        import keyring  # optional dependency, only when actually used
+        try:
+            import keyring  # optional, only when actually used
+        except ImportError as exc:
+            raise CredentialBackendUnavailable(
+                "OS keychain unavailable: install the 'keyring' "
+                "package (Windows Credential Manager backend) to "
+                "save keys; keys are never stored in plaintext"
+            ) from exc
         return keyring
 
     def _service(self, service: str) -> str:
@@ -65,8 +79,9 @@ class KeyringBackend:
         return self._keyring().get_password(self._service(service), username)
 
     def delete(self, service: str, username: str) -> bool:
+        kr = self._keyring()  # unavailable must not look like deleted
         try:
-            self._keyring().delete_password(self._service(service), username)
+            kr.delete_password(self._service(service), username)
             return True
         except Exception:
             return False

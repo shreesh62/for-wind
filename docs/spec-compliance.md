@@ -1,0 +1,47 @@
+# JARVIS spec compliance matrix
+
+Every feature discussed with the owner, where it lives, and the
+evidence it works. Status is honest: **works** (tested here),
+**works on PC** (code + tests here, real surface only on the
+Windows laptop), **partial** (named gap), **blocked** (needs owner
+decision/sign-in/hardware). One singular JARVIS: the `friday`
+package name is a migration alias only; product, API titles, panel
+and docs say JARVIS, `import jarvis` / `python -m jarvis.api.server`
+/ `start_jarvis.py` are the public entrypoints, JARVIS_* env vars
+mirror legacy FRIDAY_* names.
+
+| Discussed feature | Where | Evidence | Status |
+|---|---|---|---|
+| Any laptop task from high-level command, multi-agent, own brain | friday/human executor, friday/brain planner/agents, operator | human/brain/slice8 tests; QA retest | works on PC |
+| Real Chrome profile/desktop, human GUI, no connectors (Gmail in Chrome) | friday/human, friday/windows/chrome, fastpath routines | route planner + operator tests; no Gmail/Maps API in path | works on PC |
+| Speak vs act: who are you / what can you do / hello / time / memory answered directly | friday/self_awareness.py, POST /api/panel/command path=answer, panel answer box | test_qa_fixes speak-vs-act + headless retest | works |
+| Self-awareness capability/limit registry | friday/self_awareness CAPABILITIES/LIMITS, GET /api/panel/capabilities | test_qa_fixes; honest surface/model state | works |
+| Profile-based, nothing hard-coded, friend installs own profile | friday/profile store/model, active-profile pointer, onboarding wizard | rename-restart regression test | works |
+| Broad toggles only, everything toggleable in UI, presets with levels shown | 9 toggles, panel switches + level, presets | panel tests + UI retest | works |
+| Approvals in panel/orb, no extra apps; standing rules visible/deletable, payments capped | panel approvals + standing rules section, autonomy gate | uncapped/fnmatch regression tests | works |
+| Credential broker: logins in OS keychain, brain never sees values | friday/profile/credentials, router vault | keyring-missing 503 test; values never returned | works on PC (keychain) |
+| Paste provider keys in settings UI, test/delete, routing automatic | panel Model providers section, /router/providers/* | UI retest; router tests | works |
+| Free APIs many providers, NVIDIA primary, model lifecycle/expiry updates | friday/router providers/lifecycle; lightning primary per live test 2026-12-20, ultra/bolt/minimax/kimi demoted, vision image 503 + embeddings degraded noted | real-nvidia-test report; router tests | works (live-verified seeds) |
+| Groq removed | no seed/UI/server registration; legacy groq config ignored | test_groq_removed | works |
+| Smart model-per-task routing, privacy (secret local only), quota/breaker, deadlines | friday/router routing/quota | deadline/probe/unknown-routine regressions | works |
+| Lightweight, fast, no lag; fast path bypasses planning | fastpath, route planner latency learning, buddy budgets | routing <5ms test; panel load | works |
+| Best memory: personal/friends/knowledge/IG/WA/Gmail domains, consent, relevant recall, never stale | friday/memory_brain, brain/memory, memory_import, people | domain-filter regression; memory tests | works; live IG/WA/Gmail reading needs PC sign-in + toggles |
+| Memory import ChatGPT/Gemini/Claude/Muse + WhatsApp/Instagram exports | friday/memory_import, panel API | slice8 import tests | works |
+| Background work, own Task View desktop, zero focus/cursor theft | friday/human background/lanes, FocusGuard | unverified-without-snapshot regression | partial: placement on existing desktop works on PC; creating desktops has no stable documented API, owner creates once |
+| Scheduled/proactive work, notifications in panel | friday/brain/scheduler | denied-job-not-lost regression | works |
+| Laptop-off functions | friday/cloudqueue local half + Worker design | cloudqueue tests | partial: Worker deploy needs owner account |
+| Self-repair behind tests, promote on proof, rollback, audit | friday/repair | Windows path-escape regression | works |
+| Escalation to big AI only when own models cannot; memory bridge; sign-in flagged | friday/escalation | secret-sensitivity + video regressions | works on PC (signed-in Chrome) |
+| Voice wake/STT/TTS, orb avatar working indicator | friday/voice, panel orb, Tauri shell | voice pipeline tests; orb states | partial: real mic/speaker + model download on PC |
+| Windows-native exhaustive surfaces (UIA/Win32/COM/PowerShell/Task Scheduler/Credential Manager/toast/WebView2/CDP) | friday/windows | windows tests; disturbance regression | works on PC |
+| Kill switch stops everything | panel kill gate on command/tasks/operator + operator checks | kill regression test | works |
+| Auth fail-closed, panel key entry (no devtools dead end) | dependencies + panel auth box, sessionStorage only | UI retest with REMOTE_API_KEY | works |
+| Onboarding wizard completes only at end, provider key step | panel wizard + /onboarding/complete | onboarding regression + UI retest | works |
+| Installer per-user, profile kept; community open-source later | packaging/installer.nsi, NOTICE | packaging tests | partial: NSIS build/signing + licence decision on PC/owner |
+| Verified repos only, pinned | NOTICE.md | docs review | works |
+| No CAPTCHA/2FA bypass, human-in-loop | operator human lane, escalation sign-in state | lanes/escalation tests | works by design |
+| Desktop files untouched until owner approves | process boundary | all work in VM clone | honoured |
+
+Known remaining gaps are the **partial/blocked** rows above; no
+Critical/High QA bug from qa-api/qa-ui/qa-logic remains open
+(see research qa-fixes report for the bug-by-bug evidence).

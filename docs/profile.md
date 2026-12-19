@@ -61,7 +61,7 @@ Run the API and open the panel (local-only dev opt-in shown; in
 production set `REMOTE_API_KEY` and the panel sends it as `X-API-Key`):
 
 ```bash
-FRIDAY_ALLOW_UNAUTHENTICATED_LOCAL=1 python -m friday.api.server
+JARVIS_ALLOW_UNAUTHENTICATED_LOCAL=1 python -m jarvis.api.server
 # then open http://127.0.0.1:8801/panel
 ```
 

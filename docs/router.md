@@ -16,8 +16,7 @@ connectors.
 
 | Provider | Privacy default | Notes |
 |---|---|---|
-| NVIDIA NIM (free trial) | Public only, trains | Trial/prototyping terms; input/output recorded to improve NVIDIA products. Excellent public brain: Nemotron Ultra planner, GLM-5.3-Flash executor, MiniMax coder, Nemotron Super VL vision, Bolt classifier (seed winners, lifecycle-verified). |
-| Groq | Public only | Fast short calls. Personal only if you verify zero-data-retention and allow it. |
+| NVIDIA NIM (free trial) | Public only, trains | Trial/prototyping terms; input/output recorded to improve NVIDIA products. Verified live 2026-12-20: Nemotron Lightning is the fast primary (classifier/executor/planner, ~0.5s); Ultra was DEGRADED, Bolt/MiniMax/Kimi timed out, GLM/Qwen correct but slow queue, Super VL text ok but image 503, embeddings DEGRADED (local embeddings primary). Seeds reflect that; lifecycle re-verifies. |
 | Google Gemini (free) | Public only, trains | Free tier may train on inputs. |
 | Cloudflare Workers AI | Personal OK | No-train class; the personal-data cloud slot. Needs account id (not a secret) in settings plus API token as key. |
 | OpenRouter (free) | Public only | Small daily free quota; failed attempts count. |
@@ -67,8 +66,7 @@ choose an LLM:
 5. Score: quality prior minus latency EWMA penalty, quota
    scarcity and failure rate. Pins win while alive.
 
-Per-role deadlines (classifier 2 s, executor 8 s, planner 30 s,
-coder 120 s); a miss or failure falls back exactly once, then
+Per-role deadlines (classifier 5 s, executor 30 s, planner 60 s, vision 30 s, coder 180 s; one shared budget across primary+fallback); a miss or failure falls back exactly once, then
 reports honestly. `POST /api/panel/router/explain` shows the
 decision and every rejection reason.
 
@@ -146,7 +144,7 @@ user must, per provider they want: create/sign in to the provider
 account, generate a free API key, and paste it in Settings ->
 Providers, then press Test. Specifically: NVIDIA
 (build.nvidia.com, Developer Program, phone verification, key
-starts `nvapi-`), Groq (console.groq.com), Gemini (Google AI
+starts `nvapi-`), Gemini (Google AI
 Studio), Cloudflare (dashboard; also copy the account id into
 settings), OpenRouter, SambaNova. Local models need llama.cpp or
 Ollama installed on the PC with a model sized to the hardware.

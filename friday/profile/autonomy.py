@@ -19,7 +19,6 @@ Order of judgement for one action:
 
 from __future__ import annotations
 
-import fnmatch
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -69,9 +68,18 @@ class ProfileGate:
         for rule in self.profile.standing_rules:
             if rule.toggle != toggle or not _rule_live(rule):
                 continue
-            if not fnmatch.fnmatch(action, rule.action_pattern):
+            # Literal match only: a remembered approval is for that
+            # exact action, never a glob the action text can widen.
+            if action != rule.action_pattern:
                 continue
-            if rule.cap is not None:
+            if toggle == "shopping_payments":
+                # Payments: only a positive capped rule covering a
+                # known positive amount may bypass exact approval.
+                if rule.cap is None or rule.cap <= 0:
+                    continue
+                if amount is None or amount <= 0 or amount > rule.cap:
+                    continue
+            elif rule.cap is not None:
                 if amount is None or amount > rule.cap:
                     continue
             return rule
@@ -110,9 +118,12 @@ class ProfileGate:
                 False, True, False,
                 f"{toggle} is set to ask first", toggle)
 
-        if decision.allowed and self._action_gate is not None \
-                and capability is not None:
-            gate = self._action_gate.authorize(capability, target)
+        if decision.allowed and self._action_gate is not None:
+            # Omitting capability must not skip the safety gate:
+            # derive it from toggle/action so denial stays final.
+            gate = self._action_gate.authorize(
+                capability if capability is not None
+                else f"{toggle}:{action}", target)
             if not gate.allowed:
                 return ProfileDecision(
                     False, gate.decision.value == "confirm", False,
@@ -127,6 +138,12 @@ class ProfileGate:
         standing rule so JARVIS never asks for this again (within cap)."""
         if not always:
             return None
+        if toggle == "shopping_payments" and (cap is None or cap <= 0):
+            raise ValueError(
+                "always-allow for payments needs a positive cap; "
+                "uncapped payment rules are refused")
+        if cap is not None and cap <= 0:
+            raise ValueError("standing rule cap must be positive")
         rule = StandingRule(toggle=toggle, action_pattern=action,
                             cap=cap, expires_at=expires_at)
         self.profile.standing_rules.append(rule)

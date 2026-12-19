@@ -149,9 +149,32 @@ def assess(req: EscalationRequest,
     own = own or OwnCapabilities()
     if req.kind not in KINDS:
         raise ValueError(f"unknown escalation kind: {req.kind}")
+    if req.sensitivity not in SENSITIVITIES:
+        raise ValueError(f"unknown sensitivity: {req.sensitivity}")
+    if req.stakes not in ("low", "normal", "high", "critical"):
+        raise ValueError(f"unknown stakes: {req.stakes}")
+    for name, value in (("difficulty", req.difficulty),
+                        ("quality_needed", req.quality_needed)):
+        if not 0 <= value <= 100:
+            raise ValueError(f"{name} must be 0..100")
+    if req.context_tokens < 0 or req.sources_needed < 0 \
+            or req.deadline_s <= 0:
+        raise ValueError("context/sources/deadline must be positive")
+    if not (req.goal or "").strip():
+        raise ValueError("goal must not be empty")
     big_latency = min(s.typical_latency_s for s in SERVICES.values())
     base = dict(estimated_own_latency_s=own.typical_latency_s,
                 estimated_big_latency_s=big_latency)
+    if req.sensitivity == "secret":
+        # Secret data never leaves the machine, forced or not.
+        return Assessment(
+            False, "secret sensitivity: never escalated to a big AI; "
+            "handled locally only or refused honestly", **base)
+    if req.deadline_s < big_latency and not req.user_forced:
+        return Assessment(
+            False, f"deadline {req.deadline_s:.0f}s is below typical "
+            f"big-AI latency {big_latency:.0f}s; own models or an "
+            "honest miss, not a doomed escalation", **base)
     if req.user_forced:
         return Assessment(True, "you explicitly asked for a big AI",
                           impossible_locally=False, **base)
@@ -328,6 +351,9 @@ def build_packet(req: EscalationRequest, service: str, *,
     """
     if service not in SERVICES:
         raise ValueError(f"unknown big AI service: {service}")
+    if req.sensitivity == "secret":
+        raise ValueError(
+            "secret sensitivity: prompt packet refused, never sent")
     dropped: List[str] = []
     kept: List[str] = []
     labels: List[str] = []
@@ -365,7 +391,7 @@ def build_packet(req: EscalationRequest, service: str, *,
         lines.append(f"\nReturn: {redact(req.expected_output)[:1000]}")
     if req.verify_terms:
         lines.append("Make sure the answer covers: "
-                     + ", ".join(req.verify_terms[:12]))
+                     + ", ".join(redact(t) for t in req.verify_terms[:12]))
     lines.append("\nAnswer directly and completely. If you cannot do "
                  "this, say so plainly instead of guessing.")
     prompt = "\n".join(lines)
@@ -821,7 +847,7 @@ class Escalator:
             chain = capable + [s for s in chain if s not in capable]
         attempts: List[dict] = []
         sign_in: List[dict] = []
-        remaining = max(30.0, float(req.deadline_s))
+        remaining = float(req.deadline_s)
         for index, service in enumerate(chain):
             if kill and kill():
                 return EscalationOutcome(
@@ -829,7 +855,9 @@ class Escalator:
                     detail="kill switch tripped mid-escalation; "
                     "no result was taken over")
             slots_left = len(chain) - index
-            per_service = max(20.0, remaining / slots_left)
+            if remaining <= 0:
+                break
+            per_service = remaining / slots_left
             bridge_ctx = (self.bridge.shared_context(req.goal[:60])
                           if self.bridge else [])
             packet = build_packet(req, service,
@@ -837,7 +865,8 @@ class Escalator:
                                   bridge_context=bridge_ctx)
             result = self.adapter.submit(packet, deadline_s=per_service,
                                          kill=kill)
-            remaining -= max(result.elapsed_s, 0.0)
+            remaining -= min(max(result.elapsed_s, 0.0),
+                             per_service)
             attempt = {"service": service, "status": result.status,
                        "detail": result.detail[:300],
                        "packet_hash": packet.packet_hash,

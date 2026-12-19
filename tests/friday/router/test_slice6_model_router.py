@@ -45,7 +45,7 @@ class FakeTransport:
             return TransportResponse(200, {}, {"data": [
                 {"id": "z-ai/glm-5.3-flash"},
                 {"id": "nvidia/nemotron-3.5-bolt-e4b"},
-                {"id": "llama-3.1-8b-instant"},
+                {"id": "Meta-Llama-3.1-8B-Instruct"},
                 {"id": "gemini-2.5-flash-lite"},
                 {"id": "@cf/meta/llama-3.1-8b-instruct"},
                 {"id": "local"}, {"id": "local-embed"},
@@ -84,7 +84,7 @@ def make_service(tmp_path, transport=None, settings=None,
 
 def keyed_service(tmp_path, transport=None, settings=None):
     svc = make_service(tmp_path, transport, settings)
-    for pid in ("nvidia", "groq", "gemini", "cloudflare",
+    for pid in ("nvidia", "gemini", "cloudflare",
                 "openrouter", "sambanova"):
         svc.store_key(pid, FAKE_KEY)
     return svc
@@ -93,11 +93,11 @@ def keyed_service(tmp_path, transport=None, settings=None):
 # --------------------------------------------------------------- registry
 def test_registry_providers_and_privacy_defaults():
     reg = ProviderRegistry()
-    assert reg.ids() == ["nvidia", "groq", "gemini", "cloudflare",
+    assert reg.ids() == ["nvidia", "gemini", "cloudflare",
                          "openrouter", "sambanova",
                          "local-llamacpp", "local-ollama"]
     # Personal defaults local/Cloudflare only.
-    for pid in ("nvidia", "gemini", "groq", "openrouter",
+    for pid in ("nvidia", "gemini", "openrouter",
                 "sambanova"):
         assert not reg.privacy_allows(pid, Sensitivity.PERSONAL)
         assert reg.privacy_allows(pid, Sensitivity.PUBLIC)
@@ -122,8 +122,8 @@ def test_personal_toggle_overrides_nvidia_gemini_only_when_set():
     # Toggle never unlocks secret data.
     assert not reg.privacy_allows("nvidia", Sensitivity.SECRET)
     reg2 = ProviderRegistry(settings={
-        "router.allow_personal_providers": "groq, sambanova"})
-    assert reg2.privacy_allows("groq", Sensitivity.PERSONAL)
+        "router.allow_personal_providers": "openrouter, sambanova"})
+    assert reg2.privacy_allows("openrouter", Sensitivity.PERSONAL)
 
 
 def test_custom_provider_defaults_public_and_cloudflare_url():
@@ -170,8 +170,8 @@ def test_probe_red_states(tmp_path, status, needle):
         return TransportResponse(status, {}, {"error": {
             "message": "nope"}}, latency_s=0.01)
     svc = make_service(tmp_path, FakeTransport(handler))
-    svc.store_key("groq", FAKE_KEY)
-    result = svc.test_key("groq")
+    svc.store_key("sambanova", FAKE_KEY)
+    result = svc.test_key("sambanova")
     assert result["state"] == "red" and needle in result["detail"]
 
 
@@ -182,12 +182,12 @@ def test_probe_listed_but_not_served_404_and_retired_410(tmp_path):
                     chat_status=chat_status):
             if method == "GET":
                 return TransportResponse(200, {}, {"data": [
-                    {"id": "llama-3.1-8b-instant"}]})
+                    {"id": "Meta-Llama-3.1-8B-Instruct"}]})
             return TransportResponse(chat_status, {}, {"error": {
                 "message": "gone"}})
         svc = make_service(tmp_path, FakeTransport(handler))
-        svc.store_key("groq", FAKE_KEY)
-        result = svc.test_key("groq")
+        svc.store_key("sambanova", FAKE_KEY)
+        result = svc.test_key("sambanova")
         assert result["state"] == "red" and needle in result["detail"]
 
 
@@ -242,16 +242,16 @@ def test_adapter_malformed_tool_json_and_empty(tmp_path):
             "content": "", "tool_calls": [{"function": {
                 "name": "ping", "arguments": "{not json"}}]}}]})
     svc = keyed_service(tmp_path, FakeTransport(handler))
-    result = svc.vault.adapter("groq").chat(
-        "llama-3.1-8b-instant", [{"role": "user", "content": "hi"}],
+    result = svc.vault.adapter("sambanova").chat(
+        "Meta-Llama-3.1-8B-Instruct", [{"role": "user", "content": "hi"}],
         tools=[{"type": "function", "function": {"name": "ping"}}])
     assert result.tool_json_valid is False
 
     def empty(method, url, headers, payload, timeout):
         return TransportResponse(200, {}, {"choices": []})
     svc2 = keyed_service(tmp_path, FakeTransport(empty))
-    result2 = svc2.vault.adapter("groq").chat(
-        "llama-3.1-8b-instant", [{"role": "user", "content": "hi"}])
+    result2 = svc2.vault.adapter("sambanova").chat(
+        "Meta-Llama-3.1-8B-Instruct", [{"role": "user", "content": "hi"}])
     assert not result2.ok and "empty" in result2.detail
 
 
@@ -314,8 +314,8 @@ def test_corrupt_quota_db_quarantined_not_fatal(tmp_path):
     (tmp_path / "router.db").write_bytes(b"this is not sqlite at all")
     ledger = QuotaLedger(tmp_path)
     reg = ProviderRegistry()
-    ledger.record(reg.get("groq"), "m", Role.EXECUTOR, ok=True)
-    assert ledger.used_today(reg.get("groq")) == 1
+    ledger.record(reg.get("sambanova"), "m", Role.EXECUTOR, ok=True)
+    assert ledger.used_today(reg.get("sambanova")) == 1
     assert list(tmp_path.glob("router.corrupt-*.db"))
 
 
@@ -323,9 +323,9 @@ def test_breaker_half_open_single_probe_and_recovery():
     health = HealthStore()
     t0 = 1_000_000.0
     for i in range(3):
-        health.observe("groq", "m", ok=False, latency_s=1.0,
+        health.observe("sambanova", "m", ok=False, latency_s=1.0,
                        error_kind="server", now=t0 + i)
-    breaker = health.breaker("groq", "m")
+    breaker = health.breaker("sambanova", "m")
     assert breaker.state == "open"
     assert breaker.peek(t0 + 10)[0] is False
     # After cooldown: peek does not consume, allows() admits one.
@@ -333,7 +333,7 @@ def test_breaker_half_open_single_probe_and_recovery():
     assert breaker.peek(t0 + 70)[0] is True
     assert breaker.allows(t0 + 70)[0] is True
     assert breaker.allows(t0 + 70)[0] is False   # single probe
-    health.observe("groq", "m", ok=True, latency_s=0.2, now=t0 + 71)
+    health.observe("sambanova", "m", ok=True, latency_s=0.2, now=t0 + 71)
     assert breaker.state == "closed"
     assert breaker.allows(t0 + 72)[0] is True
 
@@ -388,6 +388,10 @@ def test_fastpath_and_routine_bypass_no_model(tmp_path):
         [{"role": "user", "content": "open gmail"}])
     assert result.ok and result.bypass
     assert transport.calls == []          # zero model calls
+    # Unknown routine is NOT a false-success bypass (QA).
+    d = svc.router.route(RouteRequest(routine="gmail_send_v3"))
+    assert not d.bypass
+    svc.router.known_routines.add("gmail_send_v3")
     d = svc.router.route(RouteRequest(routine="gmail_send_v3"))
     assert d.bypass and d.bypass_routine == "gmail_send_v3"
 
@@ -633,11 +637,11 @@ def test_routing_decision_under_5ms(tmp_path):
 def test_role_deadlines_in_decision(tmp_path):
     svc = keyed_service(tmp_path)
     assert svc.router.route(RouteRequest(
-        role=Role.CLASSIFIER)).deadline_s == 2.0
+        role=Role.CLASSIFIER)).deadline_s == 5.0
     assert svc.router.route(RouteRequest(
-        role=Role.PLANNER)).deadline_s == 30.0
+        role=Role.PLANNER)).deadline_s == 60.0
     assert svc.router.route(RouteRequest(
-        role=Role.CODER)).deadline_s == 120.0
+        role=Role.CODER)).deadline_s == 180.0
 
 
 # --------------------------------------------------------------- lifecycle
@@ -693,9 +697,9 @@ def test_canary_golden_tasks_including_hinglish():
 def test_canary_worse_not_promoted_and_rollback():
     life = Lifecycle()
     life.set_chain(Role.EXECUTOR, [
-        ChainEntry("groq", "old", "active", quality=0.8),
-        ChainEntry("groq", "new", "canary")])
-    result = life.canary_candidate(Role.EXECUTOR, "groq", "new",
+        ChainEntry("sambanova", "old", "active", quality=0.8),
+        ChainEntry("sambanova", "new", "canary")])
+    result = life.canary_candidate(Role.EXECUTOR, "sambanova", "new",
                                    _bad_runner, active_score=1.0)
     assert not result.ok
     entry = next(e for e in life.chains[Role.EXECUTOR]
@@ -703,13 +707,13 @@ def test_canary_worse_not_promoted_and_rollback():
     assert entry.state == "canary"          # held, not shadow
     assert life.active(Role.EXECUTOR).model == "old"
     # Good canary -> shadow -> promote -> rollback.
-    life.canary_candidate(Role.EXECUTOR, "groq", "new",
+    life.canary_candidate(Role.EXECUTOR, "sambanova", "new",
                           _good_runner, active_score=1.0)
     assert entry.state == "shadow"
-    assert not life.promote(Role.EXECUTOR, "groq", "new")  # no shadow data
+    assert not life.promote(Role.EXECUTOR, "sambanova", "new")  # no shadow data
     for _ in range(5):
-        life.record_shadow(Role.EXECUTOR, "groq", "new", True)
-    assert life.promote(Role.EXECUTOR, "groq", "new")
+        life.record_shadow(Role.EXECUTOR, "sambanova", "new", True)
+    assert life.promote(Role.EXECUTOR, "sambanova", "new")
     assert life.active(Role.EXECUTOR).model == "new"
     assert life.rollback_role(Role.EXECUTOR)
     assert life.active(Role.EXECUTOR).model == "old"
@@ -886,3 +890,22 @@ def test_panel_router_endpoints_no_key_leak(tmp_path, monkeypatch):
             .status_code == 404
         assert c.post("/api/panel/router/explain",
                       json={"role": "bogus"}).status_code == 422
+
+
+def test_real_nvidia_findings_2026_12_20():
+    # DEGRADED 400 is breaker+fallback, not param quirk.
+    err = classify_error(400, detail="DEGRADED function cannot be invoked")
+    assert err.kind == "degraded"
+    assert err.action == "breaker_and_fallback"
+    # Verified live role winners are seeded first for NVIDIA.
+    from friday.router.providers import SEED_PROVIDERS
+    nv = next(p for p in SEED_PROVIDERS if p.id == "nvidia")
+    assert nv.models[0].id == "nvidia/nemotron-3.5-lightning-30b-a3b"
+    assert "chat_template_thinking_off" in nv.quirks
+    # Adapter sends enable_thinking=false for low reasoning.
+    from friday.router.adapter import OpenAIAdapter
+    adapter = OpenAIAdapter(nv, nv.base_url, FakeTransport())
+    payload = adapter.build_chat_payload(
+        nv.models[0].id, [{"role": "user", "content": "hi"}],
+        role=Role.CLASSIFIER)
+    assert payload["chat_template_kwargs"] == {"enable_thinking": False}

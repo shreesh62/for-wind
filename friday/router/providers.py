@@ -62,15 +62,15 @@ class PrivacyClass(str, Enum):
 # Reasoning stays low for steps; planner medium; high only when a
 # caller explicitly asks for a hard task.
 ROLE_BUDGETS: Dict[Role, Dict[str, Any]] = {
-    Role.PLANNER: {"deadline_s": 30.0, "max_tokens": 2048,
+    Role.PLANNER: {"deadline_s": 60.0, "max_tokens": 2048,
                    "reasoning": "medium", "quality_weight": 1.0},
-    Role.EXECUTOR: {"deadline_s": 8.0, "max_tokens": 1024,
+    Role.EXECUTOR: {"deadline_s": 30.0, "max_tokens": 1024,
                     "reasoning": "low", "quality_weight": 0.8},
-    Role.CODER: {"deadline_s": 120.0, "max_tokens": 4096,
+    Role.CODER: {"deadline_s": 180.0, "max_tokens": 4096,
                  "reasoning": "medium", "quality_weight": 1.0},
-    Role.VISION: {"deadline_s": 15.0, "max_tokens": 1024,
+    Role.VISION: {"deadline_s": 30.0, "max_tokens": 1024,
                   "reasoning": "low", "quality_weight": 0.9},
-    Role.CLASSIFIER: {"deadline_s": 2.0, "max_tokens": 256,
+    Role.CLASSIFIER: {"deadline_s": 5.0, "max_tokens": 256,
                       "reasoning": "low", "quality_weight": 0.4},
     Role.EMBEDDINGS: {"deadline_s": 10.0, "max_tokens": 0,
                       "reasoning": "low", "quality_weight": 0.6},
@@ -171,6 +171,8 @@ def _m(mid, roles, ctx=131072, modalities=("text",), quality=0.6,
                      tools=tools, quality=quality)
 
 
+# Groq is intentionally not a JARVIS provider (owner decision
+# 2026-12-20): no seed, no key UI, existing groq config ignored.
 # Seed registry. NVIDIA role winners are the verified free-endpoint
 # probe of 2026-12-17/18; other providers carry conservative seeds
 # that the lifecycle engine re-verifies against the live catalogue
@@ -191,44 +193,36 @@ SEED_PROVIDERS: List[ProviderSpec] = [
         quirks=("reasoning_effort_per_model",
                 "named_tool_choice_unenforced",
                 "input_type_embeddings",
-                "catalogue_overreports"),
+                "catalogue_overreports",
+                "chat_template_thinking_off", "degraded_400"),
         models=[
-            _m("nvidia/nemotron-3-ultra-550b-a55b",
-               [Role.PLANNER], 1048576, quality=0.95),
+            # Verified live 2026-12-20 with Shreesh's key (see
+            # research real-nvidia-test): lightning is the fast
+            # winner, ultra was DEGRADED, bolt/minimax/kimi timed
+            # out >120s, GLM/Qwen correct but 64-77s queue.
+            _m("nvidia/nemotron-3.5-lightning-30b-a3b",
+               [Role.CLASSIFIER, Role.EXECUTOR, Role.PLANNER],
+               262144, quality=0.85),
+            _m("nvidia/nemotron-3.5-super-vl-120b-a12b",
+               [Role.VISION], 1048576, ("text", "image", "video"), 0.6),  # image 503 live, text ok
+            _m("qwen/qwen4-35b-a3b", [Role.CODER, Role.PLANNER],
+               262144, quality=0.8),
             _m("z-ai/glm-5.3-flash",
                [Role.EXECUTOR, Role.PLANNER], 1048576,
-               ("text", "image"), 0.9),
+               ("text", "image"), 0.75),
+            _m("nvidia/nemotron-3-ultra-550b-a55b",
+               [Role.PLANNER], 1048576, quality=0.4),
             _m("minimaxai/minimax-m3.1-flash",
                [Role.CODER, Role.VISION], 1048576,
-               ("text", "image"), 0.9),
+               ("text", "image"), 0.5),
             _m("moonshotai/kimi-k3.1-pro",
-               [Role.CODER, Role.PLANNER], 1048576, quality=0.88),
-            _m("nvidia/nemotron-3.5-super-vl-120b-a12b",
-               [Role.VISION], 1048576, ("text", "image", "video"), 0.9),
+               [Role.CODER, Role.PLANNER], 1048576, quality=0.5),
             _m("nvidia/nemotron-3.5-bolt-e4b",
-               [Role.CLASSIFIER], 65536, quality=0.7),
-            _m("nvidia/nemotron-3.5-lightning-30b-a3b",
-               [Role.CLASSIFIER, Role.EXECUTOR], 262144, quality=0.75),
+               [Role.CLASSIFIER], 65536, quality=0.3),
             _m("poolside/laguna-xs-2.1", [Role.CODER], 262144,
                quality=0.7),
             _m("nvidia/nemotron-3.5-embed-1b", [Role.EMBEDDINGS],
-               10240, ("text", "image"), 0.8, tools=False),
-        ]),
-    ProviderSpec(
-        id="groq", name="Groq",
-        base_url="https://api.groq.com/openai/v1",
-        auth="bearer", key_hint="gsk_",
-        privacy=PrivacyClass.PUBLIC_ONLY, trains_on_data=False,
-        terms_note=("Fast short calls. Personal data only if you "
-                    "verify zero-data-retention on your account and "
-                    "allow it in settings."),
-        quota=QuotaSpec(rpm=30, rpd=1000, reset_tz="UTC",
-                        failed_counts=True, concurrency=2),
-        quirks=("max_completion_tokens",),
-        models=[
-            _m("llama-3.3-70b-versatile",
-               [Role.EXECUTOR, Role.PLANNER, Role.CODER], quality=0.8),
-            _m("llama-3.1-8b-instant", [Role.CLASSIFIER], quality=0.65),
+               10240, ("text", "image"), 0.3, tools=False),  # DEGRADED live
         ]),
     ProviderSpec(
         id="gemini", name="Google Gemini (free tier)",
@@ -345,16 +339,27 @@ class ProviderRegistry:
         self._providers: Dict[str, ProviderSpec] = {}
         for p in (providers if providers is not None
                   else SEED_PROVIDERS):
+            if p.id == "groq":
+                continue  # removed provider: ignore legacy config
             self._providers[p.id] = p
-        self.settings = dict(settings or {})
+        # Migration-safe: strip any existing groq settings/pins so
+        # an old profile loads cleanly without resurrecting it.
+        self.settings = {k: v for k, v in dict(settings or {}).items()
+                         if "groq" not in str(k).lower()
+                         and str(v).lower() != "groq"
+                         and not str(v).lower().startswith("groq/")}
         for custom in self.settings.get("router.custom_providers",
                                         []) or []:
+            if str(custom.get("id", "")).strip().lower() == "groq":
+                continue
             self.add_custom(custom)
 
     def add_custom(self, cfg: Dict[str, Any]) -> ProviderSpec:
         """User-added OpenAI-compatible endpoint. Defaults to
         public-only until the user classifies it otherwise."""
         pid = str(cfg["id"]).strip().lower()
+        if pid == "groq":
+            raise ValueError("groq is not a JARVIS provider")
         if not pid or pid in self._providers:
             raise ValueError(f"bad or duplicate provider id: {pid!r}")
         privacy = PrivacyClass(str(cfg.get("privacy", "public")))

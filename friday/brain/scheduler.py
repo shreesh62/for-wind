@@ -57,7 +57,15 @@ class Job:
 
 
 def _next_daily(daily_time: str, now: float) -> float:
-    hour, minute = (int(x) for x in daily_time.split(":"))
+    parts = str(daily_time).split(":")
+    if len(parts) != 2:
+        raise ValueError("daily_time must be HH:MM")
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+    except ValueError:
+        raise ValueError("daily_time must be HH:MM")
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError("daily_time must be HH:MM within a day")
     dt = datetime.fromtimestamp(now).replace(
         hour=hour, minute=minute, second=0, microsecond=0)
     if dt.timestamp() <= now:
@@ -110,6 +118,8 @@ class Scheduler:
 
     # -- CRUD ---------------------------------------------------------------
     def create(self, job: Job) -> Job:
+        if not (job.goal or "").strip():
+            raise ValueError("job goal must not be empty")
         if job.toggle not in TOGGLES:
             raise ValueError(f"unknown toggle: {job.toggle}")
         if job.kind not in JOB_KINDS:
@@ -236,8 +246,9 @@ class Scheduler:
                 current = _fingerprint(job.watch_path)
                 if current != job.watch_state:
                     trigger = "file changed"
-                    job.watch_state = current
-                    self._save(job)
+                    # State is consumed only after a successful run
+                    # (see _run_one); denial must retry next poll.
+                    job._pending_watch_state = current  # type: ignore[attr-defined]
                 else:
                     continue
             elif job.next_run is None or job.next_run > now:
@@ -264,22 +275,43 @@ class Scheduler:
                 self.add_notification(
                     f"Scheduled task {status}: {job.goal}",
                     decision.reason)
-                self._advance(job, now, status)
+                # Denied/approval-needed work is NOT lost: job stays
+                # active and due so approval can resurrect it.
+                job.last_run = now
+                job.last_status = status
+                self._save(job)
                 return {"job": job.id, "goal": job.goal,
                         "status": status, "detail": decision.reason}
         if self.runner is None:
-            self._advance(job, now, "queued")
+            job.last_run = now
+            job.last_status = "queued"
+            self._save(job)
             return {"job": job.id, "goal": job.goal, "status": "queued",
-                    "detail": "no operator runtime attached yet"}
+                    "detail": "no operator runtime attached yet; "
+                    "job kept due, not dropped"}
         try:
             outcome = self.runner(job) or {}
             status = str(outcome.get("status", "done"))
             detail = str(outcome.get("detail", ""))
         except Exception as exc:  # job failure is data, not a crash
             status, detail = "error", f"{type(exc).__name__}: {exc}"
-        self.add_notification(f"Scheduled task {status}: {job.goal}",
-                              detail)
+        if status in ("queued", "needs_approval", "denied"):
+            job.last_run = now
+            job.last_status = status
+            self._save(job)
+            self.add_notification(
+                f"Scheduled task {status}: {job.goal}", detail)
+            return {"job": job.id, "goal": job.goal, "status": status,
+                    "detail": detail, "trigger": trigger}
+        pending = getattr(job, "_pending_watch_state", None)
+        if pending is not None:
+            job.watch_state = pending
         self._advance(job, now, status)
+        try:
+            self.add_notification(
+                f"Scheduled task {status}: {job.goal}", detail)
+        except Exception:
+            pass  # notification failure must not re-fire the job
         return {"job": job.id, "goal": job.goal, "status": status,
                 "detail": detail, "trigger": trigger}
 

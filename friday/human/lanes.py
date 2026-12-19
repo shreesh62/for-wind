@@ -222,7 +222,9 @@ class FocusGuard:
               after: Optional[FocusSnapshot], *,
               app: str = "") -> dict:
         if before is None or after is None:
-            return {"ok": True, "detail": "no snapshot source attached"}
+            return {"ok": False,
+                    "detail": "zero focus/cursor theft unverified: "
+                    "no snapshot source attached"}
         changed = []
         if before.foreground_hwnd != after.foreground_hwnd:
             changed.append("foreground window")

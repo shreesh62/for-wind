@@ -378,16 +378,20 @@ class MemoryBrain:
         expanded = tokens + [HINGLISH_ALIASES[t] for t in tokens
                              if t in HINGLISH_ALIASES]
         rows: Dict[str, tuple] = {}
+        if not domains:
+            return []
+        marks = ",".join("?" * len(domains))
         if as_of is not None:
             # Bi-temporal point-in-time: interval contains as_of,
             # retracted never, superseded history included.
             for row in self._conn.execute(
                     f"SELECT {self._COLS} FROM brain_items WHERE "
                     "status IN ('active','contested','superseded') "
+                    f"AND domain IN ({marks}) "
                     "AND (valid_from IS NULL OR valid_from<=?) AND "
                     "(valid_to IS NULL OR valid_to>?) "
                     "ORDER BY ts DESC LIMIT 2000",
-                    (as_of, as_of)):
+                    (*domains, as_of, as_of)):
                 rows[row[0]] = row
             return [r for r in rows.values() if r[2] in domains]
         if expanded:
@@ -397,8 +401,9 @@ class MemoryBrain:
                         f"SELECT i.{',i.'.join(self._COLS.split(','))} "
                         "FROM brain_fts f JOIN brain_items i "
                         "ON i.id=f.item_id WHERE brain_fts MATCH ? AND "
-                        "i.status IN ('active','contested') LIMIT ?",
-                        (fts_query, limit)):
+                        "i.status IN ('active','contested') "
+                        f"AND i.domain IN ({marks}) LIMIT ?",
+                        (fts_query, *domains, limit)):
                     rows[row[0]] = row
             except sqlite3.Error:
                 pass
@@ -406,24 +411,44 @@ class MemoryBrain:
         # semantic neighbours without lexical overlap still surface.
         for row in self._conn.execute(
                 f"SELECT {self._COLS} FROM brain_items WHERE status "
-                "IN ('active','contested') ORDER BY importance DESC,"
-                " ts DESC LIMIT ?", (limit,)):
+                f"IN ('active','contested') AND domain IN ({marks}) "
+                "ORDER BY importance DESC, ts DESC LIMIT ?",
+                (*domains, limit)):
             rows.setdefault(row[0], row)
         return [r for r in rows.values() if r[2] in domains]
 
     def _ppr(self, seeds: List[str]) -> Dict[str, float]:
-        """Personalized PageRank over the people/entity graph."""
+        """Personalized PageRank, bounded to the seed neighbourhood.
+
+        Loading the whole graph per recall breaks the latency budget
+        at scale, so expand at most 2 hops / 2000 edges from seeds.
+        """
         adjacency: Dict[str, List[str]] = {}
-        for a, b in self._conn.execute(
-                "SELECT a,b FROM brain_edges"):
-            adjacency.setdefault(a, []).append(b)
-            adjacency.setdefault(b, []).append(a)
-        # Co-occurrence edges subject<->person from items.
-        for subject, pid in self._conn.execute(
-                "SELECT DISTINCT lower(subject), person_id FROM "
-                "brain_items WHERE subject!='' AND person_id!=''"):
-            adjacency.setdefault(subject, []).append(pid)
-            adjacency.setdefault(pid, []).append(subject)
+        frontier = set(seeds)
+        seen = set(seeds)
+        for _hop in range(2):
+            if not frontier or len(seen) > 2000:
+                break
+            marks = ",".join("?" * len(frontier))
+            nxt = set()
+            for a, b in self._conn.execute(
+                    f"SELECT a,b FROM brain_edges WHERE a IN ({marks}) "
+                    f"OR b IN ({marks}) LIMIT 2000",
+                    (*frontier, *frontier)):
+                adjacency.setdefault(a, []).append(b)
+                adjacency.setdefault(b, []).append(a)
+                nxt.update((a, b))
+            for subject, pid in self._conn.execute(
+                    "SELECT DISTINCT lower(subject), person_id FROM "
+                    "brain_items WHERE subject!='' AND person_id!='' "
+                    f"AND (lower(subject) IN ({marks}) "
+                    f"OR person_id IN ({marks})) LIMIT 2000",
+                    (*frontier, *frontier)):
+                adjacency.setdefault(subject, []).append(pid)
+                adjacency.setdefault(pid, []).append(subject)
+                nxt.update((subject, pid))
+            frontier = nxt - seen
+            seen |= nxt
         nodes = set(adjacency) | set(seeds)
         if not nodes or not seeds:
             return {}

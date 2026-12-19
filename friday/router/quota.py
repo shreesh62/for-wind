@@ -82,12 +82,16 @@ class QuotaLedger:
         except sqlite3.DatabaseError:
             # Corrupt ledger must not take JARVIS down: quarantine
             # the bad file and start fresh, honestly.
-            try:
-                stamp = time.strftime("%Y%m%d%H%M%S")
-                self.path.rename(
-                    self.path.with_suffix(f".corrupt-{stamp}.db"))
-            except OSError:
-                pass
+            stamp = time.strftime("%Y%m%d%H%M%S")
+            for suffix in ("", "-wal", "-shm"):
+                side = Path(str(self.path) + suffix)
+                try:
+                    if side.exists():
+                        side.rename(self.path.with_name(
+                            self.path.stem
+                            + f".corrupt-{stamp}.db" + suffix))
+                except OSError:
+                    pass
             conn = sqlite3.connect(str(self.path),
                                    check_same_thread=False)
             self._create(conn)
@@ -158,8 +162,9 @@ class QuotaLedger:
         if q.rpm is not None and \
                 self.used_last_minute(spec, now) >= q.rpm:
             return False, f"rpm limit {q.rpm} reached"
-        if q.tpm is not None and est_tokens > 0 and \
-                self.tokens_last_minute(spec, now) + est_tokens > q.tpm:
+        if q.tpm is not None and \
+                self.tokens_last_minute(spec, now) \
+                + max(est_tokens, 1) > q.tpm:
             return False, f"tpm limit {q.tpm} would be exceeded"
         if q.rpd is not None:
             used = self.used_today(spec, now)
@@ -290,6 +295,11 @@ class Breaker:
         if self.state == "half_open" and self._half_open_probe_taken:
             return False, "circuit_half_open_probe_in_flight"
         return True, self.state
+
+    def release_probe(self) -> None:
+        """Attempt never ran (semaphore/deadline): free the single
+        half-open probe instead of bricking the model forever."""
+        self._half_open_probe_taken = False
 
     def on_success(self) -> None:
         self.state = "closed"
