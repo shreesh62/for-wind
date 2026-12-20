@@ -27,7 +27,9 @@ tiny call. Probes use synthetic public prompts only.
 
 from __future__ import annotations
 
+import json
 import time
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
@@ -78,11 +80,13 @@ class KeyVault:
     def __init__(self, registry: ProviderRegistry,
                  broker: CredentialBroker,
                  transport: Transport,
-                 *, toggle: str = DEFAULT_TOGGLE) -> None:
+                 *, toggle: str = DEFAULT_TOGGLE,
+                 state_path=None) -> None:
         self.registry = registry
         self.broker = broker
         self.transport = transport
         self.toggle = toggle
+        self.state_path = Path(state_path) if state_path else None
         self._handles: Dict[str, CredentialHandle] = {}
         self._status: Dict[str, KeyStatus] = {}
         # None/absent = unknown (assume), False = probed absent.
@@ -114,6 +118,45 @@ class KeyVault:
                     self._status[spec.id] = KeyStatus(
                         spec.id, saved=False, state="no_key",
                         detail="OS keychain unavailable")
+
+        self._load_persisted()
+
+    def _load_persisted(self) -> None:
+        """Restore last test state (no secret) so setup stays
+        green across restart; stale >7d or key gone is ignored."""
+        if not self.state_path:
+            return
+        try:
+            data = json.loads(self.state_path.read_text(
+                encoding="utf-8"))
+        except Exception:
+            return
+        for pid, row in (data or {}).items():
+            if pid not in self._handles or not isinstance(row, dict):
+                continue
+            if time.time() - float(row.get("checked_at") or 0) > 7*86400:
+                continue
+            if row.get("state") in ("green", "red"):
+                self._status[pid] = KeyStatus(
+                    pid, saved=True, state=row["state"],
+                    detail=str(row.get("detail") or ""),
+                    checked_at=float(row.get("checked_at") or 0),
+                    latency_s=row.get("latency_s"),
+                    models_seen=int(row.get("models_seen") or 0),
+                    tool_call_ok=row.get("tool_call_ok"))
+
+    def _persist(self) -> None:
+        if not self.state_path:
+            return
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            data = {pid: st.to_dict() for pid, st in
+                    self._status.items()
+                    if st.state in ("green", "red")}
+            self.state_path.write_text(json.dumps(data),
+                                       encoding="utf-8")
+        except Exception:
+            pass
 
     # -- storage -------------------------------------------------------
     def store_key(self, provider_id: str, secret: str) -> KeyStatus:
@@ -366,6 +409,7 @@ class KeyVault:
         status.state = state
         status.detail = redact(detail)
         self._status[status.provider] = status
+        self._persist()
         return status
 
 

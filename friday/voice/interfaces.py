@@ -102,7 +102,16 @@ class LiveKitWakeDetector:
         return self._model
 
     def score(self, frame: bytes) -> float:
-        result = self._load().predict(frame)
+        # LiveKit 2.x predict() expects mono float32 samples; raw
+        # int16 PCM bytes arrive as shape () and raise
+        # "expected mono audio (one channel), got shape ()" on PC.
+        try:
+            import numpy as np
+            audio = (np.frombuffer(frame, dtype=np.int16)
+                     .astype(np.float32) / 32768.0)
+            result = self._load().predict(audio)
+        except Exception:
+            result = self._load().predict(frame)
         if isinstance(result, dict):
             if self.model_name in result:
                 return float(result[self.model_name])

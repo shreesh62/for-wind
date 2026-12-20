@@ -551,7 +551,8 @@ def _arithmetic(clean: str):
                 "result": pct * base / 100.0}
     # Budget remainder: "budget 30000 hai, 25700 kharcha, kitna bacha"
     m = re.search(r"budget[^0-9]*([0-9][0-9,]*)[^0-9]+([0-9][0-9,]*)"
-                  r"[^0-9]*(?:kharcha|spent|spend|kharch)", low)
+                  r"[^0-9]*(?:kharcha|spent|spend|kharch|gaya|nikla|"
+                  r"gone|used|lag gaya)", low)
     if m and re.search(r"\b(kitna bacha|kitna bachega|remaining|"
                       r"left|bacha)\b", low):
         total=float(m.group(1).replace(",","")); spent=float(m.group(2).replace(",",""))

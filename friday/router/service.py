@@ -38,7 +38,8 @@ class RouterService:
         self.profile = profile
         self.registry = ProviderRegistry(settings=merged)
         self.transport = transport or urllib_transport
-        self.vault = KeyVault(self.registry, broker, self.transport)
+        self.vault = KeyVault(self.registry, broker, self.transport,
+                              state_path=Path(profile_dir) / "provider-status.json")
         self.ledger = QuotaLedger(Path(profile_dir))
         self.health = HealthStore()
         self.lifecycle = Lifecycle()
