@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+import zipfile
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -37,6 +38,8 @@ class ModelSpec:
     pinned: bool = False
     source: str = ""
     note: str = ""
+    extract_to: str = ""       # zip archives: subdir under models/
+    required_member: str = ""  # file that must exist after extract
 
     def to_dict(self) -> dict:
         return {"id": self.id, "role": self.role,
@@ -46,7 +49,8 @@ class ModelSpec:
                 "sha256": self.sha256,
                 "hash_verified": self.hash_verified,
                 "pinned": self.pinned, "source": self.source,
-                "note": self.note}
+                "note": self.note, "extract_to": self.extract_to,
+                "required_member": self.required_member}
 
 
 # Licence check (2026-12-20 research + slice 2): LiveKit WakeWord
@@ -82,6 +86,22 @@ MANIFEST: List[ModelSpec] = [
         source="huggingface.co/ggerganov/whisper.cpp",
         note="whisper.cpp v1.9.6 primary STT; faster-whisper is "
              "fallback only"),
+    ModelSpec(
+        id="whisper_cpp_binary", role="stt_binary",
+        filename="whisper-bin-x64.zip",
+        url="https://github.com/ggml-org/whisper.cpp/releases/"
+            "download/b5907/whisper-bin-x64.zip",
+        licence="MIT", approx_bytes=9_168_428,
+        sha256="ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b",
+        hash_verified=True, pinned=True,
+        source="github.com/ggml-org/whisper.cpp release b5907",
+        note="whisper.cpp Windows x64 CPU binary (whisper-cli.exe "
+             "+ ggml DLLs); official release asset, sha256 from "
+             "GitHub release digest, verified 2026-12-20. "
+             "Version tags ship no Windows zip; build tag b5907 "
+             "is the pinned binary release.",
+        extract_to="whisper.cpp",
+        required_member="whisper.cpp/Release/whisper-cli.exe"),
     ModelSpec(
         id="kokoro_82m", role="tts", filename="kokoro-v1.0.onnx",
         url="https://github.com/thewh1teagle/kokoro-onnx/releases/"
@@ -145,7 +165,61 @@ class ModelDownloader:
         self.max_bytes = max_bytes
 
     def installed(self, spec: ModelSpec) -> bool:
+        if spec.required_member:
+            return (self.dir / spec.required_member).is_file()
         return (self.dir / spec.filename).is_file()
+
+    def _extract_archive(self, spec: ModelSpec,
+                         archive: Path) -> DownloadResult:
+        """Safely extract a pinned zip into models/<extract_to>.
+
+        Rejects traversal, absolute paths, symlinks and zip bombs;
+        extracts to a staging dir and only then swaps it in, so a
+        bad archive never leaves a half-installed binary."""
+        dest_root = self.dir / spec.extract_to
+        staging = self.dir / (spec.extract_to + ".staging")
+        try:
+            with zipfile.ZipFile(archive) as zf:
+                infos = zf.infolist()
+                total = sum(i.file_size for i in infos)
+                if total > self.max_bytes:
+                    return DownloadResult(
+                        "error", "archive expands past size cap; "
+                        "not extracted")
+                for info in infos:
+                    name = info.filename.replace("\\", "/")
+                    parts = PurePosixPath(name).parts
+                    if name.startswith("/") or ".." in parts:
+                        return DownloadResult(
+                            "error", f"unsafe archive member "
+                            f"{info.filename!r}; not extracted")
+                    mode = (info.external_attr >> 16) & 0o170000
+                    if mode == 0o120000:
+                        return DownloadResult(
+                            "error", "archive contains a symlink; "
+                            "not extracted")
+                if staging.exists():
+                    shutil.rmtree(staging)
+                staging.mkdir(parents=True)
+                zf.extractall(staging)
+        except (zipfile.BadZipFile, OSError) as exc:
+            shutil.rmtree(staging, ignore_errors=True)
+            return DownloadResult(
+                "error", f"archive extract failed: {exc}")
+        required = staging / Path(
+            spec.required_member).relative_to(spec.extract_to) \
+            if spec.required_member else None
+        if required is not None and not required.is_file():
+            shutil.rmtree(staging, ignore_errors=True)
+            return DownloadResult(
+                "error", "archive missing required member "
+                f"{spec.required_member}; not installed")
+        if dest_root.exists():
+            shutil.rmtree(dest_root)
+        staging.replace(dest_root)
+        return DownloadResult(
+            "installed", path=str(self.dir / spec.required_member)
+            if spec.required_member else str(dest_root))
 
     def download(self, spec: ModelSpec, *, consent: bool,
                  allow_unverified: bool = False) -> DownloadResult:
@@ -169,11 +243,20 @@ class ModelDownloader:
                 f"{spec.id}: no verified checksum pinned yet; "
                 "onboarding must warn and ask before downloading")
         dest = self.dir / spec.filename
-        if dest.is_file() and spec.sha256 and spec.hash_verified:
+        if self.installed(spec) and dest.is_file() \
+                and spec.sha256 and spec.hash_verified:
             if self._sha_file(dest) == spec.sha256:
                 return DownloadResult("already_present",
                                       path=str(dest))
-        if dest.is_file() and not spec.sha256:
+        if dest.is_file() and spec.extract_to \
+                and not self.installed(spec):
+            if spec.sha256 and spec.hash_verified \
+                    and self._sha_file(dest) != spec.sha256:
+                pass  # corrupt archive on disk: re-download below
+            else:
+                return self._extract_archive(spec, dest)
+        if dest.is_file() and not spec.sha256 \
+                and not spec.extract_to:
             return DownloadResult("already_present", path=str(dest))
         # disk-space check before any network
         try:
@@ -235,6 +318,10 @@ class ModelDownloader:
                     "the download.",
                     bytes_downloaded=downloaded)
         part.replace(dest)       # atomic install
+        if spec.extract_to:
+            out = self._extract_archive(spec, dest)
+            out.bytes_downloaded = downloaded
+            return out
         return DownloadResult("installed", path=str(dest),
                               bytes_downloaded=downloaded)
 

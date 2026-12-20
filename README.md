@@ -89,7 +89,7 @@ and excluded from factual recall.
 
 ## Voice
 
-LiveKit WakeWord 2.1.2, Silero VAD v6.3 ONNX, whisper.cpp v1.9.6
+LiveKit WakeWord 2.1.2, Silero VAD v6.3 ONNX, whisper.cpp v1.9.6 (Windows binary b5907, pinned sha256, consent download in voice setup)
 with large-v3-turbo as primary speech-to-text, and Kokoro-82M via
 kokoro-onnx 0.6.1 file loader, through a sounddevice loop. Piper
 (GPL), pvporcupine and edge-tts are dropped. Models download in

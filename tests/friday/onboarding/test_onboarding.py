@@ -25,7 +25,7 @@ def test_manifest_licences_and_honest_unverified_hashes():
     view = manifest_view()
     assert {m["id"] for m in view["models"]} == {
         "hey_jarvis", "silero_vad", "whisper_cpp_large_v3_turbo", "kokoro_voices",
-        "kokoro_82m"}
+        "kokoro_82m", "whisper_cpp_binary"}
     licences = {m["id"]: m["licence"] for m in view["models"]}
     assert "Apache-2.0" in licences["hey_jarvis"]
     assert "MIT" in licences["silero_vad"]

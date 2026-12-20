@@ -17,6 +17,7 @@ VoiceDependencyError with the exact fix. Nothing downloads here.
 """
 from __future__ import annotations
 
+import shutil
 import subprocess
 import tempfile
 import wave
@@ -26,7 +27,7 @@ from typing import Iterable, Optional, Protocol, runtime_checkable
 PINS = {
     "livekit-wakeword": "2.1.2",
     "silero-vad": "v6.3 (ONNX)",
-    "whisper.cpp": "v1.9.6",
+    "whisper.cpp": "v1.9.6 (binary build b5907, pinned sha256)",
     "stt_model": "large-v3-turbo (GGML)",
     "kokoro-onnx": "0.6.1",
     "sounddevice": ">=0.5",
@@ -209,8 +210,9 @@ class WhisperCppSTT:
                                       text=True, timeout=120)
             except FileNotFoundError as exc:
                 raise VoiceDependencyError(
-                    f"{self.binary} not found; install whisper.cpp "
-                    "v1.9.6 release binary") from exc
+                    f"{self.binary} not found; download the "
+                    "whisper.cpp binary in voice setup "
+                    "(whisper_cpp_binary, consent download)") from exc
             if proc.returncode != 0:
                 raise VoiceDependencyError(
                     f"whisper.cpp failed: {proc.stderr[:300]}")
@@ -298,6 +300,24 @@ def sentence_chunks(text: str) -> Iterable[str]:
     return [p for p in parts if p]
 
 
+
+def resolve_whisper_binary(models_dir) -> Optional[str]:
+    """Downloaded whisper-cli first, then PATH. None if absent.
+
+    The binary ships via the consent download manifest
+    (whisper_cpp_binary, pinned sha256) into
+    models/whisper.cpp/Release/whisper-cli.exe on Windows;
+    a system whisper-cli on PATH is the fallback."""
+    models_dir = Path(models_dir)
+    for cand in (models_dir / "whisper.cpp" / "Release" / "whisper-cli.exe",
+                 models_dir / "whisper.cpp" / "Release" / "whisper-cli",
+                 models_dir / "Release" / "whisper-cli.exe",
+                 models_dir / "whisper-cli.exe",
+                 models_dir / "whisper-cli"):
+        if cand.is_file():
+            return str(cand)
+    return shutil.which("whisper-cli") or shutil.which("whisper-cli.exe")
+
 def build_voice_components(profile, models_dir, *,
                            stt_runner=None) -> dict:
     """Wire real components from downloaded model files.
@@ -314,18 +334,22 @@ def build_voice_components(profile, models_dir, *,
     }
     status = {k: ("installed" if v.is_file() else "missing")
               for k, v in files.items()}
+    binary = resolve_whisper_binary(models_dir)
+    status["stt_binary"] = "installed" if binary else "missing"
     components = {
         "wake": LiveKitWakeDetector(str(files["wake"]))
         if files["wake"].is_file() else None,
         "vad": SileroVAD(str(files["vad"]))
         if files["vad"].is_file() else None,
-        "stt": WhisperCppSTT(str(files["stt"]), runner=stt_runner)
-        if files["stt"].is_file() else None,
+        "stt": WhisperCppSTT(str(files["stt"]),
+                             binary=binary or "whisper-cli",
+                             runner=stt_runner)
+        if files["stt"].is_file() and binary else None,
         "tts": KokoroTTS(getattr(profile, "language", "en"),
                          str(files["tts_model"]),
                          str(files["tts_voices"]))
         if files["tts_model"].is_file() else None,
     }
     return {"components": components, "files": status,
-            "pins": PINS,
-            "ready": all(components.values())}
+            "pins": PINS, "stt_binary": binary,
+            "ready": all(components.values()) and bool(binary)}
