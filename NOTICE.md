@@ -86,3 +86,18 @@ bundled. Licence-clean set (verified 20 Dec 2026):
 Rejected on licence/owner grounds and registered as such:
 n8n, Firecrawl, SearXNG, MinerU, Marker/Surya weights, NLLB,
 FLUX-dev, Groq.
+
+## Streaming cascade + fast DM (2026-12-20)
+
+Mechanisms reimplemented from scratch (no code copied) after
+verifying Gemini's full-duplex/Skydive-clone claims: interruptible
+sentence-streamed TTS with barge-in and false-interruption resume
+(Pipecat BSD-2 / LiveKit Apache-2.0 / HF speech-to-speech
+Apache-2.0 mechanism shape), exact-command DM fast path with
+speculative pre-open and confirm-gated send (Opensky MIT /
+localdive Apache-2.0 / openSkydive Apache-2.0 / DeskDive
+MIT-or-Apache-2.0 mechanism shape). End-to-end duplex models
+(MiniCPM-o, Moshi, PersonaPlex, Nemotron VoiceChat) rejected for
+this hardware/language: GPU-bound, English/Chinese-only. Candidate
+future components, not yet bundled: Smart Turn v3.2 (BSD-2),
+Nemotron 3.5 ASR (OpenMDW-1.1), Moonshine streaming (MIT).

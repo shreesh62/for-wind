@@ -110,11 +110,13 @@ class StepResult:
     evidence: str = ""
     attempts: int = 1
     repaired: bool = False
+    timing_ms: float = 0.0   # observe+act+verify wall time
 
     def to_dict(self) -> dict:
         return {"action": self.step.action, "target": self.step.target,
                 "ok": self.ok, "evidence": self.evidence,
-                "attempts": self.attempts, "repaired": self.repaired}
+                "attempts": self.attempts, "repaired": self.repaired,
+                "timing_ms": round(self.timing_ms, 1)}
 
 
 @dataclass
@@ -178,6 +180,11 @@ class HumanOperator:
         self.focus_guard = focus_guard
         self.submit_guard = submit_guard or SubmitGuard(
             ttl_s=submit_ttl_s)
+        # Snapshot reuse: verified after-observation of step N is
+        # the before-observation of step N+1 (halves snapshots,
+        # the dominant per-step cost vs capture-speed agents).
+        self._obs_cache = None
+        self.observe_count = 0
 
     # -- public -----------------------------------------------------------
     def run(self, goal: str, toggle: str,
@@ -273,6 +280,7 @@ class HumanOperator:
     # -- execution ---------------------------------------------------------
     def _execute(self, goal: str, steps: List[RoutineStep],
                  replan) -> TaskResult:
+        self._obs_cache = None  # never reuse across tasks
         results: List[StepResult] = []
         final_text = ""
         completed = []
@@ -301,8 +309,22 @@ class HumanOperator:
                                   final_text=final_text)
         return TaskResult(goal, True, results, final_text=final_text)
 
+    def _observe(self, *, fresh: bool = False):
+        if self._obs_cache is not None and not fresh:
+            obs, self._obs_cache = self._obs_cache, None
+            return obs
+        self.observe_count += 1
+        return self.surface.observe()
+
     def _step(self, step: RoutineStep, replan, goal: str, completed=None):
         """Observation-bound step with verification and repair."""
+        _t0 = time.monotonic()
+        result, final = self._step_inner(step, replan, goal, completed)
+        result.timing_ms = (time.monotonic() - _t0) * 1000.0
+        return result, final
+
+    def _step_inner(self, step: RoutineStep, replan, goal: str,
+                    completed=None):
         if getattr(self, "_lane", "foreground") == "background":
             surface_name = getattr(self.surface, "name", "")
             kind = ("cdp_input" if surface_name == "browser"
@@ -334,7 +356,10 @@ class HumanOperator:
         for attempt in range(1, self.max_attempts + 1):
             if self.kill.tripped:
                 return StepResult(step, False, "killed", attempt), ""
-            before = self.surface.observe()       # fresh eyes, always
+            # Fresh eyes, always -- but a just-verified after-obs
+            # from the previous step IS fresh (same surface, no
+            # action since), so reuse it instead of re-snapshotting.
+            before = self._observe(fresh=attempt > 1)
             if step.layout_hash and \
                     step.layout_hash != before.layout_hash:
                 # Layout changed since routine was learned: do not
@@ -369,8 +394,10 @@ class HumanOperator:
                 self._sleep(self.pace)
                 continue
             self._sleep(self.pace)                # human pacing
+            self.observe_count += 1
             after = self.surface.observe()        # evidence, not hope
             ok, evidence = self._verify(step, before, after, output)
+            self._obs_cache = after if ok else None
             if submit_key:
                 if ok:
                     self.submit_guard.record(submit_key, "succeeded")
