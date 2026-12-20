@@ -15,3 +15,9 @@ def test_live_profile_script_has_no_owner_hardcoding():
     assert "C:\\\\Users" not in src
     assert "Profile 1" not in src
     assert "discover_profiles" in src
+
+
+def test_voice_autostart_env_disable_for_maintenance():
+    src = Path("friday/api/routes/panel.py").read_text()
+    assert "JARVIS_DISABLE_VOICE_AUTOSTART" in src
+    assert '"status": "env_disabled"' in src

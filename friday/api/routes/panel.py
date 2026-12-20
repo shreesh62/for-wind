@@ -602,6 +602,10 @@ class PanelState:
         log = _logging.getLogger("jarvis.voice")
         if not self.production:
             return {"status": "not_production"}
+        if os.environ.get(
+                "JARVIS_DISABLE_VOICE_AUTOSTART") == "1":
+            log.info("voice autostart skipped env_disabled")
+            return {"status": "env_disabled"}
         if not self.voice.enabled:
             log.info("voice autostart skipped toggle_off")
             return {"status": "toggle_off"}
