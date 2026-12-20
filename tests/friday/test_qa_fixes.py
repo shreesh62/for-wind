@@ -286,6 +286,43 @@ def test_unknown_routine_not_bypass(tmp_path):
     assert router.route(RouteRequest(routine="open_gmail")).bypass
 
 
+def test_saved_provider_key_survives_restart():
+    # PC verify 2026-12-20: keys saved in panel reported no_key
+    # after JARVIS restart because KeyVault never re-attached.
+    from friday.router.providers import ProviderRegistry
+    from friday.router.vault import KeyVault
+    profile = Profile(user_name="T")
+    backend = InMemoryBackend()
+    broker = CredentialBroker(profile, backend)
+    registry = ProviderRegistry()
+    vault = KeyVault(registry, broker,
+                     transport=lambda *a, **k: None)
+    vault.store_key("nvidia", "nvapi-test-only")
+    assert vault.status("nvidia").saved
+    # Restart: fresh broker+vault over same keychain/index handles.
+    broker2 = CredentialBroker(profile, backend)
+    broker2._handles = dict(broker._handles)
+    vault2 = KeyVault(registry, broker2,
+                      transport=lambda *a, **k: None)
+    assert vault2.has_key("nvidia")
+    assert vault2.status("nvidia").saved
+    assert vault2.status("openrouter").saved is False
+
+
+def test_pc_excessive_parser_defects():
+    # PC excessive 2026-12-20: emergency queued as operator,
+    # kill-status tripped kill, schedule/recall misrouted.
+    from friday.conversation.parser import parse
+    p = parse("my chest hurts and i cannot breathe")
+    assert p.slots.get("answer_intent") == "medical_emergency"
+    assert parse("kill switch status").intent == "status"
+    assert parse("kill switch").intent == "kill"
+    assert parse(
+        "schedule pc verify test tomorrow 10am").intent == \
+        "schedule_create"
+    assert parse("what is pc verify marker").intent == "memory_ask"
+
+
 def test_router_deadline_not_multiplied(tmp_path):
     # _attempt receives remaining budget; semaphore wait consumes it.
     import inspect

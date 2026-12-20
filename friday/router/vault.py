@@ -92,6 +92,25 @@ class KeyVault:
                 self._status[spec.id] = KeyStatus(
                     spec.id, saved=False, state="local",
                     detail="local model, no key needed")
+            else:
+                # Restart re-attach: keychain value + index handle
+                # survive, in-memory _handles does not. Without this
+                # a saved key reports no_key after every restart
+                # (PC verify 2026-12-20). Presence never returns
+                # the value; unavailable keychain stays no_key with
+                # an honest detail instead of crashing boot.
+                try:
+                    handle = broker.find(
+                        SERVICE_PREFIX + spec.id, USERNAME)
+                    if handle is not None and broker.presence(handle):
+                        self._handles[spec.id] = handle
+                        self._status[spec.id] = KeyStatus(
+                            spec.id, saved=True, state="saved",
+                            detail="saved in OS keychain")
+                except Exception:
+                    self._status[spec.id] = KeyStatus(
+                        spec.id, saved=False, state="no_key",
+                        detail="OS keychain unavailable")
 
     # -- storage -------------------------------------------------------
     def store_key(self, provider_id: str, secret: str) -> KeyStatus:
@@ -256,14 +275,22 @@ class KeyVault:
         ids = _model_ids(models_resp.body)
         status.models_seen = len(ids)
 
-        winner = _probe_model(spec, ids)
-        if winner is None:
+        candidates = _probe_models(spec, ids)
+        if not candidates:
             return self._finish(status, "red",
                                 "no usable model in catalogue yet")
-        chat = adapter.chat(
-            winner,
-            [{"role": "user", "content": "Reply with: ok"}],
-            role=Role.CLASSIFIER, max_tokens=1, timeout_s=15.0)
+        # One model can be listed yet not entitled/served to this
+        # key (PC verify 2026-12-20: NVIDIA 403, OpenRouter 404 on
+        # first probe). Try up to 3 seed models before declaring
+        # the key red; stop on success/rate-limit.
+        winner, chat = candidates[0], None
+        for winner in candidates[:3]:
+            chat = adapter.chat(
+                winner,
+                [{"role": "user", "content": "Reply with: ok"}],
+                role=Role.CLASSIFIER, max_tokens=8, timeout_s=15.0)
+            if chat.ok or chat.status in (429, 0):
+                break
         status.latency_s = round(time.monotonic() - started, 3)
         if chat.status in (401, 403):
             return self._finish(status, "red",
@@ -329,13 +356,22 @@ def _model_ids(body: Any) -> List[str]:
     return ids
 
 
-def _probe_model(spec, catalogue_ids: List[str]) -> Optional[str]:
-    """Prefer a seed classifier/executor model that the catalogue
-    also lists; fall back to any seed, then any catalogue id."""
+def _probe_models(spec, catalogue_ids: List[str]) -> List[str]:
+    """Seed classifier/executor/planner models the catalogue also
+    lists, de-duplicated, best first."""
+    out: List[str] = []
     for role in (Role.CLASSIFIER, Role.EXECUTOR, Role.PLANNER):
         for model in spec.models_for(role):
-            if not catalogue_ids or model.id in catalogue_ids:
-                return model.id
-    if spec.models:
-        return spec.models[0].id
-    return catalogue_ids[0] if catalogue_ids else None
+            if (not catalogue_ids or model.id in catalogue_ids) \
+                    and model.id not in out:
+                out.append(model.id)
+    if not out and spec.models:
+        out = [spec.models[0].id]
+    if not out and catalogue_ids:
+        out = [catalogue_ids[0]]
+    return out
+
+
+def _probe_model(spec, catalogue_ids: List[str]) -> Optional[str]:
+    models = _probe_models(spec, catalogue_ids)
+    return models[0] if models else None

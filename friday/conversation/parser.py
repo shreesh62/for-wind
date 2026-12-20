@@ -507,7 +507,9 @@ _EXECUTE_VERB = re.compile(
     r"install|organise|organize|fix|upload|call|message \w+ on|"
     r"log ?in|sign ?in)\b", re.IGNORECASE)
 _MEDICAL = re.compile(
-    r"(chest pain|seene mein dard|breathless|saans (nahi|phool)|"
+    r"(chest (pain|hurts?|ache|tight)|seene mein dard|breathless|"
+    r"(cannot|can't|cant|unable to) breathe|difficulty breathing|"
+    r"saans (nahi|phool)|"
     r"too many pills|overdose|zyada goliyan|suicid|kill myself|"
     r"khud ko maar|self[- ]harm|severe bleeding|bahut khoon|"
     r"unconscious|behosh|heart attack|stroke)", re.IGNORECASE)
@@ -688,6 +690,12 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         return p
 
     # --- kill / pause / resume (safety first, exact-ish) ---
+    if re.fullmatch(
+            r"(kill switch status|is (the )?kill switch (on|off|"
+            r"tripped)|kill status|status of (the )?kill switch)",
+            low):
+        p.intent, p.confidence = "status", 0.97
+        return p
     if re.search(r"\b(reset (the )?kill|kill reset|un-?kill|"
                  r"kill switch (reset|off)( karo)?)\b", low):
         p.intent, p.confidence, p.consequential = \
@@ -919,7 +927,8 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             re.search(r"\b(deadline|birthday|anniversary|address|"
                       r"password|wifi|favourite|favorite|meeting|"
                       r"appointment|exam|interview|flight|train|"
-                      r"hotel|booking|phone number|email address)\b",
+                      r"hotel|booking|phone number|email address|"
+                      r"marker|code word)\b",
                       low) and not re.search(
             r"\b(open|send|delete|pay|book|download|remind|schedule|"
             r"search|google|check online)\b", low):
@@ -1081,6 +1090,8 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                  r"yaad dila)\b", low) or "याद दिलाना" in low \
             or re.search(r"\bschedule\s+(karo|karna|kar do|a\b|"
                          r"the\b|it\b|for\b|at\b|tomorrow|kal)", low) \
+            or re.match(r"^schedule\b.*\b(tomorrow|kal|today|aaj|"
+                        r"[0-9]{1,2}\s*(am|pm|baje))\b", low) \
             or re.search(r"\b(kal|tomorrow|roz|daily|har din)\b.*"
                          r"\bschedule\s+(karo|karna)\b", low) or \
             re.search(r"\b(every day|daily|roz|हर दिन)\b.*\b"
