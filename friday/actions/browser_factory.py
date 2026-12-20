@@ -47,11 +47,16 @@ def build_browser_for_goal(
         return controller, strategy
 
     # All CDP modes: ensure the debug port is live, then attach.
-    controller = _build_cdp_controller(strategy, port=port,
-                                       require_real_chrome=require_real_chrome)
-    if controller is None:
-        # M23: CDP is only an optimization — if it can't be established, fall
-        # back to the canonical desktop pipeline (no loss of correctness).
+    controller = _build_cdp_controller(
+        strategy, port=port,
+        require_real_chrome=require_real_chrome,
+        settings=settings,
+        explicit_dedicated_fallback=explicit_dedicated_fallback)
+    if controller is None and not strategy.needs_user_session \
+            and not strategy.is_dedicated_fallback:
+        # Desktop pipeline operates the visible window; only use
+        # it when no specific logged-in profile was required, so
+        # it cannot silently drive the wrong profile/browser.
         controller = _build_desktop_controller()
     return controller, strategy
 
@@ -114,6 +119,7 @@ def _build_cdp_controller(strategy, port: int,
             dedicated_fallback_explicit=bool(
                 explicit_dedicated_fallback
                 or strategy.is_dedicated_fallback),
+            trusted_cdp_port=launch.port,
         )
         if not controller.start():
             return None

@@ -530,6 +530,8 @@ def _arithmetic(clean: str):
     m = re.match(r"^(?:what is|calculate|compute|kitna hota hai|"
                  r"kitna hoga)\s+(.+)$", low)
     cand = m.group(1) if m else low
+    cand = re.sub(r"\s*\b(kitna hua|kitna hoga|kitna hota hai|"
+                  r"kitna|equals?|answer)\s*$", "", cand)
     cand = re.sub(r"\bminus\b", "-", cand)
     cand = re.sub(r"\bplus\b", "+", cand)
     cand = re.sub(r"\b(times|multiplied by|guna)\b", "*", cand)
@@ -906,7 +908,8 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     if _mq is None and _m and re.search(
             r"\b(my|mera|meri|मेरा|मेरी|मुझे)\b", low) and \
             not re.search(r"\b(open|send|delete|pay|book|download|"
-                          r"remind|schedule|turn|browser|email)\b", low):
+                          r"remind|schedule|turn|browser|email|chrome|"
+                          r"profile|use karo|set karo)\b", low):
         _mq = clean.rstrip("?")
     # Stored-fact questions without "my": "when is the scholarship
     # deadline?", "what is the wifi name" -- personal-domain nouns
@@ -1188,6 +1191,21 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             re.search(r"chrome profile (kaunsa|status|dikhao)", low):
         p.intent, p.confidence = "chrome_profile_status", 0.94
         return p
+    # Questions/hypotheticals/deferrals never switch profiles.
+    if re.search(r"\bprofiles?\b", low) and (
+            re.match(r"^(what|how|should|can|is|do|does|why|"
+                     r"kya|kaise)\b", low)
+            or "what happens if" in low
+            or re.search(r"\b(don't|do not|mat)\b.*"
+                         r"\b(switch|change|use)\b.*\byet\b", low)
+            or "abhi nahi" in low):
+        p.intent, p.confidence = "chrome_profile_status", 0.9
+        return p
+    if re.search(r"\bstop using\b.*\b(dedicated|jarvis) "
+                 r"(chrome )?profile\b", low):
+        p.intent, p.confidence = "chrome_profile_set", 0.94
+        p.slots.update(mode="primary", selection="primary")
+        return p
     _dedicated = re.search(
         r"\b(dedicated|jarvis) (chrome )?profile\b", low) and \
         re.search(r"\b(use|switch|set|select|enable|fallback|"
@@ -1218,9 +1236,26 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         r"(?:my\s+)?(.+?)\s+chrome profile(?:\s+please)?$",
         clean, re.IGNORECASE) or re.match(
         r"^chrome profile\s+(.+?)\s+(?:use karo|set karo|"
-        r"select karo)$", clean, re.IGNORECASE)
+        r"select karo)$", clean, re.IGNORECASE) or re.match(
+        r"^(?:mera\s+)?(.+?)\s+wala\s+chrome profile\s+"
+        r"(?:use karo|set karo|select karo)$", clean,
+        re.IGNORECASE) or re.match(
+        r"^chrome profile\s+(.+?)\s+wala\s+"
+        r"(?:use karo|set karo|select karo)$", clean,
+        re.IGNORECASE) or re.match(
+        r"^mera\s+(.+?)\s+chrome profile\s+"
+        r"(?:use karo|set karo|select karo)$", clean,
+        re.IGNORECASE)
     if _m:
         _chrome_sel = _m.group(1).strip(" .")
+        _compound = re.split(
+            r"\s+and\s+(?=(?:open|check|go to|show|play|"
+            r"search|send|message)\b)", _chrome_sel,
+            flags=re.IGNORECASE)
+        if len(_compound) > 1:
+            _chrome_sel = _compound[0].strip(" .")
+            p.slots["trailing_goal"] = "and ".join(
+                _compound[1:]).strip()
         if _chrome_sel.lower() in ("primary", "main", "real",
                                    "default", "my primary"):
             p.intent, p.confidence = "chrome_profile_set", 0.96

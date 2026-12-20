@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import os
 import shutil
 import sys
@@ -54,6 +55,8 @@ _REAL_CHROME_BASENAMES = {
     "chrome", "chrome.exe", "google chrome", "google-chrome",
     "google-chrome-stable", "google-chrome.exe",
 }
+_PROFILE_DIR_RE = re.compile(
+    r"^(Default|Profile \d+|Guest Profile|System Profile)$")
 _REFUSED_BASENAMES = {
     "chromium", "chromium.exe", "chromium-browser", "headless_shell",
     "msedge", "msedge.exe", "brave", "brave.exe", "opera",
@@ -188,6 +191,11 @@ def default_user_data_dir(
                 "FRIDAY_CHROME_USER_DATA_DIR"):
         val = env.get(var)
         if val and os.path.isdir(val):
+            if "chromium" in Path(val).parts:
+                logger.warning(
+                    "Refusing %s=%r: Chromium user-data dir; JARVIS "
+                    "only uses real Google Chrome", var, val)
+                continue
             return val
     for candidate in candidate_user_data_dirs(platform, env, home):
         if candidate.is_dir():
@@ -219,28 +227,46 @@ def discover_profiles(
         try:
             data = json.loads(local_state.read_text(
                 encoding="utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                raise ValueError("Local State is not an object")
             profile_blob = data.get("profile", {}) or {}
+            if not isinstance(profile_blob, dict):
+                profile_blob = {}
             info_cache = profile_blob.get("info_cache", {}) or {}
+            if not isinstance(info_cache, dict):
+                info_cache = {}
             last_used = str(profile_blob.get("last_used") or "")
+            if not _PROFILE_DIR_RE.match(last_used):
+                last_used = ""
             for directory, meta in info_cache.items():
-                meta = meta or {}
+                # Directory is an identity, never a path: refuse
+                # traversal / non-profile entries in a corrupt or
+                # tampered Local State.
+                if not isinstance(directory, str) or \
+                        not _PROFILE_DIR_RE.match(directory):
+                    continue
+                if not isinstance(meta, dict):
+                    meta = {}
                 if not (root / directory).is_dir():
                     continue
-                name = (meta.get("name") or meta.get("gaia_name")
-                        or directory)
+                raw_name = meta.get("name") or meta.get("gaia_name")
+                name = (str(raw_name).strip()[:80]
+                        if isinstance(raw_name, str)
+                        and raw_name.strip() else directory)
+                email = meta.get("user_name") or meta.get("email")
                 profiles.append(ChromeProfile(
                     directory=directory,
-                    display_name=str(name),
+                    display_name=name,
                     user_data_dir=udd,
                     email_masked=mask_email(
-                        meta.get("user_name") or meta.get("email")),
+                        email if isinstance(email, str) else None),
                 ))
-        except (json.JSONDecodeError, OSError, AttributeError):
+        except (json.JSONDecodeError, OSError, AttributeError,
+                ValueError):
             profiles = []
     if not profiles:
         for entry in sorted(root.iterdir()):
-            if entry.is_dir() and (entry.name == "Default"
-                                   or entry.name.startswith("Profile ")):
+            if entry.is_dir() and _PROFILE_DIR_RE.match(entry.name):
                 profiles.append(ChromeProfile(
                     directory=entry.name, display_name=entry.name,
                     user_data_dir=udd))
@@ -293,12 +319,16 @@ def resolve_profile(
     sel = selection.strip().lower()
     if sel in _PRIMARY_WORDS:
         return primary_profile(profiles=found)
-    for p in found:
-        if p.directory.lower() == sel:
-            return p
-    for p in found:
-        if p.display_name.lower() == sel:
-            return p
+    by_dir = [p for p in found if p.directory.lower() == sel]
+    if len(by_dir) == 1:
+        return by_dir[0]
+    if len(by_dir) > 1:
+        return None
+    by_name = [p for p in found if p.display_name.lower() == sel]
+    if len(by_name) == 1:
+        return by_name[0]
+    if len(by_name) > 1:
+        return None  # ambiguous: caller must ask, never guess
     partial = [p for p in found if sel in p.display_name.lower()]
     return partial[0] if len(partial) == 1 else None
 
@@ -310,7 +340,19 @@ def is_real_chrome_executable(path: Optional[str]) -> bool:
     base = Path(str(path).replace("\\", "/")).name.strip().lower()
     if base in _REFUSED_BASENAMES or "chromium" in base:
         return False
-    return base in _REAL_CHROME_BASENAMES
+    if base not in _REAL_CHROME_BASENAMES:
+        return False
+    # A symlink named "chrome" pointing at Chromium/another browser
+    # is still that other browser.
+    try:
+        resolved = Path(str(path)).resolve()
+        if resolved.exists():
+            rbase = resolved.name.strip().lower()
+            if rbase in _REFUSED_BASENAMES or "chromium" in rbase:
+                return False
+    except OSError:
+        return False
+    return True
 
 
 def find_chrome_executable(
@@ -405,6 +447,7 @@ def selection_from_settings(
                 "or say 'use the dedicated JARVIS Chrome profile'.")
         selection = ChromeProfileSelection(
             mode="dedicated_fallback", explicit_fallback=True,
+            user_data_dir=user_data_dir,
             detail="Explicitly chosen fallback; separate sign-ins, "
                    "your real profile is untouched.")
         logger.warning("Chrome profile selection: %s", selection.label)
@@ -420,9 +463,15 @@ def selection_from_settings(
     if mode == "selected":
         directory = str(settings.get(SETTING_DIRECTORY) or "").strip()
         name = str(settings.get(SETTING_NAME) or "").strip()
-        profile = resolve_profile(directory, profiles=found) \
-            if directory else None
-        if profile is None and name:
+        # Directory is the identity. A stale directory must refuse,
+        # never silently switch to whatever profile now carries the
+        # saved display name.
+        profile = None
+        if directory:
+            exact = [p for p in found
+                     if p.directory.lower() == directory.lower()]
+            profile = exact[0] if len(exact) == 1 else None
+        elif name:
             profile = resolve_profile(name, profiles=found)
         if profile is None:
             known = ", ".join(p.label for p in found) or "none found"
@@ -474,6 +523,10 @@ def make_selection(
         **discover_kwargs: Any) -> ChromeProfileSelection:
     """Build (and validate) a selection from UI/conversation input."""
     mode = (mode or "primary").strip().lower()
+    if mode not in MODES and mode not in ("dedicated", "jarvis"):
+        raise ChromeProfileError(
+            f"Unknown Chrome profile mode {mode!r}; expected one "
+            f"of {', '.join(MODES)}. Nothing was changed.")
     if mode in ("dedicated", "dedicated_fallback", "jarvis"):
         if not explicit_fallback:
             raise ChromeProfileError(
@@ -482,18 +535,32 @@ def make_selection(
                 "your real Chrome profile.")
         return ChromeProfileSelection(
             mode="dedicated_fallback", explicit_fallback=True,
+            user_data_dir=user_data_dir,
             detail="Explicitly chosen fallback; separate sign-ins, "
                    "your real profile is untouched.")
     found = profiles if profiles is not None else discover_profiles(
         user_data_dir, **discover_kwargs)
     udd = user_data_dir or (found[0].user_data_dir if found else
                             default_user_data_dir(**discover_kwargs))
-    if mode == "primary" or (
-            selection_text.strip().lower() in _PRIMARY_WORDS):
+    text = selection_text.strip()
+    if mode == "primary":
+        if text and text.lower() not in _PRIMARY_WORDS:
+            raise ChromeProfileError(
+                f"Mode 'primary' with selection {text!r} is "
+                "contradictory; nothing was changed. Use mode "
+                "'selected' to pick a named profile.")
         return ChromeProfileSelection(
             mode="primary", profile=primary_profile(profiles=found),
             user_data_dir=udd)
     if mode == "selected":
+        if not text:
+            raise ChromeProfileError(
+                "No Chrome profile was named; nothing was changed.")
+        if text.lower() in _PRIMARY_WORDS:
+            return ChromeProfileSelection(
+                mode="primary",
+                profile=primary_profile(profiles=found),
+                user_data_dir=udd)
         profile = resolve_profile(selection_text, profiles=found)
         if profile is None:
             known = ", ".join(p.label for p in found) or "none found"
@@ -530,6 +597,8 @@ def devtools_active_port(
     if not (1 <= port <= 65535):
         return None
     ws_path = lines[1].strip() if len(lines) > 1 else ""
+    if ws_path and not ws_path.startswith("/devtools/"):
+        return None  # malformed/stale file, not Chrome auto-connect
     return {"port": port, "ws_path": ws_path,
             "endpoint": f"http://127.0.0.1:{port}",
             "user_data_dir": udd, "source": "chrome_autoconnect"}
@@ -545,6 +614,14 @@ def verify_cdp_is_real_chrome(
     the endpoint must answer /json/version as Chrome (not Chromium,
     not HeadlessChrome). Raises ChromeProfileError otherwise.
     """
+    from urllib.parse import urlparse
+    parsed = urlparse(str(endpoint))
+    if parsed.scheme != "http" or (parsed.hostname or "") not in (
+            "127.0.0.1", "localhost", "::1"):
+        raise ChromeProfileError(
+            f"Refusing CDP endpoint {endpoint!r}: only a loopback "
+            "http endpoint on this device may be attached; JARVIS "
+            "never drives a remote or non-http browser endpoint.")
     url = endpoint.rstrip("/") + "/json/version"
     try:
         if opener is not None:
@@ -567,7 +644,10 @@ def verify_cdp_is_real_chrome(
     browser = str(data.get("Browser") or "")
     ua = str(data.get("User-Agent") or "")
     blob = f"{browser} {ua}"
-    if "Chromium" in blob or "HeadlessChrome" in blob or \
+    _other_brands = ("Chromium", "HeadlessChrome", "Edg/", "OPR/",
+                     "Brave/", "Vivaldi/", "YaBrowser/",
+                     "SamsungBrowser/")
+    if any(b in blob for b in _other_brands) or \
             not browser.startswith("Chrome/"):
         raise ChromeProfileError(
             f"Refusing CDP endpoint {endpoint}: it reports "
@@ -576,6 +656,59 @@ def verify_cdp_is_real_chrome(
     return {"endpoint": endpoint, "browser": browser,
             "user_agent": ua, "is_real_chrome": True}
 
+
+
+def _validate_debugging_port(port: Any) -> int:
+    if isinstance(port, bool):
+        raise ChromeProfileError("debugging port must be an integer")
+    try:
+        value = int(port)
+    except (TypeError, ValueError):
+        raise ChromeProfileError(
+            f"debugging port {port!r} is not an integer") from None
+    if str(port).strip() != str(value) or not (1024 <= value <= 65535):
+        raise ChromeProfileError(
+            f"debugging port {port!r} out of range 1024-65535")
+    return value
+
+
+def _validate_dedicated_udd(dedicated_user_data_dir: Optional[str],
+                            selection: ChromeProfileSelection) -> str:
+    if not dedicated_user_data_dir:
+        raise ChromeProfileError(
+            "Dedicated fallback needs its own user-data dir.")
+    lowered = str(dedicated_user_data_dir).lower().replace("\\", "/")
+    if Path(str(dedicated_user_data_dir)).name.lower() in (
+            "user data", "google-chrome", "chromium"):
+        raise ChromeProfileError(
+            "Dedicated fallback dir must not be a real Chrome "
+            "User Data dir; refusing to mislabel the real "
+            "profile as dedicated.")
+    if "google/chrome/user data" in lowered or \
+            "/chromium" in lowered:
+        raise ChromeProfileError(
+            "Dedicated fallback dir must not be the real Chrome "
+            "User Data dir (or Chromium's); refusing to mislabel "
+            "the real profile as dedicated.")
+    real_udd = selection.user_data_dir or default_user_data_dir()
+    if real_udd:
+        try:
+            if Path(dedicated_user_data_dir).resolve() == \
+                    Path(real_udd).resolve():
+                raise ChromeProfileError(
+                    "Dedicated fallback dir equals the real Chrome "
+                    "User Data dir; refusing.")
+        except OSError:
+            pass
+    return str(dedicated_user_data_dir)
+
+
+def _validate_profile_directory(directory: Optional[str]) -> str:
+    if not directory or not _PROFILE_DIR_RE.match(str(directory)):
+        raise ChromeProfileError(
+            f"Refusing profile directory {directory!r}: not a "
+            "real Chrome profile directory name.")
+    return str(directory)
 
 # ---------------------------------------------------------------- launch
 def real_chrome_launch_args(
@@ -603,10 +736,9 @@ def real_chrome_launch_args(
         if not selection.explicit_fallback:
             raise ChromeProfileError(
                 f"{DEDICATED_LABEL} requires explicit opt-in.")
-        if not dedicated_user_data_dir:
-            raise ChromeProfileError(
-                "Dedicated fallback needs its own user-data dir.")
-        udd, directory = dedicated_user_data_dir, "Default"
+        udd = _validate_dedicated_udd(
+            dedicated_user_data_dir, selection)
+        directory = "Default"
         logger.warning("Launching %s", DEDICATED_LABEL)
     else:
         if not selection.user_data_dir or not selection.profile:
@@ -616,12 +748,14 @@ def real_chrome_launch_args(
                 "substitute browser. Open Chrome once or select a "
                 "profile in Settings.")
         udd = selection.user_data_dir
-        directory = selection.profile.directory
+        directory = _validate_profile_directory(
+            selection.profile.directory)
     return [
         chrome_exe,
         f"--user-data-dir={udd}",
         f"--profile-directory={directory}",
-        f"--remote-debugging-port={int(debugging_port)}",
+        f"--remote-debugging-port="
+        f"{_validate_debugging_port(debugging_port)}",
         "--remote-debugging-address=127.0.0.1",
         "--no-first-run", "--no-default-browser-check",
         start_url,
@@ -650,10 +784,9 @@ def playwright_real_chrome_kwargs(
         if not selection.explicit_fallback:
             raise ChromeProfileError(
                 f"{DEDICATED_LABEL} requires explicit opt-in.")
-        if not dedicated_user_data_dir:
-            raise ChromeProfileError(
-                "Dedicated fallback needs its own user-data dir.")
-        udd, directory = dedicated_user_data_dir, "Default"
+        udd = _validate_dedicated_udd(
+            dedicated_user_data_dir, selection)
+        directory = "Default"
         logger.warning("Playwright launching %s", DEDICATED_LABEL)
     else:
         if not selection.user_data_dir or not selection.profile:
@@ -661,8 +794,9 @@ def playwright_real_chrome_kwargs(
                 "No real Chrome profile resolved "
                 f"({selection.label}); refusing to launch a "
                 "substitute browser.")
-        udd, directory = selection.user_data_dir, \
-            selection.profile.directory
+        udd = selection.user_data_dir
+        directory = _validate_profile_directory(
+            selection.profile.directory)
     return {
         "user_data_dir": udd,
         "channel": "chrome",

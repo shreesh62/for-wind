@@ -772,9 +772,22 @@ class PanelState:
             label = (f"Real Chrome profile: {name or directory} "
                      f"[{directory}] (selected)" if directory
                      else f"Real Chrome profile: {name} (selected)")
-        else:
+        elif mode == "primary" or not mode:
             mode = "primary"
             label = "Primary real Chrome profile"
+        else:
+            # Corrupt/unconfirmed settings must not masquerade as
+            # primary (dedicated without opt-in, unknown mode, or
+            # selected with nothing saved).
+            return {"mode": "unresolved",
+                    "label": f"Chrome profile selection unresolved "
+                             f"(saved mode {mode!r}); pick your "
+                             "primary profile in Settings",
+                    "is_dedicated_fallback": False,
+                    "explicit_fallback": False,
+                    "profile_directory": directory or None,
+                    "display_name": name or None,
+                    "never_chromium": True}
         return {"mode": mode, "label": label,
                 "is_dedicated_fallback": False,
                 "explicit_fallback": False,
@@ -2025,7 +2038,7 @@ def build_router(ctx, auth) -> APIRouter:
         spec = resolve_service(name)
         handle = panel.broker.find(spec.id if spec else name)
         return {"service": spec.id if spec else name,
-                "plan": plan_sign_in(name),
+                "plan": plan_sign_in(name, profile_label=panel.chrome_profile_summary()["label"]),
                 "saved_login": bool(handle),
                 "username": handle.username if handle else "",
                 "surface_attached": panel.surface is not None}
@@ -2049,7 +2062,7 @@ def build_router(ctx, auth) -> APIRouter:
                     "detail": "no browser surface attached here; "
                               "sign-in runs in your real Chrome on "
                               "the laptop",
-                    "plan": plan_sign_in(name),
+                    "plan": plan_sign_in(name, profile_label=panel.chrome_profile_summary()["label"]),
                     "whatsapp_flag": True}
         executor = SignInExecutor(panel.surface, panel.broker,
                                   panel.profile, kill=panel.kill)

@@ -466,6 +466,7 @@ class FridayBridge:
                 profile_settings=settings,
                 dedicated_fallback_explicit=explicit_dedicated
                 or choice.is_dedicated_fallback,
+                trusted_cdp_port=launch.port,
             )
             if controller.start():
                 self._browser_controller = controller

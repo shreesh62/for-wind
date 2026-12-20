@@ -647,13 +647,13 @@ class ConversationEngine:
                     f"(service={name}, your username, password "
                     "write-only into Windows Credential Manager). "
                     "Never send me the password in chat. Plan: " +
-                    "; ".join(plan_sign_in(name)))
+                    "; ".join(plan_sign_in(name, profile_label=self.panel.chrome_profile_summary()["label"])))
             else:
                 answer = (
                     f"No browser surface is attached here, so I "
                     f"cannot {'sign out of' if sign_out else 'sign in to'} "
                     f"{name} from this machine. On your laptop I will: "
-                    + "; ".join(plan_sign_in(name)))
+                    + "; ".join(plan_sign_in(name, profile_label=self.panel.chrome_profile_summary()["label"])))
             return self._out("sign_out" if sign_out else "sign_in",
                              answer, status="needs_surface",
                              service=name, whatsapp_flag=True)
@@ -1057,10 +1057,14 @@ class ConversationEngine:
             return self._out("chrome_profile_set", str(exc),
                              status="refused")
         label = view["selection"]["label"]
+        trailing = str(parsed.slots.get("trailing_goal") or "")
+        note = (f" I have not done '{trailing}' yet; say it "
+                "again and I will do it in this profile."
+                if trailing else "")
         return self._out(
             "chrome_profile_set",
             f"Done: JARVIS will use your {label}. "
-            "Real Google Chrome only, never Chromium.",
+            "Real Google Chrome only, never Chromium." + note,
             chrome_profile=view)
 
     # -- approvals ------------------------------------------------------------------

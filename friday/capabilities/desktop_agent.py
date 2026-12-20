@@ -51,7 +51,7 @@ Rules:
 - After clicking a button, wait a moment for the page to respond before acting again.
 - If you see you're already logged in (a feed/home page with posts/stories), and the goal includes "log in if needed", skip login and proceed with the rest of the goal.
 - If you see a LOGIN FORM (username/password fields + submit button), use the "login" action with the coordinates of the username field, password field, and submit button. The system will handle credential entry securely without you seeing the passwords.
-- If you see a captcha, click on it to try solving it.
+- If you see a captcha/verification wall, STOP: respond {"action": "stuck", "why": "verification wall needs the human"} and never click/solve/bypass it.
 - Use "done" when you can SEE evidence the goal is complete on screen.
 - Be precise with coordinates — click the CENTER of buttons/fields.
 - Minimize steps. Don't scroll unnecessarily. Act decisively.

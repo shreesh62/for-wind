@@ -157,7 +157,7 @@ class TestBrowserFactory:
         assert strategy.mode == BrowserMode.DESKTOP_CONTROL
         assert isinstance(ctrl, _Desktop)
 
-    def test_cdp_failure_for_session_goal_falls_back_to_desktop(self, monkeypatch):
+    def test_cdp_failure_for_session_goal_never_wrong_profile_desktop(self, monkeypatch):
         import friday.actions.browser_factory as bf
         from friday.actions.browser_strategy import BrowserStrategy, BrowserMode
 
@@ -169,7 +169,10 @@ class TestBrowserFactory:
         monkeypatch.setattr(bf, "_build_desktop_controller", lambda: sentinel)
 
         ctrl, strategy = bf.build_browser_for_goal("open my gmail")
-        assert ctrl is sentinel
+        # Generic desktop drives whatever window is foreground:
+        # for a logged-in-profile goal that could be the wrong
+        # browser/profile, so refuse instead of substituting.
+        assert ctrl is None
 
 
 class TestSearch:

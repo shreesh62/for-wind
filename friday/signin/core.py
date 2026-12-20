@@ -381,12 +381,14 @@ def detect_state(obs: Observation,
     return "unknown"
 
 
-def plan_sign_in(service: str, state: str = "unknown") -> List[str]:
+def plan_sign_in(service: str, state: str = "unknown",
+                 profile_label: str = "") -> List[str]:
     """Human-readable plan; the executor follows the same order.
     The service name is sanitised so chat-supplied secrets in the
     service slot are never echoed."""
     name = clean_service_name(service) or "that service"
-    base = [f"open {name} in the real Chrome profile (background lane "
+    where = profile_label or "the real Chrome profile"
+    base = [f"open {name} in {where} (background lane "
             "when busy)",
             "check whether the existing session is already signed in "
             "as the requested account"]

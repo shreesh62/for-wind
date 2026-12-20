@@ -39,8 +39,10 @@ class TestEnsureChromeDebug:
         monkeypatch.setattr(
             "friday.actions.chrome_launcher.cdp_reachable", lambda *a, **k: True
         )
+        # Generic CDP port: profile provenance unprovable, so the
+        # caller that launched it must say so explicitly.
         result = ensure_chrome_debug(
-            port=9222,
+            port=9222, trust_existing_cdp=True,
             verify_fn=lambda endpoint: {"is_real_chrome": True})
         assert result.ok is True
         assert result.already_running is True

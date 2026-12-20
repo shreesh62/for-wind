@@ -181,6 +181,7 @@ def ensure_chrome_debug(
     selection: Optional[ChromeProfileSelection] = None,
     explicit_dedicated_fallback: bool = False,
     verify_fn=None,
+    trust_existing_cdp: bool = False,
 ) -> LaunchResult:
     """Ensure real Chrome is reachable over CDP. Never raises.
 
@@ -223,23 +224,28 @@ def ensure_chrome_debug(
             try:
                 verify(auto["endpoint"])
             except ChromeProfileError as exc:
+                # Stale DevToolsActivePort: fall through to normal
+                # launch/refusal logic instead of hard-failing.
+                logger.warning(
+                    "Ignoring stale auto-connect endpoint %s: %s",
+                    auto["endpoint"], exc)
+                auto = None
+            if auto:
+                logger.info("Auto-connected to %s at %s",
+                            real_selection.label, auto["endpoint"])
                 return LaunchResult(
-                    ok=False, port=auto["port"],
+                    ok=True, already_running=True, port=auto["port"],
+                    user_data_dir=real_selection.user_data_dir,
                     profile_label=real_selection.label,
                     profile_mode=real_selection.mode,
-                    error=str(exc))
-            logger.info("Auto-connected to %s at %s",
-                        real_selection.label, auto["endpoint"])
-            return LaunchResult(
-                ok=True, already_running=True, port=auto["port"],
-                user_data_dir=real_selection.user_data_dir,
-                profile_label=real_selection.label,
-                profile_mode=real_selection.mode,
-                autoconnect=True,
-                detail="Attached to your running real Chrome via "
-                       "auto-connect (DevToolsActivePort).")
+                    autoconnect=True,
+                    detail="Attached to your running real Chrome via "
+                           "auto-connect (DevToolsActivePort).")
 
-    # 2. A CDP endpoint already on the requested port: verify Chrome.
+    # 2. CDP cannot prove WHICH profile an existing endpoint
+    # serves. Trust it only with known provenance: the dedicated
+    # dir's own DevToolsActivePort, or a caller that launched it
+    # (trust_existing_cdp). Else refuse, never mislabel a profile.
     if cdp_reachable(port):
         try:
             verify(f"http://127.0.0.1:{port}")
@@ -251,16 +257,45 @@ def ensure_chrome_debug(
                 profile_mode=(real_selection.mode
                               if real_selection else "primary"),
                 error=str(exc))
-        label = real_selection.label if real_selection else \
-            "Real Chrome profile (CDP endpoint verified as Chrome)"
+        ded_auto = devtools_active_port(_debug_profile_dir())
+        if force_dedicated and ded_auto and ded_auto["port"] == port:
+            return LaunchResult(
+                ok=True, already_running=True, port=port,
+                user_data_dir=_debug_profile_dir(),
+                used_dedicated_profile=True,
+                profile_label=DEDICATED_LABEL,
+                profile_mode="dedicated_fallback", autoconnect=True,
+                detail="Dedicated fallback already running "
+                       "(proven by its DevToolsActivePort).")
+        if trust_existing_cdp:
+            label = (real_selection.label if real_selection else
+                     DEDICATED_LABEL if force_dedicated else
+                     "Real Chrome profile (caller-trusted CDP)")
+            return LaunchResult(
+                ok=True, already_running=True, port=port,
+                user_data_dir=(real_selection.user_data_dir or "")
+                if real_selection else "",
+                used_dedicated_profile=bool(force_dedicated),
+                profile_label=label,
+                profile_mode=(real_selection.mode if real_selection
+                              else "dedicated_fallback"
+                              if force_dedicated else "primary"),
+                detail="Caller-trusted verified real Chrome CDP.")
         return LaunchResult(
-            ok=True, already_running=True, port=port,
-            user_data_dir=(real_selection.user_data_dir or "")
-            if real_selection else "",
-            profile_label=label,
-            profile_mode=real_selection.mode if real_selection
-            else "primary",
-            detail="Verified real Google Chrome CDP endpoint.")
+            ok=False, port=port,
+            profile_label=(real_selection.label if real_selection
+                           else DEDICATED_LABEL
+                           if force_dedicated else ""),
+            profile_mode=(real_selection.mode if real_selection
+                          else "dedicated_fallback"
+                          if force_dedicated else "primary"),
+            error=f"Port {port} already serves a Chrome CDP "
+                  "endpoint whose profile cannot be verified; "
+                  "refusing to label it as your selected profile. "
+                  "Allow auto-connect at "
+                  "chrome://inspect/#remote-debugging, close that "
+                  "Chrome, or pick another port. Nothing was "
+                  "substituted.")
 
     chrome = _find_chrome_exe()
     if not chrome or not is_real_chrome_executable(chrome):
@@ -282,37 +317,17 @@ def ensure_chrome_debug(
         launch_selection = ChromeProfileSelection(
             mode="dedicated_fallback", explicit_fallback=True)
     elif login_clone:
-        # A clone is still a dedicated automation profile, labelled
-        # as such; a failed clone never silently becomes a clean
-        # profile.
-        from friday.actions.profile_clone import clone_profile_session
-        src_udd = user_data_dir or _default_user_data_dir()
-        src_profile = profile_directory or (
-            real_selection.profile_directory
-            if real_selection else None) or "Default"
-        clone = clone_profile_session(src_udd, src_profile)
-        if clone.ok:
-            used_dedicated = True
-            dedicated_udd = clone.clone_user_data_dir
-            launch_selection = ChromeProfileSelection(
-                mode="dedicated_fallback", explicit_fallback=True,
-                detail="Login-clone of your real profile in the "
-                       "dedicated JARVIS profile folder.")
-        elif explicit_dedicated:
-            used_dedicated = True
-            dedicated_udd = _debug_profile_dir()
-            os.makedirs(dedicated_udd, exist_ok=True)
-            launch_selection = ChromeProfileSelection(
-                mode="dedicated_fallback", explicit_fallback=True)
-        else:
-            return LaunchResult(
-                ok=False, port=port, chrome_path=chrome,
-                profile_label=DEDICATED_LABEL,
-                profile_mode="dedicated_fallback",
-                error="Profile clone failed and the dedicated "
-                      "fallback was not explicitly enabled; "
-                      "refusing to silently use a clean profile. "
-                      f"Clone error: {getattr(clone, 'error', '')}")
+        # Copying cookies/Login Data is credential extraction by
+        # another name: refused. Real profile via auto-connect, or
+        # labelled dedicated profile with its own sign-ins.
+        return LaunchResult(
+            ok=False, port=port, chrome_path=chrome,
+            profile_label=DEDICATED_LABEL,
+            profile_mode="dedicated_fallback",
+            error="Profile cloning (copying cookies/login data) "
+                  "is refused. Use your real Chrome profile via "
+                  "auto-connect, or explicitly choose the "
+                  "dedicated JARVIS profile fallback.")
     else:
         if real_selection is None or not real_selection.profile \
                 or not real_selection.user_data_dir:
@@ -356,6 +371,20 @@ def ensure_chrome_debug(
                           "was substituted.")
 
     assert launch_selection is not None
+    if used_dedicated and dedicated_udd:
+        real_udd = (real_selection.user_data_dir
+                    if real_selection else None) or \
+            _default_user_data_dir()
+        if real_udd and os.path.normcase(os.path.abspath(
+                dedicated_udd)) == os.path.normcase(
+                os.path.abspath(real_udd)):
+            return LaunchResult(
+                ok=False, port=port, chrome_path=chrome,
+                profile_label=DEDICATED_LABEL,
+                profile_mode="dedicated_fallback",
+                error="Dedicated fallback dir equals the real "
+                      "Chrome User Data dir; refusing to "
+                      "mislabel the real profile.")
     try:
         args = real_chrome_launch_args(
             chrome, launch_selection, debugging_port=port,
@@ -363,7 +392,8 @@ def ensure_chrome_debug(
     except ChromeProfileError as exc:
         return LaunchResult(ok=False, port=port, chrome_path=chrome,
                             error=str(exc))
-    args += ["--restore-last-session=false", "--no-sync"]
+    if used_dedicated:
+        args += ["--no-sync"]
     if used_dedicated:
         logger.warning("Launching %s (explicit fallback)",
                        DEDICATED_LABEL)

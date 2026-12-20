@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
 import time
 from concurrent.futures import Future
@@ -57,6 +58,7 @@ class BrowserController:
         dedicated_fallback_explicit: bool = False,
         launch_real_profile_if_needed: bool = True,
         verify_fn=None,
+        trusted_cdp_port: Optional[int] = None,
     ) -> None:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
@@ -80,6 +82,9 @@ class BrowserController:
         self._launch_real_profile_if_needed = bool(
             launch_real_profile_if_needed)
         self._verify_fn = verify_fn
+        # Provenance proved by ensure_chrome_debug (it launched
+        # that Chrome or auto-connect matched the profile).
+        self._trusted_cdp_port = trusted_cdp_port
         # cdp_real_profile | autoconnect_real_profile |
         # launch_real_profile | cdp_dedicated_fallback | None
         self._connection_mode: Optional[str] = None
@@ -184,11 +189,21 @@ class BrowserController:
             return selection_from_settings(
                 self._profile_settings,
                 user_data_dir=self._chrome_user_data_dir)
-        if self._dedicated_fallback_explicit and \
-                not self._profile_directory:
-            # Explicit caller opt-in with no real profile named.
-            return ChromeProfileSelection(
-                mode="dedicated_fallback", explicit_fallback=True)
+        if self._dedicated_fallback_explicit:
+            from friday.actions.chrome_launcher import \
+                _debug_profile_dir
+            udd_is_dedicated = bool(
+                self._chrome_user_data_dir) and (
+                os.path.normcase(os.path.abspath(
+                    self._chrome_user_data_dir)) ==
+                os.path.normcase(os.path.abspath(
+                    _debug_profile_dir())))
+            if not self._profile_directory or udd_is_dedicated:
+                # "Default" inside the dedicated dir is the
+                # dedicated profile, never a real profile.
+                return ChromeProfileSelection(
+                    mode="dedicated_fallback",
+                    explicit_fallback=True)
         profiles = discover_profiles(self._chrome_user_data_dir)
         udd = self._chrome_user_data_dir or (
             profiles[0].user_data_dir if profiles else None)
@@ -239,15 +254,8 @@ class BrowserController:
         self._connection_mode = mode
         self._profile_label = label
         logger.info("Browser attached: %s via %s", label, mode)
-        try:
-            await self._page.evaluate("""() => {
-                Object.defineProperty(navigator, 'webdriver',
-                    {get: () => undefined});
-                delete window.__playwright;
-                delete window.__pwInitialized;
-            }""")
-        except Exception:
-            pass
+        # No webdriver/stealth patching: real profile + human
+        # lane for challenges is the legitimate path.
 
     async def _connect(self) -> None:
         """Attach to real Chrome: auto-connect, verified CDP, launch
@@ -279,9 +287,10 @@ class BrowserController:
             if auto:
                 endpoints.append(
                     (auto["endpoint"], "autoconnect_real_profile"))
-            endpoints.append(
-                (f"http://127.0.0.1:{self._remote_debug_port}",
-                 "cdp_real_profile"))
+            if self._trusted_cdp_port:
+                endpoints.append(
+                    (f"http://127.0.0.1:{self._trusted_cdp_port}",
+                     "cdp_real_profile"))
             attached = False
             for endpoint, mode in endpoints:
                 try:

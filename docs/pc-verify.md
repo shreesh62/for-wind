@@ -4,8 +4,17 @@ Run on the real Windows PC. Nothing here is claimed verified from
 the Linux VM.
 
 ## Surface and Chrome
-- [ ] Dedicated JARVIS Chrome profile launches and CDP attaches
-      on 127.0.0.1:9333; real profile is never the default lane.
+- [ ] Primary/selected REAL Chrome profile is the default lane:
+      selector in Settings + conversation, discovery from Local
+      State, autoConnect via DevToolsActivePort
+      (chrome://inspect/#remote-debugging) attaches to the running
+      real Chrome; profile switching primary<->selected verified
+      by signed-in identity on screen. Never Chromium.
+- [ ] Dedicated JARVIS Chrome profile only as explicit labelled
+      fallback (confirm in UI/conversation), CDP on 127.0.0.1:9333,
+      separate sign-ins; switching back to primary restores real
+      profile. Generic CDP port with unverifiable profile is
+      refused, not mislabelled.
 - [ ] Playwright 1.66 extension lane with browser.extension_lane
       enabled and the extension installed.
 - [ ] Gmail/Maps/YouTube fastpaths verify on screen; screenshot

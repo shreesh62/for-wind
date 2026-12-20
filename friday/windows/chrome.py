@@ -144,6 +144,18 @@ class ChromeBridge:
             chrome, self.profile_dir, explicit_fallback=True)
         if plan.get("status") != "ok":
             raise SurfaceUnavailable(plan.get("detail", "refused"))
+        from friday.actions.chrome_launcher import cdp_reachable
+        from friday.actions.chrome_profiles import \
+            devtools_active_port
+        ded_auto = devtools_active_port(
+            str(self.profile_dir / "chrome-jarvis"))
+        if cdp_reachable(9333) and not (
+                ded_auto and ded_auto["port"] == 9333):
+            raise SurfaceUnavailable(
+                "Port 9333 already serves a Chrome whose profile "
+                "cannot be verified as the dedicated fallback; "
+                "refusing to mislabel it. Close it or free the "
+                "port.")
         proc = subprocess.Popen(plan["args"])  # noqa: S603 list argv
         self._chrome_proc = proc
         import time as _time
