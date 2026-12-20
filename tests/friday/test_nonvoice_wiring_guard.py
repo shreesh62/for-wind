@@ -10,6 +10,7 @@ may sit unreachable-and-unexplained: new dead code fails here.
 See docs/legacy-quarantine.md for the per-module disposition.
 """
 import ast
+import os
 import subprocess
 import sys
 import threading
@@ -79,6 +80,55 @@ LEGACY_RETIRED_PATHS = (
     "personality.py", "tts_formatter.py", "jarvis_backend.spec",
     "playwright.config.ts", "package.json", "ui_patterns.json",
 )
+# A retired path fails only if it still holds source code. On a
+# real user PC the deleted trees legitimately leave remnants
+# behind: __pycache__ bytecode, runtime data (e.g.
+# security/credentials.dat, memory/, config/ data files) and
+# untracked build output (desktop_tauri/node_modules, dist/).
+# Those are not resurrected code and must not fail the guard;
+# in a clean repo the paths are simply absent, which also
+# passes. Source anywhere else under a retired path still
+# fails, including a stray package.json outside node_modules.
+SOURCE_SUFFIXES = {
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".toml",
+}
+IGNORED_RETIRED_DIRS = {
+    "__pycache__", "node_modules", "dist", "build",
+}
+
+
+def _is_source_file(path):
+    return path.name.lower() == "package.json" or \
+        path.suffix.lower() in SOURCE_SUFFIXES
+
+
+def _retired_source_offenders(root, rel_paths):
+    """Source files still present under retired paths.
+
+    Absent paths and cache/runtime-data/build remnants pass;
+    returns sorted-by-discovery relative paths of offenders.
+    """
+    offenders = []
+    for rel in rel_paths:
+        path = root / rel
+        if not path.exists():
+            continue
+        if path.is_file():
+            if _is_source_file(path):
+                offenders.append(rel)
+            continue
+        if not path.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(path):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d.lower() not in IGNORED_RETIRED_DIRS)
+            for name in sorted(filenames):
+                found = Path(dirpath) / name
+                if _is_source_file(found):
+                    offenders.append(
+                        found.relative_to(root).as_posix())
+    return offenders
 
 
 def _modules():
@@ -172,18 +222,50 @@ def test_quarantine_allowlist_exact():
 
 
 def test_retired_quarantine_paths_stay_deleted():
-    present = [rel for rel in RETIRED_PATHS if (ROOT / rel).exists()]
+    present = _retired_source_offenders(ROOT, RETIRED_PATHS)
     assert present == [], (
-        f"retired modules resurrected: {present}; wire them into "
-        "production or delete them, do not re-quarantine")
+        f"retired module source resurrected: {present}; wire "
+        "them into production or delete them, do not "
+        "re-quarantine (cache/runtime-data remnants are ok)")
 
 
 def test_legacy_top_level_tree_stays_deleted():
-    present = [rel for rel in LEGACY_RETIRED_PATHS
-               if (ROOT / rel).exists()]
+    present = _retired_source_offenders(ROOT, LEGACY_RETIRED_PATHS)
     assert present == [], (
-        f"legacy tree resurrected: {present}; production is "
-        "friday/ + shell/ + cloudflare-queue/")
+        f"legacy tree source resurrected: {present}; "
+        "production is friday/ + shell/ + cloudflare-queue/ "
+        "(cache/runtime-data/build remnants are ok)")
+
+
+def test_retired_source_helper_allows_runtime_remnants(tmp_path):
+    # Remnants a real PC keeps after the legacy tree is deleted:
+    # bytecode cache, runtime data, untracked build output.
+    for rel in (
+            "security/credentials.dat",
+            "memory/notes.json",
+            "memory/old.pyc",
+            "config/settings.json",
+            "core/__pycache__/old.cpython-312.pyc",
+            "desktop_tauri/node_modules/pkg/index.js",
+            "desktop_tauri/node_modules/pkg/package.json",
+            "desktop_tauri/dist/assets/app.js",
+            "desktop_tauri/build/main.rs",
+            "ui_patterns.json"):
+        found = tmp_path / rel
+        found.parent.mkdir(parents=True, exist_ok=True)
+        found.write_bytes(b"x")
+    paths = ("security", "memory", "config", "core",
+             "desktop_tauri", "ui_patterns.json", "config.py",
+             "absent_dir")
+    assert _retired_source_offenders(tmp_path, paths) == []
+    # Actual source under a retired path still fails, whether
+    # nested in a tree, a stray package.json outside
+    # node_modules, or a retired single file.
+    (tmp_path / "core" / "evil.py").write_text("x = 1\n")
+    (tmp_path / "desktop_tauri" / "package.json").write_text("{}")
+    (tmp_path / "config.py").write_text("x = 1\n")
+    assert _retired_source_offenders(tmp_path, paths) == [
+        "core/evil.py", "desktop_tauri/package.json", "config.py"]
 
 
 def test_no_legacy_top_level_imports_in_production():

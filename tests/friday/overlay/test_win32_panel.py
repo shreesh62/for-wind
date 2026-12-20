@@ -13,8 +13,8 @@ os.environ.setdefault("JARVIS_NO_SURFACE", "1")
 from friday.overlay import ProgressTracker, VirtualCursor
 from friday.overlay.geometry import Monitor, Rect
 from friday.overlay.render import (
-    draw_commands, label_pill_rect, progress_card_commands,
-    render_preview_png)
+    draw_commands, estimate_text_width, label_pill_rect,
+    progress_card_commands, render_preview_png)
 from friday.overlay.win32_overlay import (
     HTTRANSPARENT, MAX_MESSAGES_PER_FRAME, SW_SHOWNOACTIVATE,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
@@ -256,6 +256,65 @@ def test_progress_card_commands_honest():
               progress_card_commands(card2, Rect(0, 0, 1920, 1080))
               if c["op"] == "text"]
     assert not any("%" in t or "/3" in t for t in texts2)
+
+
+def test_progress_card_text_fits_card():
+    # Goal/subtitle must fit the 360px card beside the orb and
+    # (goal row) clear of the elapsed label; wide glyphs and a
+    # long elapsed value shrink the budget further.
+    cases = [
+        ("Open Gmail and find the invoice from the electricity "
+         "board and download it",
+         "Clicking the search box and typing the sender name "
+         "to filter the messages", 42),
+        ("W" * 80, "M" * 80, 754),
+        ("Summarise my unread emails and draft replies to the "
+         "important ones",
+         "Reading the third message in the inbox thread", None),
+        ("Find invoice", "Clicking Search", 42),
+    ]
+    for goal, subtitle, elapsed in cases:
+        card = {"goal": goal, "state": "running",
+                "current_step": {"label": subtitle},
+                "steps_done": 1, "steps_total": 3,
+                "elapsed_s": elapsed}
+        commands = progress_card_commands(
+            card, Rect(0, 0, 1920, 1080))
+        rect = commands[0]["rect"]
+        right = rect["x"] + rect["w"] - 18  # right padding
+        by_size = {c["size"]: c for c in commands
+                   if c["op"] == "text" and c["anchor"] == "lm"
+                   and c["size"] in (14.5, 12.5)}
+        goal_cmd, sub_cmd = by_size[14.5], by_size[12.5]
+        assert len(goal_cmd["text"]) <= 32
+        assert len(sub_cmd["text"]) <= 40
+        assert goal_cmd["x"] + estimate_text_width(
+            goal_cmd["text"], 14.5) <= right
+        assert sub_cmd["x"] + estimate_text_width(
+            sub_cmd["text"], 12.5) <= right
+        if elapsed is not None:
+            elapsed_cmd = next(
+                c for c in commands if c["op"] == "text"
+                and c["anchor"] == "rm"
+                and c["y"] == rect["y"] + 24)
+            elapsed_start = elapsed_cmd["x"] - \
+                estimate_text_width(elapsed_cmd["text"], 12)
+            assert goal_cmd["x"] + estimate_text_width(
+                goal_cmd["text"], 14.5) <= elapsed_start - 8
+    # Short text is shown verbatim, long text ends in ellipsis.
+    commands = progress_card_commands(
+        {"goal": "Find invoice", "state": "running",
+         "current_step": {"label": "Clicking Search"},
+         "elapsed_s": 42}, Rect(0, 0, 1920, 1080))
+    texts = [c["text"] for c in commands if c["op"] == "text"]
+    assert "Find invoice" in texts
+    long_cmds = progress_card_commands(
+        {"goal": "x" * 80, "state": "running",
+         "current_step": {"label": "y" * 80},
+         "elapsed_s": 42}, Rect(0, 0, 1920, 1080))
+    long_texts = [c["text"] for c in long_cmds
+                  if c["op"] == "text" and c["anchor"] == "lm"]
+    assert all(t.endswith("…") for t in long_texts)
 
 
 def test_render_preview_png_desktop_and_mobile(tmp_path):

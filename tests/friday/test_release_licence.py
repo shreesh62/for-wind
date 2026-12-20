@@ -30,9 +30,14 @@ def test_project_licence_is_apache_2_0():
         == "Apache-2.0"
     assert 'license = "Apache-2.0"' in _read(
         "shell/src-tauri/Cargo.toml")
-    for rel in ("package.json", "desktop_tauri",
-                "mobile_dashboard"):
-        assert not (ROOT / rel).exists(), rel
+    # No source may remain in the retired frontends; on a real
+    # PC, untracked node_modules/dist remnants of desktop_tauri
+    # are build output, not a second frontend, and pass.
+    from tests.friday.test_nonvoice_wiring_guard import (
+        _retired_source_offenders)
+    assert _retired_source_offenders(
+        ROOT, ("package.json", "desktop_tauri",
+               "mobile_dashboard")) == []
 
 
 def test_notice_covers_verified_capture_licences():

@@ -147,6 +147,19 @@ def progress_card_commands(card: dict,
     accent = {"done": "#2ee6a8", "error": "#ff6473",
               "waiting_approval": "#ffb454", "blocked": "#ffb454",
               "paused": "#ffb454"}.get(state, "#39d0ff")
+    # Text starts after the orb (x+62) and must end inside the
+    # card's right padding; the goal row also shares its line
+    # with the right-anchored elapsed label. Truncate by
+    # estimated pixel width (with hard char caps) so wide text
+    # cannot clip at the card edge or run under the elapsed
+    # label, as the old fixed 42/48-char limits did.
+    text_width = width - 62 - 18
+    elapsed = card.get("elapsed_s")
+    elapsed_text = (_elapsed_words(float(elapsed))
+                    if elapsed is not None else None)
+    goal_width = text_width
+    if elapsed_text:
+        goal_width -= estimate_text_width(elapsed_text, 12) + 10
     commands = [{
         "op": "round_rect", "rect": rect.to_dict(), "radius": 18,
         "fill": "#10162b", "fill_opacity": 0.94,
@@ -154,10 +167,14 @@ def progress_card_commands(card: dict,
         {"op": "orb", "x": x + 34, "y": y + 36, "radius": 17,
          "color": accent, "state": state},
         {"op": "text", "x": x + 62, "y": y + 24,
-         "text": _truncate(card.get("goal", "Task"), 42),
+         "text": _truncate_to_width(
+             card.get("goal", "Task"), goal_width, 14.5,
+             max_chars=32),
          "color": "#eef1ff", "size": 14.5, "anchor": "lm"},
         {"op": "text", "x": x + 62, "y": y + 48,
-         "text": _truncate(_card_subtitle(card), 48),
+         "text": _truncate_to_width(
+             _card_subtitle(card), text_width, 12.5,
+             max_chars=40),
          "color": "#93a0c2", "size": 12.5, "anchor": "lm"},
     ]
     total = card.get("steps_total")
@@ -180,11 +197,10 @@ def progress_card_commands(card: dict,
             "op": "text", "x": x + 24, "y": y + height - 24,
             "text": _state_words(state), "color": accent,
             "size": 12.5, "anchor": "lm"})
-    elapsed = card.get("elapsed_s")
-    if elapsed is not None:
+    if elapsed_text is not None:
         commands.append({
             "op": "text", "x": x + width - 18, "y": y + 24,
-            "text": _elapsed_words(float(elapsed)),
+            "text": elapsed_text,
             "color": "#93a0c2", "size": 12, "anchor": "rm"})
     return commands
 
@@ -216,9 +232,50 @@ def _elapsed_words(seconds: float) -> str:
     return f"{int(seconds // 60)}m {int(seconds % 60):02d}s"
 
 
-def _truncate(text: str, limit: int) -> str:
+def estimate_text_width(text: str, size: float) -> float:
+    """Estimated rendered width in px for Segoe UI semibold.
+
+    Per-character advance factors (fractions of ``size``),
+    deliberately a touch wide for ordinary text so truncation
+    errs on the side of fitting; consistent with the label
+    pill's ~0.53*size/char estimate. Wide glyphs cost more,
+    narrow glyphs and spaces less.
+    """
+    width = 0.0
+    for char in str(text or ""):
+        if char == " ":
+            factor = 0.30
+        elif char in "iljtfI.,:;!|'()[]{}":
+            factor = 0.34
+        elif char in "mwMW":
+            factor = 0.88
+        elif char == "…":
+            factor = 0.80
+        elif char.isupper() or char.isdigit():
+            factor = 0.66
+        else:
+            factor = 0.56
+        width += factor * size
+    return width
+
+
+def _truncate_to_width(text: str, max_width: float, size: float,
+                       *, max_chars: int) -> str:
+    """Truncate so estimated width fits ``max_width`` px and
+    length stays within ``max_chars``; ellipsis marks the cut
+    and is itself budgeted."""
     text = str(text or "")
-    return text if len(text) <= limit else text[:limit - 1] + "…"
+    if len(text) <= max_chars and \
+            estimate_text_width(text, size) <= max_width:
+        return text
+    budget = max_width - estimate_text_width("…", size)
+    kept = ""
+    for char in text:
+        if len(kept) >= max_chars - 1 or \
+                estimate_text_width(kept + char, size) > budget:
+            break
+        kept += char
+    return kept.rstrip() + "…"
 
 
 # ------------------------------------------------------------ PIL preview
