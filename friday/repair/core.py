@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -54,6 +55,28 @@ def _sha(data: bytes) -> str:
 
 def _now() -> float:
     return time.time()
+
+
+def _write_exact(path: Path, content: str) -> None:
+    """Write patch content byte-for-byte. Text mode on Windows
+    translates \n to \r\n, which broke the byte-exact promotion
+    verify and rolled back every gated approve on the PC while
+    Linux stayed green. Bytes in, bytes out, every platform."""
+    path.write_bytes(content.encode("utf-8"))
+
+
+def _replace(tmp: Path, dst: Path) -> None:
+    """os.replace, retrying once after clearing a read-only bit on
+    the destination (Windows refuses to replace a read-only file;
+    POSIX does not). A proven patch must not roll back over a
+    permission bit the repair itself is authorised to replace."""
+    try:
+        os.replace(tmp, dst)
+    except PermissionError:
+        if not dst.exists():
+            raise
+        dst.chmod(dst.stat().st_mode | stat.S_IWRITE)
+        os.replace(tmp, dst)
 
 
 # ---------------------------------------------------------------- diagnose
@@ -190,7 +213,8 @@ def default_test_runner(cwd: Path, targets: List[str],
         proc = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
              *targets], cwd=str(cwd), env=env, capture_output=True,
-            text=True, timeout=timeout)
+            text=True, encoding="utf-8", errors="replace",
+            timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         return TestResult(0, 1, str(exc)[:2000], timed_out=True)
     out = (proc.stdout or "") + (proc.stderr or "")
@@ -249,7 +273,8 @@ class AuditTrail:
                      "prev": self._last_hash()}
             entry["hash"] = _sha(json.dumps(
                 entry, sort_keys=True, default=str).encode())[:24]
-            with self.path.open("a", encoding="utf-8") as fh:
+            with self.path.open("a", encoding="utf-8",
+                                newline="") as fh:
                 fh.write(json.dumps(entry, default=str) + "\n")
             return entry
 
@@ -354,7 +379,8 @@ class RepairPipeline:
             else:
                 manifest[rel] = {"sha256": None, "existed": False}
         (snap / "manifest.json").write_text(
-            json.dumps(manifest, indent=1), encoding="utf-8")
+            json.dumps(manifest, indent=1), encoding="utf-8",
+            newline="")
         return snap
 
     def rollback(self, snapshot_id: str) -> bool:
@@ -379,9 +405,9 @@ class RepairPipeline:
                         ok = False
                         continue
                     dst.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = dst.with_suffix(dst.suffix + ".repair-tmp")
+                    tmp = dst.with_name(dst.name + ".repair-tmp")
                     tmp.write_bytes(data)
-                    os.replace(tmp, dst)
+                    _replace(tmp, dst)
                 elif dst.exists():
                     dst.unlink()
             except OSError:
@@ -485,7 +511,7 @@ class RepairPipeline:
                     dst.unlink()
             else:
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_text(content, encoding="utf-8")
+                _write_exact(dst, content)
         if self._killed():
             self.audit.record("killed", repair_id=repair_id,
                               stage="before_tests")
@@ -541,8 +567,8 @@ class RepairPipeline:
                 else:
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     tmp = dst.with_name(dst.name + ".repair-tmp")
-                    tmp.write_text(content, encoding="utf-8")
-                    os.replace(tmp, dst)
+                    _write_exact(tmp, content)
+                    _replace(tmp, dst)
                     if _sha(dst.read_bytes()) != _sha(
                             content.encode("utf-8")):
                         raise OSError(f"verify failed for {rel}")

@@ -242,3 +242,60 @@ def test_timeout_result_rejected(tmp_path):
     pipe = pipeline(tmp_path, src, test_runner=lambda c, t: TestResult(
         0, 1, "timeout", timed_out=True))
     assert pipe.repair(TB, FIX).status == "rejected_tests"
+
+
+def test_windows_newline_translation_promotes_byte_exact(
+        tmp_path, monkeypatch):
+    """PC defect 2026-12-20: on Windows, Path.write_text translates
+    \\n to \\r\\n, so the byte-exact verify after promotion failed
+    and every gated approve rolled back (failed_rolled_back) while
+    Linux stayed green. Simulate Windows text mode faithfully:
+    write_text without newline='' turns every \\n into \\r\\n.
+    Promotion must still land the patch byte-for-byte (LF, CRLF,
+    mixed, no trailing newline) and rollback must restore the
+    original bytes exactly."""
+    src = make_tree(tmp_path)
+    original = (src / "friday/calc.py").read_bytes()
+    real_write_text = Path.write_text
+
+    def windows_write_text(self, data, encoding=None, errors=None,
+                           newline=None):
+        if newline is None:  # Windows text mode translation
+            data = data.replace("\n", "\r\n")
+        return real_write_text(self, data, encoding=encoding,
+                               errors=errors, newline="")
+
+    monkeypatch.setattr(Path, "write_text", windows_write_text)
+    content = "def add(a, b):\r\n    return a + b\n# tail no newline"
+    patch = PatchProposal({"friday/calc.py": content},
+                          rationale="windows newline fix")
+    pipe = pipeline(tmp_path, src,
+                    test_runner=lambda c, t: TestResult(5, 0))
+    out = pipe.repair(TB, patch)
+    assert out.status == "promoted", out.detail
+    assert (src / "friday/calc.py").read_bytes() == \
+        content.encode("utf-8")
+    assert pipe.rollback(out.snapshot_id)
+    assert (src / "friday/calc.py").read_bytes() == original
+
+
+def test_promote_replace_permission_retry(tmp_path, monkeypatch):
+    """Windows os.replace over a read-only destination raises
+    PermissionError; promotion retries once after clearing the
+    read-only bit instead of rolling back a proven patch."""
+    import friday.repair.core as core
+    src = make_tree(tmp_path)
+    real_replace = core.os.replace
+    calls = {"n": 0}
+
+    def flaky_replace(tmp, dst):
+        if str(dst).endswith("calc.py") and calls["n"] == 0:
+            calls["n"] += 1
+            raise PermissionError("read-only destination")
+        return real_replace(tmp, dst)
+
+    monkeypatch.setattr(core.os, "replace", flaky_replace)
+    pipe = pipeline(tmp_path, src)
+    out = pipe.repair(TB, FIX)
+    assert out.status == "promoted", out.detail
+    assert "return a + b" in (src / "friday/calc.py").read_text()
