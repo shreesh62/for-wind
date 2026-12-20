@@ -420,7 +420,7 @@ def test_gmail_url_quoting_and_dedicated_no_relaunch():
     from friday.windows.chrome import ChromeBridge
     assert ChromeBridge.gmail_url("a/b#c d") == \
         "https://mail.google.com/mail/u/0/#search/a%2Fb%23c%20d"
-    source = Path("friday/windows/chrome.py").read_text()
+    source = Path("friday/windows/chrome.py").read_text(encoding="utf-8")
     assert "already" in source and "not relaunched" in source
 
 
@@ -491,7 +491,7 @@ def test_file_operator_overwrite_undo_journal(tmp_path):
     dst.write_text("changed since copy")
     with pytest.raises(SurfaceUnavailable):
         operator.undo_last()               # would destroy newer work
-    assert dst.read_text() == "changed since copy"
+    assert dst.read_text(encoding="utf-8") == "changed since copy"
     dst.write_text("one")
     assert "undid copy" in operator.undo_last()
     assert not dst.exists()
@@ -506,7 +506,7 @@ def test_file_operator_overwrite_undo_journal(tmp_path):
     assert len(list((tmp_path / "bin").iterdir())) == 2
     # Corrupt journal line quarantined, construction survives.
     journal = tmp_path / "journal.jsonl"
-    journal.write_text(journal.read_text() + "{corrupt\n")
+    journal.write_text(journal.read_text(encoding="utf-8") + "{corrupt\n")
     healed = FileOperator(journal_path=journal,
                           recycle_dir=tmp_path / "bin")
     assert healed.quarantined_journal_lines == ["{corrupt"]
@@ -636,7 +636,7 @@ def test_submit_guard_message_names_window(tmp_path):
     from friday.human.executor import SubmitGuard
     guard = SubmitGuard(ttl_s=600)
     assert guard.ttl_s == 600
-    source = Path("friday/human/executor.py").read_text()
+    source = Path("friday/human/executor.py").read_text(encoding="utf-8")
     assert "within the last" in source
     assert "wait for the window to expire" in source
 
@@ -646,13 +646,13 @@ def test_verification_wall_rename_no_solver():
     from friday.capabilities.verification_wall import \
         wait_for_human_verification
     assert wait_for_human_verification(None) is False
-    source = Path("friday/capabilities/web_agent.py").read_text()
+    source = Path("friday/capabilities/web_agent.py").read_text(encoding="utf-8")
     assert "captcha_solver" not in source
     assert "attempt_captcha" not in source
 
 
 def test_notice_regenerated_honest():
-    notice = Path("NOTICE.md").read_text()
+    notice = Path("NOTICE.md").read_text(encoding="utf-8")
     assert "faster-whisper" not in notice
     assert "stdlib-only" not in notice
     assert "dedicated JARVIS profile + dedicated" not in notice

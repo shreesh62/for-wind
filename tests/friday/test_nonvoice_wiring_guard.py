@@ -200,10 +200,10 @@ def test_no_global_friday_memory_in_production_wiring():
                 "friday/api/routes/memory.py",
                 "friday/api/routes/commands.py",
                 "friday/api/routes/websocket.py"):
-        text = (ROOT / rel).read_text()
+        text = (ROOT / rel).read_text(encoding="utf-8")
         assert "FridayMemory(" not in text, rel
         assert '"friday_data"' not in text, rel
-    server = (ROOT / "friday/api/server.py").read_text()
+    server = (ROOT / "friday/api/server.py").read_text(encoding="utf-8")
     assert "panel.router_adapter" in server
     assert "Operator(\n            model_router=model_router" \
         not in server
@@ -212,11 +212,11 @@ def test_no_global_friday_memory_in_production_wiring():
 def test_entrypoints_delegate_to_one_main():
     for rel in ("main.py", "start_jarvis.py", "start_friday.py",
                 "jarvis/api/server.py"):
-        text = (ROOT / rel).read_text()
+        text = (ROOT / rel).read_text(encoding="utf-8")
         assert "friday.api.server import" in text, rel
         assert "main" in text, rel
         assert "FRIDAY_USE_KERNEL_EXECUTION" not in text, rel
-    remote = (ROOT / "start_remote_server.py").read_text()
+    remote = (ROOT / "start_remote_server.py").read_text(encoding="utf-8")
     assert "server.app" not in remote
     assert "api_key" not in remote
 
