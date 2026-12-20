@@ -548,7 +548,7 @@ def test_primary_deadline_reserve_keeps_fallback_alive(tmp_path):
     def handler(method, url, headers, payload, timeout):
         timeouts.append(timeout)
         if len(timeouts) == 1:
-            time.sleep(min(timeout, 0.65))    # slow/degraded primary
+            time.sleep(min(timeout, 1.3))     # slow/degraded primary
             return TransportResponse(0, {}, None,
                                      text="transport error: timeout")
         return TransportResponse(200, {}, {"choices": [{"message": {
@@ -558,13 +558,13 @@ def test_primary_deadline_reserve_keeps_fallback_alive(tmp_path):
     started = time.monotonic()
     result = svc.router.execute(
         RouteRequest(role=Role.EXECUTOR,
-                     sensitivity=Sensitivity.PUBLIC, deadline_s=1.0),
+                     sensitivity=Sensitivity.PUBLIC, deadline_s=2.0),
         [{"role": "user", "content": "do it"}])
     elapsed = time.monotonic() - started
     assert result.ok and result.used_fallback
-    assert timeouts[0] <= 0.61               # 60% cap, 40% reserved
-    assert timeouts[1] >= 0.3                # fallback got its share
-    assert elapsed < 1.3                     # shared deadline honoured
+    assert timeouts[0] <= 1.21               # 60% cap, 40% reserved
+    assert timeouts[1] >= 0.6                # fallback got its share
+    assert elapsed < 2.3                     # shared deadline honoured
 
 
 @pytest.mark.parametrize("status,body", [

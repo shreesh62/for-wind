@@ -18,6 +18,11 @@ import os
 os.environ.setdefault("FRIDAY_DRY_RUN", "1")
 os.environ.setdefault("FRIDAY_REQUIRE_REAL_CHROME", "0")
 os.environ.setdefault("AUTO_LAUNCH_CHROME", "0")
+# Hermetic auth: never load the developer/project .env into tests.
+# A launcher test calling main() otherwise leaks REMOTE_API_KEY into
+# later TestClient tests and turns expected 200/403 into 401.
+os.environ.setdefault(
+    "JARVIS_ENV_FILE", "/nonexistent/jarvis-test.env")
 
 
 import pytest
@@ -28,3 +33,14 @@ def _enforce_dry_run(monkeypatch):
     """Belt-and-suspenders: ensure dry-run stays on for every test."""
     monkeypatch.setenv("FRIDAY_DRY_RUN", "1")
     yield
+
+
+@pytest.fixture(autouse=True)
+def _restore_auth_env():
+    """Undo auth-env leaks from launcher/.env code under test."""
+    before = os.environ.get("REMOTE_API_KEY")
+    yield
+    if before is None:
+        os.environ.pop("REMOTE_API_KEY", None)
+    else:
+        os.environ["REMOTE_API_KEY"] = before
