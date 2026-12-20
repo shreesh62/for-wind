@@ -54,6 +54,12 @@ class VoiceLoop:
 
     # -- real sounddevice loop ----------------------------------------
     def start(self) -> dict:
+        comps0 = self.pipeline.status().get("components", {})
+        if self._stream_factory is None and not any(comps0.values()):
+            return {"status": "models_missing",
+                    "detail": "voice models not downloaded yet; "
+                              "open Voice in the panel and download "
+                              "them (chat works without voice)"}
         if self._thread and self._thread.is_alive():
             return {"status": "already_running"}
         if not self.pipeline.enabled:
