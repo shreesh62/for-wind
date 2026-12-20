@@ -10,7 +10,7 @@ faiss-cpu==1.13.1; platform_system != "Windows"
 sentence-transformers==2.7.0; platform_system != "Windows"
 psutil==5.9.8
 pyautogui==0.9.54
-pywinauto==0.6.8
+pywinauto==0.6.9
 pillow==10.4.0
 uiautomation==2.0.29
 pytesseract==0.3.10
