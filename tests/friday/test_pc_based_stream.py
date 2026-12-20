@@ -304,8 +304,7 @@ def test_start_jarvis_bad_port_message(capsys, monkeypatch):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     monkeypatch.setenv("JARVIS_PORT", "notaport")
-    with pytest.raises(SystemExit):
-        mod.main()
+    assert mod.main() == 2
     assert "not a valid port" in capsys.readouterr().out
 
 

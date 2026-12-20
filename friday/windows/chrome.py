@@ -193,6 +193,21 @@ class ChromeBridge:
                 "cannot be verified as the dedicated fallback; "
                 "refusing to mislabel it. Close it or free the "
                 "port.")
+        if cdp_reachable(9333):
+            # Already a verified dedicated Chrome: connect to it.
+            # Launching another process would race for the port
+            # and orphan whichever loses.
+            self.surface = BrowserSurface.connect_cdp(
+                "http://127.0.0.1:9333",
+                profile_label=DEDICATED_LABEL,
+                is_dedicated_fallback=True)
+            self.session = ChromeSession(
+                "dedicated_profile", connected=True,
+                detail=f"{DEDICATED_LABEL} via CDP (already "
+                       "running, not relaunched)",
+                profile_label=DEDICATED_LABEL,
+                is_dedicated_fallback=True)
+            return self.session
         proc = subprocess.Popen(plan["args"])  # noqa: S603 list argv
         self._chrome_proc = proc
         import time as _time
@@ -228,5 +243,6 @@ class ChromeBridge:
         # Mail is a website in Chrome. There is no mail connector.
         if query:
             from urllib.parse import quote
-            return f"https://mail.google.com/mail/u/0/#search/{quote(query)}"
+            return ("https://mail.google.com/mail/u/0/#search/"
+                    f"{quote(query, safe='')}")
         return "https://mail.google.com"

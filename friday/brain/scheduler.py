@@ -148,7 +148,9 @@ class Scheduler:
             "PRAGMA table_info(jobs)")}
         for col, decl in (("weekday","INTEGER"),
                           ("retry_count","INTEGER DEFAULT 0"),
-                          ("retry_after","REAL")):
+                          ("retry_after","REAL"),
+                          ("claim_token","TEXT"),
+                          ("claim_until","REAL")):
             if col not in cols:
                 self._conn.execute(
                     f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
@@ -317,11 +319,30 @@ class Scheduler:
             self._conn.execute(
                 "UPDATE jobs SET next_run=?, last_run=?, last_status=?,"
                 " status=?, watch_state=?, retry_count=?,"
-                " retry_after=? WHERE id=?",
+                " retry_after=?, claim_token=NULL, claim_until=NULL"
+                " WHERE id=?",
                 (job.next_run, job.last_run, job.last_status,
                  job.status, job.watch_state, job.retry_count,
                  job.retry_after, job.id))
             self._conn.commit()
+
+    def _claim(self, job: Job, now: float,
+               lease_s: float = 1800.0) -> bool:
+        """Atomic cross-process claim: the in-process run lock
+        cannot stop a second JARVIS process (panel + daemon, or
+        a stale instance) firing the same due job. Exactly-once
+        for external side effects is impossible in general; the
+        lease makes double-fire require a crash mid-run plus
+        lease expiry, and that state is visible in the row."""
+        token = uuid.uuid4().hex
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE jobs SET claim_token=?, claim_until=?"
+                " WHERE id=? AND status='active'"
+                " AND (claim_until IS NULL OR claim_until<?)",
+                (token, now + lease_s, job.id, now))
+            self._conn.commit()
+            return cur.rowcount > 0
 
     # -- notifications --------------------------------------------------------
     def add_notification(self, title: str, body: str = "") -> str:
@@ -399,6 +420,10 @@ class Scheduler:
                     results.append({"job": job.id, "goal": job.goal,
                                     "status": "skipped_missed"})
                     continue
+            if not self._claim(job, now):
+                results.append({"job": job.id, "goal": job.goal,
+                                "status": "claimed_elsewhere"})
+                continue
             results.append(self._run_one(job, now, trigger))
         return results
 
@@ -452,7 +477,23 @@ class Scheduler:
             detail = str(outcome.get("detail", ""))
         except Exception as exc:  # job failure is data, not a crash
             status, detail = "error", f"{type(exc).__name__}: {exc}"
-        if status in ("queued", "needs_approval", "denied"):
+        if status in ("queued", "needs_approval", "denied",
+                      "killed", "paused", "error"):
+            # Killed/paused/error mid-run must not advance the
+            # schedule as if done: back off and retry, visibly.
+            # Errors give up after 5 attempts (advance as failed,
+            # notified) instead of retrying forever.
+            if status == "error" and job.retry_count >= 5:
+                self._advance(job, now, "error (gave up)")
+                try:
+                    self.add_notification(
+                        f"Scheduled task failed: {job.goal}",
+                        detail + " (5 attempts, giving up)")
+                except Exception:
+                    pass
+                return {"job": job.id, "goal": job.goal,
+                        "status": "error", "detail": detail,
+                        "trigger": trigger, "gave_up": True}
             first = self._backoff(job, now, status)
             job.last_run = now
             job.last_status = status

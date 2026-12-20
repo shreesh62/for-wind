@@ -347,6 +347,10 @@ class KeyVault:
             # Timeout/degraded/404/403 on one model is not proof
             # the key is bad: try the next seed. Rate limit stops
             # (quota is provider-wide; more calls only burn it).
+            # A data-policy 404 is per-model on OpenRouter free
+            # (some endpoints refuse data_collection=deny, some
+            # serve), so keep probing seeds -- but never retry
+            # without the deny filter.
             if chat.ok or chat.status == 429:
                 break
         status.latency_s = round(time.monotonic() - started, 3)
@@ -355,6 +359,16 @@ class KeyVault:
                                 "key rejected on chat; account may "
                                 "not be verified yet")
         if chat.status == 404:
+            detail = (chat.detail or "").lower()
+            if "data policy" in detail or \
+                    "data_collection" in detail:
+                return self._finish(
+                    status, "red",
+                    "key saved and catalogue verified, but the "
+                    "free endpoints refuse data_collection=deny "
+                    "(privacy kept, not weakened). This provider "
+                    "alone cannot answer reliably; add a free "
+                    "NVIDIA key or a local model.")
             return self._finish(
                 status, "red",
                 "models listed but not served to this key yet; "
@@ -386,6 +400,16 @@ class KeyVault:
                 redact(f"chat probe failed (HTTP {chat.status}): "
                        f"{chat.detail}"))
         # Tool-call check: can it emit a valid tool call?
+        # Skipped when daily quota is scarce (OpenRouter free
+        # 50/day): a second probe call to prove tools is not
+        # worth a user's answer quota.
+        if spec.quota.rpd is not None and spec.quota.rpd <= 50:
+            roles = ", ".join(sorted({r.value for m in spec.models
+                                      for r in m.roles}))
+            return self._finish(
+                status, "green",
+                f"working; probe model {winner}; roles: {roles}"
+                "; tool probe skipped to save daily quota")
         tool = adapter.chat(
             winner,
             [{"role": "user",

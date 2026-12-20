@@ -11,7 +11,9 @@ Source: research/super-abilities.md (20 Dec 2026).
 from __future__ import annotations
 
 import importlib.util
+import re
 import shutil
+import subprocess
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
@@ -54,6 +56,13 @@ class Ability:
     extra_modules: tuple = ()
     alt_modules: tuple = ()
     builtin_fallback: bool = False
+    # Readiness verification: a binary/module merely existing is
+    # "present, unverified", never "ready". expected_version is a
+    # version prefix the probe output must contain; licence_args
+    # (e.g. ffmpeg -L) output is checked for GPL build markers.
+    expected_version: str = ""
+    version_args: tuple = ("--version",)
+    licence_args: tuple = ()
 
     @property
     def install_hint(self) -> str:
@@ -73,6 +82,7 @@ class Ability:
             "module", "binary", "pinned", "download_mb",
             "isolation", "golden_test", "offline", "priority",
             "builtin_fallback")}
+        out["expected_version"] = self.expected_version
         out["extra_modules"] = list(self.extra_modules)
         out["alt_modules"] = list(self.alt_modules)
         out["install_hint"] = self.install_hint
@@ -89,19 +99,58 @@ def _spec(module: str) -> bool:
 class AbilityRegistry:
     def __init__(self, profile: Any = None, *,
                  which: Callable[[str], Optional[str]] = shutil.which,
-                 spec_probe: Callable[[str], bool] = _spec):
+                 spec_probe: Callable[[str], bool] = _spec,
+                 runner: Optional[Callable] = None,
+                 version_probe: Optional[Callable] = None):
         self.profile = profile
         self._which = which
         self._spec = spec_probe
+        self._runner = runner or self._default_runner
+        self._version_probe = version_probe or self._dist_version
+        self._probe_cache: Dict[tuple, tuple] = {}
         self.abilities: Dict[str, Ability] = {}
         for ability in default_abilities():
             self.register(ability)
 
+    @staticmethod
+    def _default_runner(argv):
+        try:
+            proc = subprocess.run(argv, capture_output=True,
+                                  text=True, timeout=5)
+            return proc.returncode, (proc.stdout or "") + \
+                (proc.stderr or "")
+        except Exception as exc:
+            return None, f"{type(exc).__name__}: {exc}"
+
+    @staticmethod
+    def _dist_version(distribution: str) -> str:
+        try:
+            from importlib import metadata
+            return metadata.version(distribution)
+        except Exception:
+            return ""
+
     def register(self, ability: Ability) -> None:
-        if ability.id.lower() in REJECTED:
+        # Rejected check covers id, module, binary and licence
+        # text, not only the id a registrant chose to claim.
+        for claimed in (ability.id, ability.module, ability.binary):
+            key = (claimed or "").strip().lower()
+            if key in REJECTED:
+                raise ValueError(
+                    f"{ability.id} is licence/owner-rejected "
+                    f"({claimed}): {REJECTED[key]}")
+        licence_low = (ability.licence or "").lower()
+        for marker in ("agpl", "sustainable use", "openrail",
+                       "cc-by-nc", "non-commercial", "flux-dev"):
+            if marker in licence_low and \
+                    "rejected" not in licence_low:
+                raise ValueError(
+                    f"{ability.id} licence {ability.licence!r} is "
+                    "not licence-clean for JARVIS")
+        if ability.id in self.abilities:
             raise ValueError(
-                f"{ability.id} is licence/owner-rejected: "
-                f"{REJECTED[ability.id.lower()]}")
+                f"duplicate ability registration refused: "
+                f"{ability.id} already registered")
         self.abilities[ability.id] = ability
 
     def get(self, ability_id: str) -> Optional[Ability]:
@@ -128,6 +177,8 @@ class AbilityRegistry:
             return {"id": ability_id, "state": "unknown",
                     "detail": "not in the capability registry"}
         ready = usable_now = False
+        verified = False
+        detected_version = ""
         next_step = ""
         if not self.enabled(ability):
             state, detail = "toggle_off", (
@@ -137,11 +188,22 @@ class AbilityRegistry:
             present = (self._spec(ability.module) or any(
                 self._spec(m) for m in ability.alt_modules)) and all(
                 self._spec(m) for m in ability.extra_modules)
-            state = "ready" if present else "not_installed"
-            ready = usable_now = present
             if present:
-                detail = f"module {ability.module} present (lazy)"
+                detected_version, verified = \
+                    self._verify_python_version(ability)
+                state = "ready" if verified else "present_unverified"
+                ready = verified
+                usable_now = True
+                detail = (
+                    f"module {ability.module} present (lazy), "
+                    f"version {detected_version} verified against "
+                    f"pin {ability.pinned}" if verified else
+                    f"module {ability.module} present but version "
+                    f"{detected_version or 'unknown'} does not match "
+                    f"pin {ability.pinned}; present, unverified")
+                next_step = "" if verified else ability.install_hint
             else:
+                state = "not_installed"
                 # No auto-install exists: never promise one (D4).
                 usable_now = ability.builtin_fallback
                 detail = (
@@ -154,11 +216,20 @@ class AbilityRegistry:
                 next_step = ability.install_hint
         elif ability.kind == "external":
             path = self._which(ability.binary)
-            state = "ready" if path else "not_installed"
-            ready = usable_now = bool(path)
             if path:
-                detail = f"{ability.binary} at {path}"
+                detected_version, verified, why = \
+                    self._verify_external(ability, path)
+                state = "ready" if verified else "present_unverified"
+                ready = verified
+                usable_now = verified
+                detail = (
+                    f"{ability.binary} at {path}, version "
+                    f"{detected_version} verified" if verified else
+                    f"{ability.binary} at {path} but {why}; "
+                    "present, unverified -- not ready")
+                next_step = "" if verified else ability.install_hint
             else:
+                state = "not_installed"
                 usable_now = ability.builtin_fallback
                 detail = (
                     f"not installed; JARVIS will not download it "
@@ -178,7 +249,51 @@ class AbilityRegistry:
         return {**ability.to_dict(), "state": state,
                 "detail": detail, "enabled": self.enabled(ability),
                 "ready": ready, "usable_now": usable_now,
+                "verified": verified,
+                "detected_version": detected_version,
                 "next_step": next_step}
+
+    def _verify_python_version(self, ability: Ability):
+        match = re.search(r"([A-Za-z0-9_.-]+)==([A-Za-z0-9_.!+-]+)",
+                          ability.pinned or "")
+        if not match:
+            return "", False
+        distribution, want = match.group(1), match.group(2)
+        detected = self._version_probe(distribution) or ""
+        return detected, detected == want
+
+    def _probe(self, argv):
+        key = tuple(argv)
+        if key not in self._probe_cache:
+            self._probe_cache[key] = self._runner(list(argv))
+        return self._probe_cache[key]
+
+    def _verify_external(self, ability: Ability, path: str):
+        """(version, verified, why_not). A same-named binary on
+        PATH is not enough: version must match the expected pin
+        prefix and a licence probe (FFmpeg -L) must not show a
+        GPL build."""
+        _code, out = self._probe([path, *ability.version_args])
+        version_match = re.search(r"\d+\.\d+(?:\.\d+)?", out or "")
+        detected = version_match.group(0) if version_match else ""
+        if ability.licence_args:
+            _lcode, licence_out = self._probe(
+                [path, *ability.licence_args])
+            combined = (out or "") + (licence_out or "")
+            if "--enable-gpl" in combined or \
+                    re.search(r"\bGPLv?[23]\b", licence_out or ""):
+                return detected, False, (
+                    "it is a GPL build (licence probe); GPL builds "
+                    "are never bundled and do not count as ready")
+        if not ability.expected_version:
+            return detected, False, (
+                "no version pin is recorded for it yet, so its "
+                "version/licence cannot be verified")
+        if not detected.startswith(ability.expected_version):
+            return detected, False, (
+                f"version {detected or 'unknown'} does not match "
+                f"expected {ability.expected_version}*")
+        return detected, True, ""
 
     def status_view(self) -> dict:
         return {"abilities": [self.status(aid)
@@ -203,6 +318,13 @@ class AbilityRegistry:
             raise AbilityUnavailable(
                 f"{ability.name} is interface-only; weights are not "
                 f"downloaded. To enable: {ability.install_hint}")
+        if status["state"] == "present_unverified" and \
+                ability.kind == "external":
+            from friday.abilities.adapters import AbilityUnavailable
+            raise AbilityUnavailable(
+                f"{ability.name} is present but unverified: "
+                f"{status['detail']}. To enable: "
+                f"{ability.install_hint}")
         if status["state"] == "not_installed" and \
                 not ability.builtin_fallback:
             from friday.abilities.adapters import AbilityUnavailable
@@ -279,7 +401,9 @@ def default_abilities() -> List[Ability]:
             "Secret scanning for repos/self-repair",
             "MIT (external binary)", "coding", "external",
             binary="gitleaks",
-            pinned="gitleaks v8 pinned release, hash-verified",
+            pinned="gitleaks v8 pinned release (hash-verify at "
+                   "install; binary version-checked)",
+            expected_version="8.",
             isolation="pinned external subprocess",
             golden_test="seeded fake secret is caught",
             adapter=lambda: adapters.security_scanner("gitleaks")),
@@ -288,7 +412,8 @@ def default_abilities() -> List[Ability]:
             "Lockfile vulnerability + licence scan",
             "Apache-2.0 (external binary)", "coding", "external",
             binary="osv-scanner",
-            pinned="osv-scanner pinned release, hash-verified",
+            pinned="osv-scanner pinned release (pin + hash-verify "
+                   "at install; until then present-unverified)",
             isolation="pinned external subprocess",
             golden_test="known-vuln lockfile is caught",
             adapter=lambda: adapters.security_scanner(
@@ -298,8 +423,8 @@ def default_abilities() -> List[Ability]:
             "Deps/IaC/secrets/SBOM scan",
             "Apache-2.0 (external binary)", "coding", "external",
             binary="trivy",
-            pinned="trivy pinned release, signature-verified; "
-                   "never curl|sh latest",
+            pinned="trivy pinned release, signature-verify at "
+                   "install; never curl|sh latest",
             isolation="pinned external subprocess",
             golden_test="seeded secret + vuln lockfile caught",
             adapter=lambda: adapters.security_scanner("trivy")),
@@ -333,6 +458,7 @@ def default_abilities() -> List[Ability]:
             "LGPL core; GPL builds never bundled, build checked",
             "files", "external", binary="ffmpeg",
             pinned="user-installed via winget; ffmpeg -L checked",
+            version_args=("-version",), licence_args=("-L",),
             isolation="external subprocess",
             golden_test="probe + licence check + caption sync",
             adapter=adapters.media),

@@ -1,356 +1,311 @@
-"""JARVIS API Server — standalone launcher.
+"""JARVIS API Server — the one production launcher.
 
-Usage:
-    python -m jarvis.api.server   (legacy: python -m friday.api.server)
+Every entrypoint converges here:
+    python start_jarvis.py | python main.py
+    python -m jarvis.api.server | python -m friday.api.server
 
-Or programmatically:
-    from friday.api.server import start_server
-    start_server()
+Same host/port validation, same kernel decision (on unless
+explicitly rolled back with JARVIS_USE_KERNEL_EXECUTION=0),
+same cwd-independent env/data paths, same singular wiring:
+PanelState first (profile, paste-key router, conversation,
+profile memory), then kernel/bridge over that panel — never a
+global cwd-relative FridayMemory or env-key operator.
 """
 
 from __future__ import annotations
 
 import os
+import socket
 import sys
 from pathlib import Path
 
-# Ensure project root is importable
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8801
+_LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
+
+def load_env() -> None:
+    """Load .env from a cwd-independent location.
+
+    JARVIS_ENV_FILE wins; otherwise the project-root .env.
+    Launching from another directory must not silently change
+    which secrets are used.
+    """
+    from dotenv import load_dotenv
+    override = os.getenv("JARVIS_ENV_FILE", "").strip()
+    env_path = Path(override) if override else PROJECT_ROOT / ".env"
+    if env_path.is_file():
+        load_dotenv(env_path)
+
+
+def resolve_host_port(host=None, port=None):
+    """Resolve + validate host/port identically for all launchers.
+
+    Returns (host, port) or raises ValueError with guidance.
+    """
+    host = host or os.getenv("JARVIS_HOST") \
+        or os.getenv("FRIDAY_HOST") or DEFAULT_HOST
+    raw_port = port if port is not None else (
+        os.getenv("JARVIS_PORT") or os.getenv("FRIDAY_PORT")
+        or str(DEFAULT_PORT))
+    try:
+        port_int = int(raw_port)
+        if not 1 <= port_int <= 65535:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"JARVIS_PORT={raw_port!r} is not a valid port "
+            f"(1-65535). Unset it to use the default "
+            f"{DEFAULT_PORT}, or set JARVIS_PORT={DEFAULT_PORT + 1}.")
+    if not str(host).strip():
+        raise ValueError("JARVIS_HOST must not be empty; unset "
+                         f"it to use {DEFAULT_HOST}.")
+    return str(host).strip(), port_int
+
+
+def kernel_enabled() -> bool:
+    """One kernel decision for every entrypoint: on by default,
+    explicit rollback only (JARVIS_/FRIDAY_USE_KERNEL_EXECUTION=0).
+    Previously only start_jarvis.py set the flag, so kernel
+    execution silently depended on launch method."""
+    for name in ("JARVIS_USE_KERNEL_EXECUTION",
+                 "FRIDAY_USE_KERNEL_EXECUTION"):
+        value = os.getenv(name)
+        if value is not None:
+            return value.strip() not in ("0", "false", "no", "")
+    return True
+
+
+def _acquire_instance_lock():
+    """Take the per-profile instance lock before PanelState
+    side effects (surface attach, voice autostart, DB/profile
+    creation). Returns (lock, error): lock held by us, or
+    (None, message) when another instance owns the profile —
+    the caller then builds a degraded panel (no surface/voice
+    side effects, scheduler stays with the owner).
+    Dry-run uses a throwaway profile: no lock needed.
+    """
+    if os.getenv("JARVIS_DRY_RUN") == "1" \
+            or os.getenv("FRIDAY_DRY_RUN") == "1":
+        return None, ""
+    try:
+        from friday.daemon.lock import (
+            AlreadyRunning, SingleInstanceLock)
+        from friday.profile.store import ProfileStore
+        root = os.getenv("JARVIS_PROFILES_ROOT") or None
+        store = ProfileStore(Path(root) if root else None)
+        slug = store.active_profile() or (
+            store.list_profiles() or ["default"])[0]
+        lock_path = store.profile_dir(slug) / "daemon" \
+            / "daemon.lock"
+        lock = SingleInstanceLock(lock_path)
+        try:
+            lock.acquire()
+            return lock, ""
+        except AlreadyRunning as exc:
+            return None, str(exc)
+    except Exception as exc:  # lock is best-effort pre-guard;
+        # daemon lifespan still enforces single scheduler.
+        return None, f"instance lock unavailable: {exc}"
+
+
+def _attach(kernel, label, fn):
+    """Guarded kernel attach: degrade with a named warning,
+    never prevent startup, never fail silently."""
+    try:
+        result = fn()
+        print(f"[✓] Kernel: {label} active")
+        return result
+    except Exception as exc:  # noqa: BLE001 - degradation boundary
+        print(f"[⚠] Kernel: {label} wiring skipped: {exc!r}")
+        return None
+
+
+def _build_kernel(panel, singular_memory):
+    """Kernel tree over the singular panel: paste-key/privacy
+    router adapter (never the legacy env router), profile
+    memory (never global FridayMemory), bounded kernel tiers
+    under the profile dir (never cwd-relative friday_data/)."""
+    from friday.kernel.kernel import CognitiveKernel
+    from friday.kernel.execution import GoalExecutionRuntime
+    from friday.kernel.memory_sink import MemorySink
+    from friday.operator import Operator
+
+    kernel = CognitiveKernel()
+    kernel_dir = Path(panel.profile_dir) / "kernel-memory"
+    kernel_dir.mkdir(parents=True, exist_ok=True)
+    bounded = {}
+
+    def _reactive():
+        from friday.kernel.reactive_loop import attach_reactive_loop
+        from friday.memory.failure_memory import FailureMemory
+        from friday.memory.capability_memory import CapabilityMemory
+        from friday.memory.preference_memory import PreferenceMemory
+        bounded["failure"] = FailureMemory(
+            store_path=str(kernel_dir / "failure_memory.json"))
+        bounded["capability"] = CapabilityMemory(
+            store_path=str(kernel_dir / "capability_memory.json"))
+        bounded["preference"] = PreferenceMemory(
+            store_path=str(kernel_dir / "preference_memory.json"))
+        attach_reactive_loop(
+            kernel, failure_memory=bounded["failure"],
+            capability_memory=bounded["capability"],
+            preference_memory=bounded["preference"])
+    _attach(kernel, "reactive loop", _reactive)
+
+    def _retrieval():
+        from friday.memory.controller import build_retrieval_router
+        kernel.retrieval_router = build_retrieval_router(
+            singular_memory,
+            failure_memory=bounded.get("failure"),
+            capability_memory=bounded.get("capability"),
+            preference_memory=bounded.get("preference"))
+        print(f"    retrieval sources="
+              f"{kernel.retrieval_router.source_count} tiers="
+              f"{[t.value for t in kernel.retrieval_router.tiers()]}")
+    _attach(kernel, "retrieval router (profile memory)", _retrieval)
+
+    def _reflection():
+        from friday.cognition.reflection_layers import \
+            attach_reflection_layers
+        kernel.reflection_layers = attach_reflection_layers(kernel)
+    _attach(kernel, "reflection layers", _reflection)
+
+    def _skill():
+        from friday.learning.skill_pipeline import \
+            attach_skill_pipeline
+        kernel.skill_pipeline = attach_skill_pipeline(kernel)
+    _attach(kernel, "skill evolution pipeline", _skill)
+
+    def _fingerprint():
+        from friday.perception.fingerprint_monitor import \
+            attach_fingerprint_monitor
+        kernel.fingerprint_monitor = \
+            attach_fingerprint_monitor(kernel)
+    _attach(kernel, "environment fingerprint monitor", _fingerprint)
+
+    def _cognitive():
+        from friday.cognition.state import CognitiveStateManager
+        kernel.cognitive_state = CognitiveStateManager()
+        kernel.cognitive_state.attach(kernel)
+    _attach(kernel, "cognitive state manager", _cognitive)
+
+    def _preference():
+        from friday.deliberation.preference_resolver import \
+            attach_preference_resolver
+        kernel.preference_resolver = attach_preference_resolver(
+            kernel,
+            preference_memory=bounded.get("preference"),
+            retrieval_router=getattr(
+                kernel, "retrieval_router", None),
+            cognitive_state=getattr(
+                kernel, "cognitive_state", None),
+            failure_memory=bounded.get("failure"))
+    _attach(kernel, "preference resolver", _preference)
+
+    def _operator_factory(goal_text: str):
+        # Paste-key/privacy router + profile memory: kernel work
+        # obeys the same provider/consent governance as panel
+        # work. The legacy env-key ModelRouter is only an
+        # adapter fallback, never the kernel operator's router.
+        return Operator(
+            model_router=panel.router_adapter,
+            max_iterations=2,
+            kernel=kernel,
+            memory=singular_memory)
+
+    runtime = GoalExecutionRuntime(
+        _operator_factory,
+        memory_sink=MemorySink(singular_memory))
+    kernel.register_runtime(runtime)
+    kernel.start()
+    print("[✓] Kernel: goal_execution runtime active")
+    return kernel
 
 
 def create_app():
-    """Create the JARVIS API app with all dependencies wired."""
-    import sys as _sys
-    # Windows consoles default to cp1252 which cannot encode the ✓/⚠ chars used in
-    # startup messages. Reconfigure once at app creation rather than requiring every
-    # caller to do it.
+    """Create the JARVIS API app with singular wiring."""
     try:
-        _sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:  # noqa: BLE001 - not all streams support reconfigure
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001 - not all streams support it
         pass
 
-    from dotenv import load_dotenv
-    load_dotenv()
+    load_env()
 
-    # TD-9: migrate API keys off repeated plaintext .env reads into the vault.
-    # After seeding, providers resolve credentials via the SecretVault (env
-    # remains a transparent fallback for anything not seeded).
+    # Migrate API keys off plaintext .env reads into the vault.
     from friday.models.credentials import seed_vault_from_env
-    seeded = seed_vault_from_env(
-        ("NVIDIA_API_KEY", "REMOTE_API_KEY")
-    )
+    seeded = seed_vault_from_env(("NVIDIA_API_KEY", "REMOTE_API_KEY"))
     if seeded:
-        print(f"[✓] Vault: {seeded} secret(s) migrated from environment")
+        print(f"[✓] Vault: {seeded} secret(s) migrated from "
+              "environment")
 
     from friday.api.app import create_jarvis_api
-    from friday.bridge import FridayBridge
-    from friday.memory import FridayMemory
+    from friday.api.singular import SingularMemory
+    from friday.bridge import BridgeConfig, FridayBridge
     from friday.models.router import ModelRouter
     from friday.models.providers.nvidia_provider import NvidiaProvider
 
-    # Initialize model router
-    model_router = ModelRouter()
+    # Legacy env-key router: adapter fallback only (paste-key
+    # RouterService is primary). It is never handed directly to
+    # an operator/kernel/bridge lane.
+    legacy_router = ModelRouter()
     nvidia = NvidiaProvider()
     if nvidia.available:
-        model_router.register_provider(nvidia)
-        print(f"[✓] NVIDIA NIM: {len(nvidia.models)} models")
+        legacy_router.register_provider(nvidia)
+        print(f"[✓] NVIDIA NIM (adapter fallback): "
+              f"{len(nvidia.models)} models")
 
-    if not model_router.get_available_providers():
-        print("[⚠] No model providers available. Paste a provider key in JARVIS Settings (or set NVIDIA_API_KEY)")
+    if os.getenv("FRIDAY_ENABLE_LEGACY_PLAYWRIGHT") == "1":
+        # Retired: the legacy Playwright session bypassed the
+        # singular real-Chrome surface. Honest no-op.
+        print("[⚠] FRIDAY_ENABLE_LEGACY_PLAYWRIGHT=1 ignored: "
+              "legacy Playwright path retired; JARVIS uses the "
+              "real-Chrome surface")
+    print("[✓] Browser: real-Chrome desktop-control path")
 
-    # Initialize memory (with NVIDIA embeddings for semantic tier)
-    embedding_provider = nvidia if nvidia.available else None
-    friday_memory = FridayMemory(
-        data_dir="friday_data",
-        embedding_provider=embedding_provider,
-    )
-    stats = friday_memory.get_statistics()
-    print(f"[✓] Memory: {stats['episodic']['total_episodes']} episodes, "
-          f"{stats['semantic']['total_facts']} facts, "
-          f"embeddings={'on' if stats['semantic']['has_embeddings'] else 'off'}")
+    # Instance lock BEFORE PanelState side effects.
+    instance_lock, lock_error = _acquire_instance_lock()
+    second_instance = bool(lock_error) and \
+        "already running" in lock_error
+    if lock_error:
+        print(f"[⚠] Instance lock: {lock_error}")
 
-    # Browser path: the user's real Chrome (primary/selected
-    # profile) is the default; never Chromium. The legacy
-    # Playwright session is opt-in only.
-    playwright_manager = None
-    if os.getenv("FRIDAY_ENABLE_LEGACY_PLAYWRIGHT", "") == "1":
-        try:
-            from automation.playwright_manager import PlaywrightManager
-            playwright_manager = PlaywrightManager(
-                "friday_session",
-                headless=False,
-                use_chrome_profile=True,
-                chrome_profile=os.getenv("JARVIS_CHROME_PROFILE") or None,
-                auto_launch=os.getenv("FRIDAY_PLAYWRIGHT_AUTO_LAUNCH", "") == "1",
-            )
-            if playwright_manager.ensure_chrome_remote_debug():
-                print("[✓] Browser: legacy Playwright Chrome connected (remote debug)")
-            else:
-                print("[⚠] Browser: legacy Playwright Chrome not available (actions limited)")
-                playwright_manager = None
-        except Exception as exc:
-            print(f"[⚠] Browser: {exc}")
-    else:
-        print("[✓] Browser: real-Chrome desktop-control path (legacy Playwright off)")
-
-    # M12: opt-in kernel-backed execution. Default (flag unset) constructs the
-    # bridge exactly as before. When FRIDAY_USE_KERNEL_EXECUTION=1, build a real
-    # kernel + GoalExecutionRuntime (delegating to the proven Operator) and wire
-    # it into the bridge. The whole block is guarded so a wiring failure falls
-    # back to the legacy bridge and never prevents the server from starting.
-    from friday.bridge import BridgeConfig
-
-    kernel = None
-    use_kernel = os.getenv("FRIDAY_USE_KERNEL_EXECUTION") == "1"
-    if use_kernel:
-        try:
-            from friday.kernel.kernel import CognitiveKernel
-            from friday.kernel.execution import GoalExecutionRuntime
-            from friday.kernel.memory_sink import MemorySink
-            from friday.operator import Operator
-
-            kernel = CognitiveKernel()
-
-            # M24 activation: wire the failure→recovery/competence/reflection/
-            # observability loop to this kernel so requirement verdicts published by
-            # the Operator (below, with kernel=kernel) actually drive recovery,
-            # competence updates, reflection, and structured failure logs. Guarded:
-            # a wiring failure must not prevent the server from starting.
-            failure_memory = None
-            # M21 (C5 / Req 6.2): the two new bounded tiers are wired opt-in in the
-            # same reactive-loop try below and reused by the retrieval router. Hoist
-            # them here (like `failure_memory`) so they stay in scope for the router
-            # call even if it lives in a separate try block; default None means "not
-            # attached" (mirrors how the loop treats absent tiers).
-            capability_memory = None
-            preference_memory = None
-            try:
-                from friday.kernel.reactive_loop import attach_reactive_loop
-                from friday.memory.failure_memory import FailureMemory
-                from friday.memory.capability_memory import CapabilityMemory
-                from friday.memory.preference_memory import PreferenceMemory
-                # Persistent failure memory (bounded) consumes the loop so past
-                # failures + their recoveries inform future planning. Kept in a
-                # local so the M19 Retrieval Router (below) can reuse the very same
-                # bounded instance as its FAILURE-tier source.
-                failure_memory = FailureMemory()
-                # M21 seven-tier completion: the CAPABILITY and PREFERENCE tiers are
-                # bounded (JSONFileStore, default paths under friday_data/) exactly
-                # like FailureMemory above. Constructed here and reused as the
-                # CAPABILITY-/PREFERENCE-tier sources by the router below.
-                capability_memory = CapabilityMemory()
-                preference_memory = PreferenceMemory()
-                attach_reactive_loop(
-                    kernel,
-                    failure_memory=failure_memory,
-                    capability_memory=capability_memory,
-                    preference_memory=preference_memory,
-                )
-                print("[✓] Kernel: reactive loop active "
-                      "(recovery/competence/reflection/failure-memory"
-                      "/capability-memory/preference-memory)")
-            except Exception as exc:  # noqa: BLE001 - loop wiring is best-effort
-                print(f"[⚠] Kernel: reactive loop wiring skipped: {exc}")
-                failure_memory = None
-                capability_memory = None
-                preference_memory = None
-
-            # M19 (A2.7): build the Retrieval Router over FridayMemory's persistent
-            # tiers, reusing the bounded FailureMemory above as the FAILURE-tier
-            # source, and expose it on the kernel so planning can route retrieval
-            # across tiers. Guarded so a wiring failure degrades safely (the router
-            # is simply absent) without crashing bootstrap — structured logging on
-            # failure rather than a silent swallow (A2.14.2 / Requirement 7.2).
-            try:
-                from friday.memory.controller import build_retrieval_router
-                kernel.retrieval_router = build_retrieval_router(
-                    friday_memory,
-                    failure_memory=failure_memory,
-                    capability_memory=capability_memory,
-                    preference_memory=preference_memory,
-                )
-                print(
-                    "[✓] Kernel: retrieval router active "
-                    f"({kernel.retrieval_router.source_count} sources, "
-                    f"tiers={[t.value for t in kernel.retrieval_router.tiers()]})"
-                )
-            except Exception as exc:  # noqa: BLE001 - router wiring is best-effort
-                # Deliberate degradation boundary: retrieval routing is additive, so
-                # any construction failure must not prevent the server from starting.
-                # Log with structured context instead of swallowing silently.
-                print(
-                    "[⚠] Kernel: retrieval router wiring skipped "
-                    f"(planning falls back to direct tier access): {exc!r}"
-                )
-
-            # M20 (A2.10): attach the three higher reflection layers (Long-Term,
-            # Skill, Architectural) as pure consumers of the `reflection.completed`
-            # stream emitted by the reactive loop's ReflectionEngine (wired above).
-            # They only emit JSON-safe `reflection.*` proposal events — never memory
-            # writes. Expose the holder on the kernel (consistent with the retrieval
-            # router). Guarded so a wiring failure degrades safely (the layers are
-            # simply absent) without crashing bootstrap — structured logging on
-            # failure rather than a silent swallow (A2.14.2 / Requirement 7.2).
-            try:
-                from friday.cognition.reflection_layers import attach_reflection_layers
-                kernel.reflection_layers = attach_reflection_layers(kernel)
-                print(
-                    "[✓] Kernel: reflection layers active "
-                    "(long-term/skill/architectural proposals)"
-                )
-            except Exception as exc:  # noqa: BLE001 - layer wiring is best-effort
-                # Deliberate degradation boundary: layered reflection is additive, so
-                # any wiring failure must not prevent the server from starting. Log
-                # with structured context instead of swallowing silently.
-                print(
-                    "[⚠] Kernel: reflection layers wiring skipped "
-                    f"(higher-layer proposals disabled): {exc!r}"
-                )
-
-            # M17 (C5 / Req 5.2, 5.3): attach the SkillEvolutionPipeline as a pure
-            # coordinator over signals that already flow on the bus — M20's
-            # `reflection.skill` (emitted by the reflection layers wired just above)
-            # and M9's `learning.validated` (emitted by a LearningEngine on the
-            # reactive loop). It tracks each skill's stage and emits a single
-            # deduplicated `skill.candidate` proposal once a skill carries BOTH
-            # signals; it never writes memory or self-promotes. Attach it AFTER the
-            # reflection layers so its `reflection.skill` source is already live.
-            # Exposed on the kernel as `kernel.skill_pipeline` (consistent with the
-            # retrieval router / reflection layers). Guarded so a wiring failure
-            # degrades safely (the pipeline is simply absent) without crashing
-            # bootstrap — structured logging on failure rather than a silent swallow
-            # (A2.14.2 / Requirement 7.2).
-            try:
-                from friday.learning.skill_pipeline import attach_skill_pipeline
-                kernel.skill_pipeline = attach_skill_pipeline(kernel)
-                print(
-                    "[✓] Kernel: skill evolution pipeline active "
-                    "(reflection.skill + learning.validated → skill.candidate)"
-                )
-            except Exception as exc:  # noqa: BLE001 - pipeline wiring is best-effort
-                # Deliberate degradation boundary: skill evolution is additive, so any
-                # wiring failure must not prevent the server from starting. Log with
-                # structured context instead of swallowing silently.
-                print(
-                    "[⚠] Kernel: skill evolution pipeline wiring skipped "
-                    f"(skill.candidate proposals disabled): {exc!r}"
-                )
-
-            # M15 (A2.2): attach the Environment Intelligence fingerprint monitor and
-            # expose it on the kernel so the executor's perception cycle can call
-            # `kernel.fingerprint_monitor.observe(env_key, world_state)` to detect
-            # environment/UI changes and emit `environment.*` invalidation events
-            # (never silently wrong — a change makes FRIDAY re-explore). Guarded so a
-            # wiring failure degrades safely (the monitor is simply absent) without
-            # crashing bootstrap — structured logging on failure rather than a silent
-            # swallow (A2.14.2 / Requirement 7.2).
-            try:
-                from friday.perception.fingerprint_monitor import attach_fingerprint_monitor
-                kernel.fingerprint_monitor = attach_fingerprint_monitor(kernel)
-                print(
-                    "[✓] Kernel: environment fingerprint monitor active "
-                    "(environment/UI change detection → capability invalidation)"
-                )
-            except Exception as exc:  # noqa: BLE001 - monitor wiring is best-effort
-                # Deliberate degradation boundary: the fingerprint monitor is additive,
-                # so any wiring failure must not prevent the server from starting. Log
-                # with structured context instead of swallowing silently.
-                print(
-                    "[⚠] Kernel: environment fingerprint monitor wiring skipped "
-                    f"(environment-change invalidation disabled): {exc!r}"
-                )
-
-            # M22 (A2.12 / C5, Req 5.2, 5.3): attach the Cognitive State Manager —
-            # the capstone mind-state coordinator. It subscribes to generic signals
-            # already on the bus (goal.state_changed / action.executed / goal.created
-            # / observation.received / reflection.completed) to track engagement mode,
-            # focus, cognitive load, and background cognition, and exposes pure query
-            # reads (should_interrupt / suggested_thinking_depth) for the Event System
-            # and Deliberation. It imports only friday.events + stdlib, writes no
-            # memory, and its handlers never raise into the tick loop. Exposed on the
-            # kernel as `kernel.cognitive_state` (consistent with the retrieval router
-            # / reflection layers / skill pipeline). Guarded so a wiring failure
-            # degrades safely (the manager is simply absent) without crashing
-            # bootstrap — structured logging on failure rather than a silent swallow
-            # (A2.14.2 / Requirement 5.2).
-            try:
-                from friday.cognition.state import CognitiveStateManager
-                kernel.cognitive_state = CognitiveStateManager()
-                kernel.cognitive_state.attach(kernel)
-                print(
-                    "[✓] Kernel: cognitive state manager active "
-                    "(mode/focus/load/background → should_interrupt/thinking_depth)"
-                )
-            except Exception as exc:  # noqa: BLE001 - manager wiring is best-effort
-                # Deliberate degradation boundary: the cognitive state manager is
-                # additive, so any wiring failure must not prevent the server from
-                # starting. Log with structured context instead of swallowing silently.
-                print(
-                    "[⚠] Kernel: cognitive state manager wiring skipped "
-                    f"(mind-state queries disabled): {exc!r}"
-                )
-
-            # M25 (A2.15): attach the PreferenceResolver — the preference
-            # resolution pipeline coordinator. It subscribes to `decision.required`
-            # (emitted by the executor/deliberation when the World Model shows
-            # multiple actionable options requiring user preference), queries the
-            # existing Preference Memory via the Retrieval Router, evaluates
-            # contextual confidence + reversibility + freshness, and either applies
-            # a preference autonomously or escalates to the user. It emits
-            # `decision.resolved` and `preference.*` lifecycle events. Guarded so a
-            # wiring failure degrades safely (the resolver is simply absent) without
-            # crashing bootstrap — structured logging on failure rather than a
-            # silent swallow (A2.14.2 / Requirement 10.3).
-            try:
-                from friday.deliberation.preference_resolver import attach_preference_resolver
-                kernel.preference_resolver = attach_preference_resolver(
-                    kernel,
-                    preference_memory=preference_memory,
-                    retrieval_router=getattr(kernel, "retrieval_router", None),
-                    cognitive_state=getattr(kernel, "cognitive_state", None),
-                    failure_memory=failure_memory,
-                )
-                print(
-                    "[✓] Kernel: preference resolver active "
-                    "(decision.required → resolve → preference lifecycle events)"
-                )
-            except Exception as exc:  # noqa: BLE001 - resolver wiring is best-effort
-                # Deliberate degradation boundary: preference resolution is additive,
-                # so any wiring failure must not prevent the server from starting.
-                # Log with structured context instead of swallowing silently.
-                print(
-                    "[⚠] Kernel: preference resolver wiring skipped "
-                    f"(learned-choice resolution disabled): {exc!r}"
-                )
-
-            def _operator_factory(goal_text: str):
-                # Pass the kernel so the Operator publishes verification.completed
-                # verdicts into the now-wired reactive loop, and memory so the
-                # Operator recalls prior context instead of restarting from zero.
-                return Operator(
-                    model_router=model_router,
-                    max_iterations=2,
-                    kernel=kernel,
-                    memory=friday_memory,
-                )
-
-            runtime = GoalExecutionRuntime(
-                _operator_factory,
-                memory_sink=MemorySink(friday_memory),
-            )
-            kernel.register_runtime(runtime)
-            kernel.start()
-            print("[✓] Kernel: goal_execution runtime active (kernel-backed execution)")
-        except Exception as exc:
-            print(f"[⚠] Kernel execution wiring failed, using legacy path: {exc}")
-            kernel = None
-            use_kernel = False
-
-    # Production panel first: surface factory + paste-key router
-    # adapter power planner/bridge/operator (anti-nerf #1/#2).
-    # Legacy env-key router is demoted to adapter fallback only.
     from friday.api.routes.panel import PanelState
-    panel = PanelState(model_router=model_router, production=True)
+    if second_instance:
+        # Another instance owns surface/voice/scheduler for this
+        # profile. Serve the panel degraded instead of attaching
+        # a second surface/mic.
+        previous = os.environ.get("JARVIS_NO_SURFACE")
+        os.environ["JARVIS_NO_SURFACE"] = "1"
+        try:
+            panel = PanelState(model_router=legacy_router,
+                               production=False)
+        finally:
+            if previous is None:
+                os.environ.pop("JARVIS_NO_SURFACE", None)
+            else:
+                os.environ["JARVIS_NO_SURFACE"] = previous
+        panel.daemon_lock_error = lock_error
+        panel.degraded_notices.append(
+            "second instance: surface/voice/scheduler owned by "
+            "the first JARVIS instance for this profile")
+    else:
+        try:
+            panel = PanelState(model_router=legacy_router,
+                               production=True)
+        except Exception:
+            if instance_lock is not None:
+                instance_lock.release()
+            raise
+        if instance_lock is not None:
+            # Hand the early lock to the daemon: lifespan
+            # start(acquire_lock=True) sees it held, heartbeat
+            # and stop() operate on this same lock object.
+            panel.daemon.lock = instance_lock
     print(f"[panel] surface: {panel.surface_status}")
     print(f"[panel] keyed providers: "
           f"{panel.router_adapter.keyed_providers()}")
@@ -358,6 +313,27 @@ def create_app():
     print(f"[panel] cloud configured: "
           f"{panel.cloud_client is not None}")
     print(f"[panel] voice: {panel.voice_components['files']}")
+    print(f"[✓] Memory: profile-scoped "
+          f"{panel.memory.counts()} (no global FridayMemory)")
+
+    singular_memory = SingularMemory(panel)
+
+    use_kernel = kernel_enabled() and not second_instance
+    kernel = None
+    if use_kernel:
+        try:
+            kernel = _build_kernel(panel, singular_memory)
+        except Exception as exc:
+            print(f"[⚠] Kernel execution wiring failed, using "
+                  f"conversation/operator path: {exc}")
+            kernel = None
+            use_kernel = False
+    elif second_instance:
+        print("[⚠] Kernel: skipped in second instance")
+    else:
+        print("[⚠] Kernel: disabled by explicit rollback "
+              "(JARVIS_USE_KERNEL_EXECUTION=0)")
+
     bridge = FridayBridge(
         automation_services=None,
         state_cache=None,
@@ -365,70 +341,100 @@ def create_app():
         model_router=panel.router_adapter,
         config=BridgeConfig(
             allow_legacy_fallback=False,
-            use_kernel_execution=use_kernel,
-        ),
+            use_kernel_execution=use_kernel),
         kernel=kernel,
-        memory=friday_memory,
-    )
-
-    # Attach the playwright manager to bridge for Level 2+ tasks
-    if playwright_manager:
-        bridge._playwright_manager = playwright_manager
-
+        memory=singular_memory)
     print("[✓] Bridge: JARVIS routing active")
 
-    # Create API
     api_key = os.getenv("REMOTE_API_KEY", "")
     app = create_jarvis_api(
         bridge=bridge,
-        memory=friday_memory,
+        memory=singular_memory,
         model_router=panel.router_adapter,
         panel=panel,
-        api_key=api_key,
-    )
+        api_key=api_key)
+    app.state.instance_lock = instance_lock
     if api_key:
         print("[✓] API: ready (auth=enabled)")
     elif os.getenv("JARVIS_ALLOW_UNAUTHENTICATED_LOCAL", "") == "1":
-        print("[⚠] API: ready (auth=DISABLED by explicit local-only opt-in; "
-              "set REMOTE_API_KEY in .env to enable auth)")
+        print("[⚠] API: ready (auth=DISABLED by explicit "
+              "local-only opt-in; set REMOTE_API_KEY to enable)")
     else:
-        print("[⚠] API: ready (auth=fail-closed: REMOTE_API_KEY not set, "
-              "authenticated routes will reject requests)")
-
+        print("[⚠] API: ready (auth=fail-closed: REMOTE_API_KEY "
+              "not set, authenticated routes will reject)")
     return app
 
 
-def start_server(host: str = "127.0.0.1", port: int = 8801):
-    """Start the JARVIS API server."""
+def start_server(host: str = None, port: int = None):
+    """Start the JARVIS API server (validated host/port)."""
     import uvicorn
-
-    # Fail closed on exposure: never bind beyond localhost without a key.
-    if host not in ("127.0.0.1", "localhost", "::1") and not os.getenv("REMOTE_API_KEY", ""):
+    load_env()
+    host, port = resolve_host_port(host, port)
+    # Fail closed on exposure: never bind beyond localhost
+    # without a key (checked after .env load, so a key that
+    # only lives in .env counts).
+    if host not in _LOOPBACK and not os.getenv("REMOTE_API_KEY", ""):
         raise SystemExit(
-            "Refusing to bind non-localhost host without REMOTE_API_KEY set. "
-            "Set REMOTE_API_KEY in .env first."
-        )
-
+            "Refusing to bind non-localhost host without "
+            "REMOTE_API_KEY set. Set REMOTE_API_KEY first.")
     print("=" * 50)
     print("  JARVIS API Server")
     print("=" * 50)
-    print()
-
     app = create_app()
-
-    print()
     print(f"[🌐] Starting at http://{host}:{port}")
     if os.getenv("JARVIS_ENABLE_DOCS") == "1":
         print(f"[📖] Docs at http://{host}:{port}/docs")
     else:
         print("[📖] API docs disabled (set JARVIS_ENABLE_DOCS=1 "
               "to enable /docs)")
-    print()
-
     uvicorn.run(app, host=host, port=port, log_level="info")
 
 
-if __name__ == "__main__":
-    host = os.getenv("JARVIS_HOST") or os.getenv("FRIDAY_HOST", "127.0.0.1")
-    port = int(os.getenv("JARVIS_PORT") or os.getenv("FRIDAY_PORT", "8801"))
+def main(argv=None) -> int:
+    """Single entrypoint behaviour for every launcher."""
+    if sys.version_info < (3, 11):
+        print(f"JARVIS could not start: Python "
+              f"{sys.version_info.major}.{sys.version_info.minor} "
+              "is too old; JARVIS needs Python 3.12 (3.11 "
+              "minimum).")
+        return 2
+    load_env()
+    try:
+        host, port = resolve_host_port()
+    except ValueError as exc:
+        print(f"JARVIS could not start: {exc}")
+        print("Next steps (no code editing): see "
+              "docs/QUICKSTART.md.")
+        return 2
+    probe = socket.socket()
+    try:
+        probe.bind((host, port))
+    except OSError:
+        print(f"JARVIS could not start: port {port} on {host} "
+              f"is already in use. JARVIS may already be "
+              f"running: open http://{host}:{port}/panel first. "
+              f"Otherwise close the other app or start with "
+              f"JARVIS_PORT={port + 1}.")
+        return 2
+    finally:
+        probe.close()
+    try:
+        import uvicorn  # noqa: F401
+        from friday.api.routes.panel import PanelState  # noqa: F401
+    except ImportError as exc:
+        print(f"JARVIS could not start: a dependency is "
+              f"missing ({exc.name or exc}). Install with: pip "
+              "install -r requirements.txt (on Windows also -r "
+              "requirements-windows.txt), using Python 3.12, "
+              "then run this again.")
+        return 2
+    print(f"JARVIS panel: http://{host}:{port}/panel")
+    print("First run: finish the wizard, paste a free NVIDIA "
+          "or OpenRouter key in Settings -> Model providers, "
+          "press Test (saved is not green).")
     start_server(host=host, port=port)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

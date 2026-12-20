@@ -36,6 +36,7 @@ from typing import Any, Dict, List, Optional, Sequence
 class Role(str, Enum):
     PLANNER = "planner"
     EXECUTOR = "executor"
+    ANSWER = "answer"
     CODER = "coder"
     VISION = "vision"
     CLASSIFIER = "classifier"
@@ -66,6 +67,12 @@ ROLE_BUDGETS: Dict[Role, Dict[str, Any]] = {
                    "reasoning": "medium", "quality_weight": 1.0},
     Role.EXECUTOR: {"deadline_s": 30.0, "max_tokens": 1024,
                     "reasoning": "low", "quality_weight": 0.8},
+    # Spoken/typed Q&A: short answer, fast. 320 tokens is safe
+    # only because thinking-off quirks are pinned in adapter.py;
+    # reasoning-on free models eat the whole cap and return
+    # empty (verified live 2026-12-20).
+    Role.ANSWER: {"deadline_s": 15.0, "max_tokens": 320,
+                  "reasoning": "low", "quality_weight": 0.8},
     Role.CODER: {"deadline_s": 180.0, "max_tokens": 4096,
                  "reasoning": "medium", "quality_weight": 1.0},
     Role.VISION: {"deadline_s": 30.0, "max_tokens": 1024,
@@ -148,6 +155,12 @@ class ProviderSpec:
         return None
 
     def models_for(self, role: Role) -> List[ModelSpec]:
+        # ANSWER rides executor-capable models with its own
+        # deadline/token budget; no separate seed list to rot.
+        if role is Role.ANSWER:
+            return [m for m in self.models
+                    if Role.EXECUTOR in m.roles
+                    or Role.ANSWER in m.roles]
         return [m for m in self.models if role in m.roles]
 
     def resolve_base_url(self, config: Optional[Dict[str, str]] = None) -> str:

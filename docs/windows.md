@@ -38,10 +38,10 @@ human-like where the human surface is the point.
 |---|---|
 | `probes.py` | Capability registry, TTL probes, buddy budget |
 | `sta.py` | STA worker pool, COM deadline watchdog |
-| `uia.py` | UIA patterns (allowlist), MSAA fallback, stale-observation guard |
+| `uia.py` | UIA patterns (bound allowlist; Text/Grid/Transform recognised but unbound), password values never read, fingerprint required for mutating patterns, Window pattern foreground-lane only |
 | `win32.py` | Windows, monitors/DPI (physical px), session/power |
 | `input.py` | SendInput fencing, clipboard snapshot/restore, Unicode/Indic typing |
-| `shell.py` | Known folders, launch/protocol URIs, IFileOperation + undo journal, recycle-only delete |
+| `shell.py` | Known folders, launch allowlist (https/known ms-settings/app ids/documents; executables exact-approval only, UNC/ADS/protocols refused), file ops refuse overwrite, fingerprint-verified undo journal, recycle-only delete |
 | `system.py` | PowerShell/CIM allowlist worker, registry journal, Task Scheduler (interactive session only) |
 | `devices.py` | Wifi/bluetooth/printers/PnP (WinRT + CIM) |
 | `audio.py` | WASAPI endpoints, GSMTC media session |
@@ -65,6 +65,29 @@ and fake adapters exercise identical routing logic.
 - `GET /api/panel/windows/health` — capability report + budgets
 - `POST /api/panel/windows/route` — matrix route decision for a
   goal (toggle-governed, human-lane aware)
+
+## Operator safety invariants (Stream D)
+
+- CDP attach opens JARVIS's own new tab in the real profile's
+  existing context; the user's tabs are never reused/navigated,
+  and a fresh context is never labelled as the real profile.
+- Operator-open SSRF guard refuses every non-global address in
+  decimal/hex/octal/short spellings; DNS-rebinding hostnames are
+  not claimed covered. Composite routing refuses
+  file:/javascript:/data:/chrome:/protocol/executable targets.
+- Typed text containing newline/tab is refused unless a
+  confirm-gated step explicitly allows submit keys; DM/composer
+  drafts never type a raw newline.
+- Sign-in chooser/one-click clicks happen only in a
+  JARVIS-initiated flow whose OAuth redirect/client matches the
+  requested service; passkey pages are human lane even with a
+  Google button or password field present.
+- Foreground-rung results report `foreground_disturbed`
+  honestly; background results without a foreground snapshot are
+  not trusted.
+- VirtualDesktopManager IID is the documented interface IID and
+  is requested explicitly; Task View placement remains PC-verify
+  pending, not claimed working.
 
 ## Governance
 

@@ -1,0 +1,406 @@
+"""Stream B non-voice wiring guards.
+
+Architecture guard: production entrypoints reach one singular
+JARVIS; quarantined modules stay unreachable until a deliberate
+wire-or-delete decision updates this allowlist AND
+docs/legacy-quarantine.md. New dead code fails here.
+"""
+import ast
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+# Quarantined: zero production inbound imports (see
+# docs/legacy-quarantine.md for per-package classification).
+QUARANTINED = {
+    'friday.actions.browser_factory',
+    'friday.background',
+    'friday.background.runtime',
+    'friday.benchmarks.capability',
+    'friday.benchmarks.capability.domains',
+    'friday.benchmarks.capability.ratchet',
+    'friday.benchmarks.capability.scoring',
+    'friday.benchmarks.recovery',
+    'friday.benchmarks.reflection',
+    'friday.benchmarks.retrieval',
+    'friday.benchmarks.skill_evolution',
+    'friday.brain.memory_import',
+    'friday.brain.people',
+    'friday.capabilities.contracts',
+    'friday.capabilities.motor',
+    'friday.capabilities.registry',
+    'friday.domains',
+    'friday.domains.communication',
+    'friday.domains.documents',
+    'friday.domains.models',
+    'friday.domains.research',
+    'friday.domains.software',
+    'friday.environments',
+    'friday.environments.browser',
+    'friday.environments.browser.adapter',
+    'friday.environments.contract',
+    'friday.environments.desktop',
+    'friday.environments.desktop.clipboard',
+    'friday.environments.desktop.display_manager',
+    'friday.environments.desktop.runtime',
+    'friday.environments.desktop.session',
+    'friday.environments.desktop.window_manager',
+    'friday.environments.runtime',
+    'friday.environments.stub',
+    'friday.environments.unknown',
+    'friday.environments.unknown.affordances',
+    'friday.environments.unknown.demonstration',
+    'friday.environments.unknown.experiment',
+    'friday.environments.unknown.exploration',
+    'friday.environments.unknown.object_graph',
+    'friday.evolution',
+    'friday.evolution.lifecycle',
+    'friday.evolution.pipeline',
+    'friday.evolution.rollback',
+    'friday.federation',
+    'friday.federation.directory',
+    'friday.federation.federation',
+    'friday.goals',
+    'friday.goals.goal',
+    'friday.goals.graph',
+    'friday.goals.manager',
+    'friday.horizon',
+    'friday.horizon.planner',
+    'friday.human.route_planner',
+    'friday.identity',
+    'friday.identity.identity',
+    'friday.intent',
+    'friday.intent.analyzer',
+    'friday.intent.classifier',
+    'friday.intent.intent',
+    'friday.perception.contracts',
+    'friday.plugins',
+    'friday.plugins.loader',
+    'friday.plugins.manifest',
+    'friday.plugins.registry',
+    'friday.plugins.sandbox',
+    'friday.resources',
+    'friday.resources.economics',
+    'friday.resources.registry',
+    'friday.resources.scheduler',
+    'friday.resources.types',
+    'friday.shell',
+    'friday.shell.validate',
+    'friday.signin.fixtures',
+    'friday.verification.engine',
+    'friday.verification.evidence_repo',
+}
+# Explicit CLI only (python -m friday.benchmarks.speed).
+CLI_ONLY = {"friday.benchmarks.speed"}
+LEGACY_TOP_LEVEL = {
+    "automation", "core", "server", "ui", "awareness", "memory",
+    "services", "plugins", "remote", "security",
+}
+
+
+def _modules():
+    mods = {}
+    for base in ("friday", "jarvis"):
+        for p in sorted((ROOT / base).rglob("*.py")):
+            parts = list(p.relative_to(ROOT).with_suffix("").parts)
+            if parts[-1] == "__init__":
+                parts = parts[:-1]
+            mods[".".join(parts)] = p
+    for name in ("main", "start_jarvis", "start_friday",
+                 "start_remote_server"):
+        mods[name] = ROOT / f"{name}.py"
+    return mods
+
+
+def _imports(name, path, mods):
+    tree = ast.parse(path.read_text(errors="replace"))
+    deps, legacy = set(), set()
+    is_pkg = path.name == "__init__.py"
+    for node in ast.walk(tree):
+        cands = []
+        if isinstance(node, ast.Import):
+            cands = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                base_parts = name.split(".") if is_pkg else \
+                    name.split(".")[:-1]
+                keep = base_parts[:len(base_parts) - node.level + 1]
+                base = ".".join(keep + ([node.module]
+                                        if node.module else []))
+            else:
+                base = node.module or ""
+            if base:
+                cands = [base] + [f"{base}.{a.name}"
+                                  for a in node.names]
+        elif isinstance(node, ast.Constant) and \
+                isinstance(node.value, str) \
+                and node.value.strip() in mods:
+            cands = [node.value.strip()]
+        for cand in cands:
+            if cand.split(".")[0] in LEGACY_TOP_LEVEL:
+                legacy.add(cand)
+            parts = cand.split(".")
+            for i in range(len(parts), 0, -1):
+                if ".".join(parts[:i]) in mods:
+                    deps.add(".".join(parts[:i]))
+                    break
+    parts = name.split(".")
+    for i in range(1, len(parts)):
+        anc = ".".join(parts[:i])
+        if anc in mods:
+            deps.add(anc)
+    return deps, legacy
+
+
+def _reachable(mods, roots):
+    edges = {n: _imports(n, p, mods)[0] for n, p in mods.items()}
+    seen, stack = set(), list(roots)
+    while stack:
+        m = stack.pop()
+        if m in seen or m not in mods:
+            continue
+        seen.add(m)
+        stack += list(edges.get(m, ()))
+    return seen
+
+
+def test_quarantine_allowlist_exact():
+    mods = _modules()
+    prod = {m for m in mods if m.startswith(("friday", "jarvis"))}
+    reach = _reachable(mods, [
+        "main", "start_jarvis", "friday.api.server",
+        "jarvis.api.server", "friday.daemon.__main__"])
+    cli = _reachable(mods, ["friday.benchmarks.speed",
+                            "friday.hardening.doctor"])
+    unreachable = prod - reach - (cli - reach)
+    assert unreachable == QUARANTINED, (
+        f"new dead: {sorted(unreachable - QUARANTINED)}; "
+        f"wired/deleted quarantine: "
+        f"{sorted(QUARANTINED - unreachable)} — update "
+        "docs/legacy-quarantine.md with the decision")
+    assert (cli - reach) & prod == CLI_ONLY
+
+
+def test_no_legacy_top_level_imports_in_production():
+    mods = _modules()
+    offenders = {}
+    for name, path in mods.items():
+        _, legacy = _imports(name, path, mods)
+        if legacy:
+            offenders[name] = sorted(legacy)
+    assert offenders == {}
+
+
+def test_no_global_friday_memory_in_production_wiring():
+    for rel in ("friday/api/server.py", "friday/api/singular.py",
+                "friday/api/routes/memory.py",
+                "friday/api/routes/commands.py",
+                "friday/api/routes/websocket.py"):
+        text = (ROOT / rel).read_text()
+        assert "FridayMemory(" not in text, rel
+        assert '"friday_data"' not in text, rel
+    server = (ROOT / "friday/api/server.py").read_text()
+    assert "panel.router_adapter" in server
+    assert "Operator(\n            model_router=model_router" \
+        not in server
+
+
+def test_entrypoints_delegate_to_one_main():
+    for rel in ("main.py", "start_jarvis.py", "start_friday.py",
+                "jarvis/api/server.py"):
+        text = (ROOT / rel).read_text()
+        assert "friday.api.server import" in text, rel
+        assert "main" in text, rel
+        assert "FRIDAY_USE_KERNEL_EXECUTION" not in text, rel
+    remote = (ROOT / "start_remote_server.py").read_text()
+    assert "server.app" not in remote
+    assert "api_key" not in remote
+
+
+def test_start_remote_server_refuses():
+    proc = subprocess.run(
+        [sys.executable, "start_remote_server.py"],
+        cwd=ROOT, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 2
+    assert "retired" in proc.stdout
+
+
+def test_host_port_validation(monkeypatch):
+    from friday.api.server import resolve_host_port
+    monkeypatch.delenv("JARVIS_HOST", raising=False)
+    monkeypatch.delenv("FRIDAY_HOST", raising=False)
+    monkeypatch.setenv("JARVIS_PORT", "not-a-port")
+    try:
+        resolve_host_port()
+        raise AssertionError("bad port accepted")
+    except ValueError as exc:
+        assert "not a valid port" in str(exc)
+    monkeypatch.setenv("JARVIS_PORT", "99999")
+    try:
+        resolve_host_port()
+        raise AssertionError("out-of-range port accepted")
+    except ValueError:
+        pass
+    monkeypatch.setenv("JARVIS_PORT", "8802")
+    assert resolve_host_port() == ("127.0.0.1", 8802)
+
+
+def test_kernel_decision_singular(monkeypatch):
+    from friday.api.server import kernel_enabled
+    monkeypatch.delenv("JARVIS_USE_KERNEL_EXECUTION",
+                       raising=False)
+    monkeypatch.delenv("FRIDAY_USE_KERNEL_EXECUTION",
+                       raising=False)
+    assert kernel_enabled() is True
+    monkeypatch.setenv("JARVIS_USE_KERNEL_EXECUTION", "0")
+    assert kernel_enabled() is False
+
+
+def test_auth_limiter_bounded():
+    from friday.api.dependencies import AuthFailureLimiter
+    now = [1000.0]
+    limiter = AuthFailureLimiter(max_ips=8,
+                                 clock=lambda: now[0])
+    for i in range(200):
+        limiter.record_failure(f"10.0.0.{i}")
+    assert limiter.tracked_ips() <= 8
+    now[0] += 3600  # everything expires on next record
+    limiter.record_failure("10.9.9.9")
+    assert limiter.tracked_ips() == 1
+
+
+def test_cors_validation():
+    from friday.api.app import validate_cors_origins
+    got = validate_cors_origins(
+        "https://example.com,http://evil.example,"
+        "http://127.0.0.1:9000,*,https://x.example/path,"
+        "https://user:pw@example.com,tauri://localhost")
+    assert got == ["https://example.com",
+                   "http://127.0.0.1:9000", "tauri://localhost"]
+
+
+def _panel_client(tmp_path):
+    from fastapi.testclient import TestClient
+    from friday.api.app import create_jarvis_api
+    from friday.api.routes.panel import PanelState
+    from friday.api.singular import SingularMemory
+    from friday.profile import Profile, ProfileStore
+    panel = PanelState(profile=Profile(user_name="B"),
+                       store=ProfileStore(tmp_path))
+    app = create_jarvis_api(
+        bridge=None, memory=SingularMemory(panel),
+        model_router=panel.router_adapter, panel=panel,
+        api_key="k")
+    return panel, TestClient(app, raise_server_exceptions=False)
+
+
+def test_singular_memory_routes_profile_scoped(tmp_path):
+    panel, client = _panel_client(tmp_path)
+    headers = {"X-API-Key": "k"}
+    r = client.post("/api/memory/remember", headers=headers,
+                    json={"content": "exam marker xyzzy",
+                          "category": "general"})
+    assert r.status_code == 200 and r.json()["store"] == "profile"
+    r = client.post("/api/memory/search", headers=headers,
+                    json={"query": "xyzzy"})
+    assert r.status_code == 200
+    assert any("xyzzy" in x["content"]
+               for x in r.json()["results"])
+    # Secret refused, never stored.
+    r = client.post("/api/memory/remember", headers=headers,
+                    json={"content": "password is hunter2secret",
+                          "category": "general"})
+    assert r.status_code == 422
+    assert panel.memory.search("hunter2secret") == []
+    # Bogus tier is a 422, not a plausible empty.
+    r = client.post("/api/memory/search", headers=headers,
+                    json={"query": "xyzzy", "tier": "bogus"})
+    assert r.status_code == 422
+
+
+def test_singular_command_status_and_root(tmp_path, monkeypatch):
+    monkeypatch.delenv("JARVIS_ENABLE_DOCS", raising=False)
+    panel, client = _panel_client(tmp_path)
+    headers = {"X-API-Key": "k"}
+    r = client.post("/api/command", headers=headers,
+                    json={"text": "what can you do"})
+    assert r.status_code == 200 and r.json()["ok"] is True
+    assert r.json()["text"]
+    r = client.get("/api/status", headers=headers)
+    assert r.status_code == 200
+    assert r.json()["memory_stats"]["store"] == "profile"
+    assert r.json()["model_stats"] != {}
+    r = client.get("/")
+    assert r.json()["docs"] is None
+    assert client.get("/docs").status_code == 404
+
+
+def test_ws_header_auth_and_ping(tmp_path):
+    panel, client = _panel_client(tmp_path)
+    with client.websocket_connect(
+            "/api/ws", headers={"X-API-Key": "k"}) as ws:
+        ws.send_json({"type": "ping"})
+        assert ws.receive_json()["type"] == "pong"
+        ws.send_json({"type": "command",
+                      "text": "what can you do"})
+        msg = ws.receive_json()
+        assert msg["type"] == "command_response"
+        assert msg["data"]["ok"] is True
+
+
+def test_chunked_body_cap(tmp_path):
+    panel, client = _panel_client(tmp_path)
+    headers = {"X-API-Key": "k",
+               "Content-Type": "application/json"}
+    def gen():
+        yield b'{"text": "'
+        yield b"x" * 1_100_000
+        yield b'"}'
+    r = client.post("/api/command", headers=headers,
+                    content=gen())
+    assert r.status_code == 413
+
+
+def test_kill_reachable_during_long_legacy_command(tmp_path):
+    """Compat bridge lane in threadpool: health/kill surface
+    answers while a command is still running."""
+    from fastapi.testclient import TestClient
+    from friday.api.app import create_jarvis_api
+    from friday.bridge import BridgeResult
+    from friday.router.classifier import (
+        ComplexityLevel, RequestMode)
+    started = threading.Event()
+
+    class SlowBridge:
+        def process(self, command, wake_word=None, context=None):
+            started.set()
+            time.sleep(2.0)
+            return BridgeResult(
+                response="done", mode=RequestMode.JARVIS,
+                complexity=ComplexityLevel.SIMPLE_QUESTION,
+                handled=True)
+
+    app = create_jarvis_api(bridge=SlowBridge(), memory=None,
+                            api_key="k")
+    headers = {"X-API-Key": "k"}
+    result = {}
+
+    def run_command():
+        with TestClient(app) as c:
+            result["r"] = c.post("/api/command", headers=headers,
+                                 json={"text": "hello"})
+
+    thread = threading.Thread(target=run_command)
+    thread.start()
+    assert started.wait(timeout=10)
+    t0 = time.time()
+    with TestClient(app) as c:
+        r = c.get("/api/health")
+    assert r.status_code == 200
+    assert time.time() - t0 < 1.5  # not blocked by command
+    thread.join(timeout=10)
+    assert result["r"].status_code == 200

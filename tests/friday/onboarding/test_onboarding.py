@@ -46,7 +46,7 @@ def test_manifest_licences_and_honest_unverified_hashes():
         assert m.url.startswith("https://")
         if not m.hash_verified:
             assert m.sha256 is None
-    assert view["unverified_hashes"]
+    assert view["unverified_hashes"] == []  # all pinned+verified
 
 
 def test_no_consent_no_download(tmp_path):
@@ -76,8 +76,9 @@ def test_best_case_install_and_already_present(tmp_path):
 
 
 def test_corrupt_checksum_quarantined_not_installed(tmp_path):
-    dl = ModelDownloader(tmp_path,
-                         opener=lambda u, h: (200, {}, [b"corrupt"]))
+    dl = ModelDownloader(
+        tmp_path,
+        opener=lambda u, h: (200, {}, [b"x" * len(DATA)]))
     out = dl.download(spec(), consent=True)
     assert out.status == "checksum_failed"
     assert not (tmp_path / "m.onnx").exists()

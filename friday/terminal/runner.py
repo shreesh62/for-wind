@@ -272,6 +272,14 @@ class TerminalRunner:
                                   f"pip {sub} not allowlisted")
         if prog in _PKG_READ or prog in _PKG_WRITE:
             sub = args[0] if args else ""
+            if (prog, sub) in (("cargo", "metadata"),
+                               ("npm", "view"), ("npm", "outdated"),
+                               ("winget", "search"),
+                               ("winget", "show")):
+                return Classification(
+                    APPROVAL, "package_network",
+                    f"{prog} {sub} contacts a package registry/"
+                    "network; not a local safe read")
             if sub in _PKG_READ.get(prog, set()):
                 # winget upgrade without args lists; with --all writes.
                 if prog == "winget" and sub == "upgrade" and \
@@ -298,14 +306,7 @@ class TerminalRunner:
             return Classification(APPROVAL, "media_write",
                                   "ffmpeg writes output files")
         if prog in _SCANNERS:
-            if any(a in ("--output", "--report-path", "-o")
-                   or a.startswith(("--output=", "--report-path="))
-                   for a in args):
-                return Classification(APPROVAL, "security_scan_write",
-                                      "scanner writing a report file")
-            return Classification(SAFE_READ, "security_scan",
-                                  "pinned external scanner, "
-                                  "read-only scan")
+            return self._classify_scanner(prog, args)
         if prog in ("powershell", "pwsh"):
             return self._classify_powershell(args)
         if prog in ("cmd", "bash", "sh", "zsh", "fish"):
@@ -367,6 +368,32 @@ class TerminalRunner:
             if bad:
                 return bad
             return Classification(SAFE_READ, "file_read")
+        if prog == "date" and args and not all(
+                a.startswith("+") or a in ("-u", "--utc", "-R",
+                                           "--rfc-email", "-I",
+                                           "--iso-8601")
+                or a.startswith("--iso-8601=")
+                for a in args):
+            return Classification(
+                APPROVAL, "system_write",
+                "date with arguments can set the system clock")
+        if prog == "hostname" and args and not all(
+                a in ("-f", "--fqdn", "-s", "--short", "-i",
+                      "--ip-address", "-I", "--all-ip-addresses",
+                      "-d", "--domain", "-y", "--yp", "--nis")
+                for a in args):
+            return Classification(
+                APPROVAL, "system_write",
+                "hostname with a name argument sets the hostname")
+        if prog == "ipconfig" and any(
+                a.lower().startswith(("/release", "/renew",
+                                      "/flushdns", "/registerdns",
+                                      "/setclassid"))
+                for a in args):
+            return Classification(
+                APPROVAL, "network_write",
+                "ipconfig release/renew/flush changes network "
+                "state")
         if prog in _READ_UTILS or prog in _CONTENT_UTILS:
             if prog in ("ls", "dir", "du", "tree", "cat", "head",
                         "tail", "wc", "type", "less", "more"):
@@ -454,6 +481,58 @@ class TerminalRunner:
                     f"path outside workspace root refused: {arg!r}")
         return None
 
+    def _classify_scanner(self, prog: str,
+                          args: List[str]) -> Classification:
+        if any(a in ("--output", "--report-path", "-o")
+               or a.startswith(("--output=", "--report-path="))
+               for a in args):
+            return Classification(APPROVAL, "security_scan_write",
+                                  "scanner writing a report file")
+        if any(a in ("-c", "--config", "--config-file")
+               or a.startswith(("--config=", "--config-file="))
+               for a in args):
+            return Classification(
+                REFUSED, "security_scan",
+                "scanner config files can define hooks/commands; "
+                "refused")
+        if any("://" in a for a in args):
+            return Classification(
+                REFUSED, "security_scan",
+                "scanner URL/remote targets refused; scan the "
+                "workspace")
+        if prog == "trivy" and args and args[0] in (
+                "image", "rootfs", "vm", "sbom"):
+            return Classification(
+                APPROVAL, "security_scan_network",
+                "trivy image/rootfs pulls or reads outside the "
+                "workspace")
+        path_flags = {"--source", "-s", "--path", "--dir",
+                      "--directory", "--lockfile", "-L",
+                      "--file", "-f", "--input", "--db-path",
+                      "--cache-dir"}
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            i += 1
+            value = None
+            if arg in path_flags and i < len(args):
+                value = args[i]
+                i += 1
+            elif "=" in arg and arg.split("=", 1)[0] in path_flags:
+                value = arg.split("=", 1)[1]
+            elif not arg.startswith("-") and (
+                    "/" in arg or "\\" in arg or arg in (".", "..")
+                    or arg.startswith(".")):
+                value = arg
+            if value is not None and not self._confined(value):
+                return Classification(
+                    REFUSED, "path_escape",
+                    f"scanner path outside workspace refused: "
+                    f"{value!r}")
+        return Classification(SAFE_READ, "security_scan",
+                              "pinned external scanner, "
+                              "workspace-confined read-only scan")
+
     def _classify_git(self, args: List[str]) -> Classification:
         if not args or args[0] in ("--version", "-v", "--help"):
             return Classification(SAFE_READ, "git")
@@ -523,6 +602,9 @@ class TerminalRunner:
                 "add", "remove", "set-url", "rename"):
             return Classification(APPROVAL, "git_write")
         if sub in _GIT_READ:
+            bad = self._git_read_paths_ok(sub, rest)
+            if bad:
+                return bad
             return Classification(SAFE_READ, "git")
         if sub in _GIT_WRITE:
             why = ("push publishes to a remote" if sub == "push"
@@ -530,6 +612,43 @@ class TerminalRunner:
             return Classification(APPROVAL, "git_write", why)
         return Classification(REFUSED, "git",
                               f"git {sub} not allowlisted")
+
+    def _git_read_paths_ok(self, sub: str, rest: List[str]):
+        """Read subcommands must not read outside the workspace:
+        --no-index file pairs, absolute pathspecs, pathspecs after
+        --, and <ref>:<path> secret files are confined/refused."""
+        after_dashdash = False
+        for arg in rest:
+            if arg == "--":
+                after_dashdash = True
+                continue
+            if arg == "--no-index":
+                continue
+            value = arg.split("=", 1)[1] if arg.startswith("-") \
+                and "=" in arg else arg
+            if ":" in value and not value.startswith("-"):
+                # <ref>:<path> tree read (git show/blame/cat-file)
+                _ref, _, tree_path = value.partition(":")
+                base = Path(tree_path.replace("\\", "/")).name
+                if _SECRET_NAME.search(base) or \
+                        set(Path(tree_path).parts) & _SECRET_PARTS:
+                    return Classification(
+                        REFUSED, "secret_path",
+                        f"refusing git tree read of secret-looking "
+                        f"path {base!r}")
+                continue
+            is_path = after_dashdash or "--no-index" in rest \
+                and not arg.startswith("-") \
+                or value.startswith(("/", "\\")) \
+                or re.match(r"^[A-Za-z]:[\\/]", value) \
+                or value.startswith("../") or value == ".."
+            if is_path and value not in ("/dev/null",) \
+                    and not self._confined(value):
+                return Classification(
+                    REFUSED, "path_escape",
+                    f"git {sub} path outside workspace refused: "
+                    f"{value!r}")
+        return None
 
     def _classify_python(self, args: List[str]) -> Classification:
         if not args or args[0] in ("-V", "--version", "-h", "--help"):
@@ -595,19 +714,20 @@ class TerminalRunner:
                               "PowerShell is template/Get-* only")
 
     def _classify_ps_script(self, script: str) -> Classification:
-        if any(tok in script for tok in (";", "&&", "||", "`",
-                                          "$(", ">", "<", "&")):
-            # Pipelines of read cmdlets are the template shape.
-            parts = [p.strip() for p in script.split("|")]
-            if any(any(t in p for t in (";", "&&", "`", "$(",
-                                         ">", "<"))
-                   for p in parts):
-                return Classification(
-                    REFUSED, "powershell",
-                    "chaining/redirection/substitution refused")
-            script_parts = parts
-        else:
-            script_parts = [p.strip() for p in script.split("|")]
+        # Chaining/background/conditional operators anywhere --
+        # including & and ||, which a pipeline split would hide --
+        # and multi-statement newline scripts are refused. Every
+        # pipeline statement is then validated, not just the first
+        # word of the whole script.
+        if any(tok in script for tok in (";", "&&", "||", "&", "`",
+                                          "$(", ">", "<", "\n",
+                                          "\r")):
+            return Classification(
+                REFUSED, "powershell",
+                "chaining/background/redirection/substitution/"
+                "multi-statement PowerShell refused; one read-only "
+                "pipeline only")
+        script_parts = [p.strip() for p in script.split("|")]
         if "{" in script or "}" in script:
             return Classification(REFUSED, "powershell",
                                   "scriptblocks refused")
@@ -624,10 +744,20 @@ class TerminalRunner:
                      r"\.env|credentials", script, re.IGNORECASE):
             return Classification(REFUSED, "powershell",
                                   "env/secret/write access refused")
+        # Registry/other providers are not workspace reads.
+        if re.search(r"\b(?:HKLM|HKCU|HKCR|HKU|HKCC|Registry|"
+                     r"Cert|WSMan|Variable|Function|Alias):",
+                     script, re.IGNORECASE):
+            return Classification(
+                REFUSED, "powershell",
+                "registry/provider paths refused: PowerShell "
+                "reads stay inside the workspace")
         for part in script_parts:
             words = part.split()
             if not words:
-                continue
+                return Classification(
+                    REFUSED, "powershell",
+                    "empty pipeline statement refused")
             cmdlet = words[0].strip("{}()")
             if cmdlet.startswith("@{"):
                 continue
@@ -635,7 +765,57 @@ class TerminalRunner:
                 return Classification(
                     REFUSED, "powershell",
                     f"cmdlet {cmdlet!r} is not read-only allowlisted")
+            bad = self._ps_cmdlet_paths_ok(cmdlet, words[1:])
+            if bad:
+                return bad
         return Classification(SAFE_READ, "powershell_read")
+
+    def _ps_cmdlet_paths_ok(self, cmdlet: str, words: List[str]):
+        """Get-Content/Select-String/Get-ItemProperty and friends:
+        path arguments get the same secret + workspace confinement
+        as cat/grep; registry reads are refused outright."""
+        content_cmdlets = {"get-content", "select-string",
+                           "get-item", "get-itemproperty",
+                           "get-itempropertyvalue", "get-childitem",
+                           "resolve-path", "test-path"}
+        if cmdlet.lower() not in content_cmdlets:
+            return None
+        i = 0
+        while i < len(words):
+            word = words[i].strip("'\"")
+            i += 1
+            if word.startswith("-"):
+                if word.lower() in ("-path", "-literalpath",
+                                    "-filepath") and i < len(words):
+                    value = words[i].strip("'\"")
+                    i += 1
+                    bad = self._ps_path_value_ok(value)
+                    if bad:
+                        return bad
+                continue
+            if cmdlet.lower() == "select-string" and \
+                    not any(c in word for c in "/\\."):
+                continue        # the search pattern, not a path
+            bad = self._ps_path_value_ok(word)
+            if bad:
+                return bad
+        return None
+
+    def _ps_path_value_ok(self, value: str):
+        base = Path(value.replace("\\", "/")).name
+        if _SECRET_NAME.search(base) or \
+                set(Path(value.replace("\\", "/")).parts) \
+                & _SECRET_PARTS:
+            return Classification(
+                REFUSED, "secret_path",
+                f"refusing PowerShell read of secret-looking "
+                f"path {base!r}")
+        if value and not self._confined(value):
+            return Classification(
+                REFUSED, "path_escape",
+                f"PowerShell path outside workspace refused: "
+                f"{value!r}")
+        return None
 
     def _classify_fetch(self, args: List[str]) -> Classification:
         from urllib.parse import urlparse
@@ -658,9 +838,34 @@ class TerminalRunner:
             return Classification(REFUSED, "network",
                                   "cloud metadata endpoint refused")
         if any(a == "--resolve" or a.startswith("--resolve=")
-               for a in args):
+               or a == "--connect-to"
+               or a.startswith("--connect-to=") for a in args):
             return Classification(REFUSED, "network",
-                                  "--resolve host override refused")
+                                  "--resolve/--connect-to host "
+                                  "override refused")
+        if any(a in ("-K", "--config", "--netrc-file", "--cert",
+                     "--key", "--cacert", "--cert-type")
+               or a.startswith(("--config=", "--netrc-file=",
+                                "--cert=", "--key=", "--cacert="))
+               for a in args):
+            return Classification(
+                REFUSED, "network",
+                "curl config/cert/key/netrc file reads refused: "
+                "they can smuggle credentials and options past "
+                "the approver")
+        from friday.human.surfaces import _parse_inet_aton
+        import ipaddress as _ip
+        _ip_host = _parse_inet_aton(host)
+        if _ip_host is None:
+            try:
+                _ip_host = _ip.ip_address(host)
+            except ValueError:
+                _ip_host = None
+        if _ip_host is not None and not _ip_host.is_global:
+            return Classification(
+                REFUSED, "network",
+                "fetch to a non-global (loopback/private/metadata) "
+                "address refused in every IP spelling")
         upload = any(a in ("-T", "--upload-file", "--data-binary",
                            "--data", "-d", "--form", "-F")
                      or a.startswith(("--upload-file=", "-T"))

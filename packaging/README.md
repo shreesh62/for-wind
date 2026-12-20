@@ -1,4 +1,10 @@
-# FRIDAY Backend Packaging
+# JARVIS packaging
+
+> Legacy FRIDAY zip build below is superseded by the Slice 7
+> daemon sidecar + NSIS layout at the end of this file. The
+> canonical entrypoint is `python start_jarvis.py` after
+> `python packaging/first_run.py --no-input` (see
+> `docs/QUICKSTART.md`). No Groq anywhere.
 
 Builds a distributable FRIDAY backend executable so friends can run it
 without installing Python.
@@ -18,7 +24,7 @@ Output: `dist/friday-backend/friday-backend.exe`
 ## What Gets Bundled
 - FRIDAY API server (FastAPI + uvicorn)
 - Full cognitive platform (perception, planning, memory, verification)
-- Model router (NVIDIA + Groq providers)
+- Model router (free NVIDIA/OpenRouter `:free` providers)
 - All Python dependencies
 
 ## What Does NOT Get Bundled (intentional)
@@ -41,7 +47,7 @@ Output: `dist/friday-backend/friday-backend.exe`
 - Validates Python deps (when run from source)
 - Creates `.env` from template
 - Prompts for required API keys
-- Tests NVIDIA/Groq connectivity
+- Reports provider-key next steps (keys via panel keychain)
 - Verifies the server starts
 
 ## Distribution

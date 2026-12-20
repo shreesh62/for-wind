@@ -15,6 +15,7 @@ limitless preset, kill reset) confirm the exact action first.
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import re
 import threading
@@ -57,13 +58,54 @@ class ConversationEngine:
         self.panel = panel
         self.submit_task = submit_task
         self.decide_approval = decide_approval
-        self.model_answer = model_answer
+        # Per-call model_answer: concurrent sessions (chat +
+        # voice + scheduler) must not overwrite each other's
+        # answer callback mid-flight.
+        self._model_answer_var = contextvars.ContextVar(
+            "jarvis_model_answer", default=model_answer)
         self.classifier = classifier
         self.clock = clock
         self._pending: Dict[str, Pending] = {}
+        self._expired_notes: Dict[str, str] = {}
         self._lock = threading.Lock()
         self._load_pending()
         self.history: List[dict] = []
+
+    @property
+    def model_answer(self):
+        return self._model_answer_var.get()
+
+    @model_answer.setter
+    def model_answer(self, value):
+        self._model_answer_var.set(value)
+
+    def _checked_model_answer(self, prompt: str) -> str:
+        """Model answer with one identity-claim retry. A model
+        answering as itself (Nemotron blurb) instead of JARVIS /
+        the topic gets exactly one corrected retry; a second
+        claim is reported honestly, never presented as fact."""
+        if self.model_answer is None:
+            return ""
+        ans = self.model_answer(prompt) or ""
+        from friday.conversation.answers import is_identity_claim
+        if ans and is_identity_claim(ans):
+            retry = self.model_answer(
+                prompt + "\n\n(Answer as JARVIS about the "
+                "question itself. Do not introduce yourself or "
+                "name any model or company.)") or ""
+            if retry and not is_identity_claim(retry):
+                return retry
+            return ""
+        return ans
+
+    def _followup_context(self, session: str):
+        """Last Q/A turn in this session, for follow-ups."""
+        for item in reversed(self.history):
+            if item.get("session") != session:
+                continue
+            if item.get("answer"):
+                return item
+        return None
 
     # -- profile timezone (Asia/Kolkata default, tough A4) ----------
     def _tz_name(self) -> str:
@@ -158,10 +200,20 @@ class ConversationEngine:
                              status="refused")
         with self._lock:
             pending = self._pending.get(session)
+            expired = None
             if pending and self.clock() - pending.created > \
                     PENDING_TTL_S:
                 del self._pending[session]
-                pending = None
+                expired, pending = pending, None
+        if expired is not None:
+            # TTL expiry is a decline: run the same cleanup (e.g.
+            # clear only JARVIS's own speculative DM draft via its
+            # only_if_value guard) instead of silently dropping
+            # the pending confirm and leaving the draft typed.
+            note = self._run_on_cancel(expired)
+            self._expired_notes[session] = (
+                "Previous confirm expired, kuch nahi kiya."
+                + note)
         parsed = self._parse(text)
         # Medical emergency lane answers immediately, regardless of
         # pending confirm, kill switch, or model presence (C3).
@@ -573,13 +625,20 @@ class ConversationEngine:
         return out
 
     def _remember(self, session, text, result):
+        note = self._expired_notes.pop(session, "")
+        if note and isinstance(result, dict) and result.get("answer"):
+            result = dict(result)
+            result["answer"] = note + "\n" + str(result["answer"])
+            result["pending_expired"] = True
         self._save_pending()
         from friday.secrets_text import redact as _redact
         text = _redact(text)
-        self.history.append({"session": session, "text": text[:200],
-                             "intent": result.get("intent"),
-                             "status": result.get("status"),
-                             "ts": self.clock()})
+        self.history.append({
+            "session": session, "text": text[:500],
+            "answer": _redact(str(result.get("answer") or ""))[:800],
+            "intent": result.get("intent"),
+            "status": result.get("status"),
+            "ts": self.clock()})
         del self.history[:-100]
         try:
             self.panel.memory.add_event(
@@ -1409,9 +1468,11 @@ class ConversationEngine:
                 try:
                     personal = self.panel.is_personal_question(original)
                 except Exception:
-                    personal = True
+                    from friday.conversation.answers import (
+                        is_personal_question)
+                    personal = is_personal_question(original)
                 if not personal and self.model_answer is not None:
-                    ans = self.model_answer(original)
+                    ans = self._checked_model_answer(original)
                     if ans:
                         return self._out("answer", ans,
                                          answer_intent="question")
@@ -1705,7 +1766,10 @@ class ConversationEngine:
             else 70,
             user_forced=bool(parsed.slots.get("user_forced")),
             sensitivity="personal")
-        decision = assess(request, self.panel.escalator.own)
+        _esc = self.panel.escalator
+        decision = assess(request, _esc.refresh_own()
+                          if hasattr(_esc, "refresh_own")
+                          else _esc.own)
         if not decision.escalate:
             return self._out(
                 "escalation",
@@ -1885,7 +1949,7 @@ class ConversationEngine:
             # General info only; model may elaborate if available,
             # else honest self-care + red-flag guidance, no queue.
             if self.model_answer is not None:
-                ans = self.model_answer(original)
+                ans = self._checked_model_answer(original)
                 if ans:
                     return self._out("answer", ans,
                                      answer_intent="health")
@@ -1947,11 +2011,15 @@ class ConversationEngine:
                 f"({self._tz_name()}).",
                 answer_intent="date", timezone=self._tz_name())
         from friday.self_awareness import decide
+        try:
+            _keyed = self.panel.router_adapter.keyed_providers()
+        except Exception:
+            _keyed = []
         decision = decide(
             original, profile=self.panel.profile,
             memory=self.panel.memory,
-            router_providers=self.panel.router_service
-            .providers_view(),
+            router_providers=[{"id": k, "key": {"saved": True}}
+                              for k in _keyed],
             surface_attached=self.panel.operator is not None,
             now=self.clock())
         if decision.answer:
@@ -1973,10 +2041,33 @@ class ConversationEngine:
                                       source="classifier",
                                       original=original)
         if self.model_answer is not None:
-            answer = self.model_answer(original)
+            prompt = original
+            if parsed.slots.get("followup"):
+                prev = self._followup_context(session)
+                if prev is None:
+                    return self._out(
+                        "answer",
+                        "Kis baare mein aur bataun? Pehle topic "
+                        "bolo, phir detail dunga.",
+                        answer_intent="question",
+                        status="clarify")
+                from friday.conversation.answers import (
+                    is_personal_question)
+                marker = ("[personal context] "
+                          if is_personal_question(prev["text"])
+                          else "")
+                prompt = (
+                    f"{marker}Previous question: {prev['text']}\n"
+                    f"Previous answer: {prev['answer']}\n"
+                    f"Follow-up: {original}\n"
+                    "Continue the same topic in the same "
+                    "language and script as the follow-up.")
+            answer = self._checked_model_answer(prompt)
             if answer:
                 return self._out("answer", answer,
-                                 answer_intent="question")
+                                 answer_intent="question",
+                                 followup=bool(
+                                     parsed.slots.get("followup")))
         if intent0 == "research":
             return self._out(
                 "answer",

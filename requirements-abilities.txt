@@ -1,3 +1,6 @@
+# Install into a SEPARATE venv (preferred) or with core
+# constraints so it cannot break main pins:
+#   pip install -c constraints.txt -r requirements-abilities.txt
 # Optional super-abilities: installed on first use with consent,
 # never required for core JARVIS. Licence-clean pins only
 # (research/super-abilities.md, 20 Dec 2026).

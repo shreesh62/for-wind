@@ -56,9 +56,20 @@ class CompositeSurface:
         self._active = browser or desktop
 
     def _for(self, target: str):
+        """Scheme/target allowlist at the routing layer, not only
+        in planner/executor: http(s)/about:blank -> browser;
+        known ms-settings pages, installed-app ids, known folders
+        and local document/folder paths -> desktop (shell_launch
+        re-validates). file:/javascript:/data:/chrome:/arbitrary
+        protocol URIs, UNC, ADS and executable targets are refused
+        here even when no desktop is attached -- they never fall
+        through to whichever hand happens to exist."""
         if not isinstance(target, str) or not target.strip():
             raise RuntimeError("empty open target")
-        if target.lower().startswith(("http://", "https://")):
+        target = target.strip()
+        low = target.lower()
+        if low.startswith(("http://", "https://")) or \
+                low == "about:blank":
             from friday.human.surfaces import ssrf_refusal
             refusal = ssrf_refusal(target)
             if refusal:
@@ -67,12 +78,35 @@ class CompositeSurface:
                 raise RuntimeError(
                     "browser surface unavailable: " + self.status())
             return self.browser
-        if self.desktop is None:
-            # App names may still be sites; browser is the fallback.
-            if self.browser is not None:
-                return self.browser
+        import re as _re
+        scheme = _re.match(r"^([a-z][a-z0-9+.-]*):", low)
+        if scheme and not _re.match(r"^[a-z]:[\\/]", low):
+            from friday.windows.shell import SETTINGS_PAGES
+            if low in SETTINGS_PAGES.values():
+                return self._desktop_or_refuse(target)
             raise RuntimeError(
-                "desktop surface unavailable: " + self.status())
+                f"refusing to open {scheme.group(1)}: target; "
+                "only http/https, known ms-settings pages, app "
+                "ids and local document/folder paths are allowed")
+        if target.startswith("\\\\"):
+            raise RuntimeError("refusing UNC open target")
+        if any(ch in target for ch in '\n\r"<>|&;`'):
+            raise RuntimeError(
+                "refusing open target with shell metacharacters")
+        if low.endswith((".exe", ".bat", ".cmd", ".ps1", ".lnk",
+                         ".msi", ".com", ".scr", ".jar", ".vbs",
+                         ".js", ".wsf", ".hta", ".reg")):
+            raise RuntimeError(
+                "refusing executable open target; launching an "
+                "executable needs exact approval naming the "
+                "resolved path (use the installed-app id instead)")
+        return self._desktop_or_refuse(target)
+
+    def _desktop_or_refuse(self, target: str):
+        if self.desktop is None:
+            raise RuntimeError(
+                "desktop surface unavailable for "
+                f"{target!r}: " + self.status())
         return self.desktop
 
     def status(self) -> str:
@@ -91,8 +125,24 @@ class CompositeSurface:
     def click(self, element) -> None:
         self._require().click(element)
 
-    def type_text(self, element, text: str) -> None:
-        self._require().type_text(element, text)
+    def type_text(self, element, text: str,
+                  *, allow_submit_keys: bool = False) -> None:
+        surface = self._require()
+        import inspect as _inspect
+        try:
+            params = _inspect.signature(
+                surface.type_text).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "allow_submit_keys" in params:
+            surface.type_text(element, text,
+                              allow_submit_keys=allow_submit_keys)
+        elif allow_submit_keys:
+            raise RuntimeError(
+                "attached surface cannot type confirmed submit "
+                "keys safely")
+        else:
+            surface.type_text(element, text)
 
     def press_key(self, key: str) -> None:
         self._require().press_key(key)
@@ -253,14 +303,33 @@ class RouterServiceAdapter:
 
     # -- availability -------------------------------------------------
     def keyed_providers(self) -> List[str]:
+        # Cheap: vault status only. providers_view() also runs
+        # per-provider quota SQL, which made every simple answer
+        # pay for a settings page.
+        registry = getattr(self.service, "registry", None)
+        vault = getattr(self.service, "vault", None)
+        if registry is None or vault is None:
+            # Compatibility with lightweight service doubles and
+            # older RouterService shapes: providers_view is the
+            # public contract, albeit more expensive.
+            view = getattr(self.service, "providers_view", None)
+            if not callable(view):
+                return []
+            return [row["id"] for row in view()
+                    if row.get("id") and (
+                        (row.get("key") or {}).get("saved")
+                        or (row.get("key") or {}).get("state")
+                        == "local")]
         out = []
-        for view in self.service.providers_view():
-            key = view.get("key") or {}
-            if key.get("saved") or key.get("state") == "local":
-                if view["id"].startswith("local-") and \
-                        view["id"] not in self.local_models:
+        for spec in registry.all():
+            status = vault.status(spec.id)
+            if status.saved or status.state == "local":
+                if spec.id.startswith("local-") and \
+                        spec.id not in self.local_models and \
+                        vault.local_present.get(
+                            spec.id) is not True:
                     continue  # local only counts once detected
-                out.append(view["id"])
+                out.append(spec.id)
         return out
 
     def get_available_providers(self) -> List[str]:
@@ -466,6 +535,35 @@ def detect_local_models(router_service: Any, *,
             "available": bool(found)}
 
 
+def make_memory_embedder(router_service: Any,
+                         local_models: Optional[dict] = None):
+    """Real local embedder for MemoryBrain, or None (honest
+    hashing fallback, labelled as such in status).
+
+    Only a detected loopback embedding model qualifies: personal
+    memory text never goes to a cloud embedding endpoint from
+    here, and NVIDIA trial is never used for personal data."""
+    detected = {}
+    if local_models:
+        detected = local_models.get("detected", local_models) or {}
+    for provider_id in ("local-llamacpp", "local-ollama"):
+        ids = detected.get(provider_id) or []
+        embed_ids = [m for m in ids if "embed" in m.lower()]
+        if not embed_ids:
+            continue
+        try:
+            base = router_service.registry.base_url(provider_id)
+        except Exception:
+            continue
+        from friday.memory_brain.embeddings import HttpEmbedder
+        try:
+            return HttpEmbedder(base, embed_ids[0],
+                                name=f"{embed_ids[0]}@local")
+        except ValueError:
+            continue
+    return None
+
+
 def _register_local_models(router_service: Any, provider_id: str,
                            model_ids: List[str]) -> None:
     from friday.router.providers import ModelSpec, Role
@@ -477,8 +575,8 @@ def _register_local_models(router_service: Any, provider_id: str,
         elif "rerank" in low:
             continue  # reranker is not a chat/embeddings candidate
         else:
-            roles = (Role.PLANNER, Role.EXECUTOR, Role.CODER,
-                     Role.CLASSIFIER, Role.VISION)
+            roles = (Role.PLANNER, Role.EXECUTOR, Role.ANSWER,
+                     Role.CODER, Role.CLASSIFIER, Role.VISION)
         specs.append(ModelSpec(id=mid, roles=roles, context=32768,
                                modalities=("text", "image"),
                                quality=0.72, seed=False))
@@ -496,20 +594,30 @@ def make_cloud_client(panel: Any, *,
     if not settings.get("cloud.queue_enabled"):
         return None
     url = str(settings.get("cloud.queue_url") or "").rstrip("/")
-    if not url.startswith("https://"):
+    from urllib.parse import urlparse as _urlparse
+    _parsed = _urlparse(url)
+    if _parsed.scheme != "https" or not _parsed.hostname or \
+            _parsed.username or _parsed.password or \
+            _parsed.query or _parsed.fragment:
         return None
-    secret_box: Dict[str, str] = {}
+    secret_box: Dict[str, Any] = {}
 
     def secret_provider() -> str:
-        if "value" not in secret_box:
-            handle = panel.broker.handle_for(
-                "cloud-queue", "device-secret")
-            got: List[str] = []
-            # browser toggle governs broker injection; queue secret
-            # injection is internal signing, gated on queue enable.
-            ok = panel.broker.inject(
-                handle, toggle="browser", sink=got.append)
-            secret_box["value"] = got[0] if ok and got else ""
+        # Short TTL cache: a rotated queue secret is picked up
+        # within a minute instead of never (forever-cache bug).
+        now = time.monotonic()
+        if secret_box.get("value") and \
+                now - secret_box.get("at", 0) < 60:
+            return secret_box["value"]
+        handle = panel.broker.handle_for(
+            "cloud-queue", "device-secret")
+        got: List[str] = []
+        # browser toggle governs broker injection; queue secret
+        # injection is internal signing, gated on queue enable.
+        ok = panel.broker.inject(
+            handle, toggle="browser", sink=got.append)
+        secret_box["value"] = got[0] if ok and got else ""
+        secret_box["at"] = now
         return secret_box["value"]
 
     if not secret_provider():
@@ -552,7 +660,12 @@ class LifecyclePoller:
                  interval_s: float = 6 * 3600,
                  kill: Any = None, clock: Callable[[], float] = time.time):
         self.service = router_service
-        self.interval_s = interval_s
+        # One mechanism only: daemon maintenance calls
+        # poll_once(). start() exists for standalone use and is
+        # guarded so both can never run at once (duplicate
+        # catalogue polls burning quota).
+        self.interval_s = max(60.0, float(interval_s))
+        self._poll_lock = threading.Lock()
         self.kill = kill
         self.clock = clock
         self.last_poll: Dict[str, float] = {}
@@ -573,6 +686,14 @@ class LifecyclePoller:
         return due
 
     def poll_once(self, now: Optional[float] = None) -> dict:
+        if not self._poll_lock.acquire(blocking=False):
+            return {"status": "already_polling", "polled": []}
+        try:
+            return self._poll_once_locked(now)
+        finally:
+            self._poll_lock.release()
+
+    def _poll_once_locked(self, now: Optional[float] = None) -> dict:
         if self.kill is not None and getattr(self.kill, "tripped",
                                              False):
             return {"status": "killed", "polled": []}
@@ -606,6 +727,11 @@ class LifecyclePoller:
 
     def stop(self) -> None:
         self._stop.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive() and \
+                thread is not threading.current_thread():
+            thread.join(timeout=5.0)
+        self._thread = None
 
 
 def ram_gb() -> float:

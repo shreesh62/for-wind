@@ -252,6 +252,48 @@ class MemoryBrain:
                 self.consent[dom] = bool(enabled)
         self._conn.commit()
 
+    def attach_embedder(self, embedder) -> dict:
+        """Attach a real local embedder after boot (detected
+        local model). Existing vectors migrate lazily via
+        reembed_batch; recall never compares across spaces."""
+        self.embedder = embedder
+        return {"embedder": self._embedder_name()}
+
+    def reembed_batch(self, limit: int = 200) -> dict:
+        """Migrate stored vectors to the current embedder,
+        bounded per call (maintenance-friendly)."""
+        name = self._embedder_name()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, text FROM brain_items"
+                " WHERE status IN ('active','contested')"
+                " AND (embedder IS NULL OR embedder!=?) LIMIT ?",
+                (name, max(0, int(limit)))).fetchall()
+        done = 0
+        for item_id, text in rows:
+            vec = self._embed(text)
+            with self._lock:
+                self._conn.execute(
+                    "UPDATE brain_items SET vector=?, embedder=?"
+                    " WHERE id=?",
+                    (json.dumps(vec), name, item_id))
+                self._conn.commit()
+            done += 1
+        return {"reembedded": done, "embedder": name}
+
+    def sync_consent(self, settings: dict) -> list:
+        """Consent follows profile settings at decision time,
+        not only at construction."""
+        changed = []
+        for domain in DOMAINS:
+            key = f"memory.domain_{domain}"
+            if key in (settings or {}) and \
+                    bool(settings[key]) != bool(
+                        self.consent.get(domain)):
+                self.set_consent(domain, bool(settings[key]))
+                changed.append(domain)
+        return changed
+
     # ---------------------------------------------------------- consent
     def set_consent(self, domain: str, enabled: bool) -> dict:
         if domain not in DOMAINS:
@@ -619,7 +661,12 @@ class MemoryBrain:
                 vec = json.loads(vector or "[]")
             except ValueError:
                 vec = []
-            semantic = max(0.0, cosine(query_vec, vec))
+            # Vectors from a different embedder live in a
+            # different space: comparing them is noise. Lexical
+            # + graph channels still rank those items until
+            # reembed_batch migrates them.
+            semantic = (max(0.0, cosine(query_vec, vec))
+                        if _emb == self._embedder_name() else 0.0)
             graph = max(ppr.get(subject.lower(), 0.0),
                         ppr.get(pid, 0.0)) if ppr else 0.0
             if person_id and pid == person_id:
@@ -1437,6 +1484,7 @@ class MemoryBrain:
 
     def status_view(self) -> dict:
         return {"counts": self.counts(),
+                "embedder": self._embedder_name(),
                 "revalidation_pending": len(self.revalidation_queue()),
                 "policy": "six tiers + core blocks, bi-temporal claims, "
                           "FTS+vector+graph+recency/importance; "

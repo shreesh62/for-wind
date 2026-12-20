@@ -20,10 +20,9 @@ openpyxl==3.1.5
 pyperclip==1.9.0
 pygetwindow==0.0.9; platform_system == "Windows"
 pywin32==312; platform_system == "Windows"
-# Heavy optional OCR/vision deps (easyocr pulls torch; optional fallback)
-sounddevice>=0.5
+sounddevice==0.5.6
 livekit-wakeword==2.1.2
-onnxruntime>=1.19
+onnxruntime==1.32.0
 kokoro-onnx==0.6.1
 comtypes==1.5; platform_system == "Windows"
 # whisper.cpp v1.9.6 is a release binary + GGML model,

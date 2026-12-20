@@ -1,0 +1,35 @@
+# Direct-pin constraints: use with every install so optional
+# abilities/dev installs can never upgrade a core pin past the
+# tested version (resolution fails honestly instead).
+#   pip install -c constraints.txt -r requirements.txt ...
+comtypes==1.5; platform_system == "Windows"
+dxcam==0.0.5; platform_system == "Windows"
+fastapi==0.136.3
+httpx==0.25.2
+keyring==25.5.0
+kokoro-onnx==0.6.1
+livekit-wakeword==2.1.2
+mss==10.0.0
+numpy==2.1.3
+onnxruntime==1.32.0
+openpyxl==3.1.5
+pillow==10.4.0
+playwright==1.66.0
+psutil==5.9.8
+pyautogui==0.9.54
+pycaw==20240210; platform_system == "Windows"
+pydantic==2.12.4
+pygetwindow==0.0.9; platform_system == "Windows"
+pyperclip==1.9.0
+pytesseract==0.3.10
+python-docx==1.1.2
+python-dotenv==1.0.1
+pywin32==312; platform_system == "Windows"
+pywinauto==0.6.9; platform_system == "Windows"
+requests==2.32.5
+sounddevice==0.5.6
+uiautomation==2.0.29; platform_system == "Windows"
+uvicorn==0.30.6
+websockets==12.0
+windows-capture==1.5.0; platform_system == "Windows"
+winsdk==1.0.0b10; platform_system == "Windows"

@@ -338,6 +338,24 @@ class ModelRouter:
         if request.role is Role.CODER and spec.id == "nvidia":
             score += 0.06
             reasons.append("coder: nvidia primary (no daily cap)")
+        # Answer/executor/classifier: NVIDIA direct is the
+        # verified working free route (no daily cap, thinking-
+        # off pinned). OpenRouter free is per-model under
+        # data_collection=deny: some endpoints refuse it (404
+        # data policy, verified live), some serve (Gemma), and
+        # every attempt burns the 50/day quota -- so it is
+        # fallback, never primary while NVIDIA is keyed. A user
+        # pin (+10) still wins; privacy is never weakened.
+        if request.role in (Role.ANSWER, Role.EXECUTOR,
+                            Role.CLASSIFIER):
+            if spec.id == "nvidia":
+                score += 0.06
+                reasons.append("nvidia primary (verified free, "
+                               "no daily cap)")
+            elif spec.id == "openrouter":
+                score -= 0.04
+                reasons.append("openrouter fallback (deny "
+                               "per-model, 50/day quota)")
         return Candidate(spec.id, model.id, score, reasons)
 
     @staticmethod
@@ -376,7 +394,8 @@ class ModelRouter:
         # Chat data questions go to exact DuckDB/SQL when data is
         # present; a model never totals a CSV (tough-b D3). This is
         # the chat path: panel -> router adapter -> here.
-        if request.role in (Role.EXECUTOR, Role.PLANNER) \
+        if request.role in (Role.EXECUTOR, Role.PLANNER,
+                            Role.ANSWER) \
                 and not tools and question:
             data = self._data_answer(question)
             if data is not None:
@@ -440,7 +459,8 @@ class ModelRouter:
                                    timeout_s=timeout_s)
             if result.ok:
                 text, verified, corrected = result.text, False, False
-                if request.role in (Role.EXECUTOR, Role.PLANNER) \
+                if request.role in (Role.EXECUTOR, Role.PLANNER,
+                                    Role.ANSWER) \
                         and not result.tool_calls and question:
                     from friday.router.answer_verification import (
                         verify_answer)
@@ -494,10 +514,15 @@ class ModelRouter:
         before the brain finishes. Deterministic bypasses yield
         whole. Fallback only before the first token (never speak
         two half-answers). Arithmetic verification runs at the
-        end; a correction is yielded as a final sentence."""
+        end; a correction is yielded as a final sentence.
+
+        Failures are classified/quarantined/ledgered exactly
+        like sync attempts: a dead route (e.g. OpenRouter free
+        refusing data_collection=deny) must not be retried on
+        every question, burning quota."""
         question = _last_user_text(messages)
-        if request.role in (Role.EXECUTOR, Role.PLANNER) \
-                and question:
+        if request.role in (Role.EXECUTOR, Role.PLANNER,
+                            Role.ANSWER) and question:
             data = self._data_answer(question)
             if data is not None:
                 yield data.text
@@ -515,8 +540,26 @@ class ModelRouter:
         if decision.fallback is not None:
             attempts.append(decision.fallback)
         last = ""
-        for candidate in attempts:
+        budget_end = time.monotonic() + decision.deadline_s
+        for index, candidate in enumerate(attempts):
             spec = self.registry.get(candidate.provider)
+            remaining = budget_end - time.monotonic()
+            if remaining <= 0:
+                last = "role deadline exhausted"
+                break
+            timeout_s = remaining
+            if index == 0 and len(attempts) > 1:
+                timeout_s = min(remaining, decision.deadline_s * 0.6)
+            breaker = self.health.breaker(spec.id, candidate.model)
+            allowed, why = breaker.allows(now)
+            if not allowed:
+                last = f"breaker {why}"
+                continue
+            semaphore = self._semaphore(spec)
+            if not semaphore.acquire(timeout=timeout_s):
+                breaker.release_probe()
+                last = "provider concurrency cap reached"
+                continue
             started = time.monotonic()
             yielded = []
             try:
@@ -524,20 +567,30 @@ class ModelRouter:
                 for delta in adapter.chat_stream(
                         candidate.model, messages,
                         role=request.role,
-                        timeout_s=decision.deadline_s):
+                        timeout_s=timeout_s):
                     yielded.append(delta)
                     yield delta
             except Exception as exc:
                 if yielded:
+                    # Partial answer already spoken: record the
+                    # failure honestly, never speak a second one.
+                    self._record_stream_failure(
+                        spec, candidate, request, exc,
+                        latency_s=time.monotonic() - started,
+                        now=now)
                     raise
-                last = str(exc)[:200]
-                self.health.observe(
-                    spec.id, candidate.model, ok=False,
-                    latency_s=time.monotonic() - started,
-                    error_kind="stream", now=now)
+                last = self._record_stream_failure(
+                    spec, candidate, request, exc,
+                    latency_s=time.monotonic() - started, now=now)
                 continue
-            if not yielded:
-                last = "empty stream"
+            finally:
+                semaphore.release()
+            if not yielded or not "".join(yielded).strip():
+                last = self._record_stream_failure(
+                    spec, candidate, request,
+                    RuntimeError("empty stream"),
+                    latency_s=time.monotonic() - started, now=now,
+                    empty=True)
                 continue
             self.ledger.record(
                 spec, candidate.model, request.role, ok=True,
@@ -547,7 +600,7 @@ class ModelRouter:
                 spec.id, candidate.model, ok=True,
                 latency_s=time.monotonic() - started, now=now)
             if question and request.role in (
-                    Role.EXECUTOR, Role.PLANNER):
+                    Role.EXECUTOR, Role.PLANNER, Role.ANSWER):
                 from friday.router.answer_verification import (
                     verify_answer)
                 check = verify_answer(question, "".join(yielded))
@@ -556,6 +609,39 @@ class ModelRouter:
             return
         raise RuntimeError(
             f"primary and fallback stream failed: {last}")
+
+    def _record_stream_failure(self, spec, candidate, request,
+                               exc, *, latency_s, now,
+                               empty: bool = False) -> str:
+        """Classify + ledger + breaker + lifecycle, sync parity."""
+        status = int(getattr(exc, "status", 0) or 0)
+        detail = str(getattr(exc, "detail", "") or exc)[:300]
+        headers = getattr(exc, "headers", {}) or {}
+        error = classify_error(status, headers, detail=detail,
+                               empty=empty, now=now)
+        self.ledger.record(spec, candidate.model, request.role,
+                           ok=False, now=now)
+        self.health.observe(
+            spec.id, candidate.model, ok=False,
+            latency_s=latency_s, error_kind=error.kind,
+            retry_after_s=error.retry_after_s, now=now)
+        if error.sunset_at:
+            self.lifecycle.on_sunset(spec.id, candidate.model,
+                                     error.sunset_at,
+                                     error.successor, now=now)
+        if error.kind == "retired":
+            self.lifecycle.on_retired(spec.id, candidate.model,
+                                      now=now)
+        if error.kind == "key_invalid":
+            self.lifecycle.notify(
+                f"{spec.name} rejected the saved key; check it in "
+                "Settings -> Providers. Routing avoids it until "
+                "the key changes.", kind="key")
+        if error.kind == "privacy_policy_unavailable":
+            return (f"{spec.id} refused under "
+                    "data_collection=deny (privacy kept, not "
+                    "weakened); model quarantined, fallback used")
+        return detail or error.kind
 
     def _data_answer(self, question: str) -> Optional[ExecuteResult]:
         try:

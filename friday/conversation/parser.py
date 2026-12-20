@@ -145,13 +145,37 @@ class Parsed:
 
 
 def detect_language(text: str) -> str:
+    """Language + script, because the answer must mirror both.
+    Marathi and Hindi share Devanagari; marker words separate
+    them. Roman Marathi/Hinglish likewise by marker words, not
+    by assuming English."""
     if re.search(r"[\u0900-\u097F]", text):
-        return "hi-devanagari"
-    hinglish = ("kar", "karo", "hai", "nahi", "mujhe", "baje",
-                "baad", "yaad", "bhejo", "chalu", "band", "kal",
-                "aaj", "mera", "tum", "kya", "rakho", "do", "lo")
+        marathi = ("म्हणजे", "आहे", "नाही", "काय", "सांग", "माझा",
+                   "माझी", "माझे", "आता", "किती", "केव्हा", "कोण",
+                   "असतं", "असते", "मला", "तू", "निळं", "वाजले",
+                   "करायचं", "हवं", "नको", "आणि")
+        hindi = ("क्या", "क्यों", "कैसे", "मुझे", "मेरा", "मेरी",
+                 "है", "हैं", "कब", "कौन", "बताओ", "सुनाओ", "अभी")
+        mr = sum(1 for w in marathi if w in text)
+        hi = sum(1 for w in hindi if w in text)
+        return "mr-devanagari" if mr > hi else "hi-devanagari"
     words = set(re.findall(r"[a-z]+", text.lower()))
-    if len(words & set(hinglish)) >= 2:
+    marathi_roman = {"mala", "majha", "majhi", "majhe", "maza",
+                     "sang", "sanga", "asta", "aste", "aahe",
+                     "ahe", "kay", "kiti", "kevha", "vajle",
+                     "mhanje", "nila", "aakash", "ani", "nako",
+                     "pahije", "karaycha", "aata", "aahes", "ahes", "kon"}
+    hinglish = {"kar", "karo", "hai", "hain", "nahi", "mujhe",
+                "baje", "baad", "yaad", "bhejo", "chalu", "band",
+                "kal", "aaj", "mera", "meri", "tum", "kya",
+                "kyun", "kaise", "kitna", "kab", "kaun", "rakho",
+                "batao", "sunao", "samjhao", "aasmaan", "neela",
+                "hota", "hoti", "karna", "chahiye", "bhai", "mat",
+                "kholo", "khol", "dikhao", "lagao", "rakhna"}
+    if len(words & marathi_roman) >= 1 and \
+            len(words & marathi_roman) >= len(words & hinglish):
+        return "mr-roman"
+    if len(words & hinglish) >= 1:
         return "hinglish"
     return "en"
 
@@ -738,10 +762,27 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                 r"bhej do|bhejo)\b", _scan):
             p.consequential = False
             p.slots.pop("amount", None)
+    # Polite request form is still a request to act: "can you
+    # open chrome", "kya tum chrome khol sakte ho" act; only a
+    # pure ability question ("can you use chrome?") is status.
+    if re.search(r"^(can|could|will|would) you\b", low) and \
+            _EXECUTE_VERB.search(low):
+        p.intent, p.confidence = "operator_task", 0.9
+        p.slots["goal"] = clean
+        return p
+    if re.search(r"\b(kya tum|tum|aap)\b.*\b(khol|check|bhej|"
+                 r"send|open|band|chalu|dikha)\w*\s+"
+                 r"(sakte|sakta|sakti|sakoge)\b", low) or \
+            re.search(r"\b(khol|check|bhej|dikha)\w*\s+"
+                      r"(sakte|sakta|sakti)\s+ho\b", low):
+        p.intent, p.confidence = "operator_task", 0.9
+        p.slots["goal"] = clean
+        return p
     _toggle0 = _toggle_in(low)
     if _toggle0 and re.search(
             r"^(can|could|will|would) you\b|kya tum .*sakta|"
-            r"kya tum .*sakti|sakta hai kya|sakti hai kya", low):
+            r"kya tum .*sakti|sakta hai kya|sakti hai kya", low) \
+            and not _EXECUTE_VERB.search(low):
         p.intent, p.confidence = "toggle_status", 0.95
         p.slots["toggle"] = _toggle0
         p.slots["ability_question"] = True
@@ -967,14 +1008,36 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.slots["raw_time"] = clean
         return p
 
+    # Remember clause anywhere wins over question shape:
+    # "mera naam yaad rakho, main Aarav hun" stores, never asks.
+    _rem = re.search(r"\b(yaad rakho|yaad rakhna|remember that|"
+                     r"remember|note kar lo|याद रखो)\b", low)
+    if _rem and not re.search(r"\b(kya|what|do you)\b[^.]*"
+                              r"\b(yaad hai|remember)\b", low):
+        _before = clean[:_rem.start()].strip(" ,;:")
+        _after = clean[_rem.end():].strip(" ,;:")
+        _fact = _after if len(_after) >= 3 else _before
+        if _before and _after and len(_after) >= 3:
+            _fact = _after
+        elif _before and len(_before) >= 3:
+            _fact = _before
+        if _fact and not re.match(r"^(that|ki)\b", _fact.lower()):
+            p.intent, p.confidence = "memory_remember", 0.94
+            p.slots["text"] = _fact
+            p.consequential = False
+            return p
+
     # --- natural questions answered from memory/clock (A-H1/D-H4) ---
     if re.search(r"^(tum kaun ho|तुम कौन हो|aap kaun ho|"
-                 r"आप कौन हो)\??$", low):
+                 r"आप कौन हो|tu kon aahes|tu kon ahes|तू कोण आहेस|"
+                 r"tumhi kon aahat|तुम्ही कोण आहात)\??$", low):
         p.intent, p.confidence = "answer", 0.96
         p.slots["answer_intent"] = "identity"
         return p
     if re.search(r"(what time is it|abhi kitne baje|kitne baje hain|"
-                 r"अभी कितने बजे|time kya hai|samay kya hai)", low):
+                 r"अभी कितने बजे|time kya hai|samay kya hai|"
+                 r"aata kiti vajle|kiti vajle|आता किती वाजले|"
+                 r"किती वाजले)", low):
         p.intent, p.confidence = "answer", 0.96
         p.slots["answer_intent"] = "time"
         return p
@@ -1501,6 +1564,48 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.slots["goal"] = clean
         return p
 
+    # --- follow-ups continue the previous answer, never queue ---
+    if re.fullmatch(
+            r"(tell me more( about (that|it))?|more( please)?|"
+            r"aur batao|aur bolo|aur sunao|phir kya|uske baad|"
+            r"uska matlab kya hai|iska matlab kya hai|"
+            r"what does that mean|why( is that)?|how so|"
+            r"और बताओ|आणि सांग|आणखी सांग|मग काय|"
+            r"ani sang|aanakhi sang|mag kay|continue|"
+            r"go on|elaborate|explain more|detail mein batao)",
+            low.rstrip("?")):
+        p.intent, p.confidence = "answer", 0.9
+        p.slots["answer_intent"] = "question"
+        p.slots["followup"] = True
+        p.consequential = False
+        return p
+    # Advice questions are answered, never acted on:
+    # "should I buy this", "ye laptop lun kya", "kya mujhe X
+    # karna chahiye" ask for judgement, not execution.
+    if re.match(r"^should i\b", low) or re.search(
+            r"\b(lun kya|lu kya|karun kya|karu kya|"
+            r"karna chahiye|lena chahiye|ghyava ka|"
+            r"karava ka|घ्यावं का|करावं का)\b", low):
+        p.intent, p.confidence = "answer", 0.9
+        p.slots["answer_intent"] = "question"
+        p.consequential = False
+        p.slots.pop("amount", None)
+        return p
+    # Hedged consequential commands clarify, never execute on a
+    # maybe: "maybe delete it", "shayad file delete kar do".
+    if re.search(r"\b(maybe|perhaps|shayad|shaayad|kadachit|"
+                 r"कदाचित|शायद)\b", low) and \
+            (_CONSEQUENTIAL.search(_scan_text(low)) or
+             _EXECUTE_VERB.search(low)):
+        p.intent, p.confidence = "operator_task", 0.85
+        p.slots["goal"] = clean
+        p.needs = ["referent"]
+        p.ambiguous = ("Pakka karun ya sirf soch rahe ho? "
+                       "Confirm karke bolo exactly kya karna hai, "
+                       "tabhi karunga.")
+        p.consequential = True
+        return p
+
     # --- speak vs act fallback ---
     from friday.self_awareness import decide
     decision = decide(clean)
@@ -1542,7 +1647,7 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # often no '?'): interrogative marker anywhere + no execute verb
     # is a question, never a queued laptop task.
     if re.search(r"\b(kyun|kaise|kya|kitna|kitni|kab|kaun|kahan|"
-                 r"sunao|samjhao|ka|kay|kasa|kiti|"
+                 r"sunao|samjhao|sang|sanga|ka|kay|kasa|kiti|"
                  r"kevha|kon|asta|aste|mhanje)\b", low) and not \
             _EXECUTE_VERB.search(low) and not _CONSEQUENTIAL.search(low) and not re.search(r"\b(gmail|instagram|whatsapp|email|mail|chrome|youtube|maps|file|folder|check|kholo|open|send|message)\b", low):
         p.intent, p.confidence = "answer", 0.86

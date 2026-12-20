@@ -2,7 +2,7 @@
 
 Dry run validates every input the real build needs (entrypoint,
 PyInstaller spec, NSIS script, Tauri config/pins, requirements
-forbidden deps, licence placeholder warning) and writes a build
+forbidden deps, licence placeholder gate) and writes a build
 manifest. Real mode invokes PyInstaller/Tauri/NSIS on Windows.
 """
 from __future__ import annotations
@@ -48,19 +48,27 @@ def dry_run() -> dict:
         for pin in pins:
             check(f"pin:{rel}:{pin}", pin in text)
     for rel in ("requirements.txt", "requirements-312.txt",
-                "requirements-windows.txt"):
+                "requirements-windows.txt",
+                "requirements-dev.txt",
+                "requirements-abilities.txt",
+                "constraints.txt"):
         text = (ROOT / rel).read_text(encoding="utf-8",
                                       errors="ignore").lower()
         for bad in FORBIDDEN:
             check(f"forbidden-absent:{rel}:{bad}", bad not in text)
     licence = (ROOT / "LICENSE").read_text(encoding="utf-8")
-    check("licence-placeholder-flagged",
-          "PLACEHOLDER" in licence,
-          "OWNER DECISION: choose a licence before release")
+    placeholder = "PLACEHOLDER" in licence
+    # Hard gate: a placeholder licence grants nothing, so the dry
+    # run FAILS (exit 1) until the owner picks a real licence.
+    # No licence is invented here.
+    check("licence-not-placeholder", not placeholder,
+          "OWNER DECISION: choose a licence before release"
+          if placeholder else "real licence present")
     manifest = {"mode": "dry-run", "checks": checks,
                 "ok": all(c["ok"] for c in checks),
-                "warnings": ["LICENSE is a placeholder: owner "
-                             "decision required before release"],
+                "warnings": (["LICENSE is a placeholder: owner "
+                              "decision required before release"]
+                             if placeholder else []),
                 "steps_real_build": [
                     "pyinstaller packaging/jarvis-daemon.spec",
                     "npm --prefix shell run tauri build",

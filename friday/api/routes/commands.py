@@ -1,102 +1,73 @@
-"""Command execution routes."""
+"""Command execution routes (legacy /api/command surface).
+
+Singular path: production wiring executes through
+PanelState.conversation; bridge-only compatibility wiring uses
+the injected bridge. Either way the synchronous work runs in a
+threadpool — never inline on the event loop — so kill, pause,
+health and orb status stay reachable during long work.
+"""
 
 from __future__ import annotations
 
 import time
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends
+from starlette.concurrency import run_in_threadpool
 
 from friday.api.schemas.commands import CommandRequest, CommandResponse
+from friday.api.singular import execute_text, legacy_command_refusal
 
-
-def legacy_command_refusal(ctx, text: str):
-    """Stream E wiring fix: the legacy bridge lane must obey the
-    same kill/pause/secret governance as conversation/panel.
-    Previously /api/command and /api/ws called bridge.process
-    directly, so the kill switch did not stop everything and a
-    secret-bearing command reached the model/operator. Returns a
-    refusal string, or None when the command may proceed."""
-    panel = getattr(ctx, "panel", None)
-    kill = getattr(panel, "kill", None)
-    if kill is not None and getattr(kill, "tripped", False):
-        return ("kill switch is tripped; legacy command lane "
-                "refused (reset it in the panel/conversation)")
-    daemon = getattr(panel, "daemon", None)
-    if getattr(panel, "paused", False) or (
-            daemon is not None and getattr(daemon, "paused", False)):
-        return "JARVIS is paused; legacy command lane refused"
-    from friday.secrets_text import contains_secret
-    if contains_secret(text or ""):
-        return ("secret value in command text; refused and not "
-                "sent to a model/operator (use credential broker)")
-    return None
+__all__ = ["build_router", "legacy_command_refusal"]
 
 
 def build_router(ctx, auth) -> APIRouter:
-    """Build the commands router bound to app context + auth dependency."""
+    """Build the commands router bound to app context + auth."""
     router = APIRouter(prefix="/api", tags=["commands"])
 
-    @router.post("/command", response_model=CommandResponse, dependencies=[Depends(auth)])
-    async def execute_command(request: CommandRequest) -> CommandResponse:
-        """Execute a command through JARVIS/FRIDAY routing.
-
-        - JARVIS mode (questions): fast LLM response, no agent loop
-        - FRIDAY mode (actions): perceive → plan → act → verify
-        """
-        if not ctx.bridge:
-            return CommandResponse(ok=False, error="Bridge not initialized")
-        refusal = legacy_command_refusal(ctx, request.text)
-        if refusal:
-            return CommandResponse(ok=False, error=refusal)
-
+    @router.post("/command", response_model=CommandResponse,
+                 dependencies=[Depends(auth)])
+    async def execute_command(request: CommandRequest) \
+            -> CommandResponse:
         start = time.perf_counter()
         try:
-            result = ctx.bridge.process(
-                command=request.text,
+            result = await run_in_threadpool(
+                execute_text, ctx, request.text,
                 wake_word=request.wake_word,
-                context=request.metadata,
-            )
-            duration = (time.perf_counter() - start) * 1000
-
-            verified = None
-            if result.action_result is not None:
-                verified = getattr(result.action_result, "verified", None)
-
-            response = CommandResponse(
-                ok=True,
-                text=result.response,
-                mode=result.mode.value,
-                complexity=int(result.complexity),
-                handled=result.handled,
-                verified=verified,
-                duration_ms=duration,
-            )
-
-            # Record to memory if available
-            if ctx.memory:
-                try:
-                    ctx.memory.record_turn(
-                        user_text=request.text,
-                        assistant_response=result.response,
-                        mode=result.mode.value,
-                        complexity=int(result.complexity),
-                        duration_ms=duration,
-                    )
-                except Exception:
-                    pass
-
-            # Broadcast to WebSocket clients
-            await _broadcast(ctx, {"type": "command_completed", "data": response.model_dump()})
-
-            return response
-
+                metadata=request.metadata)
         except Exception as exc:
             return CommandResponse(
-                ok=False,
-                text="",
-                error=str(exc),
-                duration_ms=(time.perf_counter() - start) * 1000,
-            )
+                ok=False, text="", error=str(exc),
+                duration_ms=(time.perf_counter() - start) * 1000)
+        duration = (time.perf_counter() - start) * 1000
+        response = CommandResponse(
+            ok=bool(result.get("ok")),
+            text=result.get("text", ""),
+            mode=result.get("mode", "jarvis"),
+            complexity=int(result.get("complexity", 0)),
+            handled=bool(result.get("handled", True)),
+            verified=result.get("verified"),
+            duration_ms=duration,
+            error=result.get("error"),
+        )
+        # Compatibility lane only: singular conversation already
+        # records the turn in profile memory; recording again
+        # would duplicate it. Bridge-only wiring keeps the old
+        # record_turn behaviour, off the event loop.
+        if not getattr(ctx, "panel_injected", False) \
+                and ctx.memory and response.ok:
+            try:
+                await run_in_threadpool(
+                    ctx.memory.record_turn,
+                    user_text=request.text,
+                    assistant_response=response.text,
+                    mode=response.mode,
+                    complexity=response.complexity,
+                    duration_ms=duration)
+            except Exception:
+                pass
+        await _broadcast(ctx, {"type": "command_completed",
+                               "data": response.model_dump()})
+        return response
 
     return router
 
@@ -104,7 +75,7 @@ def build_router(ctx, auth) -> APIRouter:
 async def _broadcast(ctx, message: dict) -> None:
     """Broadcast a message to all WebSocket clients."""
     disconnected = []
-    for ws in ctx.ws_clients:
+    for ws in list(ctx.ws_clients):
         try:
             await ws.send_json(message)
         except Exception:

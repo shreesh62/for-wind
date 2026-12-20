@@ -282,6 +282,15 @@ class JarvisDaemon:
                 .poll_once()
         except Exception as exc:
             done["lifecycle"] = {"error": str(exc)}
+        # Stale-state sync: settings changed after boot must
+        # change behaviour without a restart. MemoryBrain
+        # consent follows profile settings; a detected local
+        # embedding model attaches to the brain; revalidation
+        # queue surfaces once per item instead of never.
+        try:
+            done["memory_sync"] = self._sync_memory_state()
+        except Exception as exc:
+            done["memory_sync"] = {"error": str(exc)}
         try:
             done["consolidation"] = self.panel.memory_brain \
                 .sleep_consolidate()
@@ -303,20 +312,12 @@ class JarvisDaemon:
                 cloud["expired"] = queue.expire_due()
             if client is not None:
                 cloud["sync"] = client.sync()
-                # Peek only: claiming here would strand tasks in
-                # 'executing' with no executor attached.
-                ready = [task for task in queue.list()
-                         if task.status in ("ready_gui",
-                                            "prepared",
-                                            "queued_cloud")] \
-                    if queue else []
-                cloud["ready_gui"] = len(ready)
-                if ready:
-                    self.panel.scheduler.add_notification(
-                        "Cloud tasks ready",
-                        f"{len(ready)} laptop-off task(s) synced; "
-                        "open JARVIS to run them through the "
-                        "governed operator path")
+                # Claim + execute through the governed submit
+                # path (toggles/approvals/kill), exactly like
+                # POST /queue/sync. Previously maintenance only
+                # notified -- every tick -- and laptop-off work
+                # never ran without a panel click.
+                cloud["claimed"] = self._claim_cloud_tasks(queue)
             done["cloud"] = cloud or {"status": "not_configured"}
         except Exception as exc:
             done["cloud"] = {"error": str(exc)}
@@ -328,14 +329,144 @@ class JarvisDaemon:
             fresh = [i for i in due if i.get("id") not in seen]
             for item in fresh:
                 seen.add(item.get("id"))
-                self.panel.scheduler.add_notification(
-                    "Prospective reminder", item.get("text", ""))
+                self._notify_once("Prospective reminder",
+                                  item.get("text", ""))
             done["prospective_due"] = len(due)
             done["prospective_notified"] = len(fresh)
         except Exception as exc:
             done["prospective_due"] = {"error": str(exc)}
+        # Agent resume: crash/sleep leftovers finish from their
+        # checkpoint, governed by pause/kill above. Only tasks
+        # with a completed stage checkpoint resume automatically;
+        # a task interrupted mid-execute is surfaced, not blindly
+        # re-run (its side effects are unknown).
+        try:
+            done["agent_resume"] = self._resume_agents()
+        except Exception as exc:
+            done["agent_resume"] = {"error": str(exc)}
         self.maintenance_state["last"] = {
             "deferred": False, "done": done, "ts": self.clock()}
+
+    def _notify_once(self, title: str, body: str) -> bool:
+        """Notification dedupe across ticks and restarts: an
+        identical unread notification is not re-added."""
+        try:
+            for note in self.panel.scheduler.notifications(
+                    unread_only=True):
+                if note.get("title") == title and \
+                        note.get("body") == body:
+                    return False
+        except Exception:
+            pass
+        self.panel.scheduler.add_notification(title, body)
+        return True
+
+    def _sync_memory_state(self) -> dict:
+        panel = self.panel
+        brain = getattr(panel, "memory_brain", None)
+        out: Dict[str, Any] = {}
+        if brain is None:
+            return {"status": "no_memory_brain"}
+        settings = getattr(panel.profile, "settings", None) or {}
+        out["consent_changed"] = brain.sync_consent(settings)
+        if getattr(brain, "embedder", None) is None:
+            try:
+                from friday.wiring import make_memory_embedder
+                embedder = make_memory_embedder(
+                    panel.router_service,
+                    getattr(panel, "local_models", None))
+            except Exception:
+                embedder = None
+            if embedder is not None:
+                brain.embedder = embedder
+                out["embedder"] = getattr(embedder, "name", "local")
+        out["embedder_active"] = getattr(
+            getattr(brain, "embedder", None), "name",
+            "hashing-v1-fallback")
+        try:
+            out["reembed"] = brain.reembed_batch(limit=100)
+        except Exception as exc:
+            out["reembed"] = {"error": str(exc)}
+        try:
+            queue = brain.revalidation_queue(limit=20)
+        except Exception:
+            queue = []
+        notified = 0
+        for item in queue:
+            if self._notify_once(
+                    "Memory needs re-checking",
+                    f"'{item.get('text', '')[:120]}' may be "
+                    f"stale ({item.get('reason', '')}). Confirm "
+                    "or correct it in the panel."):
+                notified += 1
+        out["revalidation_pending"] = len(queue)
+        out["revalidation_notified"] = notified
+        return out
+
+    def _claim_cloud_tasks(self, queue) -> list:
+        panel = self.panel
+        submit = getattr(getattr(panel, "conversation", None),
+                         "submit_task", None)
+        claimed = []
+        if queue is None or submit is None:
+            return claimed
+        for queued in queue.claim_ready_gui(allow_local=False):
+            try:
+                task = submit(queued.goal)
+            except Exception as exc:
+                queue.fail(queued.idempotency_key, str(exc))
+                claimed.append({"goal": queued.goal,
+                                "status": "error"})
+                continue
+            status = task.get("status", "queued")
+            if status in ("denied", "killed", "error"):
+                queue.fail(queued.idempotency_key,
+                           task.get("result") or status)
+            elif status == "waiting_approval":
+                pass  # lease reclaims if approval never comes
+            else:
+                queue.complete(
+                    queued.idempotency_key,
+                    {"task_id": task.get("id"), "status": status,
+                     "result": task.get("result")})
+            claimed.append({"goal": queued.goal, "status": status})
+        return claimed
+
+    def _resume_agents(self) -> dict:
+        agents = getattr(self.panel, "agents", None)
+        if agents is None:
+            return {"status": "no_agent_runtime"}
+        incomplete = agents.store.incomplete()
+        if not incomplete:
+            return {"status": "idle", "resumed": 0}
+        resumable = [t for t in incomplete
+                     if t.get("stage") in ("plan", "execute",
+                                           "verify", "curate")
+                     and isinstance(t.get("state"), dict)
+                     and "_corrupt_state" not in t["state"]]
+        stranded = [t for t in incomplete if t not in resumable]
+        for task in stranded:
+            self._notify_once(
+                "Interrupted task needs a decision",
+                f"'{task.get('goal', '')[:120]}' was interrupted "
+                "before a stage checkpoint; JARVIS will not "
+                "blindly re-run it. Re-issue it if still wanted.")
+        if not resumable:
+            return {"status": "stranded_only",
+                    "stranded": len(stranded), "resumed": 0}
+        if getattr(self, "_resuming_agents", False):
+            return {"status": "already_resuming"}
+        self._resuming_agents = True
+        try:
+            import asyncio
+            results = asyncio.run(agents.resume_incomplete())
+        finally:
+            self._resuming_agents = False
+        return {"status": "resumed", "resumed": len(results),
+                "stranded": len(stranded),
+                "results": [{"id": r.get("id"),
+                             "status": r.get("status")}
+                            for r in results]}
 
     def _idle_decision(self) -> dict:
         from friday.router.buddy import Presence, background_decision

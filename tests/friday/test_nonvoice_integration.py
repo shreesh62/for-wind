@@ -1,0 +1,17 @@
+from pathlib import Path
+
+
+def test_panel_download_and_local_probe_do_not_block_event_loop():
+    src = Path("friday/api/routes/panel.py").read_text()
+    assert "results = await run_in_threadpool(_download_all)" in src
+    assert 'self.local_models = {"status": "probing"}' in src
+    assert "jarvis-local-model-probe" in src
+    assert 'if any(r["status"] in ("installed", "already_present")' in src
+
+
+def test_live_profile_script_has_no_owner_hardcoding():
+    src = Path("scripts/live_your_profile.py").read_text()
+    assert "Shreesh" not in src
+    assert "C:\\\\Users" not in src
+    assert "Profile 1" not in src
+    assert "discover_profiles" in src

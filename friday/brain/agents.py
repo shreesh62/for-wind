@@ -101,12 +101,19 @@ class AgentRuntime:
                  verifier: Optional[Callable[[Dict[str, Any],
                                               Dict[str, Any]], bool]] = None,
                  curator: Optional[Callable[[str, Dict[str, Any]],
-                                            None]] = None) -> None:
+                                            None]] = None,
+                 replanner: Optional[Callable[
+                     [str, Dict[str, Any], Dict[str, Any]],
+                     Awaitable[Dict[str, Any]]]] = None) -> None:
         self.store = CheckpointStore(profile_dir)
         self.planner = planner
         self.executor = executor
         self.verifier = verifier or self._default_verify
         self.curator = curator
+        # Optional: (goal, failed_plan, failed_result) -> new plan.
+        # Without it a failed verification is honestly unverified,
+        # never silently retried with the same plan.
+        self.replanner = replanner
         self._gui_lock = asyncio.Lock()   # one pair of hands
 
     @staticmethod
@@ -138,6 +145,21 @@ class AgentRuntime:
                 state["verified"] = bool(
                     self.verifier(state["plan"], state["result"]))
                 self.store.checkpoint(ref, "verify", state)
+            if not state["verified"] and self.replanner is not None \
+                    and not state.get("replanned"):
+                # One replan with the failure evidence, then
+                # re-execute + re-verify. Bounded: no loop.
+                state["replanned"] = True
+                state["plan"] = await self.replanner(
+                    goal, state["plan"], state["result"])
+                self.store.checkpoint(ref, "plan", state)
+                async with self._gui_lock:
+                    state["result"] = await self.executor(
+                        state["plan"])
+                self.store.checkpoint(ref, "execute", state)
+                state["verified"] = bool(
+                    self.verifier(state["plan"], state["result"]))
+                self.store.checkpoint(ref, "verify", state)
             if "curated" not in state:
                 if self.curator is not None:
                     self.curator(goal, state)
@@ -155,9 +177,21 @@ class AgentRuntime:
                 "verified": state["verified"], "state": state}
 
     async def resume_incomplete(self) -> List[dict]:
-        """After a crash/sleep: finish what was started, in order."""
+        """After a crash/sleep: finish what was started, in order.
+
+        Only tasks with a completed stage checkpoint resume: a
+        task interrupted before any checkpoint may have unknown
+        side effects, so it is reported stranded, not re-run."""
         results = []
         for task in self.store.incomplete():
+            if task.get("stage") not in STAGES or \
+                    "_corrupt_state" in (task.get("state") or {}):
+                results.append({
+                    "id": task["id"], "goal": task["goal"],
+                    "status": "stranded",
+                    "detail": "interrupted before a stage "
+                              "checkpoint; not blindly re-run"})
+                continue
             results.append(await self.run_goal(task["goal"],
                                                task_id=task["id"]))
         return results
@@ -179,10 +213,22 @@ class AgentRuntime:
 
     async def research_parallel(
             self, queries: List[str],
-            researcher: Callable[[str], Awaitable[Any]]) -> List[Any]:
-        """Reading fans out; only GUI hands are serialised."""
+            researcher: Callable[[str], Awaitable[Any]],
+            *, max_parallel: int = 4,
+            timeout_s: float = 60.0) -> List[Any]:
+        """Reading fans out; only GUI hands are serialised.
+        Bounded fan-out + per-query timeout: unbounded gather
+        against free-tier quotas is how JARVIS rate-limits
+        itself into silence."""
+        semaphore = asyncio.Semaphore(max(1, max_parallel))
+
+        async def bounded(query: str):
+            async with semaphore:
+                return await asyncio.wait_for(
+                    researcher(query), timeout=timeout_s)
+
         results = await asyncio.gather(
-            *(researcher(q) for q in queries),
+            *(bounded(q) for q in queries),
             return_exceptions=True)
         return [{"error": f"{type(r).__name__}: {r}"}
                 if isinstance(r, BaseException) else r

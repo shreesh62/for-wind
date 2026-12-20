@@ -357,6 +357,13 @@ def detect_state(obs: Observation,
         return "two_factor"
     if _has(text, WRONG_PASSWORD_MARKERS):
         return "wrong_password"
+    # Passkey/biometric outranks chooser, one-click and form: a
+    # passkey page that also shows a Google button or a password
+    # field is still a human-lane challenge. Never click one-click
+    # or inject a password on a passkey page. A strongly signed-in
+    # page merely mentioning passkeys in settings/footer is exempt.
+    if _has(text, PASSKEY_MARKERS) and not strong_signed_in:
+        return "passkey"
     if _has(text, CHOOSER_MARKERS) and len(account_choices(obs)) >= 1:
         return "account_chooser"
     google_btn = _button(obs, GOOGLE_BUTTON_MARKERS)
@@ -371,8 +378,6 @@ def detect_state(obs: Observation,
         return "signed_in"
     if markers and sum(1 for m in markers if m in text) >= 2:
         return "signed_in"
-    if _has(text, PASSKEY_MARKERS):
-        return "passkey"
     if _username_field(obs) is not None and \
             _button(obs, SIGNED_OUT_MARKERS) is not None:
         return "form"  # username-first step (Google style)
@@ -597,6 +602,64 @@ class SignInExecutor:
         result.steps.append({"action": "refuse_origin", "host": host})
         return False
 
+    def _oauth_flow_check(self, obs, spec, handle, *,
+                          initiated: bool, target: str) -> str:
+        """Relying-party identity for chooser/one-click clicks.
+
+        Returns "" (may click), "reinitiate" (plain SSO sign-in page
+        JARVIS did not open: navigate to the service start first so
+        the chooser that follows is JARVIS's own flow), or a refusal
+        reason. Verifying the exact account is not enough: on a
+        vetted SSO host an OAuth flow JARVIS did not initiate may
+        belong to a different relying party (consent-phishing
+        shape), so its client/redirect must match the requested
+        service or the click is refused."""
+        from urllib.parse import parse_qs
+        parsed = urlparse(obs.url or "")
+        host = (parsed.hostname or "").lower()
+        allowed = self._allowed_hosts(spec, handle)
+        on_service_host = any(
+            host == h or host.endswith("." + h) for h in allowed)
+        if host not in SSO_HOSTS and on_service_host:
+            return ""          # the service's own page/button
+        if host not in SSO_HOSTS and host in self.extra_allowed:
+            return ""          # local fixture origin (tests only)
+        params = {k.lower(): v for k, v in
+                  parse_qs(parsed.query).items()}
+        oauth_keys = ("client_id", "redirect_uri", "continue",
+                      "response_type", "scope", "service")
+        present = [k for k in oauth_keys if params.get(k)]
+        expected = list(allowed)
+        target_host = host_of(target)
+        if target_host:
+            expected.append(target_host)
+        for key in ("redirect_uri", "continue"):
+            for value in params.get(key, []):
+                rhost = host_of(value)
+                if not rhost:
+                    continue
+                if not any(rhost == h or rhost.endswith("." + h)
+                           for h in expected):
+                    return (f"OAuth {key} points at {rhost}, which "
+                            f"is not a {spec.id if spec else 'bound'} "
+                            "host; refusing to click an account "
+                            "chooser for a different relying party")
+        if initiated:
+            return ""
+        if "client_id" in present:
+            # Third-party OAuth client JARVIS did not start:
+            # never consent-click it, even for the exact account.
+            return ("this SSO sign-in flow was not started by "
+                    "JARVIS and names an OAuth client "
+                    f"({', '.join(present)}); refusing to click "
+                    "its account chooser/one-click. Ask JARVIS to "
+                    "sign in from the service itself instead.")
+        # First-party SSO page (plain sign-in, or continue/service
+        # params whose redirect already matched the service):
+        # start JARVIS's own flow from the service instead of
+        # clicking this page or refusing in a loop.
+        return "reinitiate"
+
     # -- main -------------------------------------------------------------
     def sign_in(self, service: str, *, username: str = "",
                 approved: bool = False, background: bool = False,
@@ -649,6 +712,10 @@ class SignInExecutor:
         target = start_url or (spec.start_url if spec else
                                (handle.origin.split()[0]
                                 if handle and handle.origin else ""))
+        # A chooser/one-click may only be clicked in a flow JARVIS
+        # itself started (opened the service, or clicked through
+        # from its page) -- see _oauth_flow_check.
+        initiated = False
         if start_url or not on_allowed:
             if not target:
                 result.status = "needs_credential"
@@ -663,6 +730,7 @@ class SignInExecutor:
                     start_url, spec, handle, result):
                 return result
             self.surface.open(target)
+            initiated = True
             result.steps.append(
                 {"action": "open",
                  "target": self._safe_target(target),
@@ -780,6 +848,32 @@ class SignInExecutor:
                 result.human_needed = True
                 result.whatsapp_flag = True
                 return result
+            if state in ("account_chooser", "google_oneclick"):
+                verdict = self._oauth_flow_check(
+                    obs, spec, handle, initiated=initiated,
+                    target=target)
+                if verdict == "reinitiate" and target:
+                    # Plain SSO page JARVIS did not open: start the
+                    # flow from the service itself, then only the
+                    # chooser that follows may be clicked.
+                    self.surface.open(target)
+                    initiated = True
+                    result.steps.append(
+                        {"action": "open",
+                         "target": self._safe_target(target),
+                         "lane": result.lane,
+                         "reason": "initiate own sign-in flow"})
+                    time.sleep(self.settle)
+                    obs = self.surface.observe()
+                    continue
+                if verdict:
+                    result.status = "refused"
+                    result.human_needed = True
+                    result.whatsapp_flag = True
+                    result.detail = verdict + "; nothing was clicked"
+                    result.steps.append(
+                        {"action": "refuse_oauth_flow", "host": host})
+                    return result
             if state == "account_chooser":
                 choices = account_choices(obs)
                 result.accounts = [c.label for c in choices]
@@ -798,6 +892,7 @@ class SignInExecutor:
                     return result
                 self.surface.click(pick)
                 result.steps.append({"action": "choose_account"})
+                initiated = True
                 time.sleep(self.settle)
                 obs = self.surface.observe()
                 continue
@@ -837,6 +932,7 @@ class SignInExecutor:
                     break
                 self.surface.click(pick)
                 result.steps.append({"action": "google_oneclick"})
+                initiated = True
                 time.sleep(self.settle)
                 obs = self.surface.observe()
                 continue
@@ -851,6 +947,7 @@ class SignInExecutor:
                     if btn is not None:
                         self.surface.click(btn)
                         result.steps.append({"action": "open_login"})
+                        initiated = True
                         time.sleep(self.settle)
                         obs = self.surface.observe()
                         continue
@@ -934,6 +1031,7 @@ class SignInExecutor:
                         break
                     self.surface.click(nxt)
                     result.steps.append({"action": "submit_username"})
+                    initiated = True
                     time.sleep(self.settle)
                     obs = self.surface.observe()
                     continue

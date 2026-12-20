@@ -23,11 +23,16 @@ licence and replace it before any release.
 
 ## How it runs
 
+Fresh install: see `docs/QUICKSTART.md` (canonical command:
+`pip install -c constraints.txt -r requirements.txt
+-r requirements-windows.txt`, then
+`python packaging/first_run.py --no-input`).
+
 ```powershell
-python -m jarvis.api.server
+python start_jarvis.py
 ```
 
-That starts the API and panel on localhost. Production wiring
+That single entrypoint starts the API and panel on localhost. Production wiring
 builds a profile, a surface (desktop plus Chrome over CDP on
 Windows, honest failure elsewhere), and the paste-key model router
 that powers planning, answers and operator tasks. Open `/panel`.

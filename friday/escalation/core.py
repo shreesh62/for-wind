@@ -183,6 +183,14 @@ def assess(req: EscalationRequest,
         return Assessment(True, "you explicitly asked for a big AI",
                           impossible_locally=False, **base)
     if not own.any_available:
+        if req.kind == "general" and req.difficulty < 50:
+            # A simple question with no model keyed is an honest
+            # no-model/memory answer, not a big-AI escalation.
+            return Assessment(
+                False, "no own model keyed/detected yet, but this "
+                "is simple: answer from memory/routines or say "
+                "no model route honestly; escalation would be "
+                "disproportionate", **base)
         return Assessment(
             True, "own models are unavailable (offline and no local "
             "model), so a big AI is the only route if reachable",
@@ -902,18 +910,35 @@ class Escalator:
                  own: Optional[OwnCapabilities] = None, *,
                  allow_personal: bool = False,
                  memory: Any = None,
-                 health: Optional[Dict[str, str]] = None) -> None:
+                 health: Optional[Dict[str, str]] = None,
+                 capabilities_provider: Optional[
+                     Callable[[], OwnCapabilities]] = None) -> None:
         self.adapter = adapter
         self.bridge = bridge
         self.own = own or OwnCapabilities()
+        # Live capability source: a key pasted/tested after boot
+        # must change escalation scoring without a restart (the
+        # boot snapshot went stale and escalated needlessly, or
+        # claimed own-models that were never keyed).
+        self.capabilities_provider = capabilities_provider
         self.allow_personal = allow_personal
         self.memory = memory          # ProfileMemory-like, optional
         self.health = health or {}
 
+    def refresh_own(self) -> OwnCapabilities:
+        if self.capabilities_provider is not None:
+            try:
+                fresh = self.capabilities_provider()
+            except Exception:
+                fresh = None
+            if fresh is not None:
+                self.own = fresh
+        return self.own
+
     def run(self, req: EscalationRequest, *,
             kill: Optional[Callable[[], bool]] = None,
             online: bool = True) -> EscalationOutcome:
-        decision = assess(req, self.own)
+        decision = assess(req, self.refresh_own())
         if not decision.escalate:
             return EscalationOutcome(
                 "own", decision,
@@ -1059,6 +1084,7 @@ class Escalator:
             detail=detail)
 
     def status_view(self) -> dict:
+        self.refresh_own()
         return {
             "services": [
                 {"id": s.id, "name": s.name, "url": s.url,

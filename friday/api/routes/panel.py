@@ -317,18 +317,23 @@ class PanelState:
         self.memory_bridge = MemoryBridge(profile_dir)
         # Sanctioned CLI handoff, not consumer GUI abuse (P0).
         keyed = self.router_adapter.keyed_providers()
+        def _own_capabilities():
+            # Live, not a boot snapshot: keys pasted/tested or a
+            # local model detected after boot change scoring.
+            keyed_now = self.router_adapter.keyed_providers()
+            local_present = \
+                self.router_service.vault.local_present
+            return OwnCapabilities(
+                reasoning_score=80 if keyed_now else 65,
+                code_score=80 if keyed_now else 65,
+                local_available=any(local_present.values())
+                if local_present else False,
+                cloud_available=bool(keyed_now))
         self.escalator = Escalator(
             CliDelegationAdapter(),
             bridge=self.memory_bridge,
-            own=OwnCapabilities(
-                reasoning_score=80 if keyed else 65,
-                code_score=80 if keyed else 65,
-                local_available=not all(
-                    v is False for v in
-                    self.router_service.vault.local_present
-                    .values()) if
-                self.router_service.vault.local_present else True,
-                cloud_available=bool(keyed)),
+            own=_own_capabilities(),
+            capabilities_provider=_own_capabilities,
             allow_personal=bool(settings.get(
                 "escalation.allow_personal_context")),
             memory=self.memory)
@@ -356,14 +361,28 @@ class PanelState:
         self.cloud_client = make_cloud_client(self)
         self.lifecycle_poller = LifecyclePoller(
             self.router_service, kill=self.kill)
-        self.local_models: dict = {}
+        self.local_models: dict = {"status": "not_probed"}
+        self._local_models_thread = None
         if production:
-            from friday.wiring import detect_local_models
-            try:
-                self.local_models = detect_local_models(
-                    self.router_service)
-            except Exception as exc:
-                self.local_models = {"error": str(exc)}
+            # Local-model probes can wait on loopback timeouts; they
+            # must not delay panel boot, kill, or setup. Detection
+            # updates status when it finishes and /router/local can
+            # force a fresh probe in a threadpool.
+            self.local_models = {"status": "probing"}
+            def _probe_local_models():
+                from friday.wiring import detect_local_models
+                try:
+                    result = detect_local_models(
+                        self.router_service)
+                    self.local_models = {
+                        "status": "ready", **result}
+                except Exception as exc:
+                    self.local_models = {
+                        "status": "error", "error": str(exc)}
+            self._local_models_thread = threading.Thread(
+                target=_probe_local_models,
+                name="jarvis-local-model-probe", daemon=True)
+            self._local_models_thread.start()
         from friday.repair import RepairPipeline
         source_root = Path(__file__).resolve().parents[2]
         # Gated approve path (Stream E #3): consequential patches
@@ -654,73 +673,32 @@ class PanelState:
 
     @staticmethod
     def is_personal_question(text: str) -> bool:
-        """Personal-marked -> memory context + personal sensitivity.
-
-        Generic questions ("how do I boil an egg", "tell me about
-        photosynthesis", "how to write an email") are public: no
-        memory attached, free routes allowed. Word boundaries, so
-        "camera"/"moment" never match "mera"/"mom". Quoted content
-        (translate: "...") does not mark the question personal.
-        """
-        import re as _re
-        low = _re.sub(r"'[^']*'|\"[^\"]*\"", " ",
-                      (text or "").lower())
-        if _re.search(r"(मेरा|मेरी|मेरे|मुझे|मेरी)", low):
-            return True
-        possessive = bool(_re.search(
-            r"\b(my|mine|mera|meri|mere|mujhe|maine|our)\b", low))
-        personal_nouns = bool(_re.search(
-            r"\b(girlfriend|boyfriend|mom|mumma|mummy|mother|"
-            r"father|family|password|address|phone|whatsapp|"
-            r"instagram|deadline|birthday|favourite|"
-            r"favorite|budget|"
-            r"email|inbox|schedule|reminder|dost|friend)\b", low))
-        if possessive and personal_nouns:
-            return True
-        if possessive and _re.search(
-                r"\b(what|when|where|who|kab|kya|kaun|kitna)\b",
-                low):
-            return True
-        # Stored-fact / relationship references without possessive.
-        if _re.search(r"\b(deadline|birthday|anniversary)\b", low) \
-                and _re.search(r"\b(what|when|kab|kya hai)\b", low):
-            return True
-        if _re.search(r"\b(girlfriend|boyfriend|mumma)\b", low):
-            return True
-        return False
+        """Delegates to conversation.answers (single source)."""
+        from friday.conversation.answers import is_personal_question
+        return is_personal_question(text)
 
     def _model_answer(self, text: str) -> str:
-        # Generic public questions must not be privacy-blocked from
-        # NVIDIA/OpenRouter free routes, and must not carry memory
-        # context. Personal-marked questions keep context and stay
-        # personal (local/Cloudflare only). PC verify 2026-12-20:
-        # "why is the sky blue" was blocked as personal.
         prompt, sensitivity = self._answer_prompt(text)
         result = self.router_adapter.complete_text(
-            prompt, role="executor", sensitivity=sensitivity)
+            prompt, role="answer", sensitivity=sensitivity)
         return result.text if getattr(result, "ok", False) else ""
 
     def _answer_prompt(self, text: str):
-        system = (
-            "You are JARVIS, the user's personal assistant. Answer "
-            "directly and briefly in the same language and script "
-            "the user used (roman Hinglish stays roman Hinglish, "
-            "Devanagari stays Devanagari, Marathi stays Marathi). "
-            "Two or three short plain sentences, no markdown, no "
-            "headings, bullets, tables or citations. Never claim to "
-            "be another model or company. If live data is needed "
-            "and unavailable, say so plainly.\n\n")
-        if self.is_personal_question(text):
-            context = self.recall_context(text)
-            prompt = system + (f"Memory:\n{context}\n\nUser: {text}"
-                      if context else f"User: {text}")
-            return prompt, "personal"
-        return system + f"User: {text}", "public"
+        from friday.conversation.answers import build_answer_prompt
+        from friday.conversation.parser import detect_language
+        personal = self.is_personal_question(text)
+        return build_answer_prompt(
+            text, language=detect_language(text),
+            memory_context=self.recall_context(text)
+            if personal else "",
+            assistant_name=getattr(
+                getattr(self, "profile", None),
+                "assistant_name", "JARVIS") or "JARVIS")
 
     def _model_answer_stream(self, text: str):
         prompt, sensitivity = self._answer_prompt(text)
         yield from self.router_adapter.complete_text_stream(
-            prompt, role="executor", sensitivity=sensitivity)
+            prompt, role="answer", sensitivity=sensitivity)
 
     def voice_answer_stream(self, text: str):
         """Deltas for general questions only; commands, confirms
@@ -801,6 +779,13 @@ class PanelState:
                     green.append(prov["id"])
         except Exception:
             pass
+        _route_notice = ""
+        try:
+            _route_notice = self.router_service.route_state(
+                role="answer", sensitivity="public").get(
+                    "notice", "")
+        except Exception:
+            pass
         items.append({
             "id": "model_key", "label": "Free model key",
             "done": bool(green),
@@ -812,7 +797,10 @@ class PanelState:
                            "broken install" if keyed else
                            "paste a free NVIDIA or OpenRouter key "
                            "in Settings -> Model providers, then "
-                           "press Test (saved is not green)"))})
+                           "press Test (saved is not green)"))
+                    + ((" " + _route_notice)
+                       if _route_notice and
+                       set(keyed) <= {"openrouter"} else "")})
         chrome = self.chrome_profile_summary()
         # Done means a real profile was actually discovered, not
         # merely that the default mode is "primary": on a machine
@@ -1708,6 +1696,12 @@ def build_router(ctx, auth) -> APIRouter:
 
     @router.post("/command", dependencies=[Depends(auth)])
     async def submit_command(req: CommandSubmit) -> dict:
+        # Threadpool: operator/model work in the sync body must
+        # not block the event loop (kill/pause stay reachable).
+        from starlette.concurrency import run_in_threadpool
+        return await run_in_threadpool(_submit_command_sync, req)
+
+    def _submit_command_sync(req: CommandSubmit) -> dict:
         text = req.text.strip()
         if not text:
             raise HTTPException(422, "command must not be empty")
@@ -2210,7 +2204,7 @@ def build_router(ctx, auth) -> APIRouter:
                 sources_needed=req.sources_needed,
                 stakes=req.stakes, deadline_s=req.deadline_s,
                 sensitivity=req.sensitivity),
-                panel.escalator.own)
+                panel.escalator.refresh_own())
         except ValueError as exc:
             raise HTTPException(422, str(exc))
         return {"assessment": decision.to_dict()}
@@ -2598,20 +2592,34 @@ def build_router(ctx, auth) -> APIRouter:
                      language=getattr(panel.profile, "language", "")))
         if not specs:
             raise HTTPException(404, "unknown voice model")
-        results = []
-        for spec in specs:
-            out = downloader.download(
-                spec, consent=req.consent,
-                allow_unverified=req.allow_unverified)
-            results.append({"id": spec.id, "status": out.status,
-                            "detail": getattr(out, "detail", "")})
-        was_running = panel.voice_loop.status().get("running")
-        if was_running:
-            panel.voice_loop.stop()
-        panel._wire_voice()
-        panel.voice_autostart = (panel.voice_loop.start()
-                                 if was_running else
-                                 panel._maybe_autostart_voice())
+        def _download_all():
+            results = []
+            for spec in specs:
+                out = downloader.download(
+                    spec, consent=req.consent,
+                    allow_unverified=req.allow_unverified)
+                results.append({
+                    "id": spec.id, "status": out.status,
+                    "detail": getattr(out, "detail", ""),
+                    "bytes_downloaded": getattr(
+                        out, "bytes_downloaded", 0),
+                    "path": getattr(out, "path", "")})
+            return results
+        from starlette.concurrency import run_in_threadpool
+        results = await run_in_threadpool(_download_all)
+        # Only rewire/autostart when something actually became
+        # available. A consent refusal or failed download must not
+        # restart voice or imply setup progressed. Voice itself
+        # remains governed by toggle/kill/autostart policy.
+        if any(r["status"] in ("installed", "already_present")
+               for r in results):
+            was_running = panel.voice_loop.status().get("running")
+            if was_running:
+                panel.voice_loop.stop()
+            panel._wire_voice()
+            panel.voice_autostart = (
+                panel.voice_loop.start() if was_running else
+                panel._maybe_autostart_voice())
         return {"results": results,
                 "components": panel.voice_components["files"]}
 
@@ -2806,8 +2814,10 @@ def build_router(ctx, auth) -> APIRouter:
     @router.get("/router/local", dependencies=[Depends(auth)])
     async def router_local() -> dict:
         from friday.wiring import detect_local_models
-        panel.local_models = detect_local_models(
-            panel.router_service)
+        from starlette.concurrency import run_in_threadpool
+        result = await run_in_threadpool(
+            detect_local_models, panel.router_service)
+        panel.local_models = {"status": "ready", **result}
         return {"local": panel.local_models}
 
     @router.post("/observer/run-once", dependencies=[Depends(auth)])
@@ -2862,8 +2872,12 @@ def build_router(ctx, auth) -> APIRouter:
     async def conversation(req: ConversationSubmit) -> dict:
         if not req.text.strip():
             raise HTTPException(422, "command must not be empty")
-        return panel.conversation.handle(
-            req.text.strip(), session=req.session or "chat",
+        # Threadpool: long conversation/model work must not
+        # block the event loop (kill/pause stay reachable).
+        from starlette.concurrency import run_in_threadpool
+        return await run_in_threadpool(
+            panel.conversation.handle, req.text.strip(),
+            session=req.session or "chat",
             source=req.source or "chat")
 
     @router.get("/briefing", dependencies=[Depends(auth)])
@@ -3148,9 +3162,12 @@ def build_ui_router() -> APIRouter:
 
     @router.get("/")
     async def root() -> JSONResponse:
+        # Honest docs link: /docs exists only when enabled.
+        docs = "/docs" if os.getenv(
+            "JARVIS_ENABLE_DOCS") == "1" else None
         return JSONResponse(
             {"name": "JARVIS", "panel": "/panel",
-             "docs": "/docs", "health": "/api/health"})
+             "docs": docs, "health": "/api/health"})
 
     @router.get("/panel")
     async def panel_page() -> FileResponse:

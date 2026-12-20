@@ -38,6 +38,20 @@ def _import(name: str, hint: str):
 
 
 # ------------------------------------------------------------------ UIA
+BOUND_PATTERNS = ("Invoke", "Value", "Toggle", "Selection",
+                  "ExpandCollapse", "RangeValue", "Scroll",
+                  "Window")
+UNBOUND_PATTERNS = ("Text", "Grid", "Transform")
+
+
+def pattern_status() -> dict:
+    return {"bound": list(BOUND_PATTERNS),
+            "unbound": list(UNBOUND_PATTERNS),
+            "detail": "Text/Grid/Transform are recognised UIA "
+                      "patterns with no binding in this backend; "
+                      "they are never advertised on elements"}
+
+
 class PywinautoUiaBackend:
     """UIA tree + pattern invocation via pywinauto (BSD-3)."""
 
@@ -66,11 +80,11 @@ class PywinautoUiaBackend:
             try:
                 info = ctrl.element_info
                 rect = info.rectangle
+                # Only patterns with a real binding here are
+                # advertised; Text/Grid/Transform have none and
+                # status must not claim them.
                 patterns = tuple(
-                    p for p in ("Invoke", "Value", "Toggle",
-                                "Selection", "ExpandCollapse",
-                                "RangeValue", "Scroll", "Text",
-                                "Grid", "Window", "Transform")
+                    p for p in BOUND_PATTERNS
                     if _has_pattern(ctrl, p))
                 el = UiaElement(
                     name=info.name or "",
@@ -81,7 +95,11 @@ class PywinautoUiaBackend:
                     bounds=(rect.left, rect.top, rect.width(),
                             rect.height()),
                     patterns=patterns,
-                    value=_safe_value(ctrl),
+                    # Password elements: value is never read,
+                    # not via get_value() nor window_text().
+                    value=(None if getattr(info, "is_password",
+                                           False)
+                           else _safe_value(ctrl)),
                     is_password=bool(getattr(info, "is_password",
                                              False)))
                 self._controls[el.fingerprint()] = ctrl
@@ -91,10 +109,19 @@ class PywinautoUiaBackend:
         return elements
 
     def invoke(self, element: UiaElement, pattern: str,
-               value: Any = None) -> str:
+               value: Any = None, *,
+               foreground_lane: bool = False) -> str:
         from friday.windows.uia import PATTERNS
         if pattern not in PATTERNS:
             raise ValueError(f"pattern not allowlisted: {pattern}")
+        if pattern in UNBOUND_PATTERNS:
+            raise SurfaceUnavailable(
+                f"pattern {pattern} has no binding in this "
+                "backend (recognised, not implemented)")
+        if pattern == "Window" and not foreground_lane:
+            raise SurfaceUnavailable(
+                "Window pattern set_focus() is foreground theft; "
+                "it requires the announced foreground lane")
         if element.is_password and pattern == "Value":
             raise SurfaceUnavailable(
                 "password field refuses Value pattern by design")
@@ -142,6 +169,9 @@ def _has_pattern(ctrl: Any, pattern: str) -> bool:
 
 
 def _safe_value(ctrl: Any) -> Optional[str]:
+    info = getattr(ctrl, "element_info", None)
+    if info is not None and getattr(info, "is_password", False):
+        return None            # never read a password value
     try:
         return ctrl.get_value()
     except Exception:
@@ -306,10 +336,19 @@ class Pywin32Clipboard:
 
 
 def send_unicode_text(text: str, *, ctypes_mod: Any = None,
-                      platform: Optional[str] = None) -> str:
+                      platform: Optional[str] = None,
+                      allow_submit_keys: bool = False) -> str:
     """SendInput KEYEVENTF_UNICODE: Devanagari-safe, layout-free.
     Modifiers are never held, so nothing to release; failure of
-    any unit aborts with evidence."""
+    any unit aborts with evidence. Newline/tab/control units act
+    as Enter/Tab in the focused app and are refused unless the
+    caller explicitly allows submit keys behind a confirm gate."""
+    from friday.human.surfaces import submit_keys_in
+    if submit_keys_in(text) and not allow_submit_keys:
+        raise SurfaceUnavailable(
+            "refusing to SendInput newline/tab/control text: it "
+            "acts as Enter/Tab and can submit mid-type; segment "
+            "or pass allow_submit_keys behind a confirm gate")
     if ctypes_mod is None:
         _require_windows(platform)
         ctypes_mod = ctypes
@@ -494,8 +533,16 @@ def _wgc_capture(region: tuple = ()):
 
 # ------------------------------------------------------------------ system
 def shell_launch(target: str, *, platform: Optional[str] = None,
-                 shell_execute: Optional[Callable] = None) -> str:
-    """ShellExecuteW: apps, files, protocol URIs, ms-settings:."""
+                 shell_execute: Optional[Callable] = None,
+                 approved_target: Optional[str] = None) -> str:
+    """ShellExecuteW behind the launch allowlist (see
+    friday.windows.shell.validate_launch_target): https, known
+    ms-settings pages, app ids, known folders, documents.
+    Executables need exact approval naming the resolved path;
+    UNC/ADS/arbitrary protocols are refused at this layer."""
+    from friday.windows.shell import validate_launch_target
+    target = validate_launch_target(
+        target, approved_target=approved_target)
     if shell_execute is None:
         _require_windows(platform)
         api = _import("win32api", "pywin32==312")
@@ -569,6 +616,29 @@ def register_scheduled_task(spec: Any, *,
     return f"Task Scheduler registered {spec.name}"
 
 
+def _virtual_desktop_interface(comtypes_client: Any):
+    """comtypes interface class for IVirtualDesktopManager with
+    exactly the three documented methods, IID-bound."""
+    import comtypes
+    from comtypes import GUID, IUnknown, COMMETHOD
+    from ctypes import HRESULT, c_int, c_void_p
+
+    class IVirtualDesktopManager(IUnknown):
+        _iid_ = GUID(VirtualDesktopComBackend.IID)
+        _methods_ = [
+            COMMETHOD([], HRESULT, "IsWindowOnCurrentVirtualDesktop",
+                      (["in"], c_void_p, "topLevelWindow"),
+                      (["out"], c_void_p, "onCurrentDesktop")),
+            COMMETHOD([], HRESULT, "GetWindowDesktopId",
+                      (["in"], c_void_p, "topLevelWindow"),
+                      (["out"], c_void_p, "desktopId")),
+            COMMETHOD([], HRESULT, "MoveWindowToDesktop",
+                      (["in"], c_void_p, "topLevelWindow"),
+                      (["in"], c_void_p, "desktopId")),
+        ]
+    return IVirtualDesktopManager
+
+
 class VirtualDesktopComBackend:
     """Documented IVirtualDesktopManager via comtypes.
 
@@ -577,7 +647,7 @@ class VirtualDesktopComBackend:
     documented methods, nothing undocumented."""
 
     CLSID = "{AA509086-5CA9-4C25-8F95-589D3C07B48A}"
-    IID = "{A5CD92FF-29BE-454C-8F95-589D3C07B48A}"
+    IID = "{A5CD92FF-29BE-454C-8D04-D82879FB3F1B}"
 
     def __init__(self, manager: Any = None, platform=None):
         self._manager = manager
@@ -587,7 +657,13 @@ class VirtualDesktopComBackend:
         if self._manager is None:
             _require_windows(self._platform)
             comtypes = _import("comtypes.client", "comtypes==1.5")
-            self._manager = comtypes.CreateObject(self.CLSID)
+            # Request the documented IVirtualDesktopManager
+            # interface explicitly by IID, not just the CLSID.
+            # PC-only to prove; Task View placement is not claimed
+            # until verified on the laptop.
+            interface = _virtual_desktop_interface(comtypes)
+            self._manager = comtypes.CreateObject(
+                self.CLSID, interface=interface)
         return self._manager
 
     def get_window_desktop_id(self, hwnd: int) -> str:

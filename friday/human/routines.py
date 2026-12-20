@@ -32,6 +32,8 @@ class RoutineStep:
     selector: str = ""             # resolved DOM selector (Stagehand
                                    # shape); never secret/DM text
     selector_healed: bool = False  # runtime: self-heal already used
+    allow_submit_keys: bool = False  # explicit opt-in: newline/tab
+    # in text act as Enter/Tab (confirm-gated steps only)
     only_if_value: str = ""      # runtime only, never persisted:
     # type/clear only when the field still holds exactly this
     # (DM decline cleanup must not erase a user-edited draft)
@@ -41,6 +43,7 @@ class RoutineStep:
                 "text": self.text, "expect": self.expect,
                 "layout_hash": self.layout_hash, "exact": self.exact,
                 "preserve_draft": self.preserve_draft,
+                "allow_submit_keys": self.allow_submit_keys,
                 "selector": self.selector}
 
     @classmethod
@@ -50,6 +53,8 @@ class RoutineStep:
                    layout_hash=str(d.get("layout_hash", "")),
                    exact=bool(d.get("exact", False)),
                    preserve_draft=bool(d.get("preserve_draft", False)),
+                   allow_submit_keys=bool(
+                       d.get("allow_submit_keys", False)),
                    selector=str(d.get("selector", "")))
 
 

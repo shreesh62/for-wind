@@ -1,7 +1,9 @@
-"""Live validation on YOUR Chrome profile (Shreesh / Profile 1).
+"""Live validation on a selected real Chrome profile.
 
-Launches your real profile with CDP. Validates observe, viewport, tabs.
-Run: python scripts/live_your_profile.py
+Uses the profile selected in JARVIS settings/environment; no owner
+name, account, or filesystem path is hard-coded. Validates observe,
+viewport, and tabs through CDP.
+Run: python scripts/live_your_profile.py [--profile-directory NAME]
 Requires: Chrome completely closed first.
 """
 import os
@@ -24,15 +26,32 @@ def main():
     from friday.actions.browser_controller import BrowserController
 
     print("=" * 60)
-    print("LIVE TEST - YOUR PROFILE (Shreesh / Profile 1)")
+    print("LIVE TEST - SELECTED REAL CHROME PROFILE")
     print("=" * 60)
 
-    udd = r"C:\Users\Shreesh\AppData\Local\Google\Chrome\User Data"
+    import argparse
+    from friday.actions.chrome_profiles import (
+        default_user_data_dir, discover_profiles)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--profile-directory", default="")
+    args = parser.parse_args()
+    udd = default_user_data_dir() or ""
+    profiles = discover_profiles(udd) if udd else []
+    profile_directory = args.profile_directory or (
+        profiles[0].directory if profiles else "")
+    if not udd or not profile_directory:
+        print("No real Chrome profile discovered. Discovered: "
+              + ", ".join(p.directory for p in profiles))
+        return 2
+    if profile_directory not in {p.directory for p in profiles}:
+        print("Unknown Chrome profile directory: "
+              + profile_directory)
+        return 2
 
     result = ensure_chrome_debug(
         port=9222,
         user_data_dir=udd,
-        profile_directory="Profile 1",
+        profile_directory=profile_directory,
         force_dedicated=False,
         allow_dedicated_profile=False,
     )

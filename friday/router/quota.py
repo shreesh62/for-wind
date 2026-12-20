@@ -75,6 +75,14 @@ class QuotaLedger:
             conn = sqlite3.connect(str(self.path),
                                    check_same_thread=False)
             conn.execute("PRAGMA journal_mode=WAL")
+            # WAL + NORMAL: commits do not fsync per attempt
+            # (the fsync-per-record stall), while a process
+            # crash still cannot corrupt the ledger. Only an OS
+            # crash/power loss can drop the last quota rows --
+            # acceptable for a free-tier counter, never for
+            # memory/approvals (those keep FULL).
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
             self._create(conn)
             # Prove the file is really a database (corrupt-file case).
             conn.execute("SELECT count(*) FROM router_usage").fetchone()
@@ -94,6 +102,9 @@ class QuotaLedger:
                     pass
             conn = sqlite3.connect(str(self.path),
                                    check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
             self._create(conn)
             return conn
 
@@ -107,6 +118,12 @@ class QuotaLedger:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_router_usage"
             " ON router_usage(provider, day)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_router_usage_ts"
+            " ON router_usage(provider, ts)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_router_usage_model"
+            " ON router_usage(provider, model, day)")
         conn.commit()
 
     def record(self, spec: ProviderSpec, model_id: str, role: Role,
@@ -446,12 +463,69 @@ class Breaker:
 
 
 class HealthStore:
-    """Health + breakers keyed by (provider, model). Thread-safe."""
+    """Health + breakers keyed by (provider, model). Thread-safe.
 
-    def __init__(self) -> None:
+    Breaker disablement (retired / key_invalid / rate_limited /
+    not_served quarantine) persists to a small JSON file when a
+    path is given, so a dead route is not retried after every
+    restart until it fails again. EWMA health stays in memory:
+    yesterday's latency must not win forever."""
+
+    def __init__(self, state_path=None) -> None:
         self._lock = threading.Lock()
         self._health: Dict[Tuple[str, str], Health] = {}
         self._breakers: Dict[Tuple[str, str], Breaker] = {}
+        self._state_path = Path(state_path) if state_path else None
+        self._load_breakers()
+
+    def _load_breakers(self) -> None:
+        if self._state_path is None:
+            return
+        try:
+            import json as _json
+            data = _json.loads(self._state_path.read_text(
+                encoding="utf-8"))
+        except Exception:
+            return  # corrupt/absent state never bricks routing
+        now = time.time()
+        for key, row in (data or {}).items():
+            if "|" not in key or not isinstance(row, dict):
+                continue
+            provider, model = key.split("|", 1)
+            reason = str(row.get("disabled_reason") or "")
+            until = float(row.get("disabled_until") or 0)
+            if not reason:
+                continue
+            if until and until <= now:
+                continue  # quarantine already elapsed
+            breaker = Breaker(state="open",
+                              disabled_reason=reason,
+                              disabled_until=until,
+                              opened_at=float(
+                                  row.get("opened_at") or now))
+            self._breakers[(provider, model)] = breaker
+
+    def _persist_breakers(self) -> None:
+        if self._state_path is None:
+            return
+        try:
+            import json as _json
+            import os as _os
+            with self._lock:
+                data = {
+                    f"{p}|{m}": {
+                        "disabled_reason": b.disabled_reason,
+                        "disabled_until": b.disabled_until,
+                        "opened_at": b.opened_at}
+                    for (p, m), b in self._breakers.items()
+                    if b.disabled_reason}
+            self._state_path.parent.mkdir(parents=True,
+                                          exist_ok=True)
+            tmp = self._state_path.with_suffix(".tmp")
+            tmp.write_text(_json.dumps(data), encoding="utf-8")
+            _os.replace(tmp, self._state_path)
+        except Exception:
+            pass
 
     def health(self, provider: str, model: str) -> Health:
         with self._lock:
@@ -475,6 +549,7 @@ class HealthStore:
         else:
             breaker.on_failure(error_kind or "error",
                                retry_after_s=retry_after_s, now=now)
+        self._persist_breakers()
 
     def reset_provider(self, provider: str) -> None:
         """Key changed: 401 disablement clears for that provider."""
@@ -483,6 +558,7 @@ class HealthStore:
                 if p == provider and \
                         breaker.disabled_reason == "key_invalid":
                     breaker.reset()
+        self._persist_breakers()
 
     def view(self) -> dict:
         with self._lock:

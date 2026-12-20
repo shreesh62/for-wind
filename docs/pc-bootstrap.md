@@ -28,7 +28,8 @@ branching, or the overlay and preserved runtime files are at risk.
    ```bat
    py -3.12 -m venv .venv312   :: only if .venv312 is missing/broken
    .venv312\Scripts\activate
-   pip install -r requirements.txt -r requirements-windows.txt -r requirements-dev.txt
+   pip install -c constraints.txt -r requirements.txt -r requirements-windows.txt -r requirements-dev.txt
+   python packaging\first_run.py --no-input
    ```
 4. Start JARVIS and open the panel:
    ```bat

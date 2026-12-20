@@ -52,6 +52,14 @@ def check_optional() -> dict:
     return status
 
 
+def _restrict(path: Path) -> None:
+    """Best-effort 0600 on .env (no-op where unsupported)."""
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def ensure_env() -> Path:
     """Create .env from .env.example if it doesn't exist."""
     env_path = ROOT / ".env"
@@ -59,6 +67,7 @@ def ensure_env() -> Path:
 
     if env_path.exists():
         print(f"[✓] .env exists at {env_path}")
+        _restrict(env_path)
         return env_path
 
     if example_path.exists():
@@ -72,6 +81,7 @@ def ensure_env() -> Path:
             encoding="utf-8",
         )
         print(f"[✓] Created minimal .env")
+    _restrict(env_path)
     return env_path
 
 
@@ -104,9 +114,14 @@ def prompt_keys(env_path: Path, interactive: bool = True) -> None:
     if not get_current("REMOTE_API_KEY") or get_current("REMOTE_API_KEY") == "change-me":
         import getpass
         val = getpass.getpass(
-            "Set a panel API key (REMOTE_API_KEY, hidden): ").strip()
-        if val:
-            updates["REMOTE_API_KEY"] = val
+            "Set a panel API key (REMOTE_API_KEY, hidden; "
+            "blank = generate one): ").strip()
+        if not val:
+            import secrets as _secrets
+            val = _secrets.token_urlsafe(32)
+            print("[✓] Generated REMOTE_API_KEY in .env "
+                  "(panel auth box)")
+        updates["REMOTE_API_KEY"] = val
     # Provider keys are NOT collected here and never written to
     # .env: paste them once in the panel (Settings -> Model
     # providers) where they go to the OS keychain.

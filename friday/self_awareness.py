@@ -73,26 +73,43 @@ LIMITS: List[str] = [
 _ANSWER_PATTERNS = [
     (r"^(hi|hello|hey|namaste|yo)\b", "greeting"),
     (r"who are you|what are you|your name|tum kaun ho|तुम कौन हो|"
-     r"aap kaun ho|आप कौन हो|are you (jarvis|friday|"
-     r"self.?aware|alive|conscious)", "identity"),
+     r"aap kaun ho|आप कौन हो|tu kon aahes|tu kon ahes|"
+     r"तू कोण आहेस|tumhi kon aahat|तुम्ही कोण आहात|"
+     r"are you (jarvis|friday|self.?aware|alive|conscious)",
+     "identity"),
     (r"what can you do|what do you do|your (capabilities|abilities|"
-     r"powers|features)|help me$|^help$", "capabilities"),
+     r"powers|features)|help me$|^help$|tum kya kar sakte ho|"
+     r"तुम क्या कर सकते हो|tu kay karu shaktos|तू काय करू शकतोस",
+     "capabilities"),
     (r"what (can'?t|cannot) you do|your limits|limitations", "limits"),
     (r"what(?:'s| is) the time|current time|time now|"
      r"what time is it|abhi kitne baje|kitne baje hain|"
-     r"अभी कितने बजे|time kya hai", "time"),
+     r"अभी कितने बजे|time kya hai|aata kiti vajle|kiti vajle|"
+     r"आता किती वाजले|किती वाजले", "time"),
     (r"what(?:'s| is) (the )?date|what day is (it|today)|"
      r"aaj (ki )?date|aaj kya din|आज की तारीख", "date"),
     (r"what do you (remember|know) about me|my name|who am i",
      "memory_self"),
-    (r"how are you|how do you feel", "status"),
+    (r"how are you|how do you feel|kaise ho|कैसे हो|"
+     r"kasa aahes|कसा आहेस", "status"),
     (r"thank(s| you)", "thanks"),
 ]
 _ACT_HINTS = re.compile(
     r"\b(open|close|send|email|message|book|buy|pay|download|"
     r"upload|delete|move|rename|create|write|code|fix|search|"
     r"google|play|schedule|remind|check my|organise|organize|"
-    r"install|run|launch|click|type|fill|submit|order)\b")
+    r"install|run|launch|click|type|fill|submit|order|kholo|"
+    r"khol do|bhejo|bhej do|band karo|chalu karo|dikhao|"
+    r"check karo|check karke|show (me )?my|open my)\b|"
+    r"\b(gmail|inbox|whatsapp|instagram|chrome)\b[^.]*"
+    r"\b(check|khol|open|dikha|batao)\b|खोलो|भेजो|बंद करो|चालू करो")
+_QUESTION_MARKERS = re.compile(
+    r"\b(why|what|how|when|where|who|which|kyun|kaise|kya|"
+    r"kitna|kitni|kab|kaun|kahan|kay|kasa|kiti|kevha|kon|"
+    r"asta|aste|mhanje|sunao|sang|batao|samjhao)\b|"
+    r"\b(tell me|give me|show me|explain|describe)\b|"
+    r"(क्यों|कैसे|क्या|कितना|कब|कौन|कहाँ|काय|कसे|किती|केव्हा|"
+    r"कोण|म्हणजे|सांग|बताओ|सुनाओ|असतं)")
 
 
 @dataclass
@@ -163,7 +180,10 @@ def decide(text: str, *, profile: Any = None, memory: Any = None,
     JARVIS itself, time, greetings and memory; acting is for tasks
     that change or fetch something on the laptop/web."""
     raw = (text or "").strip()
-    low = " ".join(raw.lower().split()).rstrip(".!?")
+    # Keep the question mark: stripping it first made the
+    # general-question branch below dead code, so every
+    # question without a canned pattern became a laptop task.
+    low = " ".join(raw.lower().split()).rstrip(".!")
     # Strip wake address: "hey jarvis, who are you"
     low = re.sub(r"^(hey |ok )?(jarvis|friday)[, ]+", "", low)
     if not low:
@@ -179,9 +199,12 @@ def decide(text: str, *, profile: Any = None, memory: Any = None,
                         router_providers, surface_attached, now),
                 "question JARVIS can answer directly; no laptop "
                 "action needed")
-    if low.endswith("?") and not _ACT_HINTS.search(low):
+    if (low.endswith("?") or _QUESTION_MARKERS.search(low)) \
+            and not _ACT_HINTS.search(low):
         # A general question with no action verb: answer path
-        # (model/memory), never a blind operator task.
+        # (model/memory), never a blind operator task. Subject-
+        # first Indic questions often have no "?" at all (voice
+        # transcripts), so interrogative markers count too.
         return Decision("answer", "question", "",
                         "general question: answer, do not act")
     return Decision("act", "task", "",

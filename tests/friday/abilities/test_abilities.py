@@ -27,7 +27,8 @@ def test_registry_p0_abilities_and_licences():
         assert ability["toggle"], ability
         assert ability["golden_test"], ability
         assert ability["state"] in (
-            "ready", "not_installed", "interface", "toggle_off")
+            "ready", "not_installed", "interface", "toggle_off",
+            "present_unverified")
         assert "groq" not in ability["id"]
     assert "n8n" in view["rejected"]
     assert registry.status("n8n")["state"] == "rejected"
@@ -73,9 +74,8 @@ def test_documents_text_and_office_roundtrip(tmp_path):
                                   ["a", 90], ["b", 80]])
     out = docs.convert(xlsx_path)
     assert "90" in out["markdown"]
-    with pytest.raises(AbilityUnavailable):
-        docs.convert(tmp_path / "x.pdf") \
-            if not (tmp_path / "x.pdf").exists() else None
+    with pytest.raises(FileNotFoundError):
+        docs.convert(tmp_path / "missing.pdf")
     pdf = tmp_path / "x.pdf"
     pdf.write_bytes(b"%PDF-fake")
     try:

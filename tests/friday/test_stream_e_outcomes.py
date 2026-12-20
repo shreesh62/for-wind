@@ -201,7 +201,7 @@ def test_terminal_outcome_real_output(tmp_path):
     assert "stream-e-outcome" in out["answer"], out
 
 
-def test_cloud_sync_outcome_notifies_ready(tmp_path):
+def test_cloud_sync_outcome_claims_ready_task(tmp_path):
     panel = make_panel(tmp_path)
     panel.cloud_queue.enqueue("open gmail", kind="gui")
     panel.cloud_queue._conn.execute(
@@ -210,10 +210,12 @@ def test_cloud_sync_outcome_notifies_ready(tmp_path):
     panel.cloud_client = SimpleNamespace(
         sync=lambda: {"status": "ok", "pulled": 1})
     panel.daemon._maintenance_tick()
-    notes = panel.scheduler.notifications()
-    assert any("Cloud tasks ready" in n["title"] for n in notes)
-    # Peek only: task not stranded in executing.
-    assert panel.cloud_queue.list()[0].status == "ready_gui"
+    cloud = panel.daemon.maintenance_state["last"]["done"]["cloud"]
+    assert cloud["sync"] == {"status": "ok", "pulled": 1}
+    assert cloud["claimed"], cloud
+    # Governed claim path completes the queue row; it is not left
+    # ready/executing for a duplicate wake-sync replay.
+    assert panel.cloud_queue.list()[0].status == "done"
 
 
 def test_kill_outcome_legacy_bridge_never_called(tmp_path):

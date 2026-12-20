@@ -8,7 +8,7 @@ The bridge:
 1. Wraps existing AutomationServices with FridayEngine (verified actions)
 2. Paste-key router adapter powers LLM calls
 3. Routes via RequestRouter (JARVIS vs FRIDAY mode)
-4. Preserves ALLOW_LEGACY_FALLBACK=1 behavior
+4. Legacy automation fallback retired (quarantine)
 
 Usage in main.py:
     from friday.bridge import FridayBridge
@@ -93,7 +93,7 @@ def _run_async_bounded(coro_factory: Callable[[], Any], timeout: float = 45.0):
 class BridgeConfig:
     """Configuration for the bridge layer."""
 
-    allow_legacy_fallback: bool = True
+    allow_legacy_fallback: bool = False
     use_nvidia_primary: bool = True
     verify_actions: bool = True
     allow_unverified: bool = False
@@ -141,9 +141,9 @@ class FridayBridge:
         kernel: Optional[Any] = None,
         memory: Optional[Any] = None,
     ) -> None:
-        self._config = config or BridgeConfig(
-            allow_legacy_fallback=os.getenv("ALLOW_LEGACY_FALLBACK", "1") == "1",
-        )
+        # Legacy automation fallback is retired: singular
+        # operator/conversation paths only.
+        self._config = config or BridgeConfig()
         self._automation = automation_services
         self._state_cache = state_cache
         self._llm_callable = llm_callable
@@ -496,18 +496,10 @@ class FridayBridge:
         return self._execute_multi_step(text, automation)
 
     def _legacy_execute(self, text: str, automation) -> str:
-        """Fallback to legacy automation planner."""
-        if automation:
-            try:
-                from automation.planner import AutomationPlanner
-                planner = AutomationPlanner(automation)
-                return planner.execute(text)
-            except Exception:
-                pass
-
+        """Retired legacy automation planner: never resurrect
+        the quarantined automation/ tree. Honest failure."""
         if self._llm_callable:
             return self._llm_callable(text)
-
         return "Could not execute command."
 
     def _dispatch_to_automation(self, text: str, automation) -> str:

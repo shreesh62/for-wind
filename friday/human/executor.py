@@ -465,11 +465,15 @@ class HumanOperator:
                 if not allowed:
                     return StepResult(
                         step, False,
-                        f"double-submit guard: identical form "
-                        f"submission already {state} (idempotency "
-                        f"key {submit_key}); verify the result "
-                        "before resubmitting, a repeat would create "
-                        "a duplicate", attempt), ""
+                        f"double-submit guard: identical submission "
+                        f"already {state} within the last "
+                        f"{self.submit_guard.ttl_s / 60:g} minutes "
+                        f"(idempotency key {submit_key}); an "
+                        "identical repeat (same message/form) is "
+                        "refused inside that window so it cannot "
+                        "duplicate -- verify the result, change the "
+                        "text, or wait for the window to expire",
+                        attempt), ""
             try:
                 output = self._act(step, before, fuzzy=attempt > 1)
             except LookupError as exc:
@@ -641,7 +645,41 @@ class HumanOperator:
                         "composer already holds an unsent draft; "
                         "refusing to overwrite it -- send or clear "
                         "it first, then ask again")
-            self.surface.type_text(element, step.text)
+            from friday.human.surfaces import submit_keys_in
+            if submit_keys_in(step.text) and not getattr(
+                    step, "allow_submit_keys", False):
+                raise RuntimeError(
+                    "refusing to type newline/tab/control into "
+                    f"{step.target or 'focused field'}: it acts as "
+                    "Enter/Tab and can submit mid-type; segment "
+                    "the step or set allow_submit_keys behind a "
+                    "confirm gate")
+            if submit_keys_in(step.text):
+                # Confirmed submit keys: surfaces that understand
+                # the flag handle field-fill vs keyboard correctly;
+                # legacy surfaces get explicit segmentation (text
+                # runs typed, Enter/Tab pressed as named keys).
+                import inspect as _inspect
+                try:
+                    params = _inspect.signature(
+                        self.surface.type_text).parameters
+                except (TypeError, ValueError):
+                    params = {}
+                if "allow_submit_keys" in params:
+                    self.surface.type_text(
+                        element, step.text, allow_submit_keys=True)
+                else:
+                    import re as _re2
+                    for chunk in _re2.split(r"(\r\n|\n|\r|\t)",
+                                            step.text):
+                        if chunk in ("\n", "\r", "\r\n"):
+                            self.surface.press_key("Enter")
+                        elif chunk == "\t":
+                            self.surface.press_key("Tab")
+                        elif chunk:
+                            self.surface.type_text(element, chunk)
+            else:
+                self.surface.type_text(element, step.text)
         elif action == "key":
             self.surface.press_key(step.target or step.text)
         elif action == "scroll":

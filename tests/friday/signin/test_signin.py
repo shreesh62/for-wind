@@ -319,10 +319,19 @@ def fixture_site():
 @pytest.fixture()
 def browser_surface():
     from friday.human.surfaces import BrowserSurface
+    pw = None
     try:
         pw = playwright.sync_playwright().start()
         browser = pw.chromium.launch(headless=True)
     except Exception as exc:  # browser binary unavailable
+        # Playwright sync API installs a running-loop context in
+        # this thread; failing to stop it poisons later asyncio.run
+        # tests in the same process.
+        if pw is not None:
+            try:
+                pw.stop()
+            except Exception:
+                pass
         pytest.skip(f"chromium unavailable: {exc}")
     page = browser.new_page()
     yield BrowserSurface(page, allow_localhost=True), page
@@ -655,10 +664,14 @@ def test_identity_oneclick_and_chooser_exact_match():
     home = obs("Inbox Compose Search mail bob@example.com",
                [el("Sign out")], url="https://mail.google.com/",
                title="Gmail")
-    surface = FakeSurface([page, home])
+    # A chooser/one-click JARVIS did not initiate is never
+    # clicked: the executor first opens the service itself, and
+    # only the chooser from that own flow may be clicked.
+    surface = FakeSurface([page, page, home])
     result = SignInExecutor(surface, broker, profile).sign_in(
         "gmail", username="bob@example.com")
     assert result.status == "signed_in", result.to_dict()
+    assert surface.actions[0][0] == "open"
     assert ("click", "Continue as bob@example.com") in surface.actions
     # Wrong-account one-click only: never clicked.
     surface = FakeSurface([obs(
@@ -668,7 +681,7 @@ def test_identity_oneclick_and_chooser_exact_match():
     result = SignInExecutor(surface, broker, profile).sign_in(
         "gmail", username="bob@example.com")
     assert result.status == "needs_choice"
-    assert surface.actions == []
+    assert not any(a[0] == "click" for a in surface.actions)
     # Chooser substring is not a match.
     chooser = obs("Choose an account alicebob@example.com",
                   [el("alicebob@example.com")],
@@ -677,7 +690,7 @@ def test_identity_oneclick_and_chooser_exact_match():
     result = SignInExecutor(surface, broker, profile).sign_in(
         "gmail", username="bob@example.com")
     assert result.status == "needs_choice"
-    assert surface.actions == []
+    assert not any(a[0] == "click" for a in surface.actions)
 
 
 def test_username_not_typed_before_injectability():

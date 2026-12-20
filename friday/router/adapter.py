@@ -91,6 +91,19 @@ def urllib_transport(method: str, url: str,
             latency_s=time.monotonic() - started)
 
 
+class StreamError(RuntimeError):
+    """Stream failure carrying HTTP status/detail/headers so the
+    router classifies it exactly like a sync failure (breaker
+    quarantine, ledger, lifecycle) instead of a generic string."""
+
+    def __init__(self, detail: str, *, status: int = 0,
+                 headers: Optional[Dict[str, str]] = None):
+        super().__init__(detail)
+        self.detail = detail
+        self.status = status
+        self.headers = headers or {}
+
+
 def parse_sse_lines(lines):
     """OpenAI SSE -> content deltas. Reasoning deltas dropped
     (thinking-off quirks already set; never speak reasoning)."""
@@ -111,7 +124,12 @@ def parse_sse_lines(lines):
             err = obj["error"]
             msg = err.get("message", "") if isinstance(err, dict) \
                 else str(err)
-            raise RuntimeError(f"stream error: {msg[:160]}")
+            code = err.get("code", 0) if isinstance(err, dict) else 0
+            try:
+                status = int(code)
+            except (TypeError, ValueError):
+                status = 0
+            raise StreamError(redact(str(msg))[:300], status=status)
         for choice in (obj.get("choices") or []):
             delta = choice.get("delta") or {}
             content = delta.get("content")
@@ -132,14 +150,31 @@ def urllib_stream_transport(url, headers, payload, timeout_s):
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             if resp.status != 200:
-                raise RuntimeError(
-                    f"stream HTTP {resp.status}")
+                raise StreamError(
+                    f"stream HTTP {resp.status}",
+                    status=resp.status,
+                    headers=dict(resp.headers or {}))
             yield from parse_sse_lines(resp)
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"stream HTTP {exc.code}") from None
+        # Read the error body: "data policy" in it is what lets
+        # the router quarantine the model instead of retrying
+        # the dead route on every question.
+        try:
+            raw = exc.read().decode("utf-8", "replace")
+        except Exception:
+            raw = ""
+        raise StreamError(
+            _error_detail(TransportResponse(
+                status=exc.code, body=_maybe_json(raw),
+                text=raw)) or f"stream HTTP {exc.code}",
+            status=exc.code,
+            headers=dict(exc.headers or {})) from None
+    except StreamError:
+        raise
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise RuntimeError(
-            f"stream transport {type(exc).__name__}") from None
+        raise StreamError(
+            f"stream transport {type(exc).__name__}",
+            status=0) from None
 
 
 def _maybe_json(raw: str) -> Any:

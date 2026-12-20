@@ -1,11 +1,22 @@
-"""WebSocket route — real-time event stream."""
+"""WebSocket route — real-time event stream (legacy /api/ws).
+
+Commands execute through the same singular path as
+/api/command, in a threadpool, so a long command never blocks
+the event loop (kill/pause/health stay reachable). Auth:
+X-API-Key header or Sec-WebSocket-Protocol preferred; legacy
+?token= still accepted for the existing Tauri client. Failed
+auth is rate-limited via the shared bounded limiter.
+"""
 
 from __future__ import annotations
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from starlette.concurrency import run_in_threadpool
 
 from friday.api.dependencies import verify_ws_token
-from friday.api.routes.commands import legacy_command_refusal
+from friday.api.singular import execute_text
+
+MAX_COMMAND_CHARS = 4000
 
 
 def build_router(ctx) -> APIRouter:
@@ -14,25 +25,19 @@ def build_router(ctx) -> APIRouter:
 
     @router.websocket("/api/ws")
     async def websocket_endpoint(websocket: WebSocket):
-        """Real-time event stream.
-
-        Auth: ?token=<API_KEY> query param.
-
-        Client → Server messages:
-            {"type": "command", "text": "...", "wake_word": null}
-            {"type": "ping"}
-
-        Server → Client messages:
-            {"type": "command_response", "data": {...}}
-            {"type": "command_completed", "data": {...}}
-            {"type": "notification", "data": {...}}
-            {"type": "pong"}
-        """
-        if not verify_ws_token(websocket, ctx.api_key):
+        if not verify_ws_token(
+                websocket, ctx.api_key,
+                limiter=getattr(ctx, "auth_limiter", None),
+                cors_origins=getattr(ctx, "cors_origins", None)):
             await websocket.close(code=4001, reason="Invalid token")
             return
 
-        await websocket.accept()
+        # Echo the non-token subprotocol when the client offered
+        # one (browser clients send ["jarvis", "<token>"]).
+        protocols = [p.strip() for p in websocket.headers.get(
+            "sec-websocket-protocol", "").split(",") if p.strip()]
+        await websocket.accept(
+            subprotocol="jarvis" if "jarvis" in protocols else None)
         ctx.ws_clients.append(websocket)
 
         try:
@@ -40,9 +45,6 @@ def build_router(ctx) -> APIRouter:
                 try:
                     data = await websocket.receive_json()
                 except ValueError:
-                    # Malformed JSON must not crash the handler
-                    # (Stream A probe: JSONDecodeError escaped and
-                    # dropped the socket with no close code).
                     await websocket.send_json({
                         "type": "error",
                         "data": {"detail": "message must be a "
@@ -64,29 +66,43 @@ def build_router(ctx) -> APIRouter:
                             "data": {"detail": "command text "
                                                "must be a string"}})
                         continue
-                    wake_word = data.get("wake_word")
-                    refusal = legacy_command_refusal(ctx, text) \
-                        if text else None
-                    if refusal:
+                    if len(text) > MAX_COMMAND_CHARS:
                         await websocket.send_json({
                             "type": "command_response",
-                            "data": {"ok": False, "text": refusal,
-                                     "error": refusal},
-                        })
-                    elif ctx.bridge and text:
-                        result = ctx.bridge.process(text, wake_word=wake_word)
+                            "data": {"ok": False,
+                                     "text": "command too long "
+                                             "(4000 char limit)",
+                                     "error": "command too long"}})
+                        continue
+                    if not text.strip():
                         await websocket.send_json({
                             "type": "command_response",
-                            "data": {
-                                "ok": True,
-                                "text": result.response,
-                                "mode": result.mode.value,
-                                "complexity": int(result.complexity),
-                            },
-                        })
-
+                            "data": {"ok": False, "text": "",
+                                     "error": "empty command"}})
+                        continue
+                    result = await run_in_threadpool(
+                        execute_text, ctx, text,
+                        wake_word=data.get("wake_word"),
+                        session="legacy-ws")
+                    await websocket.send_json({
+                        "type": "command_response",
+                        "data": {
+                            "ok": bool(result.get("ok")),
+                            "text": result.get("text", ""),
+                            "error": result.get("error"),
+                            "mode": result.get("mode", "jarvis"),
+                            "complexity": int(
+                                result.get("complexity", 0)),
+                            "status": result.get("status", ""),
+                        },
+                    })
                 elif msg_type == "ping":
                     await websocket.send_json({"type": "pong"})
+                else:
+                    await websocket.send_json({
+                        "type": "error",
+                        "data": {"detail": f"unknown message type "
+                                           f"{msg_type!r}"}})
 
         except WebSocketDisconnect:
             pass

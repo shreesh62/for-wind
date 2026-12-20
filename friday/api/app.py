@@ -1,21 +1,13 @@
-"""JARVIS API — FastAPI backend for desktop and mobile clients.
+"""JARVIS API — FastAPI backend assembly.
 
-API-first architecture (ADR-017). All business logic in the backend.
-Frontends are thin clients that consume these contracts.
+Singular architecture: PanelState is the composition root;
+legacy routers (/api/command, /api/memory, /api/ws, ...) are
+compatibility surfaces over the same panel/conversation/
+profile-memory, not parallel brains. See friday/api/singular.py.
 
-Structure:
-    friday/api/  (historical package name; product is JARVIS)
-    ├── app.py            ← this file (assembly)
-    ├── dependencies.py   ← AppContext, auth
-    ├── schemas/          ← Pydantic contracts
-    └── routes/           ← modular routers
-
-Consumed by:
-- Future desktop app (localhost)
-- Future mobile app (remote, authenticated)
-
-Auth: X-API-Key header (REST), ?token= (WebSocket)
-Docs: auto-generated at /docs (OpenAPI)
+Auth: X-API-Key header (REST); WebSocket prefers X-API-Key /
+Sec-WebSocket-Protocol, legacy ?token= still accepted.
+Docs: /docs only when JARVIS_ENABLE_DOCS=1 (root / says so).
 """
 
 from __future__ import annotations
@@ -24,11 +16,13 @@ import os
 import time
 from contextlib import asynccontextmanager
 from typing import Optional
+from urllib.parse import urlparse
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from friday.api.dependencies import AppContext, make_auth_dependency
+from friday.api.dependencies import (
+    AppContext, AuthFailureLimiter, make_auth_dependency)
 from friday.api.routes import (
     commands as commands_routes,
     status as status_routes,
@@ -40,6 +34,51 @@ from friday.api.routes import (
     panel as panel_routes,
 )
 
+MAX_BODY_BYTES = 1_000_000
+
+_DEFAULT_CORS = [
+    "http://127.0.0.1:8801",
+    "http://localhost:8801",
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+    "tauri://localhost",
+    "http://tauri.localhost",
+]
+_LOOPBACK = ("127.0.0.1", "localhost", "::1", "tauri.localhost")
+
+
+def validate_cors_origins(raw: str) -> list:
+    """Validate env-supplied CORS origins; drop unsafe entries.
+
+    Rules: exact scheme://host[:port] only (no wildcard, path,
+    query, fragment or userinfo); plain http only for loopback/
+    Tauri; https anywhere else. Invalid entries are dropped
+    with a warning, never silently widened.
+    """
+    origins = []
+    for entry in raw.split(","):
+        origin = entry.strip()
+        if not origin:
+            continue
+        parsed = urlparse(origin)
+        ok = (
+            origin != "*"
+            and parsed.scheme in ("http", "https", "tauri")
+            and bool(parsed.hostname)
+            and not parsed.username and not parsed.password
+            and parsed.path in ("", "/")
+            and not parsed.query and not parsed.fragment
+            and (parsed.scheme != "http"
+                 or parsed.hostname in _LOOPBACK)
+        )
+        if ok:
+            origins.append(origin.rstrip("/"))
+        else:
+            print(f"[⚠] CORS: ignoring invalid/unsafe origin "
+                  f"{origin!r} (exact https origin, or http "
+                  "loopback only)")
+    return origins
+
 
 def create_jarvis_api(
     bridge=None,
@@ -50,37 +89,38 @@ def create_jarvis_api(
 ) -> FastAPI:
     """Create the JARVIS FastAPI application.
 
-    Args:
-        bridge: command execution bridge
-        memory: memory access
-        model_router: ModelRouter for model info
-        api_key: Required API key (defaults to REMOTE_API_KEY env)
-
-    Returns:
-        Configured FastAPI app
+    Production passes an explicit PanelState (panel_injected);
+    without one a default PanelState is built for the panel
+    routes and legacy routers keep compatibility behaviour.
     """
+    limiter = AuthFailureLimiter()
+    _cors_env = (os.getenv("JARVIS_CORS_ORIGINS", "")
+                 or os.getenv("FRIDAY_CORS_ORIGINS", "")).strip()
+    cors_origins = validate_cors_origins(_cors_env) \
+        if _cors_env else list(_DEFAULT_CORS)
     ctx = AppContext(
         bridge=bridge,
         memory=memory,
         model_router=model_router,
-        api_key=api_key if api_key is not None else os.getenv("REMOTE_API_KEY", ""),
+        api_key=api_key if api_key is not None
+        else os.getenv("REMOTE_API_KEY", ""),
         start_time=time.time(),
-        panel=panel if panel is not None else panel_routes.PanelState(),
+        panel=panel if panel is not None
+        else panel_routes.PanelState(),
+        panel_injected=panel is not None,
+        cors_origins=cors_origins,
+        auth_limiter=limiter,
     )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
-        # Background daemon owns scheduler/watchers/heartbeat/
-        # maintenance/control loops: supervised crash restart,
-        # pause/kill governed, idle-budgeted. First tick after
-        # the interval so tests never fire real work.
         panel = ctx.panel
         try:
             panel.daemon.start(acquire_lock=True,
                                first_tick_delay=True)
         except Exception as exc:
-            # Another daemon owns this profile: panel still serves,
-            # scheduler runs in exactly one process (C-C1).
+            # Another daemon owns this profile: panel still
+            # serves, scheduler runs in exactly one process.
             panel.daemon_lock_error = str(exc)
         try:
             yield
@@ -90,7 +130,8 @@ def create_jarvis_api(
     _docs = os.getenv("JARVIS_ENABLE_DOCS") == "1"
     app = FastAPI(
         title="JARVIS API",
-        description="JARVIS personal assistant — backend for desktop and mobile clients",
+        description="JARVIS personal assistant — backend for "
+                    "desktop and mobile clients",
         version="0.1.0",
         lifespan=lifespan,
         docs_url="/docs" if _docs else None,
@@ -98,38 +139,19 @@ def create_jarvis_api(
         openapi_url="/openapi.json" if _docs else None,
     )
 
-    # CORS: localhost/Tauri origins by default; widen only via explicit env
-    # list (comma-separated) for e.g. a mobile dashboard on the LAN.
-    _cors_env = (os.getenv("JARVIS_CORS_ORIGINS", "")
-                 or os.getenv("FRIDAY_CORS_ORIGINS", "")).strip()
-    _cors_origins = (
-        [o.strip() for o in _cors_env.split(",")
-         if o.strip() and o.strip() != "*"]
-        if _cors_env
-        else [
-            "http://127.0.0.1:8801",
-            "http://localhost:8801",
-            "http://127.0.0.1:5173",
-            "http://localhost:5173",
-            "tauri://localhost",
-            "http://tauri.localhost",
-        ]
-    )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=_cors_origins,
+        allow_origins=cors_origins,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE",
+                       "OPTIONS"],
+        allow_headers=["X-API-Key", "Content-Type",
+                       "Authorization"],
     )
 
-    # Store context on app state for introspection
     app.state.ctx = ctx
+    auth = make_auth_dependency(ctx.api_key, limiter=limiter)
 
-    # Build auth dependency bound to this api_key
-    auth = make_auth_dependency(ctx.api_key)
-
-    # Register modular routers
     app.include_router(status_routes.build_router(ctx, auth))
     app.include_router(commands_routes.build_router(ctx, auth))
     app.include_router(memory_routes.build_router(ctx, auth))
@@ -143,11 +165,11 @@ def create_jarvis_api(
     @app.middleware("http")
     async def _guard(request, call_next):
         from fastapi.responses import JSONResponse
-        # CSRF/origin: state-changing cross-origin requests refused
-        # even in unauthenticated-local mode (B-C10).
+        # CSRF/origin: state-changing cross-origin requests
+        # refused even in unauthenticated-local mode (B-C10).
         if request.method not in ("GET", "HEAD", "OPTIONS"):
             origin = request.headers.get("origin", "")
-            if origin and origin not in _cors_origins:
+            if origin and origin not in cors_origins:
                 return JSONResponse(
                     {"detail": "cross-origin state change refused"},
                     status_code=403)
@@ -156,22 +178,27 @@ def create_jarvis_api(
                     {"detail": "cross-site state change refused"},
                     status_code=403)
         length = request.headers.get("content-length")
-        if length and length.isdigit() and int(length) > 1_000_000:
+        if length and length.isdigit() \
+                and int(length) > MAX_BODY_BYTES:
             return JSONResponse(
                 {"detail": "request body too large (1 MB limit)"},
                 status_code=413)
         if request.method not in ("GET", "HEAD", "OPTIONS"):
-            body = await request.body()
-            if len(body) > 1_000_000:
-                return JSONResponse(
-                    {"detail": "request body too large (1 MB limit)"},
-                    status_code=413)
-            # A malformed JSON body must never execute a no-body
-            # state-changing endpoint (kill, voice/start,
-            # onboarding/complete, jobs/run-due, ...): FastAPI
-            # ignores the body there, so without this guard
-            # garbage bytes still performed the action (Stream A
-            # endpoint-matrix probe).
+            # Stream the body with a hard cap: a chunked upload
+            # without Content-Length must not be buffered whole
+            # before the limit is checked.
+            chunks, total = [], 0
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > MAX_BODY_BYTES:
+                    return JSONResponse(
+                        {"detail": "request body too large "
+                                   "(1 MB limit)"},
+                        status_code=413)
+                chunks.append(chunk)
+            body = b"".join(chunks)
+            # Malformed JSON must never execute a no-body
+            # state-changing endpoint (kill, voice/start, ...).
             ctype = request.headers.get("content-type", "")
             if body.strip() and "json" in ctype.lower():
                 import json as _json
@@ -186,10 +213,8 @@ def create_jarvis_api(
                 return {"type": "http.request", "body": body,
                         "more_body": False}
             request._receive = _receive
+            request._body = body
         response = await call_next(request)
-        # CSP on every response (Stream D: root/API had none).
-        # The panel page sets its own wider policy first, so
-        # setdefault preserves it; API JSON needs no sources.
         if not request.url.path.startswith(("/docs", "/redoc")):
             response.headers.setdefault(
                 "Content-Security-Policy",

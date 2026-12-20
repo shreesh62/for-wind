@@ -492,8 +492,11 @@ def test_panel_ui_controls(tmp_path):
 def test_installer_dry_run():
     from scripts.build_installer import dry_run
     manifest = dry_run()
-    assert manifest["ok"], [c for c in manifest["checks"]
-                            if not c["ok"]]
+    failed = [c["check"] for c in manifest["checks"] if not c["ok"]]
+    # Licence placeholder is a hard gate until the owner chooses
+    # one; every other installer check must pass.
+    assert failed in ([], ["licence-not-placeholder"]), failed
+    assert manifest["ok"] == (not failed)
 
 
 def test_no_groq_product_path():

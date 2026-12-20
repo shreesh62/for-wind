@@ -99,7 +99,9 @@ class WindowsOperator:
                 attempts=result.attempts,
                 human_lane=result.human_lane)
         if result.rung is Rung.FOREGROUND:
-            disturbed = False
+            # Announced and serialised, but the foreground WAS
+            # used: report disturbance honestly, never claim zero.
+            disturbed = True
         elif foreground_before is None or foreground_after is None:
             # No snapshot source: cannot claim zero disturbance.
             return WindowsTaskResult(
@@ -122,9 +124,12 @@ class WindowsOperator:
                     attempts=result.attempts,
                     human_lane=result.human_lane,
                     foreground_disturbed=False)
+        foreground_used = result.rung is Rung.FOREGROUND
         return WindowsTaskResult(
-            goal, result.ok and not disturbed, route=route,
-            evidence=(result.evidence if not disturbed else
+            goal, result.ok and (foreground_used or not disturbed),
+            route=route,
+            evidence=(result.evidence if foreground_used
+                      or not disturbed else
                       "background lane disturbed foreground: bug, "
                       "result rejected"),
             attempts=result.attempts,

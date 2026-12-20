@@ -32,43 +32,92 @@ class Surface(Protocol):
     def observe(self) -> Observation: ...
     def open(self, target: str) -> None: ...        # URL or app name
     def click(self, element: Element) -> None: ...
-    def type_text(self, element: Optional[Element], text: str) -> None: ...
+    def type_text(self, element: Optional[Element], text: str,
+                  *, allow_submit_keys: bool = False) -> None: ...
     def press_key(self, key: str) -> None: ...
     def scroll(self, direction: str = "down", amount: int = 3) -> None: ...
     def screenshot(self) -> str: ...                # returns a ref/path
 
 
+def _parse_inet_aton(host: str):
+    """Parse every IPv4 spelling inet_aton/Chrome accepts: dotted
+    decimal, short forms (127.1), single integer, and hex (0x7f.1,
+    0x7f000001) / octal (0177.0.0.1, 127.000.0.1) parts. Returns
+    an IPv4Address or None if the host is not a numeric form."""
+    import ipaddress
+    host = (host or "").strip().lower().rstrip(".")
+    if not host or ":" in host:
+        return None
+    parts = host.split(".")
+    if len(parts) > 4:
+        return None
+    values = []
+    for part in parts:
+        if not part:
+            return None
+        try:
+            if part.startswith("0x"):
+                value = int(part, 16)
+            elif len(part) > 1 and part.startswith("0") \
+                    and part.isdigit():
+                value = int(part, 8)
+            elif part.isdigit():
+                value = int(part, 10)
+            else:
+                return None
+        except ValueError:
+            return None
+        values.append(value)
+    for value in values[:-1]:
+        if value > 255:
+            return None
+    last_bits = 8 * (5 - len(values))
+    if values[-1] >= (1 << last_bits):
+        return None
+    addr = values[-1]
+    for i, value in enumerate(values[:-1]):
+        addr |= value << (24 - 8 * i)
+    return ipaddress.IPv4Address(addr)
+
+
+def _numeric_looking(host: str) -> bool:
+    parts = host.rstrip(".").split(".")
+    return all(p and (p.isdigit() or p.startswith("0x"))
+               for p in parts)
+
+
 def _is_loopback_host(host: str) -> bool:
     """Loopback in every spelling a URL parser accepts: localhost.,
-    127.1, 0.0.0.0, ::1, and the integer form 2130706433. The
+    127.1, 0.0.0.0, ::1, 2130706433, 0x7f000001, 0177.0.0.1. The
     operator must not be aimed at JARVIS's own local API."""
     import ipaddress
     host = (host or "").strip().lower().rstrip(".")
     if host in ("localhost",) or host.endswith(".localhost"):
         return True
+    ip = _parse_inet_aton(host)
+    if ip is not None:
+        return ip.is_loopback or ip.is_unspecified
     try:
-        return ipaddress.ip_address(host).is_loopback or \
-            ipaddress.ip_address(host).is_unspecified
+        parsed = ipaddress.ip_address(host.split("%")[0])
     except ValueError:
-        pass
-    if host.isdigit():                     # inet_aton integer form
-        try:
-            return ipaddress.ip_address(int(host)).is_loopback
-        except ValueError:
-            return False
-    parts = host.split(".")                # 127.1 short form
-    if len(parts) == 2 and parts[0] == "127" and parts[1].isdigit():
-        return True
-    return False
+        return False
+    return parsed.is_loopback or parsed.is_unspecified
 
 
 def ssrf_refusal(target: str) -> Optional[str]:
-    """Operator-open SSRF guard (Stream D): the browser hand must
-    never be aimed at loopback (JARVIS's own API), link-local
-    cloud-metadata (169.254.0.0/16, fe80::/10), unspecified, or
-    metadata hostnames, in any spelling a URL parser accepts.
-    Returns a refusal reason or None. Non-URL targets (app
-    names) return None; scheme policy lives in the surfaces."""
+    """Operator-open SSRF guard: the browser/desktop hand must
+    never be aimed at a non-global address -- loopback (JARVIS's
+    own API), private LAN (10/8, 172.16/12, 192.168/16, CGNAT),
+    link-local cloud-metadata (169.254.0.0/16, fe80::/10),
+    unspecified/reserved -- in any inet_aton spelling, nor at
+    metadata/mDNS/intranet hostnames. Returns a refusal reason or
+    None. Non-URL targets (app names) return None; scheme policy
+    lives in the surfaces/composite.
+
+    Not covered, honestly: a public hostname whose DNS resolves
+    (or rebinds) to a private address. That needs resolve-and-pin
+    or a navigation-time check inside Chrome; this guard does not
+    claim it."""
     from urllib.parse import urlparse
     import ipaddress
     if not isinstance(target, str):
@@ -80,29 +129,50 @@ def ssrf_refusal(target: str) -> Optional[str]:
     if not host:
         return "URL has no host"
     if host in ("metadata.google.internal", "metadata") or \
-            host.endswith(".metadata.google.internal"):
-        return (f"refusing to open cloud-metadata host {host} "
+            host.endswith((".metadata.google.internal",
+                           ".local", ".internal", ".home.arpa")):
+        return (f"refusing to open metadata/intranet host {host} "
                 "from the operator (SSRF guard)")
     if _is_loopback_host(host):
         return ("refusing to open localhost/loopback from the "
                 "operator (own API protection, SSRF guard)")
-    candidates = [host]
-    if host.isdigit():
+    ip = _parse_inet_aton(host)
+    if ip is None and _numeric_looking(host):
+        return (f"refusing to open malformed numeric host {host} "
+                "from the operator (SSRF guard)")
+    if ip is None:
         try:
-            candidates.append(str(ipaddress.ip_address(int(host))))
+            ip = ipaddress.ip_address(host.split("%")[0])
         except ValueError:
-            pass
-    for cand in candidates:
-        try:
-            ip = ipaddress.ip_address(cand)
-        except ValueError:
-            continue
-        if ip.is_link_local or ip.is_unspecified or ip.is_loopback:
-            return (f"refusing to open link-local/metadata "
-                    f"address {host} from the operator "
-                    "(SSRF guard)")
+            ip = None
+    if ip is not None and not ip.is_global:
+        return (f"refusing to open non-global address {host} "
+                f"({ip}) from the operator: private/LAN/metadata "
+                "targets are not operator destinations (SSRF guard)")
     return None
 
+
+
+def submit_keys_in(text: str) -> str:
+    """Newline/tab/control characters that act as Enter/Tab (or
+    worse) when typed into a focused app. Typing them raw can
+    submit a draft/form mid-type; callers must opt in explicitly
+    with allow_submit_keys tied to a confirm gate, or segment."""
+    return "".join(sorted({ch for ch in (text or "")
+                           if ch in "\n\r\t" or ord(ch) < 0x20}))
+
+
+def _refuse_submit_keys(text: str, allow: bool, where: str) -> None:
+    bad = submit_keys_in(text)
+    if bad and not allow:
+        names = ", ".join(
+            {"\n": "newline", "\r": "carriage-return",
+             "\t": "tab"}.get(ch, f"control U+{ord(ch):04X}")
+            for ch in bad)
+        raise SurfaceUnavailable(
+            f"refusing to type {names} into {where}: it would act "
+            "as Enter/Tab and can submit mid-type. Segment the "
+            "text or pass allow_submit_keys behind a confirm gate.")
 
 # ---------------------------------------------------------------- browser
 class BrowserSurface:
@@ -130,7 +200,8 @@ class BrowserSurface:
     def connect_cdp(cls, endpoint: str, *,
                     profile_label: str = "",
                     is_dedicated_fallback: bool = False,
-                    verify_fn=None) -> "BrowserSurface":
+                    verify_fn=None,
+                    playwright_factory=None) -> "BrowserSurface":
         from friday.actions.chrome_profiles import (
             ChromeProfileError, verify_cdp_is_real_chrome)
         verify = verify_fn or verify_cdp_is_real_chrome
@@ -138,22 +209,38 @@ class BrowserSurface:
             verify(endpoint)
         except ChromeProfileError as exc:
             raise SurfaceUnavailable(str(exc)) from exc
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError as exc:
-            raise SurfaceUnavailable(
-                "playwright not installed; browser surface unavailable"
-            ) from exc
-        pw = sync_playwright().start()
+        if playwright_factory is not None:
+            pw = playwright_factory()
+        else:
+            try:
+                from playwright.sync_api import sync_playwright
+            except ImportError as exc:
+                raise SurfaceUnavailable(
+                    "playwright not installed; browser surface "
+                    "unavailable") from exc
+            pw = sync_playwright().start()
         # Playwright API naming only; endpoint verified real Chrome.
         browser = pw.chromium.connect_over_cdp(endpoint)
-        contexts = browser.contexts
-        page = (contexts[0].pages[0] if contexts and contexts[0].pages
-                else browser.new_context().new_page())
+        contexts = list(getattr(browser, "contexts", None) or [])
+        if not contexts:
+            raise SurfaceUnavailable(
+                "verified Chrome endpoint exposes no browser "
+                "context; refusing to create a fresh context and "
+                "label it as the real profile")
+        # JARVIS works in its OWN new tab inside the real profile's
+        # existing default context (same logins). It never reuses
+        # the user's existing tab (open() would navigate it away)
+        # and never new_context(), which is not the logged-in
+        # profile context.
+        context = contexts[0]
+        page = context.new_page()
         surface = cls(page, profile_label=profile_label or
                       "Real Chrome profile (verified CDP endpoint)",
                       is_dedicated_fallback=is_dedicated_fallback)
         surface._pw = pw  # keep alive
+        surface._browser = browser
+        surface._context = context
+        surface._own_tab = True
         return surface
 
     @classmethod
@@ -255,13 +342,18 @@ class BrowserSurface:
     def click(self, element: Element) -> None:
         self._locator(element).click()
 
-    def type_text(self, element: Optional[Element], text: str) -> None:
+    def type_text(self, element: Optional[Element], text: str,
+                  *, allow_submit_keys: bool = False) -> None:
         page = self._require_page()
         if element is not None:
+            # fill() sets the field value; no Enter is synthesised,
+            # so multi-line textarea/composer text is safe here.
             loc = self._locator(element)
             loc.click()
             loc.fill(text)
         else:
+            _refuse_submit_keys(text, allow_submit_keys,
+                                "the focused browser page")
             page.keyboard.type(text)
 
     def press_key(self, key: str) -> None:
@@ -346,17 +438,13 @@ class DesktopSurface:
         return observation_from_uia(win.window_text(), rows)
 
     def open(self, target: str) -> None:
+        # One validated launch path (allowlist in shell_launch):
+        # no arbitrary Application.start(target) command line.
         refusal = ssrf_refusal(target)
         if refusal:
             raise SurfaceUnavailable(refusal)
-        if target.startswith(("http://", "https://", "ms-settings:")) \
-                or "\\" in target or target.endswith(
-                    (".exe", ".lnk", ".pdf", ".docx", ".xlsx")):
-            from friday.windows.real_backends import shell_launch
-            shell_launch(target)
-        else:
-            from pywinauto import Application
-            Application(backend="uia").start(target)
+        from friday.windows.real_backends import shell_launch
+        shell_launch(target)
         self._window = None
 
     def click(self, element: Element) -> None:
@@ -387,13 +475,25 @@ class DesktopSurface:
         with PointerReturn(_get, _set):
             matches[0].click_input()
 
-    def type_text(self, element: Optional[Element], text: str) -> None:
+    def type_text(self, element: Optional[Element], text: str,
+                  *, allow_submit_keys: bool = False) -> None:
+        _refuse_submit_keys(text, allow_submit_keys,
+                            "the focused desktop app")
         if element is not None:
             self.click(element)
-        escaped = "".join(
-            "{" + ch + "}" if ch in "{}^%~+()[]" else ch
-            for ch in text)
-        self._win().type_keys(escaped, with_spaces=True)
+        # Segment confirmed submit keys as named keys; raw control
+        # characters never reach type_keys.
+        import re as _re
+        for chunk in _re.split(r"(\r\n|\n|\r|\t)", text):
+            if chunk in ("\n", "\r", "\r\n"):
+                self._win().type_keys("{ENTER}")
+            elif chunk == "\t":
+                self._win().type_keys("{TAB}")
+            elif chunk:
+                escaped = "".join(
+                    "{" + ch + "}" if ch in "{}^%~+()[]" else ch
+                    for ch in chunk)
+                self._win().type_keys(escaped, with_spaces=True)
 
     def press_key(self, key: str) -> None:
         allowed = {"ENTER","TAB","ESC","ESCAPE","SPACE","BACKSPACE",

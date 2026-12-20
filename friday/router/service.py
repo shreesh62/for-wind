@@ -41,7 +41,8 @@ class RouterService:
         self.vault = KeyVault(self.registry, broker, self.transport,
                               state_path=Path(profile_dir) / "provider-status.json")
         self.ledger = QuotaLedger(Path(profile_dir))
-        self.health = HealthStore()
+        self.health = HealthStore(
+            state_path=Path(profile_dir) / "router-health.json")
         self.lifecycle = Lifecycle()
         self.budgets = BuddyBudgets()
         self.qos = WindowsQoS()
@@ -118,6 +119,51 @@ class RouterService:
             needs_tools=bool(needs_tools),
             modalities=tuple(modalities or ["text"]))
         return self.router.route(request).to_dict()
+
+    def route_state(self, *, role: str = "answer",
+                    sensitivity: str = "public") -> dict:
+        """Honest setup state for a role: keyed is not usable.
+
+        OpenRouter free under data_collection=deny is per-model
+        (some endpoints refuse, some serve, quota burns either
+        way), so an OpenRouter-only setup is reported as exactly
+        that instead of a green tick simple Q&A cannot use."""
+        decision = self.router.route(RouteRequest(
+            role=Role(role), sensitivity=Sensitivity(sensitivity)))
+        keyed = [spec.id for spec in self.registry.all()
+                 if self.vault.has_key(spec.id)
+                 and not spec.id.startswith("local-")]
+        local = [pid for pid, present
+                 in self.vault.local_present.items() if present]
+        state = {
+            "role": role, "sensitivity": sensitivity,
+            "keyed": keyed, "local_detected": local,
+            "primary": (decision.primary.to_dict()
+                        if decision.primary else None),
+            "fallback": (decision.fallback.to_dict()
+                         if decision.fallback else None),
+            "usable": decision.primary is not None,
+            "explain": decision.explain,
+        }
+        if keyed == ["openrouter"] and not local:
+            state["notice"] = (
+                "Only OpenRouter is keyed. Its free endpoints "
+                "are per-model under data_collection=deny "
+                "(privacy kept): some refuse, some serve, and "
+                "failed attempts burn the 50/day quota. Add a "
+                "free NVIDIA key (or a local model) for "
+                "reliable answers.")
+        elif not keyed and not local:
+            state["notice"] = (
+                "No model route yet: paste a free NVIDIA key "
+                "in Settings -> Model providers, or start a "
+                "local model. Memory/routines still work.")
+        elif local and not keyed:
+            state["notice"] = (
+                "Local model only: answers stay on this "
+                "machine; quality/speed depend on the local "
+                "model.")
+        return state
 
     def lifecycle_view(self) -> dict:
         view = self.lifecycle.status()

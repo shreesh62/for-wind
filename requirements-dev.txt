@@ -1,15 +1,10 @@
+# Dev/test-only deps. Install TOGETHER with the canonical set:
+#   pip install -c constraints.txt -r requirements.txt -r requirements-windows.txt -r requirements-dev.txt
+# Runtime pins live only in requirements.txt (duplicating them here
+# caused ResolutionImpossible when they drifted).
 pytest==8.3.4
-# Property-based tests in tests/kernel, tests/world and tests/friday import
-# hypothesis. Without it pytest fails at COLLECTION (not just at those tests),
-# taking the whole suite down with ModuleNotFoundError.
+# Property-based tests import hypothesis; without it pytest fails
+# at COLLECTION, taking the whole suite down.
 hypothesis==6.155.7
 flask==3.0.3
-requests==2.32.5
-python-dotenv==1.0.1
-websockets==12.0
-playwright==1.66.0
-fastapi==0.136.3
-uvicorn==0.30.6
-pydantic==2.12.4
-httpx==0.25.2
 python-telegram-bot==20.6

@@ -138,7 +138,12 @@ def test_profile_backup_restore_secret_exclusion(tmp_path):
     with zipfile.ZipFile(hostile, "w") as archive:
         archive.writestr("../escape.txt", "evil")
         archive.writestr("ok.txt", "fine")
-    out3 = restore_profile(hostile, tmp_path / "restored2")
+    # Manifest-less backups are refused without explicit approval.
+    refused = restore_profile(hostile, tmp_path / "restored2")
+    assert refused["status"] == "refused"
+    assert not refused["manifest_verified"]
+    out3 = restore_profile(hostile, tmp_path / "restored2",
+                           allow_manifestless=True)
     assert out3["quarantined"] and out3["restored"] == ["ok.txt"]
     assert not (tmp_path / "escape.txt").exists()
 

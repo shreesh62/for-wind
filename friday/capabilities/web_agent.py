@@ -116,9 +116,11 @@ class WebAgent:
             page_text = self._browser.read_text(1500) if hasattr(self._browser, "read_text") else ""
             if is_blocked_page(page_text, url, title):
                 # Wait for the human to clear the wall in their Chrome window
-                from friday.capabilities.captcha_solver import attempt_captcha_solve
-                solved = attempt_captcha_solve(self._browser, timeout=20.0)
-                if solved:
+                from friday.capabilities.verification_wall import (
+                    wait_for_human_verification)
+                cleared = wait_for_human_verification(
+                    self._browser, timeout=20.0)
+                if cleared:
                     result.history.append("captcha: cleared by human")
                     continue  # page moved past captcha, re-observe
                 shot = capture_screenshot(label="webagent_blocked")
