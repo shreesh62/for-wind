@@ -2312,15 +2312,21 @@ def build_router(ctx, auth) -> APIRouter:
                                      or {}).items()},
                     "files": built.get("files", {}),
                     "pins": built.get("pins", {}),
+                    "stt_tier": built.get("stt_tier"),
+                    "stt_tier_wanted": built.get("stt_tier_wanted"),
+                    "stt_threads": built.get("stt_threads"),
                     "ready": bool(built.get("ready"))},
                 "loop": panel.voice_loop.status()}
 
     @router.post("/voice/download", dependencies=[Depends(auth)])
     async def voice_download(req: VoiceDownload) -> dict:
-        from friday.onboarding import MANIFEST, ModelDownloader
+        from friday.onboarding import (MANIFEST, ModelDownloader,
+                                       default_download_specs)
         downloader = ModelDownloader(panel.profile_dir / "models")
-        specs = [s for s in MANIFEST
-                 if not req.model_id or s.id == req.model_id]
+        # Download-all = default set (auto STT tier only, not the
+        # 50s full model); explicit model_id can fetch any tier.
+        specs = ([s for s in MANIFEST if s.id == req.model_id]
+                 if req.model_id else default_download_specs())
         if not specs:
             raise HTTPException(404, "unknown voice model")
         results = []

@@ -192,7 +192,11 @@ def test_voice_dict_api_and_components():
         "predict": lambda s, f: {"hey_jarvis": 0.9}})())
     assert wake.detect(b"x")
     stt = WhisperCppSTT(__file__, runner=lambda cmd: "open gmail")
-    assert stt.transcribe(b"\x00\x00" * 160) == "open gmail"
+    import struct as _st
+    speech = _st.pack("<16000h", *([6000] * 16000))
+    assert stt.transcribe(speech) == "open gmail"
+    # silence must never reach the decoder (hallucinated 'you')
+    assert stt.transcribe(b"\x00\x00" * 16000) == ""
 
 
 def test_voice_loop_fake_frames(tmp_path):

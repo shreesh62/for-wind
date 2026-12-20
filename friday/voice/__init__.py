@@ -5,6 +5,7 @@ Chatterbox demoted. Sounddevice loop feeds the pipeline.
 """
 from friday.voice.interfaces import (
     PINS,
+    STT_TIERS,
     FasterWhisperSTT,
     KokoroTTS,
     LiveKitWakeDetector,
@@ -15,15 +16,23 @@ from friday.voice.interfaces import (
     VoiceDependencyError,
     WakeDetector,
     WhisperCppSTT,
+    audio_stats,
     build_voice_components,
+    choose_stt_tier,
+    clean_transcript,
+    detect_specs,
+    is_silence,
+    stt_threads,
 )
 from friday.voice.loop import VoiceLoop
 from friday.voice.pipeline import OrbState, VoicePipeline
 
 __all__ = [
-    "OrbState", "VoicePipeline", "VoiceLoop", "PINS",
+    "OrbState", "VoicePipeline", "VoiceLoop", "PINS", "STT_TIERS",
     "WakeDetector", "VoiceActivityDetector", "SpeechToText",
     "TextToSpeech", "LiveKitWakeDetector", "SileroVAD",
     "FasterWhisperSTT", "WhisperCppSTT", "KokoroTTS",
     "VoiceDependencyError", "build_voice_components",
+    "audio_stats", "choose_stt_tier", "clean_transcript",
+    "detect_specs", "is_silence", "stt_threads",
 ]

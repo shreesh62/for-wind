@@ -89,8 +89,13 @@ and excluded from factual recall.
 
 ## Voice
 
-LiveKit WakeWord 2.1.2, Silero VAD v6.3 ONNX, whisper.cpp v1.9.6 (Windows binary b5907, pinned sha256, consent download in voice setup)
-with large-v3-turbo as primary speech-to-text, and Kokoro-82M via
+LiveKit WakeWord 2.1.2, Silero VAD v6.3 ONNX (64-sample context +
+512 window, probability-hysteresis endpointing), whisper.cpp v1.9.6
+(Windows binary b5907, pinned sha256, consent download in voice
+setup) with STT tier auto-picked by specs (quantized small-q5_1 /
+large-v3-turbo-q5_0 pinned-hash tiers on CPU; full large-v3-turbo
+is an explicit quality choice, ~50s/utterance on a Ryzen 7520U),
+silence gated before decoding, and Kokoro-82M via
 kokoro-onnx 0.6.1 file loader, through a sounddevice loop. Piper
 (GPL), pvporcupine and edge-tts are dropped. Models download in
 onboarding only with consent; unverified hashes are refused unless

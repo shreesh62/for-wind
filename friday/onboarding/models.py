@@ -1,7 +1,10 @@
 """Voice model download-onboarding (slice 7).
 
 One voice path (plan v3): LiveKit hey_jarvis wake, Silero VAD,
-whisper.cpp v1.9.6 large-v3-turbo STT, Kokoro-onnx 0.6.1 TTS. Models download once, only with
+whisper.cpp v1.9.6 STT auto-tier by specs (small-q5_1 /
+large-v3-turbo-q5_0 quantized pinned-hash tiers; full
+large-v3-turbo explicit quality only, 50-58s/utterance on the
+Ryzen 7520U CPU), Kokoro-onnx 0.6.1 TTS. Models download once, only with
 explicit user consent in onboarding, into the profile/shared Models
 folder. Downloads are resumable, disk-space checked, size capped,
 and checksum-verified when a verified hash is pinned.
@@ -40,6 +43,7 @@ class ModelSpec:
     note: str = ""
     extract_to: str = ""       # zip archives: subdir under models/
     required_member: str = ""  # file that must exist after extract
+    tier: str = ""             # STT tier name (auto-pick by specs)
 
     def to_dict(self) -> dict:
         return {"id": self.id, "role": self.role,
@@ -50,7 +54,8 @@ class ModelSpec:
                 "hash_verified": self.hash_verified,
                 "pinned": self.pinned, "source": self.source,
                 "note": self.note, "extract_to": self.extract_to,
-                "required_member": self.required_member}
+                "required_member": self.required_member,
+                "tier": self.tier}
 
 
 # Licence check (2026-12-20 research + slice 2): LiveKit WakeWord
@@ -78,14 +83,48 @@ MANIFEST: List[ModelSpec] = [
         note="Silero v6.3 ONNX; pin tag/commit + hash after "
              "first PC download"),
     ModelSpec(
+        id="whisper_cpp_base_q5_1", role="stt",
+        filename="ggml-base-q5_1.bin",
+        url="https://huggingface.co/ggerganov/whisper.cpp/resolve/"
+            "main/ggml-base-q5_1.bin",
+        licence="MIT", approx_bytes=59_707_625,
+        sha256="422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
+        hash_verified=True, pinned=True, tier="base-q5_1",
+        source="huggingface.co/ggerganov/whisper.cpp",
+        note="fastest CPU tier auto-picked <=8 logical CPUs; "
+             "sha256 verified by VM download+hash 2026-12-20"),
+    ModelSpec(
+        id="whisper_cpp_small_q5_1", role="stt",
+        filename="ggml-small-q5_1.bin",
+        url="https://huggingface.co/ggerganov/whisper.cpp/resolve/"
+            "main/ggml-small-q5_1.bin",
+        licence="MIT", approx_bytes=190_085_487,
+        sha256="ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+        hash_verified=True, pinned=True, tier="small-q5_1",
+        source="huggingface.co/ggerganov/whisper.cpp",
+        note="fast CPU tier auto-picked <=8 logical CPUs; sha256 "
+             "verified by VM download+hash 2026-12-20"),
+    ModelSpec(
+        id="whisper_cpp_large_v3_turbo_q5_0", role="stt",
+        filename="ggml-large-v3-turbo-q5_0.bin",
+        url="https://huggingface.co/ggerganov/whisper.cpp/resolve/"
+            "main/ggml-large-v3-turbo-q5_0.bin",
+        licence="MIT", approx_bytes=574_041_195,
+        sha256="394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+        hash_verified=True, pinned=True, tier="large-v3-turbo-q5_0",
+        source="huggingface.co/ggerganov/whisper.cpp",
+        note="balanced quantized tier for bigger CPUs; sha256 "
+             "verified by VM download+hash 2026-12-20"),
+    ModelSpec(
         id="whisper_cpp_large_v3_turbo", role="stt",
         filename="ggml-large-v3-turbo.bin",
         url="https://huggingface.co/ggerganov/whisper.cpp/resolve/"
             "main/ggml-large-v3-turbo.bin",
         licence="MIT", approx_bytes=1_600_000_000,
+        tier="large-v3-turbo",
         source="huggingface.co/ggerganov/whisper.cpp",
-        note="whisper.cpp v1.9.6 primary STT; faster-whisper is "
-             "fallback only"),
+        note="full quality, explicit choice only: 50-58s per "
+             "utterance on Ryzen 7520U CPU; never auto-downloaded"),
     ModelSpec(
         id="whisper_cpp_binary", role="stt_binary",
         filename="whisper-bin-x64.zip",
@@ -121,9 +160,25 @@ MANIFEST: List[ModelSpec] = [
 ]
 
 
-def manifest_view() -> dict:
+def default_download_specs(specs=None) -> List[ModelSpec]:
+    """Consent download set: everything except non-auto STT tiers.
+
+    Downloading all three STT models wastes ~2.3GB and the full
+    model is 50s+/utterance on laptop CPUs; only the spec-picked
+    quantized tier ships by default. Other tiers stay available
+    by explicit model_id."""
+    from friday.voice.interfaces import choose_stt_tier
+    tier = choose_stt_tier(specs)["tier"]
+    return [m for m in MANIFEST
+            if m.role != "stt" or m.tier == tier]
+
+
+def manifest_view(specs=None) -> dict:
+    defaults = default_download_specs(specs)
     return {"models": [m.to_dict() for m in MANIFEST],
-            "total_approx_bytes": sum(m.approx_bytes for m in MANIFEST),
+            "default_model_ids": [m.id for m in defaults],
+            "total_approx_bytes": sum(m.approx_bytes
+                                      for m in defaults),
             "unverified_hashes": [m.id for m in MANIFEST
                                   if not m.hash_verified]}
 

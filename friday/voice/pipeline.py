@@ -1,11 +1,20 @@
-"""Voice state machine: half-duplex with barge-in, orb-state driven.
+"""Voice state machine: streaming cascade, orb-state driven.
 
-States mirror the orb: idle -> listening (wake) -> thinking (STT +
-brain) -> acting/speaking -> idle. Speaking can be interrupted:
-speech during TTS (barge-in) stops playback and returns to listening.
-The pipeline is inert unless the profile Voice listening toggle is on.
-Audio capture/playback are injected callables so the whole machine is
-unit-testable with fakes and no microphone.
+Wake -> Silero VAD endpointing -> STT -> brain -> sentence TTS.
+This is the CPU-feasible shape of "full duplex" on a Ryzen laptop:
+end-to-end speech models (Moshi/PersonaPlex/MiniCPM-o/Nemotron
+VoiceChat) need datacentre/consumer GPUs and are English-only;
+the cascade keeps Hinglish, local privacy and barge-in.
+Endpointing uses VAD probability hysteresis (start >=0.5, end
+after ~640ms below 0.35), pre-roll so first syllables survive,
+min-speech and max-utterance guards, no-speech timeout, and an
+energy gate so silence never reaches STT. Barge-in needs
+consecutive speech frames so TTS echo cannot self-interrupt.
+Optional turn_detector(audio)->bool (SmartTurn-style, BSD-2) can
+veto an endpoint when the speaker sounds mid-sentence.
+States: idle -> listening -> thinking -> acting/speaking -> idle.
+Inert unless the profile Voice listening toggle is on. Audio
+capture/playback are injected callables for unit tests.
 """
 
 from __future__ import annotations
@@ -14,7 +23,17 @@ from enum import Enum
 from typing import Callable, List, Optional
 
 from friday.profile.model import Profile
-from friday.voice.interfaces import sentence_chunks
+from friday.voice.interfaces import is_silence, sentence_chunks
+
+FRAME_MS = 32               # 512 samples @16kHz
+START_PROB = 0.5
+END_PROB = 0.35
+HANGOVER_FRAMES = 20        # ~640ms pause ends the turn
+MIN_SPEECH_FRAMES = 8       # ~256ms; shorter = cough/click
+MAX_FRAMES = 938            # ~30s hard cap per utterance
+NO_SPEECH_FRAMES = 156      # ~5s after wake with no speech -> idle
+PREROLL_FRAMES = 10         # ~320ms kept before speech onset
+BARGE_FRAMES = 3            # consecutive speech frames to interrupt
 
 
 class OrbState(str, Enum):
@@ -40,6 +59,7 @@ class VoicePipeline:
         on_command: Optional[Callable[[str], Optional[str]]] = None,
         play: Optional[Callable[[bytes], None]] = None,
         on_state: Optional[Callable[[OrbState], None]] = None,
+        turn_detector: Optional[Callable[[bytes], bool]] = None,
     ) -> None:
         self.profile = profile
         self.wake = wake
@@ -49,8 +69,14 @@ class VoicePipeline:
         self.on_command = on_command
         self.play = play or (lambda _audio: None)
         self.on_state = on_state
+        self.turn_detector = turn_detector
         self.state = OrbState.IDLE
         self._buffer: List[bytes] = []
+        self._preroll: List[bytes] = []
+        self._speech_frames = 0
+        self._silence_frames = 0
+        self._wait_frames = 0
+        self._barge_frames = 0
         self._speaking = False
         self.history: List[OrbState] = [self.state]
 
@@ -80,28 +106,90 @@ class VoicePipeline:
         }
 
     # -- input ---------------------------------------------------------
+    def _prob(self, frame: bytes) -> float:
+        if not self.vad:
+            return 0.0
+        if hasattr(self.vad, "probability"):
+            return float(self.vad.probability(frame))
+        return 1.0 if self.vad.is_speech(frame) else 0.0
+
+    def _begin_listening(self, seed: Optional[List[bytes]] = None):
+        self._buffer = list(seed or [])
+        self._preroll = []
+        self._speech_frames = 0
+        self._silence_frames = 0
+        self._wait_frames = 0
+        self._barge_frames = 0
+        if self.vad and hasattr(self.vad, "reset"):
+            self.vad.reset()
+        self._set(OrbState.LISTENING)
+
     def feed_frame(self, frame: bytes) -> Optional[str]:
         """One audio frame in. Returns transcribed command when an
         utterance completes, else None. No-op when toggle is off."""
         if not self.enabled:
             return None
         if self._speaking:
-            # Barge-in: user speech interrupts TTS immediately.
-            if self.vad and self.vad.is_speech(frame):
-                self._speaking = False
-                self._buffer = [frame]
-                self._set(OrbState.LISTENING)
+            # Barge-in: consecutive speech frames interrupt TTS;
+            # a single echo/click frame must not.
+            if self._prob(frame) >= START_PROB:
+                self._barge_frames += 1
+                self._preroll = (self._preroll + [frame])[-PREROLL_FRAMES:]
+                if self._barge_frames >= BARGE_FRAMES:
+                    self._speaking = False
+                    seed = self._preroll
+                    self._begin_listening(seed)
+                    self._speech_frames = BARGE_FRAMES
+            else:
+                self._barge_frames = 0
+                self._preroll = []
             return None
         if self.state == OrbState.IDLE:
             if self.wake and self.wake.detect(frame):
-                self._buffer = []
-                self._set(OrbState.LISTENING)
+                self._begin_listening()
             return None
         if self.state == OrbState.LISTENING:
-            if self.vad and self.vad.is_speech(frame):
-                self._buffer.append(frame)
+            prob = self._prob(frame)
+            if not self._speech_frames:
+                # Pre-roll: keep recent frames so onset survives.
+                self._preroll = (self._preroll + [frame])[-PREROLL_FRAMES:]
+                self._wait_frames += 1
+                if prob >= START_PROB:
+                    self._buffer = list(self._preroll)
+                    self._preroll = []
+                    self._speech_frames = 1
+                    self._silence_frames = 0
+                elif self._wait_frames >= NO_SPEECH_FRAMES:
+                    self._buffer = []
+                    self._preroll = []
+                    self._set(OrbState.IDLE)
                 return None
-            if self._buffer:  # silence after speech: utterance done
+            self._buffer.append(frame)
+            if prob >= END_PROB:
+                self._speech_frames += 1
+                self._silence_frames = 0
+            else:
+                self._silence_frames += 1
+            if len(self._buffer) >= MAX_FRAMES:
+                return self._finish_utterance()
+            if self._silence_frames >= HANGOVER_FRAMES:
+                if self._speech_frames < MIN_SPEECH_FRAMES:
+                    # Cough/click, not a command: drop, keep waiting
+                    # briefly for real speech after wake.
+                    self._buffer = []
+                    self._speech_frames = 0
+                    self._silence_frames = 0
+                    self._wait_frames = 0
+                    return None
+                if self.turn_detector is not None:
+                    try:
+                        if not self.turn_detector(
+                                b"".join(self._buffer)):
+                            # Mid-sentence pause: extend once.
+                            self._silence_frames = HANGOVER_FRAMES // 2
+                            return None
+                    except Exception:
+                        pass
                 return self._finish_utterance()
             return None
         return None
@@ -109,6 +197,11 @@ class VoicePipeline:
     def _finish_utterance(self) -> Optional[str]:
         audio = b"".join(self._buffer)
         self._buffer = []
+        self._speech_frames = 0
+        self._silence_frames = 0
+        if is_silence(audio):
+            self._set(OrbState.IDLE)
+            return None
         self._set(OrbState.THINKING)
         try:
             text = self.stt.transcribe(
@@ -120,10 +213,11 @@ class VoicePipeline:
             self._set(OrbState.IDLE)
             return None
         reply = self.on_command(text) if self.on_command else None
-        if reply:
-            self.speak(reply)
-        else:
-            self._set(OrbState.IDLE)
+        if not reply or not self.speak(reply):
+            # No reply, or TTS unavailable/interrupted: never wedge
+            # in THINKING (PC pipeline proof ended stuck there).
+            if self.state == OrbState.THINKING:
+                self._set(OrbState.IDLE)
         return text
 
     # -- output --------------------------------------------------------

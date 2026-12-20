@@ -173,9 +173,15 @@ def test_voice_wake_listen_transcribe_speak():
     assert pipe.state == OrbState.IDLE
     pipe.feed_frame(b"wake")
     assert pipe.state == OrbState.LISTENING
-    pipe.feed_frame(b"speech1")
-    pipe.feed_frame(b"speech2")
-    assert pipe.feed_frame(b"quiet") == "open gmail"
+    import struct as _st
+    speech = b"s" + _st.pack("<511h", *([6000] * 511))
+    quiet = _st.pack("<512h", *([0] * 512))
+    for i in range(10):
+        pipe.feed_frame(speech)
+    out = None
+    for _ in range(25):  # ~640ms hangover ends the turn
+        out = pipe.feed_frame(quiet) or out
+    assert out == "open gmail"
     assert seen == ["open gmail"]
     assert played and pipe.state == OrbState.IDLE
 
@@ -194,7 +200,8 @@ def test_voice_barge_in_interrupts_speaking():
     pipe, played = _pipeline()
     pipe._speaking = True
     pipe._set(OrbState.ACTING)
-    pipe.feed_frame(b"stop please")  # speech during TTS
+    for _ in range(3):  # consecutive speech = barge-in
+        pipe.feed_frame(b"stop please")
     assert pipe.state == OrbState.LISTENING
     assert pipe._speaking is False
 
