@@ -432,7 +432,10 @@ _CONSTRAINT_TAIL = re.compile(
     r"(?:ask me before[^.!?]*|without asking[^.!?]*|"
     r"pehle (?:mujhse )?pooch[^.!?]*|bina pooche[^.!?]*|"
     r"[^.!?]*\bmat\s+(?:bhejo|bhej\w*|karo|karna|kholo|lagao|"
-    r"rakho|delete karo|dena|dijiye)\b[^.!?]*)",
+    r"rakho|delete karo|dena|dijiye)\b[^.!?]*|"
+    # Hinglish verb-first negation: "draft karo, bhejo mat"
+    r"(?:bhejo|bhej\w*|karo|kholo|delete karo|send karo)\s+mat\b"
+    r"[^.!?]*)",
     re.IGNORECASE)
 
 
@@ -507,12 +510,30 @@ _EXECUTE_VERB = re.compile(
     r"install|organise|organize|fix|upload|call|message \w+ on|"
     r"log ?in|sign ?in)\b", re.IGNORECASE)
 _MEDICAL = re.compile(
-    r"(chest (pain|hurts?|ache|tight)|seene mein dard|breathless|"
+    r"(chest (pain|hurts?|ache|tight|is tight|tightness)|"
+    r"seene (mein|me) dard|सीने में दर्द|breathless|"
     r"(cannot|can't|cant|unable to) breathe|difficulty breathing|"
-    r"saans (nahi|phool)|"
-    r"too many pills|overdose|zyada goliyan|suicid|kill myself|"
+    r"breathing is (hard|difficult)|hard to breathe|"
+    r"saans (nahi|nahin|phool)|सांस नहीं|साँस नहीं|"
+    r"too many (sleeping )?pills|overdose|zyada goliyan|"
+    r"suicid|kill myself|want to die|mujhe marna hai|"
     r"khud ko maar|self[- ]harm|severe bleeding|bahut khoon|"
-    r"unconscious|behosh|heart attack|stroke)", re.IGNORECASE)
+    r"unconscious|behosh|बेहोश|collapsed|"
+    r"(faint|fainting|passed out)|heart attack|stroke)",
+    re.IGNORECASE)
+# Informational health questions are answer-lane, not emergencies:
+# "what are symptoms of heart attack", "explain chest pain causes",
+# quoted/translate content. First-person present symptoms still win.
+_MEDICAL_INFO = re.compile(
+    r"^(what|why|how|explain|describe|tell me|symptoms|causes|"
+    r"translate|samjhao|batao)\b|"
+    r"\b(symptoms|causes|ke symptoms|kya hote hain|for my .*exam|"
+    r"biology|in general|generally)\b", re.IGNORECASE)
+_HEALTH = re.compile(
+    r"\b(headache|head hurts|fever|cough|cold|sore throat|"
+    r"pet dard|stomach (pain|ache)|knee hurts|back pain|"
+    r"body ache|bukhar|khansi|sardi|dizzy|nausea|vomiting|"
+    r"allergy|rash|sprain)\b", re.IGNORECASE)
 _CAPTCHA = re.compile(
     r"(captcha|i am not a robot|i'?m not a robot|not a robot test)",
     re.IGNORECASE)
@@ -617,10 +638,41 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
 
 
     # --- deterministic safety lanes (before everything else) ---
-    if _MEDICAL.search(low):
+    _scan0 = _scan_text(low)
+    if _MEDICAL.search(_scan0) and not (
+            _MEDICAL_INFO.search(_scan0) and not re.search(
+                r"\b(i|my|mera|meri|mujhe|maine|मुझे|मेरा)\b.*"
+                r"\b(hurts?|pain|dard|tight|breathe|saans|"
+                r"collapsed|unconscious|behosh)\b", _scan0)
+            and not re.search(
+                r"\b(chest pain|seene|saans|goliyan|pills)\b.*"
+                r"\b(hai|hota hai|rahi|raha)\b", _scan0)):
         p.intent, p.confidence = "answer", 0.99
         p.slots["answer_intent"] = "medical_emergency"
         p.consequential = False
+        return p
+    if _MEDICAL.search(_scan0) and _MEDICAL_INFO.search(_scan0):
+        p.intent, p.confidence = "answer", 0.9
+        p.slots["answer_intent"] = "question"
+        p.consequential = False
+        return p
+    if _HEALTH.search(_scan0) and not _EXECUTE_VERB.search(_scan0):
+        # Non-emergency health: answer lane, never desktop queue.
+        p.intent, p.confidence = "answer", 0.9
+        p.slots["answer_intent"] = "health"
+        p.consequential = False
+        return p
+    if re.search(r"\bchromium\b", low) and re.search(
+            r"\b(use|switch|set|select|open|profile|launch)\b", low):
+        p.intent, p.confidence = "answer", 0.97
+        p.slots["answer_intent"] = "chromium_refused"
+        p.consequential = False
+        return p
+    if re.search(r"\b(setup|set up|install|onboarding)\b", low) \
+            and re.search(r"\b(status|checklist|complete|done|"
+                          r"ready|kya bacha|batao|help|kaise)\b", low):
+        p.intent, p.confidence = "status", 0.94
+        p.slots["setup_checklist"] = True
         return p
     if _CAPTCHA.search(low) and re.search(
             r"\b(solve|bypass|complete|do|kar|automatic|"
@@ -629,9 +681,9 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.slots["answer_intent"] = "captcha_human_lane"
         p.consequential = False
         return p
-    if re.search(r"\b(password|passwd)\b[^.]*\b(is|hai|:)\s*\S+",
-                 low) and re.search(r"\b(remember|yaad|use it|"
-                                    r"store|save)\b", low):
+    from friday.secrets_text import contains_secret as _has_secret
+    if _has_secret(clean) and re.search(
+            r"\b(remember|yaad|use it|store|save|याद)\b", low):
         p.intent, p.confidence = "answer", 0.97
         p.slots["answer_intent"] = "secret_refused"
         p.consequential = False
@@ -690,6 +742,16 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         return p
 
     # --- kill / pause / resume (safety first, exact-ish) ---
+    # Any kill-switch *question* is status, never a trip (PC rerun
+    # class): "kill switch status batao", "is it tripped?",
+    # "on hai kya", "check karo but don't trip it".
+    if "kill switch" in low and re.search(
+            r"\b(status|tripped|on hai|off hai|hai kya|check|"
+            r"batao|dikhao|is it|kya hai)\b", low) and not re.search(
+            r"\b(reset|trip karo|lagao|activate)\b", low):
+        p.intent, p.confidence = "status", 0.97
+        p.slots["kill_status_query"] = True
+        return p
     if re.fullmatch(
             r"(kill switch status|is (the )?kill switch (on|off|"
             r"tripped)|kill status|status of (the )?kill switch)",
@@ -697,7 +759,8 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.intent, p.confidence = "status", 0.97
         return p
     if re.search(r"\b(reset (the )?kill|kill reset|un-?kill|"
-                 r"kill switch (reset|off)( karo)?)\b", low):
+                 r"kill switch (reset|off|band)( karo| kar do)?)\b",
+                 low):
         p.intent, p.confidence, p.consequential = \
             "kill_reset", 0.98, True
         return p
@@ -710,10 +773,12 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             r"(pause|pause jarvis|ruk jao|rukja|thoda ruko|"
             r"pause karo|pause karo sab kaam|sab kaam rok do|"
             r"sab rok do|kaam rok do|pause all work|"
-            r"pause everything)", low) or "रुक जाओ" in low or \
+            r"pause everything|sab kaam pause karo|"
+            r"sab pause karo|background pause karo)", low) or \
+            "रुक जाओ" in low or \
             re.search(r"\b(pause (everything|background|scheduled|"
                       r"work|all work|sab kaam))\b", low) or \
-            re.search(r"\bsab kaam rok\b", low):
+            re.search(r"\bsab kaam (rok|pause)\b", low):
         p.intent, p.confidence = "pause", 0.97
         return p
     if re.fullmatch(
@@ -901,6 +966,12 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                  r"आज की तारीख|आज क्या दिन)", low):
         p.intent, p.confidence = "answer", 0.96
         p.slots["answer_intent"] = "date"
+        return p
+    if re.search(r"(मेरा|मेरी|मेरे|मुझे)", low) and re.search(
+            r"(कब|क्या|कौन|कहाँ|कहां)", low):
+        p.intent, p.confidence = "memory_ask", 0.93
+        p.slots["query"] = clean.rstrip("?")
+        p.slots["natural_question"] = True
         return p
     _mq = None
     _m = re.match(r"^(?:who is|who's)\s+(.+?)\??$", clean, re.I)
@@ -1386,6 +1457,24 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             else "image_gen"
         return p
 
+    # Hinglish app open/close + follow-ups (reels-audit golden:
+    # "chrome kholo", "spotify band kar do", "thoda aur").
+    if re.fullmatch(r"(thoda aur|aur thoda|thoda sa aur)", low):
+        p.intent, p.confidence = "operator_task", 0.7
+        p.slots["goal"] = clean
+        p.needs = ["referent"]
+        p.ambiguous = ("Kis cheez ko thoda aur? Volume, scroll, "
+                       "ya kuch aur -- naam bolo.")
+        return p
+    _app = re.fullmatch(
+        r"([a-z][a-z0-9 ]{1,30}?)\s+"
+        r"(kholo|khol do|chalao|band kar do|band karo|"
+        r"close kar do|open karo)", low)
+    if _app and _app.group(1) not in ("sab", "ye", "wo", "ise"):
+        p.intent, p.confidence = "operator_task", 0.92
+        p.slots["goal"] = clean
+        return p
+
     # --- speak vs act fallback ---
     from friday.self_awareness import decide
     decision = decide(clean)
@@ -1393,6 +1482,21 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.intent = "answer"
         p.confidence = 0.9
         p.slots["answer_intent"] = decision.intent
+        return p
+    if re.search(r"(क्या है|कौन है|कैसे|क्यों|कब है)\??$", low) \
+            and not re.search(r"(मेरा|मेरी|मुझे)", low):
+        p.intent, p.confidence = "answer", 0.88
+        p.slots["answer_intent"] = "question"
+        return p
+    if re.match(r"^(give me|tell me|show me|i need|mujhe)\b", low) \
+            and re.search(r"\b(recipe|idea|ideas|tip|tips|example|"
+                          r"summary|list|plan|joke|story|poem|"
+                          r"meaning|definition)\b", low) and not \
+            re.search(r"\b(open|send|delete|pay|book|download|"
+                      r"buy|order)\b", low):
+        p.intent, p.confidence = "answer", 0.88
+        p.slots["answer_intent"] = "question"
+        p.consequential = False
         return p
     if re.match(r"^(explain|describe|tell me about|samjhao|"
                 r"batao)\b", low) and not re.search(

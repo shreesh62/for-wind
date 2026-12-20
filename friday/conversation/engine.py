@@ -100,17 +100,22 @@ class ConversationEngine:
         if path is None:
             return
         try:
-            data = {sess: {"kind": pend.kind, "question": pend.question,
+            from friday.secrets_text import redact_obj
+            data = {sess: {"kind": pend.kind,
+                           "question": pend.question,
                            "created": pend.created,
                            "intent": pend.parsed.intent,
-                           "slots": {k: v for k, v in
-                                     pend.parsed.slots.items()
-                                     if isinstance(v, (str, int, float,
-                                                       bool, dict, list,
-                                                       type(None)))},
+                           "slots": redact_obj(
+                               {k: v for k, v in
+                                pend.parsed.slots.items()
+                                if isinstance(
+                                    v, (str, int, float, bool,
+                                        dict, list, type(None)))}),
                            "needs": pend.parsed.needs,
                            "ambiguous": pend.parsed.ambiguous,
-                           "raw": pend.parsed.raw}
+                           # Never persist a secret value in the
+                           # clarify file (restart-surviving).
+                           "raw": redact_obj(pend.parsed.raw)}
                     for sess, pend in self._pending.items()
                     if pend.kind == "clarify"}
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -707,11 +712,22 @@ class ConversationEngine:
             f"Model keys saved: "
             f"{', '.join(panel.router_adapter.keyed_providers()) or 'none yet'}"
             f" (saved is not green; provider test decides).")
+        setup = None
+        if parsed.slots.get("setup_checklist") and hasattr(
+                panel, "setup_checklist"):
+            setup = panel.setup_checklist()
+            lines = ["Setup checklist:"]
+            for item in setup["items"]:
+                mark = "done" if item["done"] else "todo"
+                lines.append(
+                    f"- [{mark}] {item['label']}: {item['next']}")
+            answer += "\n" + "\n".join(lines)
         return self._out("status", answer, state=state,
                          daemon=dstatus, orb=panel.orb_state.value,
                          active_tasks=len(active),
                          pending_approvals=len(approvals),
-                         jobs=len(jobs), next_run=nxt)
+                         jobs=len(jobs), next_run=nxt,
+                         setup=setup)
 
     def _do_briefing(self, parsed, *, session, original):
         briefing = self.panel.briefing()
@@ -1001,6 +1017,9 @@ class ConversationEngine:
             return self._out("settings_set",
                              "Not saved: " + "; ".join(problems),
                              status="refused")
+        if candidate.user_name != self.panel.profile.user_name:
+            self.panel.broker.migrate_profile_name(
+                self.panel.profile.user_name, candidate.user_name)
         self.panel.profile = candidate
         self.panel.gate.profile = candidate
         self.panel.broker._profile = candidate
@@ -1198,9 +1217,13 @@ class ConversationEngine:
             if wanted and prov["id"] != wanted:
                 continue
             key = prov.get("key") or {}
-            state = ("saved" if key.get("saved") else
-                     key.get("state", "not saved"))
-            lines.append(f"{prov['id']}: key {state}")
+            # Saved is not green: a red test must read red, with
+            # its plain-English detail (PC verify wording class).
+            state = key.get("state") or (
+                "saved" if key.get("saved") else "not saved")
+            detail = key.get("detail") or ""
+            lines.append(f"{prov['id']}: key {state}"
+                         + (f" ({detail})" if detail else ""))
             view.append({"provider": prov["id"], "key_state": state,
                          "quota_today": prov.get("quota_today")})
         if wanted and not lines:
@@ -1218,13 +1241,15 @@ class ConversationEngine:
             return self._do_key_status(parsed, session=session,
                                        original=original)
         status = self.panel.router_service.test_key(provider)
-        ok = bool(status.get("ok") or status.get("saved")
-                  and status.get("state") in ("ok", "valid",
-                                              "local"))
+        ok = status.get("state") in ("green", "ok", "valid",
+                                     "local")
+        detail = status.get("detail") or ""
         return self._out(
             "key_test",
             f"{provider} key test: {status.get('state', status)}"
-            + ("" if ok else " -- check the key in Settings."),
+            + (f" -- {detail}" if detail else "")
+            + ("" if ok else " Saved is not green; check "
+               "Settings -> Model providers."),
             provider=provider, key=status)
 
     # -- memory -------------------------------------------------------------------------
@@ -1629,6 +1654,32 @@ class ConversationEngine:
             return self._out("answer", msg,
                              answer_intent="medical_emergency",
                              status="emergency")
+        if intent0 == "chromium_refused":
+            return self._out(
+                "answer",
+                "Chromium nahi use karunga. JARVIS sirf tumhara "
+                "real Google Chrome aur primary/selected real "
+                "profile use karta hai. Bolo 'use my primary "
+                "Chrome profile' ya Settings -> Chrome profile "
+                "se profile chuno. Dedicated JARVIS profile sirf "
+                "explicit labelled fallback hai.",
+                answer_intent="chromium_refused", status="refused")
+        if intent0 == "health":
+            # General info only; model may elaborate if available,
+            # else honest self-care + red-flag guidance, no queue.
+            if self.model_answer is not None:
+                ans = self.model_answer(original)
+                if ans:
+                    return self._out("answer", ans,
+                                     answer_intent="health")
+            return self._out(
+                "answer",
+                "Ye emergency nahi lagta, lekin main doctor nahi "
+                "hun. Rest karo, paani piyo, aur symptoms badhein "
+                "(tez bukhar, saans ki takleef, chest pain, "
+                "behosh jaisa) to turant doctor/112. Model route "
+                "green hone par main detail mein samjha dunga.",
+                answer_intent="health", status="no_model")
         if intent0 == "captcha_human_lane":
             return self._out(
                 "answer",
@@ -1722,9 +1773,10 @@ class ConversationEngine:
         return self._out(
             "answer",
             "I can answer that with a model, but no usable "
-            "model route is available right now. Check Settings "
-            "-> Model providers (key saved, test green), or ask "
-            "me what I can do.",
+            "model route is available right now. Paste a free "
+            "key in Settings -> Model providers and press Test "
+            "(saved is not green; red can mean account "
+            "verification or quota), or ask me what I can do.",
             answer_intent="question", status="no_model")
 
 

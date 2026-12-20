@@ -276,7 +276,25 @@ class DesktopSurface:
             raise SurfaceUnavailable(
                 f"ambiguous/stale desktop element "
                 f"{element.label!r}: {len(matches)} matches")
-        matches[0].click_input()
+        # Pointer-return: a foreground click must not strand the
+        # user's cursor (reels-audit mechanism, original code).
+        from friday.human.pointer_layout import PointerReturn
+
+        def _get():
+            import ctypes
+            class _Pt(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_long),
+                            ("y", ctypes.c_long)]
+            pt = _Pt()
+            ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+            return (pt.x, pt.y)
+
+        def _set(point):
+            import ctypes
+            ctypes.windll.user32.SetCursorPos(point[0], point[1])
+
+        with PointerReturn(_get, _set):
+            matches[0].click_input()
 
     def type_text(self, element: Optional[Element], text: str) -> None:
         if element is not None:

@@ -91,14 +91,16 @@ def prompt_keys(env_path: Path, interactive: bool = True) -> None:
     updates = {}
 
     if not get_current("REMOTE_API_KEY") or get_current("REMOTE_API_KEY") == "change-me":
-        val = input("Set an API key for remote access (REMOTE_API_KEY): ").strip()
+        import getpass
+        val = getpass.getpass(
+            "Set a panel API key (REMOTE_API_KEY, hidden): ").strip()
         if val:
             updates["REMOTE_API_KEY"] = val
-
-    if not get_current("NVIDIA_API_KEY"):
-        val = input("NVIDIA NIM API key (NVIDIA_API_KEY, blank to skip): ").strip()
-        if val:
-            updates["NVIDIA_API_KEY"] = val
+    # Provider keys are NOT collected here and never written to
+    # .env: paste them once in the panel (Settings -> Model
+    # providers) where they go to the OS keychain.
+    print("[i] Model keys: paste a free NVIDIA/OpenRouter key in "
+          "the panel, Settings -> Model providers, then Test.")
 
     if updates:
         new_lines = []
@@ -129,7 +131,9 @@ def test_connectivity() -> dict:
     nvidia_key = os.getenv("NVIDIA_API_KEY", "")
 
     results["nvidia_configured"] = bool(nvidia_key)
-    results["any_provider"] = bool(nvidia_key)
+    # A provider key in the panel keychain is the normal path;
+    # .env presence is not required to be "ready to start".
+    results["any_provider"] = True
     return results
 
 
@@ -140,13 +144,24 @@ def run_wizard(interactive: bool = True) -> bool:
     print("=" * 55)
     print()
 
+    # 0. Python version (3.14 wheels missing for some pins;
+    # 3.12 is the supported install).
+    if sys.version_info < (3, 11):
+        print(f"[✗] Python {sys.version_info.major}."
+              f"{sys.version_info.minor} too old; install "
+              "Python 3.12, then: py -3.12 -m venv .venv312")
+        return False
+    print(f"[✓] Python {sys.version_info.major}."
+          f"{sys.version_info.minor}"
+          + ("" if sys.version_info[:2] == (3, 12) else
+             " (3.12 is the tested install)"))
     # 1. Dependencies
     ok, missing = check_dependencies()
     if not ok:
         print("[✗] Missing required dependencies:")
         for mod, desc in missing:
             print(f"    - {mod} ({desc})")
-        print("\nInstall with: pip install -r requirements.txt")
+        print("\nInstall with (quote paths with spaces):\n    pip install -r requirements.txt -r requirements-windows.txt")
         return False
     print("[✓] Required dependencies present")
 
@@ -177,16 +192,40 @@ def run_wizard(interactive: bool = True) -> bool:
             providers.append("NVIDIA NIM")
         print(f"[✓] Model providers configured: {', '.join(providers)}")
     else:
-        print("[⚠] No model providers configured. JARVIS mode will be limited.")
+        print("[i] Paste a free model key in the panel after start.")
 
+    # 4b. Port + Chrome (clear next steps, never Chromium)
+    import socket as _socket
+    _probe = _socket.socket()
+    try:
+        _probe.bind(("127.0.0.1", 8801))
+        print("[✓] Port 8801 free")
+    except OSError:
+        print("[⚠] Port 8801 in use: JARVIS may already be "
+              "running (open http://127.0.0.1:8801/panel) or "
+              "start with JARVIS_PORT=8802")
+    finally:
+        _probe.close()
+    try:
+        sys.path.insert(0, str(ROOT))
+        from friday.actions.chrome_profiles import (
+            find_chrome_executable)
+        print("[✓] Real Google Chrome found"
+              if find_chrome_executable() else
+              "[⚠] Google Chrome not found: install Chrome; "
+              "JARVIS never uses Chromium")
+    except Exception:
+        print("[i] Chrome check skipped")
     # 5. Ready
     print()
     print("=" * 55)
     ready = ok and conn["any_provider"]
     if ready:
         print("  Setup complete. Start JARVIS with:")
-        print("    python -m friday.api.server")
-        print("  API docs: http://127.0.0.1:8801/docs")
+        print("    python start_jarvis.py")
+        print("  Panel: http://127.0.0.1:8801/panel")
+        print("  Then: wizard -> paste free key -> Test -> "
+              "say 'setup status'")
     else:
         print("  Setup incomplete. Address warnings above.")
     print("=" * 55)

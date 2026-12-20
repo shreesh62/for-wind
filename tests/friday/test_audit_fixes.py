@@ -39,10 +39,13 @@ def _handle_command_source() -> str:
     cls = next(n for n in tree.body
                if isinstance(n, ast.ClassDef)
                and n.name == "PanelState")
-    func = next(n for n in cls.body
-                if isinstance(n, ast.FunctionDef)
-                and n.name == "handle_command_text")
-    return ast.get_source_segment(src, func) or ""
+    parts = []
+    for name in ("handle_command_text", "_model_answer"):
+        func = next(n for n in cls.body
+                    if isinstance(n, ast.FunctionDef)
+                    and n.name == name)
+        parts.append(ast.get_source_segment(src, func) or "")
+    return "\n".join(parts)
 
 
 def test_voice_path_routes_through_the_friday_bridge():

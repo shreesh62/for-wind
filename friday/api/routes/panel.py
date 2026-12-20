@@ -541,12 +541,59 @@ class PanelState:
             "heartbeat": self.heartbeat.status(),
         }
 
+    @staticmethod
+    def is_personal_question(text: str) -> bool:
+        """Personal-marked -> memory context + personal sensitivity.
+
+        Generic questions ("how do I boil an egg", "tell me about
+        photosynthesis", "how to write an email") are public: no
+        memory attached, free routes allowed. Word boundaries, so
+        "camera"/"moment" never match "mera"/"mom". Quoted content
+        (translate: "...") does not mark the question personal.
+        """
+        import re as _re
+        low = _re.sub(r"'[^']*'|\"[^\"]*\"", " ",
+                      (text or "").lower())
+        if _re.search(r"(मेरा|मेरी|मेरे|मुझे|मेरी)", low):
+            return True
+        possessive = bool(_re.search(
+            r"\b(my|mine|mera|meri|mere|mujhe|maine|our)\b", low))
+        personal_nouns = bool(_re.search(
+            r"\b(girlfriend|boyfriend|mom|mumma|mummy|mother|"
+            r"father|family|password|address|phone|whatsapp|"
+            r"instagram|deadline|exam|birthday|favourite|"
+            r"favorite|budget|application|college|university|"
+            r"email|inbox|schedule|reminder|dost|friend)\b", low))
+        if possessive and personal_nouns:
+            return True
+        if possessive and _re.search(
+                r"\b(what|when|where|who|kab|kya|kaun|kitna)\b",
+                low):
+            return True
+        # Stored-fact / relationship references without possessive.
+        if _re.search(r"\b(deadline|birthday|anniversary)\b", low) \
+                and _re.search(r"\b(what|when|kab|kya hai)\b", low):
+            return True
+        if _re.search(r"\b(girlfriend|boyfriend|mumma)\b", low):
+            return True
+        return False
+
     def _model_answer(self, text: str) -> str:
-        context = self.recall_context(text)
-        prompt = (f"Memory:\n{context}\n\nUser: {text}"
-                  if context else text)
+        # Generic public questions must not be privacy-blocked from
+        # NVIDIA/OpenRouter free routes, and must not carry memory
+        # context. Personal-marked questions keep context and stay
+        # personal (local/Cloudflare only). PC verify 2026-12-20:
+        # "why is the sky blue" was blocked as personal.
+        personal = self.is_personal_question(text)
+        if personal:
+            context = self.recall_context(text)
+            prompt = (f"Memory:\n{context}\n\nUser: {text}"
+                      if context else text)
+            sensitivity = "personal"
+        else:
+            prompt, sensitivity = text, "public"
         result = self.router_adapter.complete_text(
-            prompt, role="executor", sensitivity="personal")
+            prompt, role="executor", sensitivity=sensitivity)
         return result.text if getattr(result, "ok", False) else ""
 
     def handle_command_text(self, text: str,
@@ -559,24 +606,104 @@ class PanelState:
         behave identically.
         """
         def model_answer(question: str) -> str:
-            context = self.recall_context(question)
-            prompt = (f"Memory:\n{context}\n\nUser: {question}"
-                      if context else question)
-            result = self.router_adapter.complete_text(
-                prompt, role="executor", sensitivity="personal")
-            return result.text if getattr(result, "ok", False) \
-                else ""
+            return self._model_answer(question)
 
         result = self.conversation.handle(
             text, session=session, source="voice",
             model_answer=model_answer)
         if result.get("status") == "no_model":
             result = dict(result)
+            keyed = []
+            try:
+                keyed = self.router_adapter.keyed_providers()
+            except Exception:
+                pass
             result["answer"] = (
+                "Provider key(s) are saved ("
+                + ", ".join(keyed)
+                + ") but no model route is usable yet: the key "
+                "test may be red (account verification pending) "
+                "or privacy rules block this question from those "
+                "providers. Run Test in Settings -> Model "
+                "providers."
+                if keyed else
                 "No model provider is configured yet; paste a "
                 "free key in Settings.")
         result.setdefault("routine", "")
         return result
+
+    def setup_checklist(self) -> dict:
+        """Fresh-install checklist: what is done, exact next step.
+
+        No code editing anywhere: every todo names a panel action
+        or a plain sentence to say. Saved key != green is explicit.
+        """
+        items = []
+        named = bool(self.profile.user_name
+                     and self.profile.user_name != "default")
+        items.append({
+            "id": "profile", "label": "Your profile",
+            "done": bool(named and self.onboarded),
+            "next": ("profile ready" if named and self.onboarded
+                     else "finish the first-run wizard in the "
+                          "panel (name, language, autonomy)")})
+        keyed, green = [], []
+        try:
+            for prov in self.router_service.providers_view():
+                key = prov.get("key") or {}
+                if key.get("saved"):
+                    keyed.append(prov["id"])
+                if key.get("state") == "green":
+                    green.append(prov["id"])
+        except Exception:
+            pass
+        items.append({
+            "id": "model_key", "label": "Free model key",
+            "done": bool(green),
+            "next": (f"green route: {', '.join(green)}" if green
+                     else ("key saved (" + ", ".join(keyed) +
+                           ") but not green yet: press Test in "
+                           "Settings -> Model providers; red means "
+                           "account verification/quota, not a "
+                           "broken install" if keyed else
+                           "paste a free NVIDIA or OpenRouter key "
+                           "in Settings -> Model providers, then "
+                           "press Test (saved is not green)"))})
+        chrome = self.chrome_profile_summary()
+        items.append({
+            "id": "chrome", "label": "Real Chrome profile",
+            "done": chrome.get("mode") in ("primary", "selected"),
+            "next": (chrome.get("label", "") +
+                     "; allow remote debugging at "
+                     "chrome://inspect/#remote-debugging for "
+                     "auto-connect. Never Chromium."
+                     if chrome.get("mode") in ("primary",
+                                               "selected")
+                     else "pick your primary profile in Settings "
+                          "-> Chrome profile, or say 'use my "
+                          "primary Chrome profile'")})
+        voice_ready = bool(getattr(self, "voice_components", {})
+                           .get("ready"))
+        items.append({
+            "id": "voice", "label": "Voice (optional)",
+            "done": voice_ready,
+            "next": ("voice ready" if voice_ready else
+                     "optional: open Voice in the panel and "
+                     "download the voice models when prompted; "
+                     "chat works without it")})
+        items.append({
+            "id": "credentials", "label": "Sign-ins (optional)",
+            "done": bool(self.broker.handles()),
+            "next": ("saved logins present (values never shown)"
+                     if self.broker.handles() else
+                     "optional: stay signed in in your real "
+                     "Chrome (preferred), or add logins once in "
+                     "Settings -> Credentials; never paste "
+                     "passwords in chat")})
+        return {"items": items,
+                "ready": all(i["done"] for i in items[:3]),
+                "degraded_notices": list(getattr(
+                    self, "degraded_notices", []))}
 
     def briefing(self) -> dict:
         """Morning briefing composed from local state only.
@@ -1192,6 +1319,10 @@ def build_router(ctx, auth) -> APIRouter:
     async def get_profile() -> dict:
         return panel.profile_view()
 
+    @router.get("/setup", dependencies=[Depends(auth)])
+    async def get_setup() -> dict:
+        return {"setup": panel.setup_checklist()}
+
     @router.put("/profile", dependencies=[Depends(auth)])
     async def update_profile(update: ProfileUpdate) -> dict:
         import copy as _copy
@@ -1205,6 +1336,9 @@ def build_router(ctx, auth) -> APIRouter:
         if problems:
             # No mutation on rejection: live profile untouched.
             raise HTTPException(422, "; ".join(problems))
+        if candidate.user_name != panel.profile.user_name:
+            panel.broker.migrate_profile_name(
+                panel.profile.user_name, candidate.user_name)
         panel.profile = candidate
         panel.gate.profile = candidate
         panel.broker._profile = candidate

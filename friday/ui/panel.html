@@ -114,6 +114,11 @@
     <p id="authErr" class="err"></p>
   </section>
 
+  <section id="setupBox">
+    <h2>Setup checklist</h2>
+    <div id="setupList" aria-live="polite"></div>
+  </section>
+
   <section id="approvalsBox" hidden>
     <h2>Needs your approval</h2>
     <div id="approvals"></div>
@@ -388,6 +393,14 @@ async function refresh() {
       await api("/api/panel/toggles/" + el.dataset.toggle,
         {method:"POST", body: JSON.stringify({enabled: on})});
       refresh(); });
+  try {
+    const {setup} = await api("/api/panel/setup");
+    $("setupList").innerHTML = setup.items.map(i =>
+      `<div class="toggle"><span>${i.done ? "Done" : "Todo"}:
+       <b>${esc(i.label)}</b>
+       <span class="muted">${esc(i.next)}</span></span></div>`).join("");
+    $("setupBox").hidden = setup.ready;
+  } catch (e) { $("setupBox").hidden = true; }
   const {approvals} = await api("/api/panel/approvals");
   $("approvalsBox").hidden = !approvals.length;
   if (approvals.length) setState("waiting");

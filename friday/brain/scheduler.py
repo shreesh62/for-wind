@@ -190,7 +190,10 @@ class Scheduler:
                     job.goal.strip().lower()
                     and existing.kind == job.kind
                     and existing.next_run == job.next_run
-                    and existing.daily_time == job.daily_time):
+                    and existing.daily_time == job.daily_time
+                    and existing.weekday == job.weekday
+                    and existing.interval_seconds ==
+                    job.interval_seconds):
                 existing.duplicate = True  # type: ignore[attr-defined]
                 return existing
         with self._lock:

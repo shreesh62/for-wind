@@ -100,9 +100,12 @@ class KeyVault:
                 # the value; unavailable keychain stays no_key with
                 # an honest detail instead of crashing boot.
                 try:
-                    handle = broker.find(
+                    # Index may be missing/corrupt while the
+                    # keychain value survives: re-attach from the
+                    # scoped keychain entry itself.
+                    handle = broker.reattach_if_present(
                         SERVICE_PREFIX + spec.id, USERNAME)
-                    if handle is not None and broker.presence(handle):
+                    if handle is not None:
                         self._handles[spec.id] = handle
                         self._status[spec.id] = KeyStatus(
                             spec.id, saved=True, state="saved",
@@ -133,14 +136,23 @@ class KeyVault:
         self._status[provider_id] = status
         return status
 
-    def attach_existing(self, provider_id: str) -> None:
+    def attach_existing(self, provider_id: str) -> bool:
         """Re-attach to a keychain entry from a previous session
-        without reading its value."""
-        self._handles[provider_id] = self.broker.handle_for(
+        without reading its value. No entry -> no phantom saved
+        state; returns whether a key is actually present."""
+        handle = self.broker.reattach_if_present(
             SERVICE_PREFIX + provider_id, USERNAME)
+        if handle is None:
+            self._handles.pop(provider_id, None)
+            self._status[provider_id] = KeyStatus(
+                provider_id, saved=False, state="no_key",
+                detail="no key in OS keychain yet")
+            return False
+        self._handles[provider_id] = handle
         self._status[provider_id] = KeyStatus(
             provider_id, saved=True, state="saved",
             detail="saved in OS keychain")
+        return True
 
     def delete_key(self, provider_id: str) -> bool:
         self.registry.get(provider_id)  # unknown provider -> KeyError
@@ -289,7 +301,10 @@ class KeyVault:
                 winner,
                 [{"role": "user", "content": "Reply with: ok"}],
                 role=Role.CLASSIFIER, max_tokens=8, timeout_s=15.0)
-            if chat.ok or chat.status in (429, 0):
+            # Timeout/degraded/404/403 on one model is not proof
+            # the key is bad: try the next seed. Rate limit stops
+            # (quota is provider-wide; more calls only burn it).
+            if chat.ok or chat.status == 429:
                 break
         status.latency_s = round(time.monotonic() - started, 3)
         if chat.status in (401, 403):
@@ -299,19 +314,30 @@ class KeyVault:
         if chat.status == 404:
             return self._finish(
                 status, "red",
-                "model listed but not served to this key yet "
-                "(account verification pending); lifecycle will "
-                "keep checking")
+                "models listed but not served to this key yet; "
+                "lifecycle will keep checking other free models")
         if chat.status == 410:
             return self._finish(
                 status, "red",
-                "probe model retired by provider; lifecycle will "
-                "switch to a successor")
+                "probe models retired by provider; lifecycle "
+                "will switch to a successor")
         if chat.status == 429:
             return self._finish(status, "red",
                                 "rate limited; key works, quota "
                                 "window is full")
+        if chat.status == 0:
+            return self._finish(
+                status, "red",
+                "provider unreachable or probe timed out on "
+                "every seed model; key may be fine, retry later")
         if not chat.ok:
+            detail = (chat.detail or "").lower()
+            if "degraded" in detail:
+                return self._finish(
+                    status, "red",
+                    "provider models degraded right now; key "
+                    "may be fine, routing will fall back and "
+                    "lifecycle will re-probe")
             return self._finish(
                 status, "red",
                 redact(f"chat probe failed (HTTP {chat.status}): "

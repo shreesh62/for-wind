@@ -10,7 +10,7 @@ import re
 from typing import Any
 
 # label + value forms: password is X, otp: 123456, api key = ...
-_LABEL = (r"(?:password|passwd|pwd|passcode|pin|otp|one[- ]time code|"
+_LABEL = (r"(?:password|passwd|pwd|passcode|pin|otp|one[- ]time code|पासवर्ड|"
           r"secret(?:\s*code)?|api[ _-]?key|access[ _-]?token|"
           r"auth[ _-]?token|bearer|private[ _-]?key|seed phrase|"
           r"recovery code|cvv|card number|bank password)")

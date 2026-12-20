@@ -297,13 +297,51 @@ class CredentialBroker:
     def profile_slug(self) -> str:
         return slugify(self._profile.user_name or "default")
 
+    def _scoped_for(self, name: str, service: str) -> str:
+        digest = hashlib.sha256(
+            (name or "default").encode()).hexdigest()[:10]
+        return (f"profile:{slugify(name or 'default')}:"
+                f"{digest}:{service}")
+
     def _scoped(self, service: str) -> str:
         # Slug + hash of the exact name: slug-colliding profiles
         # ("Alice User" vs "alice-user") get different keychain keys.
-        digest = hashlib.sha256(
-            (self._profile.user_name or "default").encode()
-        ).hexdigest()[:10]
-        return f"profile:{self.profile_slug}:{digest}:{service}"
+        return self._scoped_for(self._profile.user_name, service)
+
+    def migrate_profile_name(self, old_name: str,
+                             new_name: str) -> int:
+        """Move keychain entries when the profile is renamed.
+
+        Scope derives from the profile name, so a rename (fresh
+        install: default -> your name) must move values or saved
+        keys report no_key after restart. Values move inside the
+        broker only; nothing is returned or logged.
+        """
+        if not old_name or not new_name or old_name == new_name:
+            return 0
+        moved = 0
+        with self._lock:
+            for handle in list(self._handles.values()):
+                if handle.profile not in (
+                        "", slugify(old_name or "default")):
+                    continue
+                value = self._backend.get(
+                    self._scoped_for(old_name, handle.service),
+                    handle.username)
+                if value is not None:
+                    self._backend.set(
+                        self._scoped_for(new_name, handle.service),
+                        handle.username, value)
+                    self._backend.delete(
+                        self._scoped_for(old_name, handle.service),
+                        handle.username)
+                    moved += 1
+                self._handles[handle.id] = CredentialHandle(
+                    handle.id, handle.service, handle.username,
+                    handle.origin, slugify(new_name),
+                    handle.label, handle.kind)
+            self._save_index()
+        return moved
 
     def _old_scoped(self, service: str) -> str:
         return f"profile:{self.profile_slug}:{service}"
@@ -519,6 +557,30 @@ class CredentialBroker:
                     not username or handle.username == username):
                 return handle
         return None
+
+    def reattach_if_present(
+            self, service: str,
+            username: str) -> Optional[CredentialHandle]:
+        """Re-attach an api_key handle from the keychain itself.
+
+        The metadata index can be missing/corrupt after a restart
+        or reinstall while the OS-keychain value survives; a saved
+        provider key must not report no_key in that case (PC
+        restart class). Presence only: the value is never read
+        into a return value. No value -> no phantom handle.
+        Other profiles' scoped entries are invisible here.
+        """
+        existing = self.find(service, username)
+        if existing is not None:
+            return existing if self.presence(existing) else None
+        if not service.startswith(API_KEY_SERVICE_PREFIXES):
+            return None
+        # Scoped entry only: a legacy unscoped value must not be
+        # claimed by whichever profile happens to boot first.
+        if self._backend.get(self._scoped(service),
+                             username) is None:
+            return None
+        return self.handle_for(service, username)
 
     def get_handle(self, handle_id: str) -> Optional[CredentialHandle]:
         handle = self._handles.get(handle_id)
