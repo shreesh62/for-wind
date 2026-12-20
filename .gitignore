@@ -49,3 +49,6 @@ screenshots/
 edge_temp.wav
 test.png
 test_out.txt
+
+# Generated installer dry-run output
+packaging/build-manifest.json

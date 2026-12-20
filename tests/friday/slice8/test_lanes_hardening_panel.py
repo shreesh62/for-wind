@@ -31,14 +31,20 @@ def test_virtual_desktop_documented_only():
 
 
 def test_dedicated_chrome_flags_and_default_refusal(tmp_path):
-    out = dedicated_chrome_command("chrome.exe", tmp_path)
+    refused = dedicated_chrome_command("chrome.exe", tmp_path)
+    assert refused["status"] == "refused"  # explicit fallback only
+    out = dedicated_chrome_command(
+        "chrome.exe", tmp_path, explicit_fallback=True)
     assert out["status"] == "ok" and out["shell"] is False
+    assert out["is_dedicated_fallback"] is True
+    assert "explicit fallback" in out["label"]
     joined = " ".join(out["args"])
     assert "--user-data-dir=" in joined and "chrome-jarvis" in joined
     assert "--remote-debugging-address=127.0.0.1" in joined
     bad = dedicated_chrome_command(
         "chrome.exe",
-        Path("C:/Users/x/AppData/Local/Google/Chrome/User Data/Default"))
+        Path("C:/Users/x/AppData/Local/Google/Chrome/User Data/Default"),
+        explicit_fallback=True)
     assert bad["status"] == "refused"
 
 

@@ -22,11 +22,15 @@ The API is at `http://127.0.0.1:8801` with interactive docs at `http://127.0.0.1
    REMOTE_API_KEY=your-api-key-here
    ```
 
-3. **Chrome with remote debugging** (optional, for real browser interaction):
-   ```bash
-   chrome --remote-debugging-port=9222
-   ```
-   Without this, JARVIS falls back to fresh Chromium (no logins/extensions).
+3. **Your real Google Chrome** (for browser interaction):
+   JARVIS uses your primary Chrome profile by default; pick a
+   different real profile in Settings -> Chrome profile, or say
+   "use my Chrome profile <name>" / "use my primary Chrome
+   profile". For auto-connect, allow remote debugging in Chrome
+   at `chrome://inspect/#remote-debugging`. JARVIS never launches
+   Chromium. The dedicated JARVIS profile is an explicit,
+   labelled fallback only (separate sign-ins). If Chrome is not
+   installed, browser work refuses with a clear message.
 
 ## Send a command
 

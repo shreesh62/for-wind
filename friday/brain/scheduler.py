@@ -59,7 +59,17 @@ class Job:
             "last_run", "last_status", "status", "created_at")}
 
 
-def _next_daily(daily_time: str, now: float) -> float:
+def _tz(tz_name):
+    if not tz_name:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(str(tz_name))
+    except Exception:
+        return None
+
+
+def _next_daily(daily_time: str, now: float, tz_name=None) -> float:
     parts = str(daily_time).split(":")
     if len(parts) != 2:
         raise ValueError("daily_time must be HH:MM")
@@ -69,18 +79,19 @@ def _next_daily(daily_time: str, now: float) -> float:
         raise ValueError("daily_time must be HH:MM")
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         raise ValueError("daily_time must be HH:MM within a day")
-    dt = datetime.fromtimestamp(now).replace(
+    dt = datetime.fromtimestamp(now, _tz(tz_name)).replace(
         hour=hour, minute=minute, second=0, microsecond=0)
     if dt.timestamp() <= now:
         dt += timedelta(days=1)
     return dt.timestamp()
 
 
-def _next_weekly(weekday: int, daily_time: str, now: float) -> float:
+def _next_weekly(weekday: int, daily_time: str, now: float,
+                 tz_name=None) -> float:
     if not (0 <= int(weekday) <= 6):
         raise ValueError("weekday must be 0-6")
-    base = _next_daily(daily_time, now)
-    dt = datetime.fromtimestamp(base)
+    base = _next_daily(daily_time, now, tz_name)
+    dt = datetime.fromtimestamp(base, _tz(tz_name))
     delta = (int(weekday) - dt.weekday()) % 7
     cand = dt + timedelta(days=delta)
     if cand.timestamp() <= now:
@@ -112,6 +123,7 @@ class Scheduler:
         self.notify = notify or (lambda title, body: None)
         self.clock = clock
         self.missed_grace = missed_grace_seconds
+        self.timezone_name = None  # set from profile by engine
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.path),
                                      check_same_thread=False)
@@ -161,11 +173,12 @@ class Scheduler:
         elif job.kind == "daily":
             if not job.daily_time:
                 raise ValueError("daily job needs daily_time HH:MM")
-            job.next_run = _next_daily(job.daily_time, now)
+            job.next_run = _next_daily(job.daily_time, now, self.timezone_name)
         elif job.kind == "weekly":
             if job.weekday is None or not job.daily_time:
                 raise ValueError("weekly job needs weekday + daily_time")
-            job.next_run = _next_weekly(job.weekday, job.daily_time, now)
+            job.next_run = _next_weekly(job.weekday, job.daily_time, now,
+                             self.timezone_name)
         elif job.kind == "watch_file":
             if not job.watch_path:
                 raise ValueError("watch_file job needs watch_path")
@@ -215,9 +228,10 @@ class Scheduler:
                 raise ValueError("once job needs run_at")
             job.next_run = job.run_at
         elif job.kind == "daily":
-            job.next_run = _next_daily(job.daily_time, now)
+            job.next_run = _next_daily(job.daily_time, now, self.timezone_name)
         elif job.kind == "weekly":
-            job.next_run = _next_weekly(job.weekday, job.daily_time, now)
+            job.next_run = _next_weekly(job.weekday, job.daily_time, now,
+                             self.timezone_name)
         elif job.kind == "interval":
             if not job.interval_seconds or job.interval_seconds < 60:
                 raise ValueError("interval_seconds>=60")
@@ -431,7 +445,7 @@ class Scheduler:
             # From now, never burst-fire missed intervals.
             job.next_run = now + (job.interval_seconds or 3600)
         elif job.kind == "daily":
-            job.next_run = _next_daily(job.daily_time, now)
+            job.next_run = _next_daily(job.daily_time, now, self.timezone_name)
         elif job.kind == "weekly":
             job.next_run = _next_weekly(job.weekday or 0,
                                         job.daily_time, now)

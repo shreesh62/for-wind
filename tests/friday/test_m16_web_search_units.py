@@ -295,7 +295,9 @@ class TestProperty11BrowserParityAndDefaults:
 
         bc_sig = inspect.signature(BrowserController.__init__)
         assert bc_sig.parameters["remote_debug_port"].default == 9222
-        assert bc_sig.parameters["require_real_chrome"].default is False
+        # Real-Chrome-only: default now requires real Chrome (never
+        # a fresh Chromium fallback).
+        assert bc_sig.parameters["require_real_chrome"].default is True
 
         r_sig = inspect.signature(research)
         assert r_sig.parameters["max_sources"].default == 3

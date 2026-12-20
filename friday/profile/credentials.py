@@ -11,40 +11,55 @@ Governance is by broad toggle: if the relevant capability (browser,
 email, messaging, ...) is switched off in the profile, injection is
 refused. ASK level needs an explicit approval for that injection.
 
-Hardening (sign-in round):
+Hardening:
 - Handles are scoped to a profile: the keychain entry key includes the
-  profile slug, so two profiles on one machine never share a login,
-  and a handle minted for another profile is refused here. Legacy
-  unscoped entries are still read (migration) but new writes are scoped.
-- Origin binding: a password handle bound to an origin is only injected
-  on that host or a subdomain of it; an unbound password handle is
-  refused when the caller supplies a page origin (fail closed, so a
-  phishing lookalike can never receive it). API-key handles (provider
-  keys, cloud secret) have no page origin and inject into headers only.
+  profile slug plus a hash of the exact profile name (so slug-colliding
+  names like "Alice User" / "alice-user" never share a key), and every
+  broker operation (inject, rotate, delete, presence, bind, lockout)
+  verifies the handle is registered to this profile. A handle object
+  minted for another profile -- or fabricated -- is refused everywhere.
+  Pre-scoping legacy entries are claimed (moved + deleted) on first
+  successful injection by their owning profile, never shared.
+- Origin binding: a password handle is bound to an origin *set*
+  (whitespace-separated, e.g. Gmail = mail.google.com +
+  accounts.google.com, where the real password form lives). Injection
+  requires a page origin, https (plain http only for loopback fixture
+  origins), a matching host (bound host or subdomain), a compatible
+  port, and never a punycode host. Unbound password handles and
+  password injection without a page origin fail closed. API-key
+  handles (provider keys, cloud secret) inject into headers only and
+  are refused if a page origin is supplied, so relabelling a password
+  as an api_key cannot exempt it from origin binding.
+- Bind widening is refused: rebinding to a broader/different host set
+  raises unless every new host is in a caller-supplied vetted set
+  (the sign-in executor passes the known service's real hosts).
 - Wrong-password lockout: recorded auth failures back off
-  (1: 30s, 2: 5min, 3+: 30min) and injection is refused while locked,
-  so JARVIS can never hammer a login into an account lockout. A
-  recorded success clears the counter. The executor additionally never
-  retries the same password after a wrong-password page.
-- Rotate / presence / find: replace a value write-only, test that a
-  value exists without reading it into any caller-visible form, and
-  look handles up by service+username label.
+  (1: 30s, 2: 5min, 3+: 30min) and injection is refused while locked.
+  The executor records a failure for every submitted-but-not-signed-in
+  outcome and never retries the same password. Rotate / re-store with
+  a fresh value clears the lockout.
 """
 
 from __future__ import annotations
 
+import hashlib
+import re
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Protocol
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence
 from urllib.parse import urlparse
 
 from friday.profile.model import Profile, slugify
 
-# Failure count -> seconds injection stays locked after that failure.
 LOCKOUT_BACKOFF = {1: 30.0, 2: 300.0}
 LOCKOUT_MAX_SECONDS = 1800.0
+
+# Services whose secrets are API keys, never web passwords. Only these
+# may carry kind="api_key"; anything else labelled api_key is refused.
+API_KEY_SERVICE_PREFIXES = ("provider:", "cloud-")
 
 
 class CredentialBackend(Protocol):
@@ -113,21 +128,120 @@ class KeyringBackend:
             return False
 
 
-def _host(value: str) -> str:
+# -- origin parsing / matching ----------------------------------------------
+def _is_loopback(host: str) -> bool:
+    return host in ("localhost", "127.0.0.1", "::1") or \
+        host.endswith(".localhost")
+
+
+def _is_punycode(host: str) -> bool:
+    return any(label.startswith("xn--") for label in host.split("."))
+
+
+def _split_origins(value: str) -> List[str]:
+    return [p for p in re.split(r"[\s,;]+", (value or "").strip()) if p]
+
+
+def _parse(value: str):
+    """(scheme, host, port, has_userinfo) for an origin/URL/host."""
     value = (value or "").strip().lower()
     if not value:
-        return ""
+        return "", "", None, False
     parsed = urlparse(value if "://" in value else f"//{value}")
-    return (parsed.hostname or "").lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = -1  # malformed port: never matches
+    return ((parsed.scheme or "").lower(),
+            (parsed.hostname or "").lower(), port,
+            bool(parsed.username or parsed.password))
+
+
+def _host(value: str) -> str:
+    parts = _split_origins(value)
+    return _parse(parts[0])[1] if parts else ""
+
+
+def origin_hosts(value: str) -> List[str]:
+    """Hosts of a bound origin (set), in order, deduped."""
+    out: List[str] = []
+    for part in _split_origins(value):
+        host = _parse(part)[1]
+        if host and host not in out:
+            out.append(host)
+    return out
+
+
+def validate_origin(value: str) -> str:
+    """Normalise one origin to ``https://host`` (http+port only for
+    loopback fixtures). Raises ValueError for anything else: plain
+    http, non-443 ports, punycode, userinfo, paths, queries."""
+    parts = _split_origins(value)
+    if len(parts) != 1:
+        raise ValueError("origin must be a single https origin")
+    raw = parts[0]
+    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    scheme, host, port, userinfo = _parse(raw)
+    if "://" not in raw:
+        scheme = "https"
+    if not host or ("." not in host and not _is_loopback(host)):
+        raise ValueError(f"origin host {host!r} is not a real host")
+    if _is_punycode(host):
+        raise ValueError("punycode origins are refused")
+    if userinfo or parsed.path not in ("", "/") or parsed.query \
+            or parsed.fragment:
+        raise ValueError("origin must not carry userinfo/path/query")
+    if _is_loopback(host):
+        if scheme not in ("http", "https"):
+            raise ValueError("loopback origin must be http(s)")
+        return f"{scheme}://{host}" + (f":{port}" if port else "")
+    if scheme != "https":
+        raise ValueError("origin must use https")
+    if port not in (None, 443):
+        raise ValueError("origin port must be 443")
+    return f"https://{host}"
+
+
+def validate_origin_set(value: str) -> str:
+    """Normalise a whitespace-separated origin set."""
+    return " ".join(validate_origin(p) for p in _split_origins(value))
 
 
 def origin_matches(bound: str, page_origin: str) -> bool:
-    """True only if page host is the bound host or a subdomain of it.
-    Suffix lookalikes (evil-google.com, google.com.evil.example) fail."""
-    want, got = _host(bound), _host(page_origin)
-    if not want or not got:
+    """True only if the page is https (http loopback excepted), on the
+    bound host or a subdomain of one bound host, on a compatible port,
+    and not punycode/userinfo-disguised. Suffix lookalikes, http
+    downgrades and non-443 ports fail."""
+    scheme, got, got_port, userinfo = _parse(page_origin)
+    if not got or userinfo or _is_punycode(got):
         return False
-    return got == want or got.endswith("." + want)
+    if scheme == "https":
+        pass
+    elif scheme == "http" and _is_loopback(got):
+        pass
+    else:
+        return False  # no scheme / http downgrade / other scheme
+    for part in _split_origins(bound):
+        b_scheme, want, want_port, b_userinfo = _parse(part)
+        if not want or b_userinfo or _is_punycode(want):
+            continue
+        if b_scheme == "http" and not _is_loopback(want):
+            continue
+        if b_scheme not in ("", "https", "http"):
+            continue
+        if not (got == want or got.endswith("." + want)):
+            continue
+        if want_port is not None:
+            if (got_port or (443 if scheme == "https" else 80)) \
+                    != want_port:
+                continue
+        elif got_port not in (None, 443) and not _is_loopback(got):
+            continue
+        elif _is_loopback(got) and want_port is None \
+                and got_port not in (None, 80, 443):
+            continue
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -137,7 +251,7 @@ class CredentialHandle:
     id: str
     service: str
     username: str
-    origin: str = ""      # bound site origin/host, if known
+    origin: str = ""      # bound origin set, if known
     profile: str = ""     # owning profile slug
     label: str = ""       # human label, e.g. "Gmail (personal)"
     kind: str = "password"  # password | api_key
@@ -175,7 +289,7 @@ class CredentialBroker:
         self.audit: List[AuditEvent] = []
         self._index_path = None
         self._clock = clock
-        # handle id -> {"failures": int, "locked_until": float}
+        self._lock = threading.RLock()
         self._attempts: Dict[str, Dict[str, float]] = {}
 
     # -- profile scoping -------------------------------------------------
@@ -184,14 +298,65 @@ class CredentialBroker:
         return slugify(self._profile.user_name or "default")
 
     def _scoped(self, service: str) -> str:
+        # Slug + hash of the exact name: slug-colliding profiles
+        # ("Alice User" vs "alice-user") get different keychain keys.
+        digest = hashlib.sha256(
+            (self._profile.user_name or "default").encode()
+        ).hexdigest()[:10]
+        return f"profile:{self.profile_slug}:{digest}:{service}"
+
+    def _old_scoped(self, service: str) -> str:
         return f"profile:{self.profile_slug}:{service}"
 
-    def _backend_get(self, service: str,
-                     username: str) -> Optional[str]:
-        value = self._backend.get(self._scoped(service), username)
-        if value is None:  # legacy unscoped entry (pre-scoping)
-            value = self._backend.get(service, username)
-        return value
+    def _registered(self, handle: CredentialHandle) \
+            -> Optional[CredentialHandle]:
+        """Registry entry iff it belongs to this profile and the passed
+        object matches it. Fabricated/other-profile handles: None."""
+        entry = self._handles.get(handle.id)
+        if entry is None:
+            return None
+        if entry.profile not in ("", self.profile_slug):
+            return None
+        if handle.profile not in ("", self.profile_slug):
+            return None
+        if (entry.service, entry.username, entry.kind) != \
+                (handle.service, handle.username, handle.kind):
+            return None
+        return entry
+
+    def _require_own(self, handle: CredentialHandle) -> CredentialHandle:
+        entry = self._registered(handle)
+        if entry is None:
+            raise ValueError("handle belongs to another profile")
+        return entry
+
+    def _legacy_keys(self, service: str) -> List[str]:
+        keys = [self._old_scoped(service), service]
+        return [k for k in keys if k != self._scoped(service)]
+
+    def _backend_present(self, service: str, username: str) -> bool:
+        if self._backend.get(self._scoped(service), username) is not None:
+            return True
+        return any(self._backend.get(k, username) is not None
+                   for k in self._legacy_keys(service))
+
+    def _resolve_secret(self, handle: CredentialHandle) \
+            -> Optional[str]:
+        """Scoped value; a pre-scoping legacy value is claimed (moved
+        to the scoped key, legacy deleted) on first injection by the
+        owning profile so it can never be shared afterwards."""
+        value = self._backend.get(self._scoped(handle.service),
+                                  handle.username)
+        if value is not None:
+            return value
+        for key in self._legacy_keys(handle.service):
+            value = self._backend.get(key, handle.username)
+            if value is not None:
+                self._backend.set(self._scoped(handle.service),
+                                  handle.username, value)
+                self._backend.delete(key, handle.username)
+                return value
+        return None
 
     def _audit(self, action: str, handle: CredentialHandle,
                toggle: str = "", reason: str = "") -> None:
@@ -202,7 +367,8 @@ class CredentialBroker:
     # -- index (metadata only, never values) -----------------------------
     def attach_index(self, path) -> None:
         """Persist handle metadata (never values) so CRUD survives
-        restart; secrets stay in the keychain backend."""
+        restart; secrets stay in the keychain. A corrupt index is
+        preserved as a .corrupt backup, not silently overwritten."""
         import json
         from pathlib import Path
         self._index_path = Path(path)
@@ -226,16 +392,29 @@ class CredentialBroker:
                             "locked_until": float(
                                 att.get("locked_until", 0))}
             except Exception:
-                pass
+                try:
+                    backup = self._index_path.with_suffix(
+                        ".json.corrupt")
+                    if not backup.exists():
+                        backup.write_bytes(self._index_path.read_bytes())
+                except Exception:
+                    pass
 
     def _save_index(self) -> None:
         if self._index_path is None:
             return
         import json
+        import os
         self._index_path.parent.mkdir(parents=True, exist_ok=True)
-        self._index_path.write_text(json.dumps({
+        tmp = self._index_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({
             "handles": [h.to_dict() for h in self._handles.values()],
             "attempts": self._attempts}), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except Exception:
+            pass
+        os.replace(tmp, self._index_path)  # atomic
 
     # -- CRUD -------------------------------------------------------------
     def store(self, service: str, username: str, secret: str,
@@ -246,116 +425,181 @@ class CredentialBroker:
         if not service.strip() or not username.strip():
             raise ValueError("service and username must not be empty")
         kind = kind or ("api_key" if service.startswith(
-            ("provider:", "cloud-")) else "password")
-        existing = self.find(service, username)
-        self._backend.set(self._scoped(service), username, secret)
-        if existing is not None:
-            handle = CredentialHandle(
-                existing.id, service, username,
-                origin or existing.origin, self.profile_slug,
-                label or existing.label, kind)
+            API_KEY_SERVICE_PREFIXES) else "password")
+        if kind not in ("password", "api_key"):
+            raise ValueError(f"unknown credential kind {kind!r}")
+        if kind == "api_key" and not service.startswith(
+                API_KEY_SERVICE_PREFIXES):
+            raise ValueError(
+                "api_key kind is only for provider/cloud secrets; "
+                "web logins are passwords and stay origin-bound")
+        if origin:
+            origin = validate_origin_set(origin)
+        with self._lock:
+            existing = self.find(service, username)
+            if existing is not None and origin and existing.origin:
+                old_hosts = origin_hosts(existing.origin)
+                if any(not any(h == o or h.endswith("." + o)
+                               for o in old_hosts)
+                       for h in origin_hosts(origin)):
+                    raise ValueError(
+                        "refusing to widen the bound origin on "
+                        "re-store; delete and re-add the login")
+            self._backend.set(self._scoped(service), username, secret)
+            for key in self._legacy_keys(service):
+                try:
+                    self._backend.delete(key, username)
+                except Exception:
+                    pass
+            if existing is not None:
+                handle = CredentialHandle(
+                    existing.id, service, username,
+                    origin or existing.origin, self.profile_slug,
+                    label or existing.label, kind)
+                self._handles[handle.id] = handle
+                self._attempts.pop(handle.id, None)  # fresh value
+                self._save_index()
+                self._audit("rotate", handle)
+                return handle
+            handle = CredentialHandle(uuid.uuid4().hex[:12], service,
+                                      username, origin,
+                                      self.profile_slug, label, kind)
             self._handles[handle.id] = handle
             self._save_index()
-            self._audit("rotate", handle)
+            self._audit("store", handle)
             return handle
-        handle = CredentialHandle(uuid.uuid4().hex[:12], service,
-                                  username, origin, self.profile_slug,
-                                  label, kind)
-        self._handles[handle.id] = handle
-        self._save_index()
-        self._audit("store", handle)
-        return handle
 
     def rotate(self, handle: CredentialHandle,
                new_secret: str) -> CredentialHandle:
-        """Replace the value write-only; also clears any lockout, since
-        the owner just supplied a fresh password."""
+        """Replace the value write-only; clears lockout (fresh value)."""
         if not new_secret:
             raise ValueError("secret must not be empty")
-        self._backend.set(self._scoped(handle.service),
-                          handle.username, new_secret)
-        self._attempts.pop(handle.id, None)
-        self._handles[handle.id] = handle
-        self._save_index()
-        self._audit("rotate", handle)
-        return handle
+        with self._lock:
+            entry = self._require_own(handle)
+            self._backend.set(self._scoped(entry.service),
+                              entry.username, new_secret)
+            for key in self._legacy_keys(entry.service):
+                try:
+                    self._backend.delete(key, entry.username)
+                except Exception:
+                    pass
+            self._attempts.pop(entry.id, None)
+            rotated = CredentialHandle(
+                entry.id, entry.service, entry.username, entry.origin,
+                self.profile_slug, entry.label, entry.kind)
+            self._handles[entry.id] = rotated
+            self._save_index()
+            self._audit("rotate", rotated)
+            return rotated
 
     def handle_for(self, service: str, username: str) -> CredentialHandle:
         """Re-attach to an existing keychain entry without reading it.
-        Reuses the known handle for that login instead of minting a
-        duplicate each call."""
+        Only internal api_key services; password logins use store()
+        so no phantom password handles appear."""
         existing = self.find(service, username)
         if existing is not None:
             return existing
-        kind = "api_key" if service.startswith(
-            ("provider:", "cloud-")) else "password"
+        if not service.startswith(API_KEY_SERVICE_PREFIXES):
+            raise ValueError(
+                "handle_for is only for provider/cloud api_key "
+                "services; save web logins via store()")
         handle = CredentialHandle(uuid.uuid4().hex[:12], service,
                                   username, "", self.profile_slug,
-                                  "", kind)
+                                  "", "api_key")
         self._handles[handle.id] = handle
+        self._save_index()
         return handle
 
     def find(self, service: str,
              username: str = "") -> Optional[CredentialHandle]:
         for handle in self._handles.values():
+            if handle.profile not in ("", self.profile_slug):
+                continue
             if handle.service == service and (
                     not username or handle.username == username):
                 return handle
         return None
 
     def get_handle(self, handle_id: str) -> Optional[CredentialHandle]:
-        return self._handles.get(handle_id)
+        handle = self._handles.get(handle_id)
+        if handle is None or handle.profile not in (
+                "", self.profile_slug):
+            return None
+        return handle
 
-    def bind_origin(self, handle: CredentialHandle,
-                    origin: str) -> CredentialHandle:
-        """Bind a handle to its service origin (first sign-in / panel
-        save). Refuses to silently rebind to a different host."""
-        if handle.origin and not origin_matches(handle.origin, origin) \
-                and not origin_matches(origin, handle.origin):
-            raise ValueError(
-                f"handle already bound to {_host(handle.origin)}")
-        bound = CredentialHandle(handle.id, handle.service,
-                                 handle.username, origin,
-                                 handle.profile or self.profile_slug,
-                                 handle.label, handle.kind)
-        self._handles[bound.id] = bound
-        self._save_index()
-        return bound
+    def bind_origin(self, handle: CredentialHandle, origin: str,
+                    vetted_hosts: Sequence[str] = ()) -> CredentialHandle:
+        """Bind to an origin set. Widening beyond the current binding
+        is refused unless every new host is in ``vetted_hosts``."""
+        with self._lock:
+            entry = self._require_own(handle)
+            normalized = validate_origin_set(origin)
+            if entry.origin:
+                old_hosts = origin_hosts(entry.origin)
+                vetted = {h.lower() for h in vetted_hosts}
+                for host in origin_hosts(normalized):
+                    if any(host == o or host.endswith("." + o)
+                           for o in old_hosts):
+                        continue
+                    if host in vetted:
+                        continue
+                    raise ValueError(
+                        f"refusing to widen bound origin "
+                        f"{', '.join(old_hosts)} to {host}")
+            bound = CredentialHandle(entry.id, entry.service,
+                                     entry.username, normalized,
+                                     self.profile_slug, entry.label,
+                                     entry.kind)
+            self._handles[bound.id] = bound
+            self._save_index()
+            return bound
 
     def presence(self, handle: CredentialHandle) -> bool:
-        """Test-presence: does a value exist? Never returns it."""
+        """Does a value exist? Never returns it. Other-profile or
+        unregistered handles answer False."""
+        if self._registered(handle) is None:
+            return False
         try:
-            return self._backend_get(handle.service,
-                                     handle.username) is not None
+            return self._backend_present(handle.service,
+                                         handle.username)
         except CredentialBackendUnavailable:
             raise
         except Exception:
             return False
 
     def handles(self) -> List[CredentialHandle]:
-        """Opaque handles only -- safe to show in UI/API. Never values."""
-        return list(self._handles.values())
+        """This profile's opaque handles only. Never values."""
+        return [h for h in self._handles.values()
+                if h.profile in ("", self.profile_slug)]
 
     def delete(self, handle: CredentialHandle) -> bool:
-        shared = any(h.id != handle.id and h.service == handle.service
-                     and h.username == handle.username
-                     for h in self._handles.values())
-        if shared:
-            ok = True
-        else:
-            ok = self._backend.delete(self._scoped(handle.service),
-                                      handle.username)
-            legacy = self._backend.delete(handle.service,
-                                          handle.username)
-            ok = bool(ok or legacy)
-        self._handles.pop(handle.id, None)
-        self._attempts.pop(handle.id, None)
-        self._save_index()
-        self._audit("delete", handle)
-        return ok
+        with self._lock:
+            entry = self._registered(handle)
+            if entry is None:
+                return False
+            shared = any(h.id != entry.id
+                         and h.service == entry.service
+                         and h.username == entry.username
+                         and h.profile in ("", self.profile_slug)
+                         for h in self._handles.values())
+            if shared:
+                ok = True
+            else:
+                ok = self._backend.delete(
+                    self._scoped(entry.service), entry.username)
+                for key in self._legacy_keys(entry.service):
+                    legacy = self._backend.delete(key, entry.username)
+                    ok = bool(ok or legacy)
+            self._handles.pop(entry.id, None)
+            self._attempts.pop(entry.id, None)
+            self._save_index()
+            self._audit("delete", entry)
+            return ok
 
     # -- lockout ----------------------------------------------------------
     def locked_seconds(self, handle: CredentialHandle) -> float:
+        if self._registered(handle) is None:
+            return 0.0
         att = self._attempts.get(handle.id) or {}
         return max(0.0, att.get("locked_until", 0.0) - self._clock())
 
@@ -363,65 +607,83 @@ class CredentialBroker:
                            success: bool) -> dict:
         """Executor reports the page outcome. Failure backs off and
         locks injection; success clears the counter."""
-        if success:
-            self._attempts.pop(handle.id, None)
+        with self._lock:
+            entry = self._require_own(handle)
+            if success:
+                self._attempts.pop(entry.id, None)
+                self._save_index()
+                self._audit("auth_ok", entry)
+                return {"failures": 0, "locked_seconds": 0.0}
+            att = self._attempts.setdefault(
+                entry.id, {"failures": 0.0, "locked_until": 0.0})
+            att["failures"] += 1
+            backoff = LOCKOUT_BACKOFF.get(int(att["failures"]),
+                                          LOCKOUT_MAX_SECONDS)
+            att["locked_until"] = self._clock() + backoff
             self._save_index()
-            self._audit("auth_ok", handle)
-            return {"failures": 0, "locked_seconds": 0.0}
-        att = self._attempts.setdefault(
-            handle.id, {"failures": 0.0, "locked_until": 0.0})
-        att["failures"] += 1
-        backoff = LOCKOUT_BACKOFF.get(int(att["failures"]),
-                                      LOCKOUT_MAX_SECONDS)
-        att["locked_until"] = self._clock() + backoff
-        self._save_index()
-        self._audit("auth_fail", handle,
-                    reason=f"failure {int(att['failures'])}; "
-                           f"locked {int(backoff)}s")
-        return {"failures": int(att["failures"]),
-                "locked_seconds": backoff}
+            self._audit("auth_fail", entry,
+                        reason=f"failure {int(att['failures'])}; "
+                               f"locked {int(backoff)}s")
+            return {"failures": int(att["failures"]),
+                    "locked_seconds": backoff}
 
     # -- injection ----------------------------------------------------------
-    def inject(self, handle: CredentialHandle, *, toggle: str,
-               sink: Callable[[str], None], approved: bool = False,
-               origin: str = "") -> bool:
-        """Deliver the secret straight to the sink (login field/header)
-        if the broad toggle allows it. Returns False and audits a
-        refusal (with reason, never a value) otherwise. The value is
-        never returned to the caller."""
+    def preflight(self, handle: CredentialHandle, *, toggle: str,
+                  approved: bool = False, origin: str = "") -> str:
+        """Would inject() deliver? "" if yes, else refusal reason.
+        Reads no secret, calls no sink: check injectability *before*
+        typing a username anywhere."""
         from friday.profile.model import AutonomyLevel
-
-        def refuse(reason: str) -> bool:
-            self._audit("refused", handle, toggle, reason)
-            return False
-
-        if handle.profile and handle.profile != self.profile_slug:
-            return refuse("handle belongs to another profile")
+        entry = self._registered(handle)
+        if entry is None:
+            return "handle belongs to another profile"
         try:
             enabled = self._profile.is_enabled(toggle)
             level = self._profile.level(toggle)
         except KeyError:
-            return refuse(f"unknown toggle {toggle!r}")
+            return f"unknown toggle {toggle!r}"
         if not enabled:
-            return refuse(f"toggle {toggle} is off")
+            return f"toggle {toggle} is off"
         if level == AutonomyLevel.ASK and not approved:
-            return refuse(f"toggle {toggle} needs approval")
+            return f"toggle {toggle} needs approval"
         if self.locked_seconds(handle) > 0:
-            return refuse("locked after failed sign-in attempts; "
-                          f"retry in {int(self.locked_seconds(handle))}s "
-                          "or rotate the password in settings")
-        if origin:
-            if handle.origin:
-                if not origin_matches(handle.origin, origin):
-                    return refuse(
-                        f"origin mismatch: credential bound to "
-                        f"{_host(handle.origin)}, page is {_host(origin)}")
-            elif handle.kind == "password":
-                return refuse("password credential has no bound origin; "
-                              "refusing to inject into a web page")
-        secret = self._backend_get(handle.service, handle.username)
-        if secret is None:
-            return refuse("no value in keychain for this handle")
-        sink(secret)
-        self._audit("inject", handle, toggle)
-        return True
+            return ("locked after failed sign-in attempts; "
+                    f"retry in {int(self.locked_seconds(handle))}s "
+                    "or rotate the password in settings")
+        if entry.kind == "api_key":
+            if origin:
+                return "api_key credentials never inject into a web page"
+        else:  # password: page origin mandatory, fail closed
+            if not origin:
+                return ("password injection requires the page "
+                        "origin; refusing without it")
+            if not entry.origin:
+                return ("password credential has no bound origin; "
+                        "refusing to inject into a web page")
+            if not origin_matches(entry.origin, origin):
+                return (f"origin mismatch: credential bound to "
+                        f"{', '.join(origin_hosts(entry.origin))}, "
+                        f"page is {_host(origin) or 'unknown'}")
+        if not self._backend_present(entry.service, entry.username):
+            return "no value in keychain for this handle"
+        return ""
+
+    def inject(self, handle: CredentialHandle, *, toggle: str,
+               sink: Callable[[str], None], approved: bool = False,
+               origin: str = "") -> bool:
+        """Deliver the secret straight to the sink if allowed. False +
+        audited refusal otherwise; value never returned to caller."""
+        with self._lock:
+            reason = self.preflight(handle, toggle=toggle,
+                                    approved=approved, origin=origin)
+            if reason:
+                self._audit("refused", handle, toggle, reason)
+                return False
+            secret = self._resolve_secret(handle)
+            if secret is None:
+                self._audit("refused", handle, toggle,
+                            "no value in keychain for this handle")
+                return False
+            sink(secret)
+            self._audit("inject", handle, toggle)
+            return True

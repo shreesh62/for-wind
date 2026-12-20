@@ -14,6 +14,7 @@ background lanes bounded, stop means stop.
 
 from __future__ import annotations
 
+import hashlib
 import threading
 import time
 from dataclasses import dataclass, field
@@ -35,6 +36,71 @@ _CONSEQUENTIAL_STEP = _re.compile(
     r"\b(delete|remove|submit|send|post|publish)\b",
     _re.IGNORECASE)
 _NON_IDEMPOTENT = ("click", "key", "type")
+# Form-submit steps: repeating one creates a duplicate registration/
+# order/message (tough-b D9). Guarded by SubmitGuard below.
+_SUBMIT_STEP = _re.compile(
+    r"\b(submit|register|sign up|signup|apply now|place order|"
+    r"confirm order|checkout|pay now|send|post|publish|book now)\b",
+    _re.IGNORECASE)
+_EXPLICIT_FAILURE = _re.compile(
+    r"(?i)\b(error|invalid|validation|failed|failure|try again|"
+    r"server error|500|422|required field|please correct)\b")
+
+
+class SubmitGuard:
+    """Idempotency guard for consequential form submissions.
+
+    One identical submission (same goal, target, field text and
+    page) may take effect once. After a verified success, or after
+    an acted-but-unverified submit (it may already have landed), an
+    identical re-submit is refused until the result is checked or
+    the guard expires. An explicit failure page (validation/500)
+    releases the guard so a corrected retry can go through, and
+    changed field values are a different key, never blocked."""
+
+    def __init__(self, ttl_s: float = 600.0,
+                 clock=time.monotonic) -> None:
+        self.ttl_s = ttl_s
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries: dict = {}   # key -> (state, expires_at)
+
+    @staticmethod
+    def key_for(goal: str, step, url: str = "") -> str:
+        raw = "|".join((
+            " ".join(str(goal).lower().split()),
+            step.action,
+            " ".join(str(step.target).lower().split()),
+            str(step.text or ""),
+            str(url or "").split("?")[0]))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    def check(self, key: str):
+        """(allowed, state). Expired entries are forgotten."""
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return True, ""
+            state, expires = entry
+            if self._clock() >= expires:
+                del self._entries[key]
+                return True, ""
+            return False, state
+
+    def record(self, key: str, state: str) -> None:
+        with self._lock:
+            if state == "failed_explicit":
+                self._entries.pop(key, None)
+                return
+            self._entries[key] = (state,
+                                  self._clock() + self.ttl_s)
+
+    def reset(self, key: str = "") -> None:
+        with self._lock:
+            if key:
+                self._entries.pop(key, None)
+            else:
+                self._entries.clear()
 
 
 @dataclass
@@ -91,7 +157,9 @@ class HumanOperator:
                  sleeper: Callable[[float], None] = time.sleep,
                  on_orb: Optional[Callable[[str], None]] = None,
                  max_attempts: int = 3,
-                 lane_router=None, focus_guard=None) -> None:
+                 lane_router=None, focus_guard=None,
+                 submit_guard: Optional[SubmitGuard] = None,
+                 submit_ttl_s: float = 600.0) -> None:
         self.surface = surface
         self.gate = gate
         self.routines = routines
@@ -108,6 +176,8 @@ class HumanOperator:
         from friday.human.lanes import LaneRouter
         self.lane_router = lane_router or LaneRouter()
         self.focus_guard = focus_guard
+        self.submit_guard = submit_guard or SubmitGuard(
+            ttl_s=submit_ttl_s)
 
     # -- public -----------------------------------------------------------
     def run(self, goal: str, toggle: str,
@@ -260,6 +330,7 @@ class HumanOperator:
                     step, False,
                     "needs exact approval: " + pay.reason, 1), ""
         last_evidence = ""
+        submit_key = ""
         for attempt in range(1, self.max_attempts + 1):
             if self.kill.tripped:
                 return StepResult(step, False, "killed", attempt), ""
@@ -278,6 +349,19 @@ class HumanOperator:
                 continue
             if not step.layout_hash:
                 step.layout_hash = before.layout_hash
+            if step.action in ("click", "key") and \
+                    _SUBMIT_STEP.search(_step_text):
+                submit_key = self.submit_guard.key_for(
+                    goal, step, getattr(before, "url", ""))
+                allowed, state = self.submit_guard.check(submit_key)
+                if not allowed:
+                    return StepResult(
+                        step, False,
+                        f"double-submit guard: identical form "
+                        f"submission already {state} (idempotency "
+                        f"key {submit_key}); verify the result "
+                        "before resubmitting, a repeat would create "
+                        "a duplicate", attempt), ""
             try:
                 output = self._act(step, before, fuzzy=attempt > 1)
             except Exception as exc:              # surface hiccup = repair
@@ -287,6 +371,18 @@ class HumanOperator:
             self._sleep(self.pace)                # human pacing
             after = self.surface.observe()        # evidence, not hope
             ok, evidence = self._verify(step, before, after, output)
+            if submit_key:
+                if ok:
+                    self.submit_guard.record(submit_key, "succeeded")
+                elif _EXPLICIT_FAILURE.search(
+                        getattr(after, "text", "") or ""):
+                    # Validation/server error page: the submission
+                    # did not land; a corrected retry is allowed.
+                    self.submit_guard.record(
+                        submit_key, "failed_explicit")
+                else:
+                    self.submit_guard.record(
+                        submit_key, "submitted_unverified")
             if ok:
                 return (StepResult(step, True, evidence, attempt,
                                    repaired=attempt > 1),

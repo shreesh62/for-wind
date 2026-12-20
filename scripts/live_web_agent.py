@@ -47,7 +47,8 @@ def main() -> int:
 
     # Tier 2: dedicated CDP profile (reliable, no login needed).
     if not cdp_reachable(9222):
-        launch = ensure_chrome_debug(port=9222, force_dedicated=True)
+        launch = ensure_chrome_debug(port=9222, force_dedicated=True,
+        explicit_dedicated_fallback=True)
         print(f"launch ok: {launch.ok} | dedicated: {launch.used_dedicated_profile}")
         if not launch.ok:
             print(f"[FAIL] could not bring up CDP: {launch.error}")

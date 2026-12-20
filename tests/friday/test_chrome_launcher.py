@@ -39,7 +39,9 @@ class TestEnsureChromeDebug:
         monkeypatch.setattr(
             "friday.actions.chrome_launcher.cdp_reachable", lambda *a, **k: True
         )
-        result = ensure_chrome_debug(port=9222)
+        result = ensure_chrome_debug(
+            port=9222,
+            verify_fn=lambda endpoint: {"is_real_chrome": True})
         assert result.ok is True
         assert result.already_running is True
         assert result.launched is False
@@ -54,6 +56,7 @@ class TestEnsureChromeDebug:
         result = ensure_chrome_debug(port=9222)
         assert result.ok is False
         assert "not found" in result.error.lower()
+        assert "never" in result.error.lower()  # no Chromium swap
 
 
 class TestConnectionModeContract:

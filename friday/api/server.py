@@ -69,9 +69,9 @@ def create_app():
           f"{stats['semantic']['total_facts']} facts, "
           f"embeddings={'on' if stats['semantic']['has_embeddings'] else 'off'}")
 
-    # Browser path: desktop-control of the user's real Chrome is the default
-    # (see friday/actions/browser_strategy.py). The legacy Playwright session
-    # is opt-in only; it used to auto-launch a Chromium window on every start.
+    # Browser path: the user's real Chrome (primary/selected
+    # profile) is the default; never Chromium. The legacy
+    # Playwright session is opt-in only.
     playwright_manager = None
     if os.getenv("FRIDAY_ENABLE_LEGACY_PLAYWRIGHT", "") == "1":
         try:

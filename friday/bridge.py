@@ -418,10 +418,12 @@ class FridayBridge:
     def _get_browser_controller(self, strategy=None):
         """Get or lazily create a persistent browser controller.
 
-        M2: prefer the user's REAL Chrome. If FRIDAY_REQUIRE_REAL_CHROME is set,
-        we first ensure Chrome is running with the CDP debug port (launching it
-        on the user's profile if needed) and refuse to silently fall back to a
-        fresh Chromium that lacks the user's logins.
+        Real Chrome, real (primary/selected) profile only: attach
+        via auto-connect / verified CDP, or launch the installed
+        Google Chrome on that profile. Never Chromium. The
+        dedicated JARVIS profile is used only when explicitly
+        enabled (JARVIS_ALLOW_DEDICATED_CHROME_FALLBACK=1) and is
+        labelled in logs/errors.
         """
         if getattr(self, '_browser_controller', None) is not None:
             if self._browser_controller.available:
@@ -430,37 +432,45 @@ class FridayBridge:
         try:
             import os
             from friday.actions.browser_controller import BrowserController
+            from friday.actions.chrome_launcher import ensure_chrome_debug
+            from friday.config.browser_config import resolve_browser_choice
 
             port = int(os.getenv("CHROME_REMOTE_DEBUG_PORT", "9222"))
-            require_real = os.getenv("FRIDAY_REQUIRE_REAL_CHROME", "0") == "1"
-
-            if require_real:
-                # Ensure a real-Chrome CDP session on FRIDAY's PERSISTENT dedicated
-                # profile before connecting.
-                #
-                # Why not the user's own profile? Chrome 136+ ignores
-                # --remote-debugging-port on the default User-Data dir (CDP blocked),
-                # and Chrome 127+ App-Bound Encryption means cookies copied from the
-                # live profile can't be decrypted elsewhere (a clone lands logged-out).
-                # The reliable, non-disruptive answer that works EVERY time is a
-                # dedicated FRIDAY profile the user logs into once; its logins persist
-                # across runs, CDP always attaches (non-default dir, never locked), and
-                # the user's daily-driver Chrome is never touched.
-                from friday.actions.chrome_launcher import ensure_chrome_debug
-                launch = ensure_chrome_debug(port=port, force_dedicated=True)
-                if not launch.ok:
-                    # Honest failure — do not fake a session.
-                    self._last_browser_error = launch.error
-                    return None
-
+            explicit_dedicated = os.getenv(
+                "JARVIS_ALLOW_DEDICATED_CHROME_FALLBACK", "0") == "1"
+            settings = getattr(self, "_profile_settings", None)
+            choice = resolve_browser_choice(
+                settings=settings,
+                explicit_dedicated_fallback=explicit_dedicated)
+            if choice.source == "none" and not explicit_dedicated:
+                self._last_browser_error = choice.label
+                return None
+            launch = ensure_chrome_debug(
+                port=port,
+                user_data_dir=choice.user_data_dir,
+                profile_directory=choice.profile_directory,
+                force_dedicated=choice.is_dedicated_fallback,
+                explicit_dedicated_fallback=explicit_dedicated
+                or choice.is_dedicated_fallback,
+            )
+            if not launch.ok:
+                # Honest failure — do not fake a session.
+                self._last_browser_error = launch.error
+                return None
+            logger.info("Browser profile: %s", launch.profile_label)
             controller = BrowserController(
-                chrome_user_data_dir=os.getenv("JARVIS_CHROME_USER_DATA_DIR"),
-                remote_debug_port=port,
-                require_real_chrome=require_real,
+                chrome_user_data_dir=choice.user_data_dir,
+                remote_debug_port=launch.port,
+                require_real_chrome=True,
+                profile_directory=choice.profile_directory,
+                profile_settings=settings,
+                dedicated_fallback_explicit=explicit_dedicated
+                or choice.is_dedicated_fallback,
             )
             if controller.start():
                 self._browser_controller = controller
                 return controller
+            self._last_browser_error = controller.last_error
         except Exception as exc:
             self._last_browser_error = str(exc)
         return None

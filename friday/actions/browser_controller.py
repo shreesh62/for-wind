@@ -1,4 +1,11 @@
-"""Browser Controller — persistent Playwright session on a dedicated loop.
+"""Browser Controller — persistent session on the user's REAL Chrome.
+
+Never Chromium: this controller attaches to the running real Chrome
+(auto-connect / verified CDP endpoint) or launches the installed
+Google Chrome (channel="chrome") on the primary/selected profile.
+The dedicated JARVIS profile is used only when explicitly opted in
+and is labelled as such. A failure is a loud refusal, never a fresh
+Chromium faking the user's logged-in session.
 
 THE FIX for cross-step browser failures: Playwright objects are bound to
 the event loop that created them. Spawning a new asyncio loop per step
@@ -14,10 +21,13 @@ This makes multi-step browser tasks actually work end-to-end.
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from concurrent.futures import Future
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 
 class BrowserController:
@@ -39,7 +49,14 @@ class BrowserController:
         self,
         chrome_user_data_dir: Optional[str] = None,
         remote_debug_port: int = 9222,
-        require_real_chrome: bool = False,
+        require_real_chrome: bool = True,
+        *,
+        profile_directory: Optional[str] = None,
+        profile_selection=None,
+        profile_settings: Optional[Dict[str, Any]] = None,
+        dedicated_fallback_explicit: bool = False,
+        launch_real_profile_if_needed: bool = True,
+        verify_fn=None,
     ) -> None:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
@@ -50,11 +67,24 @@ class BrowserController:
         self._started = False
         self._chrome_user_data_dir = chrome_user_data_dir
         self._remote_debug_port = remote_debug_port
-        # When True, a CDP failure raises loudly instead of silently launching
-        # a fresh Chromium that fakes the user's real (logged-in) session.
-        self._require_real_chrome = require_real_chrome
-        self._connection_mode: Optional[str] = None  # "cdp" | "fresh" | None
-        self._last_dialog: Optional[dict] = None      # last auto-handled dialog
+        self._profile_directory = profile_directory
+        self._profile_selection = profile_selection
+        self._profile_settings = profile_settings
+        # Real Chrome is mandatory. require_real_chrome=False is a
+        # legacy spelling that no longer means "fresh Chromium": it
+        # still refuses Chromium and only the explicit dedicated
+        # fallback flag may substitute the profile.
+        self._require_real_chrome = True
+        self._dedicated_fallback_explicit = bool(
+            dedicated_fallback_explicit)
+        self._launch_real_profile_if_needed = bool(
+            launch_real_profile_if_needed)
+        self._verify_fn = verify_fn
+        # cdp_real_profile | autoconnect_real_profile |
+        # launch_real_profile | cdp_dedicated_fallback | None
+        self._connection_mode: Optional[str] = None
+        self._profile_label: str = ""
+        self._last_dialog: Optional[dict] = None
         self._error: Optional[str] = None
 
     @property
@@ -63,13 +93,41 @@ class BrowserController:
 
     @property
     def connection_mode(self) -> Optional[str]:
-        """How the browser is connected: 'cdp' (real Chrome) or 'fresh'."""
+        """cdp/autoconnect/launch on the real profile, or the
+        explicitly labelled cdp_dedicated_fallback."""
         return self._connection_mode
 
     @property
+    def profile_label(self) -> str:
+        return self._profile_label
+
+    @property
+    def is_dedicated_fallback(self) -> bool:
+        return self._connection_mode == "cdp_dedicated_fallback"
+
+    @property
     def is_real_chrome(self) -> bool:
-        """True only when connected to the user's real Chrome via CDP."""
-        return self._connection_mode == "cdp"
+        """True when attached to real Google Chrome (never Chromium),
+        including the labelled dedicated fallback profile."""
+        return self._connection_mode is not None
+
+    @property
+    def is_real_chrome_profile(self) -> bool:
+        """True only on the user's primary/selected real profile."""
+        return self._connection_mode in (
+            "cdp_real_profile", "autoconnect_real_profile",
+            "launch_real_profile")
+
+    def status_view(self) -> Dict[str, Any]:
+        return {
+            "connection_mode": self._connection_mode,
+            "profile_label": self._profile_label,
+            "is_real_chrome": self.is_real_chrome,
+            "is_real_chrome_profile": self.is_real_chrome_profile,
+            "is_dedicated_fallback": self.is_dedicated_fallback,
+            "never_chromium": True,
+            "error": self._error,
+        }
 
     @property
     def last_error(self) -> Optional[str]:
@@ -115,79 +173,177 @@ class BrowserController:
         asyncio.set_event_loop(self._loop)
         self._loop.run_forever()
 
-    async def _connect(self) -> None:
-        """Connect to Chrome via CDP (existing instance with debug port).
+    def _resolve_selection(self):
+        from friday.actions.chrome_profiles import (
+            ChromeProfileSelection, discover_profiles,
+            primary_profile, resolve_profile,
+            selection_from_settings)
+        if self._profile_selection is not None:
+            return self._profile_selection
+        if self._profile_settings is not None:
+            return selection_from_settings(
+                self._profile_settings,
+                user_data_dir=self._chrome_user_data_dir)
+        if self._dedicated_fallback_explicit and \
+                not self._profile_directory:
+            # Explicit caller opt-in with no real profile named.
+            return ChromeProfileSelection(
+                mode="dedicated_fallback", explicit_fallback=True)
+        profiles = discover_profiles(self._chrome_user_data_dir)
+        udd = self._chrome_user_data_dir or (
+            profiles[0].user_data_dir if profiles else None)
+        if self._profile_directory:
+            profile = resolve_profile(
+                self._profile_directory, profiles=profiles)
+            if profile is None:
+                from friday.actions.chrome_profiles import (
+                    ChromeProfileError)
+                raise ChromeProfileError(
+                    f"Chrome profile {self._profile_directory!r} "
+                    "was not found in your real Chrome; refusing "
+                    "to substitute another profile or Chromium.")
+            return ChromeProfileSelection(
+                mode="primary" if profile.is_primary else "selected",
+                profile=profile, user_data_dir=udd)
+        return ChromeProfileSelection(
+            mode="primary", profile=primary_profile(profiles=profiles),
+            user_data_dir=udd)
 
-        If require_real_chrome is set, a CDP failure raises loudly instead of
-        silently launching fresh Chromium (which would fake the user's
-        logged-in session and produce misleading "browser available" state).
-        """
-        from playwright.async_api import async_playwright
-
-        self._playwright = await async_playwright().start()
-
-        # Connect to existing Chrome with remote debugging
-        endpoint = f"http://127.0.0.1:{self._remote_debug_port}"
-        try:
-            self._browser = await self._playwright.chromium.connect_over_cdp(endpoint)
-            # Use existing context (the user's real Chrome with logins)
-            if self._browser.contexts:
-                self._context = self._browser.contexts[0]
-            else:
-                self._context = await self._browser.new_context()
-
-            # REUSE an existing page — this is critical. The user is already
-            # logged into sites in their existing tabs. Opening a NEW page loses
-            # all session cookies/state for that context. Pick the most recent
-            # non-blank page, or the first available one.
-            pages = self._context.pages
-            active_page = None
-            for p in reversed(pages):
-                url = p.url
-                if url and url != "about:blank" and not url.startswith("chrome://"):
-                    active_page = p
-                    break
-            if active_page is None and pages:
-                active_page = pages[-1]
-            if active_page is None:
-                active_page = await self._context.new_page()
-            self._page = active_page
-            self._connection_mode = "cdp"
-
-            # Stealth: remove automation signals that trigger captchas.
-            # When Playwright connects over CDP to a user's real Chrome, the
-            # browser itself is NOT launched by Playwright (so no webdriver flag),
-            # but Playwright's page hooks can still leave detectable traces.
-            # Patch the most common detection vectors.
-            try:
-                await self._page.evaluate("""() => {
-                    // Remove webdriver flag
-                    Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-                    // Remove Playwright-specific markers
-                    delete window.__playwright;
-                    delete window.__pwInitialized;
-                }""")
-            except Exception:
-                pass  # Some pages restrict eval; stealth is best-effort
-        except Exception as exc:
-            if self._require_real_chrome:
-                # Do NOT fake it. Surface the real reason loudly.
-                raise RuntimeError(
-                    f"Cannot connect to your real Chrome on CDP port "
-                    f"{self._remote_debug_port}: {exc}. "
-                    f"Start Chrome with --remote-debugging-port="
-                    f"{self._remote_debug_port} (use launch_chrome_debug.py)."
-                ) from exc
-            # Fallback: launch a fresh browser (NOT the user's session).
-            self._browser = await self._playwright.chromium.launch(headless=False)
+    async def _attach_cdp(self, endpoint: str, mode: str,
+                          label: str) -> None:
+        """Attach via Playwright's connect_over_cdp API naming; the
+        endpoint is verified real Chrome first, never Chromium."""
+        from friday.actions.chrome_profiles import (
+            verify_cdp_is_real_chrome)
+        verify = self._verify_fn or verify_cdp_is_real_chrome
+        verify(endpoint)
+        self._browser = await \
+            self._playwright.chromium.connect_over_cdp(endpoint)
+        if self._browser.contexts:
+            self._context = self._browser.contexts[0]
+        else:
             self._context = await self._browser.new_context()
-            self._page = await self._context.new_page()
-            self._connection_mode = "fresh"
+        pages = self._context.pages
+        active_page = None
+        for page in reversed(pages):
+            url = page.url
+            if url and url != "about:blank" and \
+                    not url.startswith("chrome://"):
+                active_page = page
+                break
+        if active_page is None and pages:
+            active_page = pages[-1]
+        if active_page is None:
+            active_page = await self._context.new_page()
+        self._page = active_page
+        self._connection_mode = mode
+        self._profile_label = label
+        logger.info("Browser attached: %s via %s", label, mode)
+        try:
+            await self._page.evaluate("""() => {
+                Object.defineProperty(navigator, 'webdriver',
+                    {get: () => undefined});
+                delete window.__playwright;
+                delete window.__pwInitialized;
+            }""")
+        except Exception:
+            pass
 
-        # Track new tabs/popups so target=_blank links and window.open don't
-        # leave us reading a stale page (best-in-class tab management).
+    async def _connect(self) -> None:
+        """Attach to real Chrome: auto-connect, verified CDP, launch
+        the installed Chrome on the selected profile, or (only when
+        explicitly opted in) the labelled dedicated fallback.
+        Anything else raises; Chromium is never launched."""
+        from playwright.async_api import async_playwright
+        from friday.actions.chrome_profiles import (
+            DEDICATED_LABEL, ChromeProfileError,
+            devtools_active_port, playwright_real_chrome_kwargs)
+
+        selection = self._resolve_selection()
+        self._profile_label = selection.label
+        self._playwright = await async_playwright().start()
+        errors: List[str] = []
+
+        if selection.is_dedicated_fallback:
+            if not (selection.explicit_fallback
+                    or self._dedicated_fallback_explicit):
+                raise ChromeProfileError(
+                    f"{DEDICATED_LABEL} requires explicit opt-in; "
+                    "refusing.")
+            await self._connect_dedicated()
+        else:
+            # 1. Auto-connect to the running real Chrome.
+            auto = devtools_active_port(selection.user_data_dir) \
+                if selection.user_data_dir else None
+            endpoints = []
+            if auto:
+                endpoints.append(
+                    (auto["endpoint"], "autoconnect_real_profile"))
+            endpoints.append(
+                (f"http://127.0.0.1:{self._remote_debug_port}",
+                 "cdp_real_profile"))
+            attached = False
+            for endpoint, mode in endpoints:
+                try:
+                    await self._attach_cdp(
+                        endpoint, mode, selection.label)
+                    attached = True
+                    break
+                except Exception as exc:
+                    errors.append(f"{endpoint}: {exc}")
+            # 2. Launch installed real Chrome on the selected
+            #    profile (channel="chrome", never bundled Chromium).
+            if not attached and self._launch_real_profile_if_needed:
+                try:
+                    kwargs = playwright_real_chrome_kwargs(selection)
+                    self._context = await self._playwright.chromium \
+                        .launch_persistent_context(**kwargs)
+                    self._browser = self._context.browser
+                    pages = self._context.pages
+                    self._page = pages[-1] if pages else \
+                        await self._context.new_page()
+                    self._connection_mode = "launch_real_profile"
+                    self._profile_label = selection.label
+                    logger.info("Browser launched: %s",
+                                selection.label)
+                    attached = True
+                except Exception as exc:
+                    errors.append(f"launch real Chrome: {exc}")
+            # 3. Dedicated fallback only on explicit opt-in.
+            if not attached and self._dedicated_fallback_explicit:
+                await self._connect_dedicated()
+                attached = True
+            if not attached:
+                raise ChromeProfileError(
+                    "Cannot connect to your real Chrome "
+                    f"({selection.label}). " + " | ".join(errors)
+                    + " Allow remote debugging at "
+                    "chrome://inspect/#remote-debugging for "
+                    "auto-connect, select your primary profile in "
+                    "Settings, or explicitly choose the dedicated "
+                    "JARVIS profile fallback. JARVIS will not "
+                    "launch Chromium instead.")
+
         self._context.on("page", self._on_new_page)
         self._attach_dialog_handler(self._page)
+
+    async def _connect_dedicated(self) -> None:
+        from friday.actions.chrome_launcher import (
+            ensure_chrome_debug)
+        from friday.actions.chrome_profiles import DEDICATED_LABEL
+        logger.warning("Using %s (explicit fallback)",
+                       DEDICATED_LABEL)
+        launch = ensure_chrome_debug(
+            port=self._remote_debug_port, force_dedicated=True,
+            explicit_dedicated_fallback=True,
+            verify_fn=self._verify_fn)
+        if not launch.ok:
+            raise RuntimeError(
+                f"{DEDICATED_LABEL} could not start: "
+                f"{launch.error}")
+        await self._attach_cdp(
+            f"http://127.0.0.1:{launch.port}",
+            "cdp_dedicated_fallback", DEDICATED_LABEL)
 
     def _on_new_page(self, page) -> None:
         """A new tab/popup opened — make it the active page and watch dialogs."""

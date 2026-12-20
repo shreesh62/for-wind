@@ -20,8 +20,9 @@ Decision matrix:
         -> DESKTOP_CONTROL   (operate the visible Chrome window via desktop
                               automation — the user's real session, no relaunch)
       task does NOT need the user's profile
-        -> CDP_DEDICATED     (spin a dedicated debug profile for clean,
-                              fully-controllable automation)
+        -> DESKTOP_CONTROL   (operate the visible real Chrome; the
+                              dedicated JARVIS profile is used only
+                              when explicitly opted in, and labelled)
 
 This module only DECIDES. Execution uses existing components:
   - CDP_*       -> BrowserController (Playwright over CDP)
@@ -57,7 +58,7 @@ def cdp_optimization_enabled() -> bool:
 class BrowserMode(str, Enum):
     CDP_REUSE = "cdp_reuse"            # attach to existing debug session
     CDP_LAUNCH = "cdp_launch"         # launch user's profile + attach
-    CDP_DEDICATED = "cdp_dedicated"   # dedicated clean debug profile
+    CDP_DEDICATED = "cdp_dedicated"   # explicit dedicated fallback only
     DESKTOP_CONTROL = "desktop_control"  # operate visible Chrome like a human
 
 
@@ -94,6 +95,8 @@ class BrowserStrategy:
     profile_display_name: Optional[str] = None
     profile_directory: Optional[str] = None
     user_data_dir: Optional[str] = None
+    profile_label: str = ""
+    is_dedicated_fallback: bool = False
 
     @property
     def uses_cdp(self) -> bool:
@@ -113,6 +116,8 @@ def resolve_browser_strategy(
     cdp_reachable_fn=None,
     chrome_running_fn=None,
     cdp_enabled_fn=None,
+    settings=None,
+    explicit_dedicated_fallback: bool = False,
 ) -> BrowserStrategy:
     """Decide how FRIDAY should operate the browser for this goal.
 
@@ -137,7 +142,9 @@ def resolve_browser_strategy(
     cdp_enabled_fn = cdp_enabled_fn or cdp_optimization_enabled
 
     needs_session = goal_needs_user_session(goal_text)
-    choice = resolve_browser_choice(use_dedicated_if_unset=True)
+    choice = resolve_browser_choice(
+        settings=settings,
+        explicit_dedicated_fallback=explicit_dedicated_fallback)
 
     # M23: the desktop pipeline is canonical. CDP is opt-in — when it is not
     # enabled, always operate the browser as a generic desktop application.
@@ -148,6 +155,8 @@ def resolve_browser_strategy(
                    "disabled (set FRIDAY_ENABLE_CDP=1 to enable CDP acceleration)",
             needs_user_session=needs_session,
             profile_display_name=choice.display_name,
+            profile_label=choice.label,
+            is_dedicated_fallback=choice.is_dedicated_fallback,
         )
 
     # --- CDP optimization enabled: historical decision matrix ---
@@ -160,11 +169,25 @@ def resolve_browser_strategy(
             profile_display_name=choice.display_name,
             profile_directory=choice.profile_directory,
             user_data_dir=choice.user_data_dir,
+            profile_label=choice.label,
+            is_dedicated_fallback=choice.is_dedicated_fallback,
         )
 
     chrome_locked = chrome_running_fn(port)
 
-    # 2. Chrome not running — we can launch the user's real profile cleanly.
+    # 2. Chrome not running — launch the chosen profile cleanly.
+    if not chrome_locked and choice.is_dedicated_fallback:
+        from friday.actions.chrome_profiles import DEDICATED_LABEL
+        return BrowserStrategy(
+            mode=BrowserMode.CDP_DEDICATED,
+            reason=f"Explicit fallback: {DEDICATED_LABEL}",
+            needs_user_session=needs_session,
+            profile_display_name=choice.display_name,
+            profile_directory=choice.profile_directory,
+            user_data_dir=choice.user_data_dir,
+            profile_label=DEDICATED_LABEL,
+            is_dedicated_fallback=True,
+        )
     if not chrome_locked:
         return BrowserStrategy(
             mode=BrowserMode.CDP_LAUNCH,
@@ -173,6 +196,8 @@ def resolve_browser_strategy(
             profile_display_name=choice.display_name,
             profile_directory=choice.profile_directory,
             user_data_dir=choice.user_data_dir,
+            profile_label=choice.label,
+            is_dedicated_fallback=choice.is_dedicated_fallback,
         )
 
     # 3. Chrome IS running without debug → the user's profile is locked.
@@ -185,14 +210,31 @@ def resolve_browser_strategy(
                    "control (UIA/vision/keyboard) instead of relaunching",
             needs_user_session=True,
             profile_display_name=choice.display_name,
+            profile_label=choice.label,
+            is_dedicated_fallback=choice.is_dedicated_fallback,
         )
 
-    # 4. Task doesn't need the user's session → clean dedicated profile is fine.
+    # 4. Task doesn't need the session. Dedicated fallback ONLY on
+    #    explicit opt-in (labelled); otherwise operate the visible
+    #    real Chrome. Never Chromium, never a silent profile swap.
+    if explicit_dedicated_fallback or choice.is_dedicated_fallback:
+        from friday.actions.chrome_profiles import DEDICATED_LABEL
+        return BrowserStrategy(
+            mode=BrowserMode.CDP_DEDICATED,
+            reason=f"Explicit fallback: {DEDICATED_LABEL}",
+            needs_user_session=False,
+            profile_display_name="JARVIS (dedicated fallback)",
+            profile_directory="Default",
+            profile_label=DEDICATED_LABEL,
+            is_dedicated_fallback=True,
+        )
     return BrowserStrategy(
-        mode=BrowserMode.CDP_DEDICATED,
-        reason="Your Chrome is open and this task does not need your logins — "
-               "using a dedicated debug profile for clean automation",
+        mode=BrowserMode.DESKTOP_CONTROL,
+        reason="Your real Chrome is open (profile locked) and the "
+               "dedicated JARVIS fallback was not explicitly "
+               "enabled — operating the visible real Chrome via "
+               "desktop control instead of substituting a profile",
         needs_user_session=False,
-        profile_display_name="FRIDAY (dedicated)",
-        profile_directory="Default",
+        profile_display_name=choice.display_name,
+        profile_label=choice.label,
     )

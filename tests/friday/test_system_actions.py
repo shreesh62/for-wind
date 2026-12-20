@@ -130,7 +130,10 @@ class TestSystemActionsFiles:
         mock_startfile.assert_called_once()
 
     def test_focus_window_not_found(self):
-        with patch("pyautogui.getWindowsWithTitle", return_value=[]):
+        # create=True: getWindowsWithTitle is Windows-only in
+        # pyautogui; the attribute does not exist on Linux.
+        with patch("pyautogui.getWindowsWithTitle", return_value=[],
+                   create=True):
             result = self.actions.focus_window("NonexistentApp")
             assert result.is_success is False
             assert result.error_category == "window_not_found"
@@ -140,7 +143,8 @@ class TestSystemActionsFiles:
         mock_window = MagicMock()
         mock_window.title = "Notepad"
         mock_window.isMinimized = False
-        with patch("pyautogui.getWindowsWithTitle", return_value=[mock_window]):
+        with patch("pyautogui.getWindowsWithTitle",
+                   return_value=[mock_window], create=True):
             result = self.actions.focus_window("Notepad")
             assert result.is_success is True
             assert result.evidence.window_changed is True

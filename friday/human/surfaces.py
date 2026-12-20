@@ -40,24 +40,38 @@ class Surface(Protocol):
 
 # ---------------------------------------------------------------- browser
 class BrowserSurface:
-    """Real Chrome profile via Playwright/CDP, attached -- not a fresh
-    Chromium every time. Construct with an already-connected page, or
-    use connect() with a CDP endpoint from Chrome's auto-connect flow.
-    Playwright is imported lazily; constructing with a page object
-    (real or fake) needs no dependency at all.
+    """Real Chrome profile via Playwright/CDP, attached -- never a
+    fresh Chromium. Construct with an already-connected page, or use
+    connect_cdp()/connect_autoconnect(): the endpoint is verified
+    as real Google Chrome before Playwright's connect_over_cdp
+    (API naming only) attaches. Playwright is imported lazily.
     """
 
     name = "browser"
 
     def __init__(self, page: Any = None,
-                 allow_localhost: bool = False) -> None:
+                 allow_localhost: bool = False,
+                 profile_label: str = "",
+                 is_dedicated_fallback: bool = False) -> None:
         self._page = page
+        self.profile_label = profile_label
+        self.is_dedicated_fallback = is_dedicated_fallback
         # Fixture/test origins only; production surfaces never set this,
         # so the operator still cannot be aimed at JARVIS's own API.
         self._allow_localhost = allow_localhost
 
     @classmethod
-    def connect_cdp(cls, endpoint: str) -> "BrowserSurface":
+    def connect_cdp(cls, endpoint: str, *,
+                    profile_label: str = "",
+                    is_dedicated_fallback: bool = False,
+                    verify_fn=None) -> "BrowserSurface":
+        from friday.actions.chrome_profiles import (
+            ChromeProfileError, verify_cdp_is_real_chrome)
+        verify = verify_fn or verify_cdp_is_real_chrome
+        try:
+            verify(endpoint)
+        except ChromeProfileError as exc:
+            raise SurfaceUnavailable(str(exc)) from exc
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as exc:
@@ -65,13 +79,48 @@ class BrowserSurface:
                 "playwright not installed; browser surface unavailable"
             ) from exc
         pw = sync_playwright().start()
+        # Playwright API naming only; endpoint verified real Chrome.
         browser = pw.chromium.connect_over_cdp(endpoint)
         contexts = browser.contexts
         page = (contexts[0].pages[0] if contexts and contexts[0].pages
                 else browser.new_context().new_page())
-        surface = cls(page)
+        surface = cls(page, profile_label=profile_label or
+                      "Real Chrome profile (verified CDP endpoint)",
+                      is_dedicated_fallback=is_dedicated_fallback)
         surface._pw = pw  # keep alive
         return surface
+
+    @classmethod
+    def connect_autoconnect(cls, selection=None, settings=None,
+                            user_data_dir=None,
+                            verify_fn=None) -> "BrowserSurface":
+        """Attach to the running real Chrome via DevToolsActivePort
+        (chrome://inspect remote debugging -> Allow)."""
+        from friday.actions.chrome_profiles import (
+            ChromeProfileError, devtools_active_port,
+            selection_from_settings)
+        if selection is None:
+            try:
+                selection = selection_from_settings(
+                    settings, user_data_dir=user_data_dir)
+            except ChromeProfileError as exc:
+                raise SurfaceUnavailable(str(exc)) from exc
+        if selection.is_dedicated_fallback:
+            raise SurfaceUnavailable(
+                "Auto-connect is for your real Chrome profile; the "
+                "dedicated JARVIS fallback must be chosen "
+                "explicitly and launched as such.")
+        auto = devtools_active_port(
+            user_data_dir or selection.user_data_dir)
+        if not auto:
+            raise SurfaceUnavailable(
+                f"No auto-connect endpoint for {selection.label}. "
+                "Open your real Chrome, allow remote debugging at "
+                "chrome://inspect/#remote-debugging, and retry. "
+                "JARVIS will not launch Chromium instead.")
+        return cls.connect_cdp(
+            auto["endpoint"], profile_label=selection.label,
+            verify_fn=verify_fn)
 
     def _require_page(self) -> Any:
         if self._page is None:

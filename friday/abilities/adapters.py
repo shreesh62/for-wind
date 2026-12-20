@@ -14,8 +14,11 @@ import io
 import json
 import re
 import shutil
+import statistics
+import tempfile
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 
 class AbilityUnavailable(RuntimeError):
@@ -41,9 +44,13 @@ class DocumentsAdapter:
         if not path.is_file():
             raise FileNotFoundError(str(path))
         if path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
-            return {"engine": "none", "markdown": "", "chars": 0,
-                    "detail": "image file: use OCR ability, not "
-                              "document conversion"}
+            # Image -> OCR/doc path, never fake text (tough-b D5).
+            result = ImageUnderstandingAdapter().understand(path)
+            text = result.get("text", "")
+            return {"engine": result.get("engine", "none"),
+                    "markdown": text, "chars": len(text),
+                    "ok": bool(result.get("ok")),
+                    "detail": result.get("detail", "")}
         try:
             markitdown = _require("markitdown",
                                   "pip install markitdown==0.1.10")
@@ -199,6 +206,72 @@ def ocr() -> OcrAdapter:
     return OcrAdapter()
 
 
+class ImageUnderstandingAdapter:
+    """Vision first when a caller supplies it, honest OCR/doc
+    fallback when vision is unavailable (tough-b D5: the free
+    Super-VL image path returned 503 content-safety-screening in
+    3/3 runs). Never invents image text: if neither lane works the
+    result says so with the exact install step."""
+
+    def understand(self, image_path: Path, *,
+                   vision: Optional[Callable[[Path], Any]] = None
+                   ) -> dict:
+        path = Path(image_path)
+        if not path.is_file():
+            raise FileNotFoundError(str(path))
+        vision_detail = "no vision model was supplied"
+        if vision is not None:
+            try:
+                out = vision(path)
+                if isinstance(out, dict):
+                    if out.get("ok", True) and (
+                            out.get("text") or out.get("markdown")):
+                        return {"ok": True, "engine": out.get(
+                                    "engine", "vision"),
+                                "text": out.get("text")
+                                or out.get("markdown", ""),
+                                "detail": out.get("detail", "")}
+                    status = out.get("status")
+                    vision_detail = (
+                        f"vision unavailable"
+                        + (f" (HTTP {status})" if status else "")
+                        + f": {out.get('detail') or 'empty result'}")
+                elif out:
+                    return {"ok": True, "engine": "vision",
+                            "text": str(out), "detail": ""}
+                else:
+                    vision_detail = "vision returned empty result"
+            except Exception as exc:
+                vision_detail = (
+                    f"vision unavailable: {type(exc).__name__}: {exc}")
+        try:
+            result = OcrAdapter().read(path)
+        except AbilityUnavailable as exc:
+            return {
+                "ok": False, "engine": "none", "text": "",
+                "fallback_from": vision_detail,
+                "detail": (
+                    f"I could not read this image: {vision_detail}; "
+                    f"OCR fallback is not ready either ({exc}). "
+                    "Install OCR with the pinned command above, or "
+                    "share the document/text version (PDF/DOCX/TXT) "
+                    "and I will read that instead. No image text "
+                    "was guessed.")}
+        return {"ok": bool(result.get("ok", True)),
+                "engine": "rapidocr", "text": result.get("text", ""),
+                "lines": result.get("lines", []),
+                "confidence": result.get("confidence"),
+                "warning": result.get("warning", ""),
+                "fallback_from": vision_detail,
+                "detail": (f"vision lane failed ({vision_detail}); "
+                           "text above is from offline OCR, check "
+                           "digits before trusting totals")}
+
+
+def image_understanding() -> ImageUnderstandingAdapter:
+    return ImageUnderstandingAdapter()
+
+
 # -- web reader ------------------------------------------------------------------
 class WebReaderAdapter:
     def extract(self, html_text: str, url: str = "") -> dict:
@@ -308,11 +381,342 @@ class DataAdapter:
         return {"engine": "duckdb", "columns": cols, "rows": rows}
 
 
+    # -- exact chat data answers (tough-b D3) -------------------------
+    def analyse_csv(self, path: Path, question: str = "") -> dict:
+        """Exact aggregates over a data file. DuckDB SQL when
+        present; identical Decimal builtin semantics when absent.
+        Duplicate id rows count once (first kept); revenue uses
+        completed rows only when a status column exists. Numbers
+        are computed here, never by a model."""
+        path = Path(path)
+        if not path.is_file():
+            raise FileNotFoundError(str(path))
+        try:
+            return self._analyse_duckdb(path, question)
+        except AbilityUnavailable:
+            pass
+        except Exception:
+            pass  # exact builtin below; engine label stays honest
+        with path.open(newline="", encoding="utf-8",
+                       errors="replace") as fh:
+            reader = csv.DictReader(fh)
+            rows = [dict(r) for r in reader]
+            columns = list(reader.fieldnames or [])
+        result = _analyse_rows(rows, columns, question)
+        result["engine"] = "builtin-csv-exact"
+        result["detail"] = (
+            "DuckDB not installed (pip install duckdb==2.0.1); "
+            "figures computed exactly with the builtin engine")
+        return result
+
+    def analyse_csv_text(self, text: str,
+                         question: str = "") -> dict:
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".csv", delete=False,
+                encoding="utf-8", newline="") as fh:
+            fh.write(text)
+            tmp = Path(fh.name)
+        try:
+            return self.analyse_csv(tmp, question)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _analyse_duckdb(self, path: Path, question: str) -> dict:
+        duckdb = _require("duckdb", "pip install duckdb==2.0.1")
+        conn = duckdb.connect(":memory:")
+        suffix = path.suffix.lower()
+        if suffix in (".csv", ".tsv"):
+            rel = conn.read_csv(str(path))
+        elif suffix == ".json":
+            rel = conn.read_json(str(path))
+        elif suffix == ".parquet":
+            rel = conn.read_parquet(str(path))
+        else:
+            raise AbilityUnavailable(
+                f"no exact data reader for {suffix}; convert to "
+                "CSV or install MarkItDown (pip install "
+                "markitdown==0.1.10)")
+        conn.register("data_src", rel)
+        conn.execute("CREATE TABLE data AS SELECT * FROM data_src")
+        conn.execute("SET enable_external_access=false")
+        columns = [d[0] for d in conn.execute(
+            "SELECT * FROM data LIMIT 0").description]
+        cols = _pick_columns(columns)
+        q = lambda name: '"' + name.replace('"', '""') + '"'
+        if cols["id"]:
+            base = (f"(SELECT * FROM (SELECT *, ROW_NUMBER() OVER "
+                    f"(PARTITION BY {q(cols['id'])}) AS _rn FROM data)"
+                    f" WHERE _rn = 1)")
+        else:
+            base = "data"
+        facts: Dict[str, Any] = {}
+        sql_used: List[str] = []
+
+        def one(sql):
+            sql_used.append(sql)
+            row = conn.execute(sql).fetchone()
+            return row[0] if row else None
+
+        def grouped(sql):
+            sql_used.append(sql)
+            return {str(k): _num(v) for k, v in
+                    conn.execute(sql).fetchall()}
+
+        facts["unique_rows"] = one(f"SELECT count(*) FROM {base}")
+        amount, status = cols["amount"], cols["status"]
+        if amount:
+            where = ""
+            if status:
+                where = (f" WHERE lower(CAST({q(status)} AS VARCHAR))"
+                         f" = 'completed'")
+                facts["completed_rows"] = one(
+                    f"SELECT count(*) FROM {base}{where}")
+                facts["refund_rows"] = one(
+                    f"SELECT count(*) FROM {base} WHERE "
+                    f"lower(CAST({q(status)} AS VARCHAR)) = 'refund'")
+            facts["total"] = _num(one(
+                f"SELECT sum(CAST({q(amount)} AS DOUBLE)) "
+                f"FROM {base}{where}"))
+            facts["median"] = _num(one(
+                f"SELECT median(CAST({q(amount)} AS DOUBLE)) "
+                f"FROM {base}{where}"))
+            if cols["customer"]:
+                excl = one(
+                    f"SELECT sum(CAST({q(amount)} AS DOUBLE)) "
+                    f"FROM {base}{where}"
+                    f"{' AND' if where else ' WHERE'} "
+                    f"CAST({q(cols['customer'])} AS VARCHAR) "
+                    f"<> 'test@example.com'")
+                if excl is not None and _num(excl) != facts["total"]:
+                    facts["total_excl_test"] = _num(excl)
+            if cols["region"]:
+                facts["by_region"] = grouped(
+                    f"SELECT coalesce(nullif(CAST({q(cols['region'])}"
+                    f" AS VARCHAR), ''), 'UNKNOWN'), "
+                    f"sum(CAST({q(amount)} AS DOUBLE)) "
+                    f"FROM {base}{where} GROUP BY 1 ORDER BY 1")
+            if cols["date"]:
+                facts["by_month"] = grouped(
+                    f"SELECT substr(CAST({q(cols['date'])} AS "
+                    f"VARCHAR), 1, 7), "
+                    f"sum(CAST({q(amount)} AS DOUBLE)) "
+                    f"FROM {base}{where} GROUP BY 1 ORDER BY 1")
+            if cols["product"]:
+                facts["product_counts"] = {
+                    str(k): int(v) for k, v in grouped(
+                        f"SELECT CAST({q(cols['product'])} AS "
+                        f"VARCHAR), count(*) FROM {base}{where} "
+                        f"GROUP BY 1 ORDER BY 2 DESC, 1").items()}
+        return {"ok": True, "engine": "duckdb", "columns": columns,
+                "facts": facts, "sql": sql_used,
+                "text": _render_data_facts(path.name, facts,
+                                           "DuckDB SQL")}
+
     def polars_summary(self, path: Path) -> dict:
         polars = _require("polars", "pip install polars==2.2.0")
         frame = polars.read_csv(str(path))
         return {"engine": "polars", "rows": frame.height,
                 "columns": frame.columns}
+
+
+def _num(value: Any) -> Any:
+    if value is None:
+        return None
+    out = float(value)
+    return int(out) if out == int(out) and abs(out) < 1e15 else out
+
+
+def _pick_columns(columns: Sequence[str]) -> Dict[str, Optional[str]]:
+    lower = {c.lower(): c for c in columns}
+
+    def pick(*names, suffix=None):
+        for name in names:
+            if name in lower:
+                return lower[name]
+        if suffix:
+            for low, orig in lower.items():
+                if low.endswith(suffix):
+                    return orig
+        return None
+
+    return {
+        "id": pick("order_id", "id", suffix="_id"),
+        "amount": pick("amount", "total", "revenue", "price",
+                       "value", "sales"),
+        "status": pick("status", "state"),
+        "date": pick("date", "order_date", "created_at", "month"),
+        "region": pick("region", "area", "zone"),
+        "product": pick("product", "item", "category"),
+        "customer": pick("customer", "email", "customer_email",
+                         "user"),
+    }
+
+
+def _dec(value: Any) -> Optional[Decimal]:
+    try:
+        return Decimal(str(value).replace(",", "").strip())
+    except (InvalidOperation, ValueError, AttributeError):
+        return None
+
+
+def _analyse_rows(rows: List[dict], columns: List[str],
+                  question: str = "") -> dict:
+    cols = _pick_columns(columns)
+    seen, unique = set(), []
+    for row in rows:
+        if cols["id"]:
+            key = row.get(cols["id"])
+            if key in seen:
+                continue
+            seen.add(key)
+        unique.append(row)
+    facts: Dict[str, Any] = {"unique_rows": len(unique)}
+    amount, status = cols["amount"], cols["status"]
+    if amount:
+        if status:
+            completed = [r for r in unique if str(
+                r.get(status, "")).lower() == "completed"]
+            facts["completed_rows"] = len(completed)
+            facts["refund_rows"] = sum(
+                1 for r in unique
+                if str(r.get(status, "")).lower() == "refund")
+        else:
+            completed = unique
+        values = [v for v in (_dec(r.get(amount))
+                              for r in completed) if v is not None]
+        facts["total"] = _num(sum(values, Decimal(0)))
+        facts["median"] = _num(statistics.median(
+            [float(v) for v in values])) if values else None
+        if cols["customer"]:
+            excl = sum((v for r in completed
+                        if str(r.get(cols["customer"], ""))
+                        != "test@example.com"
+                        for v in [_dec(r.get(amount))]
+                        if v is not None), Decimal(0))
+            if _num(excl) != facts["total"]:
+                facts["total_excl_test"] = _num(excl)
+        for fact_key, col, key_fn in (
+                ("by_region", cols["region"],
+                 lambda r: str(r.get(cols["region"]) or "UNKNOWN")),
+                ("by_month", cols["date"],
+                 lambda r: str(r.get(cols["date"], ""))[:7])):
+            if col:
+                grouped: Dict[str, Decimal] = {}
+                for row in completed:
+                    val = _dec(row.get(amount))
+                    if val is not None:
+                        grouped[key_fn(row)] = grouped.get(
+                            key_fn(row), Decimal(0)) + val
+                facts[fact_key] = {k: _num(grouped[k])
+                                   for k in sorted(grouped)}
+        if cols["product"]:
+            counts: Dict[str, int] = {}
+            for row in completed:
+                name = str(row.get(cols["product"], ""))
+                counts[name] = counts.get(name, 0) + 1
+            facts["product_counts"] = dict(sorted(
+                counts.items(), key=lambda kv: (-kv[1], kv[0])))
+    return {"ok": True, "columns": columns, "facts": facts,
+            "text": _render_data_facts("data", facts, "exact builtin")}
+
+
+def _fmt(value: Any) -> str:
+    if isinstance(value, float):
+        return f"{value:,.2f}"
+    if isinstance(value, int):
+        return f"{value:,}"
+    return str(value)
+
+
+def _render_data_facts(name: str, facts: dict, engine: str) -> str:
+    lines = [f"Exact figures for {name} (computed with {engine}, "
+             "not model-estimated):"]
+    if "unique_rows" in facts:
+        lines.append(f"- Unique rows (duplicate ids counted once): "
+                     f"{_fmt(facts['unique_rows'])}")
+    if "completed_rows" in facts:
+        lines.append(f"- Completed rows: "
+                     f"{_fmt(facts['completed_rows'])}")
+    if facts.get("total") is not None:
+        scope = "completed " if "completed_rows" in facts else ""
+        lines.append(f"- Total {scope}amount: {_fmt(facts['total'])}")
+    if facts.get("total_excl_test") is not None:
+        lines.append("- Total excluding test@example.com: "
+                     f"{_fmt(facts['total_excl_test'])}")
+    if facts.get("median") is not None:
+        lines.append(f"- Median amount: {_fmt(facts['median'])}")
+    if "refund_rows" in facts:
+        lines.append(f"- Refund rows: {_fmt(facts['refund_rows'])}")
+    for key, label in (("by_region", "By region"),
+                       ("by_month", "By month"),
+                       ("product_counts", "Product counts")):
+        if facts.get(key):
+            inner = ", ".join(f"{k}: {_fmt(v)}"
+                              for k, v in facts[key].items())
+            lines.append(f"- {label}: {inner}")
+    return "\n".join(lines)
+
+
+_DATA_INTENT = re.compile(
+    r"(?i)\b(analy[sz]e|total|revenue|sum|median|average|mean|"
+    r"count|how many|group|breakdown|sales|data)\b")
+_DATA_FILE = re.compile(
+    r"(?i)([\w~][\w./\\-]*\.(?:csv|tsv|parquet|json|xlsx))\b")
+
+
+def chat_data_answer(text: str,
+                     roots: Sequence[Path] = ()) -> Optional[dict]:
+    """Route a chat data question to exact SQL when data is present.
+
+    Returns None when this is not a data question (model lane keeps
+    it); an honest missing-file result when a named data file cannot
+    be found, so totals are never fabricated (tough-b D3)."""
+    if not text or not _DATA_INTENT.search(text):
+        return None
+    if re.search(r"(?i)\b(delete|remove|write|create|script|code|"
+                 r"rename|move)\b", text):
+        return None
+    match = _DATA_FILE.search(text)
+    if match:
+        ref = match.group(1).strip("`'\"")
+        candidates = [Path(ref).expanduser()]
+        for root in list(roots) + [Path.cwd()]:
+            candidates.append(Path(root) / ref)
+        found = next((c for c in candidates if c.is_file()), None)
+        if found is None:
+            # Bare filename under a known root (bounded search).
+            name = Path(ref).name
+            for root in roots:
+                root = Path(root)
+                if root.is_dir():
+                    hits = [p for p in root.rglob(name)
+                            if p.is_file()][:2]
+                    if hits:
+                        found = hits[0]
+                        break
+        if found is None:
+            return {"ok": False, "engine": "none",
+                    "missing_file": ref,
+                    "text": (f"I could not find the data file "
+                             f"'{ref}' in the places I can read, so "
+                             "I will not guess its totals. Share the "
+                             "file or its full path and I will "
+                             "compute exact figures with DuckDB SQL.")}
+        if found.suffix.lower() == ".xlsx":
+            return {"ok": False, "engine": "none",
+                    "text": ("Exact SQL analysis needs CSV/Parquet/"
+                             "JSON here; convert the spreadsheet to "
+                             "CSV (or install MarkItDown: pip install "
+                             "markitdown==0.1.10) and I will compute "
+                             "the figures exactly.")}
+        return DataAdapter().analyse_csv(found, text)
+    # Inline CSV pasted into the chat.
+    lines = [ln for ln in text.splitlines() if ln.count(",") >= 2]
+    if len(lines) >= 3 and re.search(
+            r"(?i)(amount|total|status|date|region|product)",
+            lines[0]):
+        return DataAdapter().analyse_csv_text("\n".join(lines), text)
+    return None
 
 
 def data_analysis() -> DataAdapter:

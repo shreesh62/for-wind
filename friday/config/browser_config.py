@@ -1,23 +1,24 @@
-"""Browser configuration — per-device, persisted, never hardcoded.
+"""Browser configuration — real Chrome profile selection, persisted.
 
-Resolution order for which Chrome profile FRIDAY uses (highest first):
-  1. Explicit argument passed in code/tests
-  2. Environment variable FRIDAY_CHROME_PROFILE (display name or directory)
-  3. Persisted device config at ~/.friday/config.json -> "chrome_profile"
-  4. None  -> caller decides (e.g. dedicated debug profile, or prompt the user)
-
-The owner sets their profile ONCE (env or config) on their machine; shared
-builds let each user select theirs via the same mechanism / a setup wizard.
-No profile name is ever written into source code.
+Primary source is the JARVIS profile settings (profile.toml, see
+friday.actions.chrome_profiles). The legacy per-device config
+(~/.friday/config.json / FRIDAY_CHROME_PROFILE) still works for the
+CLI selector script. Default with nothing configured is the
+primary real Chrome profile. The dedicated JARVIS profile is only
+returned when a caller explicitly opts into the fallback; it is
+always labelled and never a silent default.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Mapping, Optional
+
+logger = logging.getLogger(__name__)
 
 
 def _config_path() -> Path:
@@ -38,28 +39,30 @@ def _load() -> dict:
 
 
 def _save(data: dict) -> None:
-    _config_path().write_text(json.dumps(data, indent=2), encoding="utf-8")
+    _config_path().write_text(json.dumps(data, indent=2),
+                              encoding="utf-8")
 
 
 def get_configured_profile() -> Optional[str]:
-    """Return the selected profile (env > config), or None if unset."""
-    env = os.environ.get("FRIDAY_CHROME_PROFILE")
-    if env and env.strip():
-        return env.strip()
+    """Legacy CLI selection (env > config), or None if unset."""
+    for var in ("JARVIS_CHROME_PROFILE", "FRIDAY_CHROME_PROFILE"):
+        env = os.environ.get(var)
+        if env and env.strip():
+            return env.strip()
     val = _load().get("chrome_profile")
     return val.strip() if isinstance(val, str) and val.strip() else None
 
 
 def set_configured_profile(selection: str) -> None:
-    """Persist the chosen profile (display name or directory) for this device."""
+    """Persist the CLI-selected profile (display name or directory)."""
     data = _load()
     data["chrome_profile"] = selection.strip()
     _save(data)
 
 
 def get_configured_user_data_dir() -> Optional[str]:
-    """Return a configured User Data dir override (env > config), or None."""
-    for var in ("FRIDAY_CHROME_USER_DATA_DIR", "JARVIS_CHROME_USER_DATA_DIR"):
+    for var in ("JARVIS_CHROME_USER_DATA_DIR",
+                "FRIDAY_CHROME_USER_DATA_DIR"):
         v = os.environ.get(var)
         if v and v.strip():
             return v.strip()
@@ -80,46 +83,118 @@ class ResolvedBrowserChoice:
     user_data_dir: Optional[str]
     profile_directory: Optional[str]   # e.g. "Default", "Profile 1"
     display_name: Optional[str]
-    source: str                        # "configured" | "dedicated" | "none"
+    # primary | selected | dedicated | none
+    source: str
+    label: str = ""
+    email_masked: str = ""
+    is_dedicated_fallback: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "user_data_dir": self.user_data_dir,
+            "profile_directory": self.profile_directory,
+            "display_name": self.display_name,
+            "source": self.source,
+            "label": self.label,
+            "email_masked": self.email_masked,
+            "is_dedicated_fallback": self.is_dedicated_fallback,
+            "never_chromium": True,
+        }
 
 
-def resolve_browser_choice(use_dedicated_if_unset: bool = True) -> ResolvedBrowserChoice:
-    """Resolve which profile FRIDAY should launch on THIS device.
+def _dedicated_choice() -> ResolvedBrowserChoice:
+    from friday.actions.chrome_launcher import _debug_profile_dir
+    from friday.actions.chrome_profiles import DEDICATED_LABEL
+    logger.warning("Resolved browser choice: %s (explicit fallback)",
+                   DEDICATED_LABEL)
+    return ResolvedBrowserChoice(
+        user_data_dir=_debug_profile_dir(),
+        profile_directory="Default",
+        display_name="JARVIS (dedicated fallback)",
+        source="dedicated", label=DEDICATED_LABEL,
+        is_dedicated_fallback=True)
 
-    - If a profile is configured (env/config) and exists, use it.
-    - Else, optionally fall back to a dedicated FRIDAY debug profile.
-    - Else, return a 'none' choice (caller decides).
+
+def resolve_browser_choice(
+        use_dedicated_if_unset: bool = False,
+        *, settings: Optional[Mapping[str, Any]] = None,
+        explicit_dedicated_fallback: bool = False,
+        ) -> ResolvedBrowserChoice:
+    """Resolve which real Chrome profile to use on this device.
+
+    - Profile settings (profile.toml) win when provided.
+    - Else the legacy env/config selection, else the primary
+      profile discovered in the real Chrome User Data dir.
+    - The dedicated fallback is returned only when the caller
+      explicitly opts in (use_dedicated_if_unset /
+      explicit_dedicated_fallback) or settings explicitly chose it.
+    - A configured-but-missing profile yields source="none" with a
+      clear label; callers must refuse, not substitute.
     """
     from friday.actions.chrome_profiles import (
-        default_user_data_dir, resolve_profile,
-    )
+        ChromeProfileError, default_user_data_dir, discover_profiles,
+        primary_profile, resolve_profile, selection_from_settings)
 
+    explicit = bool(use_dedicated_if_unset
+                    or explicit_dedicated_fallback)
     udd = get_configured_user_data_dir() or default_user_data_dir()
-    selection = get_configured_profile()
 
-    if selection:
-        profile = resolve_profile(selection, user_data_dir=udd)
-        if profile:
+    if settings is not None:
+        try:
+            selection = selection_from_settings(
+                settings, user_data_dir=udd)
+        except ChromeProfileError as exc:
+            return ResolvedBrowserChoice(
+                user_data_dir=udd, profile_directory=None,
+                display_name=None, source="none", label=str(exc))
+        if selection.is_dedicated_fallback:
+            return _dedicated_choice()
+        if selection.profile is not None:
+            return ResolvedBrowserChoice(
+                user_data_dir=selection.user_data_dir,
+                profile_directory=selection.profile.directory,
+                display_name=selection.profile.display_name,
+                source=selection.mode, label=selection.label,
+                email_masked=selection.profile.email_masked)
+        if explicit:
+            return _dedicated_choice()
+        return ResolvedBrowserChoice(
+            user_data_dir=udd, profile_directory=None,
+            display_name=None, source="none",
+            label=selection.label)
+
+    selection_text = get_configured_profile()
+    profiles = discover_profiles(udd) if udd else []
+    if selection_text:
+        profile = resolve_profile(selection_text, profiles=profiles)
+        if profile is not None:
+            mode = "primary" if profile.is_primary else "selected"
             return ResolvedBrowserChoice(
                 user_data_dir=profile.user_data_dir,
                 profile_directory=profile.directory,
-                display_name=profile.display_name,
-                source="configured",
-            )
-
-    if use_dedicated_if_unset:
-        # Dedicated, isolated profile FRIDAY fully controls (no user logins
-        # until they sign in there). Lives outside the main User Data dir.
-        local = os.environ.get("LOCALAPPDATA") or str(Path.home())
-        dedicated = os.path.join(local, "friday_chrome_debug")
+                display_name=profile.display_name, source=mode,
+                label=f"Real Chrome profile: {profile.label} ({mode})",
+                email_masked=profile.email_masked)
+        if explicit:
+            return _dedicated_choice()
         return ResolvedBrowserChoice(
-            user_data_dir=dedicated,
-            profile_directory="Default",
-            display_name="FRIDAY (dedicated)",
-            source="dedicated",
-        )
-
+            user_data_dir=udd, profile_directory=None,
+            display_name=None, source="none",
+            label=f"Configured Chrome profile {selection_text!r} "
+                  "was not found in your real Chrome; refusing to "
+                  "substitute another profile or Chromium.")
+    profile = primary_profile(profiles=profiles)
+    if profile is not None:
+        return ResolvedBrowserChoice(
+            user_data_dir=profile.user_data_dir,
+            profile_directory=profile.directory,
+            display_name=profile.display_name, source="primary",
+            label=f"Real Chrome profile: {profile.label} (primary)",
+            email_masked=profile.email_masked)
+    if explicit:
+        return _dedicated_choice()
     return ResolvedBrowserChoice(
         user_data_dir=udd, profile_directory=None,
         display_name=None, source="none",
-    )
+        label="Primary real Chrome profile (not discovered yet on "
+              "this device)")

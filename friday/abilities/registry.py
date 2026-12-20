@@ -48,12 +48,35 @@ class Ability:
     priority: str = "P0"
     adapter: Optional[Callable[[], Any]] = field(
         default=None, repr=False)
+    # Honest readiness (tough-b D4): extra modules that must also be
+    # present, alternate module names that satisfy the ability, and
+    # whether a builtin fallback can do real work before install.
+    extra_modules: tuple = ()
+    alt_modules: tuple = ()
+    builtin_fallback: bool = False
+
+    @property
+    def install_hint(self) -> str:
+        if self.kind == "python":
+            hint = f"pip install {self.pinned}"
+        elif self.kind == "external":
+            hint = self.pinned
+        else:
+            hint = self.pinned
+        if self.download_mb:
+            hint += f" (~{self.download_mb} MB download)"
+        return hint
 
     def to_dict(self) -> dict:
-        return {k: getattr(self, k) for k in (
+        out = {k: getattr(self, k) for k in (
             "id", "name", "promise", "licence", "toggle", "kind",
             "module", "binary", "pinned", "download_mb",
-            "isolation", "golden_test", "offline", "priority")}
+            "isolation", "golden_test", "offline", "priority",
+            "builtin_fallback")}
+        out["extra_modules"] = list(self.extra_modules)
+        out["alt_modules"] = list(self.alt_modules)
+        out["install_hint"] = self.install_hint
+        return out
 
 
 def _spec(module: str) -> bool:
@@ -104,28 +127,58 @@ class AbilityRegistry:
                         "detail": REJECTED[ability_id]}
             return {"id": ability_id, "state": "unknown",
                     "detail": "not in the capability registry"}
+        ready = usable_now = False
+        next_step = ""
         if not self.enabled(ability):
             state, detail = "toggle_off", (
                 f"{ability.toggle} toggle is off")
+            next_step = f"turn the {ability.toggle} toggle on"
         elif ability.kind == "python":
-            present = self._spec(ability.module)
+            present = (self._spec(ability.module) or any(
+                self._spec(m) for m in ability.alt_modules)) and all(
+                self._spec(m) for m in ability.extra_modules)
             state = "ready" if present else "not_installed"
-            detail = (f"module {ability.module} present (lazy)"
-                      if present else
-                      f"install on first use: pip install "
-                      f"{ability.pinned}")
+            ready = usable_now = present
+            if present:
+                detail = f"module {ability.module} present (lazy)"
+            else:
+                # No auto-install exists: never promise one (D4).
+                usable_now = ability.builtin_fallback
+                detail = (
+                    f"not installed; JARVIS will not download it "
+                    f"without your approval. To enable: "
+                    f"{ability.install_hint}, then recheck")
+                if ability.builtin_fallback:
+                    detail += ("; a builtin fallback works now for "
+                               "basic cases")
+                next_step = ability.install_hint
         elif ability.kind == "external":
             path = self._which(ability.binary)
             state = "ready" if path else "not_installed"
-            detail = (f"{ability.binary} at {path}" if path else
-                      f"user-installed pinned binary: "
-                      f"{ability.pinned}")
-        else:  # interface: adapter decides, weights opt-in
+            ready = usable_now = bool(path)
+            if path:
+                detail = f"{ability.binary} at {path}"
+            else:
+                usable_now = ability.builtin_fallback
+                detail = (
+                    f"not installed; JARVIS will not download it "
+                    f"without your approval. To enable: "
+                    f"{ability.install_hint}, then recheck")
+                next_step = ability.install_hint
+        else:  # interface: weights are opt-in, not downloaded
             state = "interface"
-            detail = ("interface ready; model/weights are an "
-                      "opt-in download with consent + hash pin")
+            usable_now = ability.builtin_fallback
+            detail = (
+                "interface only; model/weights are NOT downloaded "
+                "and need an opt-in download with consent + hash "
+                f"pin ({ability.install_hint})")
+            if ability.builtin_fallback:
+                detail += "; the builtin layer works now"
+            next_step = ability.install_hint
         return {**ability.to_dict(), "state": state,
-                "detail": detail, "enabled": self.enabled(ability)}
+                "detail": detail, "enabled": self.enabled(ability),
+                "ready": ready, "usable_now": usable_now,
+                "next_step": next_step}
 
     def status_view(self) -> dict:
         return {"abilities": [self.status(aid)
@@ -140,6 +193,13 @@ class AbilityRegistry:
         status = self.status(ability_id)
         if status["state"] == "toggle_off":
             raise PermissionError(status["detail"])
+        if status["state"] == "not_installed" and \
+                not ability.builtin_fallback:
+            from friday.abilities.adapters import AbilityUnavailable
+            raise AbilityUnavailable(
+                f"{ability.name} is not installed and JARVIS will "
+                f"not download it without your approval. To enable: "
+                f"{ability.install_hint}, then recheck")
         if ability.adapter is None:
             raise RuntimeError(
                 f"{ability_id} has no adapter wired yet")
@@ -155,7 +215,7 @@ def default_abilities() -> List[Ability]:
             "MIT", "files", "python", module="markitdown",
             pinned="markitdown==0.1.10", download_mb=20,
             golden_test="offer letter + mark sheet extraction",
-            adapter=adapters.documents),
+            adapter=adapters.documents, builtin_fallback=True),
         Ability(
             "docling", "Docling layout documents",
             "Layout/tables/reading-order with positions",
@@ -171,7 +231,8 @@ def default_abilities() -> List[Ability]:
             "MIT", "files", "python", module="docx",
             pinned="python-docx==1.1.2 openpyxl==3.1.5",
             golden_test="write then re-read values",
-            adapter=adapters.office_write),
+            adapter=adapters.office_write,
+            extra_modules=("openpyxl",)),
         Ability(
             "rapidocr", "RapidOCR",
             "Offline OCR (ONNX CPU), Devanagari golden-gated",
@@ -179,7 +240,8 @@ def default_abilities() -> List[Ability]:
             module="rapidocr", pinned="rapidocr==3.10.0",
             download_mb=60,
             golden_test="Devanagari/Roman/receipt digit accuracy",
-            adapter=adapters.ocr),
+            adapter=adapters.ocr,
+            alt_modules=("rapidocr_onnxruntime",)),
         Ability(
             "trafilatura", "Trafilatura reader",
             "Clean article text + metadata from a page",
@@ -187,14 +249,14 @@ def default_abilities() -> List[Ability]:
             module="trafilatura", pinned="trafilatura==2.4.0",
             download_mb=5,
             golden_test="article fixture main-text extraction",
-            adapter=adapters.web_reader),
+            adapter=adapters.web_reader, builtin_fallback=True),
         Ability(
             "duckdb", "DuckDB analysis",
             "SQL over CSV/Parquet/Excel/JSON in-process",
             "MIT", "coding", "python", module="duckdb",
             pinned="duckdb==2.0.1", download_mb=30,
             golden_test="known-answer CSV aggregate",
-            adapter=adapters.data_analysis),
+            adapter=adapters.data_analysis, builtin_fallback=True),
         Ability(
             "polars", "Polars analysis",
             "Lazy/streaming DataFrames, out-of-core",
@@ -254,7 +316,7 @@ def default_abilities() -> List[Ability]:
             "Roman Hinglish detect/transliterate, register kept",
             "own code + free models", "messaging", "interface",
             pinned="built-in", golden_test="Hinglish command set",
-            adapter=adapters.translation),
+            adapter=adapters.translation, builtin_fallback=True),
         Ability(
             "ffmpeg", "FFmpeg media",
             "Cut/convert/caption/loudness, external binary",

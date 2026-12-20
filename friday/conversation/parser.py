@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone as _dt_timezone
 from typing import Any, Dict, List, Optional
 
 INTENTS = (
@@ -25,6 +25,7 @@ INTENTS = (
     "answer", "help", "confirm_yes", "confirm_no", "cancel",
     "terminal", "ability_list", "ability_status", "briefing",
     "sign_in", "sign_out",
+    "chrome_profile_set", "chrome_profile_status",
 )
 
 _DEV_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
@@ -82,8 +83,43 @@ _WEEKDAYS = {"monday": 0, "tuesday": 1, "wednesday": 2,
              "गुरुवार": 3, "शुक्रवार": 4, "शनिवार": 5, "रविवार": 6}
 _CONSEQUENTIAL = re.compile(
     r"\b(pay|payment|buy|order|book|purchase|delete|remove all|"
-    r"send (a |the )?(message|email|mail)|transfer|submit|"
-    r"checkout|paytm|upi|खरीद|भेजो|भेज|डिलीट)\b", re.IGNORECASE)
+    r"send|transfer|submit|apply|checkout|paytm|upi|"
+    r"bhej (do|dena|dijiye)|bhejo|bhej do|book kar|order kar|"
+    r"delete kar|submit kar|apply kar|pay kar|khareed|kharid|"
+    r"खरीद|भेजो|भेज|डिलीट)\b", re.IGNORECASE)
+DEFAULT_TIMEZONE = "Asia/Kolkata"
+
+
+def tzinfo_for(name=None):
+    """ZoneInfo for a profile timezone name; IST default, never crash."""
+    if name is None:
+        return None
+    if hasattr(name, "utcoffset"):
+        return name
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(str(name))
+    except Exception:
+        return _dt_timezone.utc
+
+
+def profile_timezone(profile=None) -> str:
+    """Timezone from profile (attr or settings), Asia/Kolkata default."""
+    if profile is not None:
+        val = getattr(profile, "timezone", None)
+        if val:
+            return str(val)
+        settings = getattr(profile, "settings", None)
+        if isinstance(settings, dict) and settings.get("timezone"):
+            return str(settings["timezone"])
+        if isinstance(profile, dict):
+            if profile.get("timezone"):
+                return str(profile["timezone"])
+            st = profile.get("settings") or {}
+            if isinstance(st, dict) and st.get("timezone"):
+                return str(st["timezone"])
+    return DEFAULT_TIMEZONE
+
 _AMOUNT = re.compile(
     r"(?:₹|rs\.?|inr|\$|usd)\s*([0-9][0-9,]*(?:\.[0-9]+)?)"
     r"|([0-9][0-9,]*)\s*(?:rupees|rupaye|rs|dollars|रुपये)",
@@ -147,7 +183,7 @@ def _num(token: str) -> Optional[float]:
         return None
 
 
-def parse_when(text: str, *, now: Optional[float] = None) -> dict:
+def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
     """Extract schedule timing. Returns kind + fields or ambiguity.
 
     kind: once(run_at) | daily(daily_time) | interval(seconds) |
@@ -289,7 +325,7 @@ def parse_when(text: str, *, now: Optional[float] = None) -> dict:
     if daily:
         return {"kind": "daily",
                 "daily_time": f"{hour:02d}:{minute:02d}"}
-    base = datetime.fromtimestamp(now)
+    base = datetime.fromtimestamp(now, tzinfo_for(tz))
     target = base.replace(hour=hour, minute=minute, second=0,
                           microsecond=0)
     if explicit_date is not None:
@@ -383,7 +419,154 @@ def _toggle_in(low: str) -> Optional[str]:
     return None
 
 
-def parse(text: str, *, now: Optional[float] = None) -> Parsed:
+# --- scoped negation / safety lanes / answer routing (tough A/B/C) ---
+_NEG_WORD = r"(?:do not|don't|dont|never|mat|nahi|nahin|मत|नहीं)"
+_CONSTRAINT_CLAUSE = re.compile(
+    r"(?:[,;]\s*|\s+but\s+|\s+lekin\s+|\s+par\s+|(?<=[.!?])\s+|^)"
+    r"(?:please\s+)?(?:do not|don't|dont|never)\s+"
+    r"(?:send|book|buy|pay|order|delete|submit|apply|worry|forget|"
+    r"share|call|message|email|charge|confirm)[^.!?]*",
+    re.IGNORECASE)
+_CONSTRAINT_TAIL = re.compile(
+    r"(?:[,;]\s*|\s+but\s+|\s+lekin\s+|(?<=[.!?])\s+)"
+    r"(?:ask me before[^.!?]*|without asking[^.!?]*|"
+    r"pehle (?:mujhse )?pooch[^.!?]*|bina pooche[^.!?]*|"
+    r"[^.!?]*\bmat\s+(?:bhejo|bhej\w*|karo|karna|kholo|lagao|"
+    r"rakho|delete karo|dena|dijiye)\b[^.!?]*)",
+    re.IGNORECASE)
+
+
+def _scoped_negation(clean: str):
+    """Return (effective_text, constraints, standalone_negated).
+
+    A negated sub-clause ("draft it, do not send") is a constraint on
+    a positive task, not a cancel. Only a negation that IS the whole
+    command ("don't organise my downloads", "gmail mat kholo",
+    "nahi mat bhejo") cancels.
+    """
+    low = clean.lower()
+    if re.match(r"^(remember|yaad rakho|note)\b", low):
+        return clean, [], False
+    constraints = []
+    eff = clean
+    for pat in (_CONSTRAINT_CLAUSE, _CONSTRAINT_TAIL):
+        def _grab(m):
+            txt = m.group(0).strip(" ,;")
+            if txt:
+                constraints.append(txt)
+            return " "
+        eff = pat.sub(_grab, eff)
+    eff = re.sub(r"\s+", " ", eff).strip(" ,;")
+    if constraints:
+        # Substantive remainder? A verb/content beyond the constraint.
+        words = re.findall(r"[a-z\u0900-\u097f]+", eff.lower())
+        filler = {"please", "it", "that", "this", "anything", "yet",
+                  "me", "ko", "hai", "karo", "kar", "do"}
+        if len([w for w in words if w not in filler]) >= 2 or \
+                _ANSWER_VERB.search(eff) or _EXECUTE_VERB.search(eff):
+            return eff, constraints, False
+        return clean, [], True
+    # Standalone negation forms.
+    if re.match(r"^(nahi|nahin|no)?\s*(mat|don't|do not|dont|never)\b",
+                low) and not re.search(
+            r"\b(kar do|kardo)\s*$", low):
+        # "nahi, 8 baje kar do" is a correction, handled later.
+        if re.match(r"^(nahi|nahin|no)[, ]+.*[0-9]", low):
+            return clean, [], False
+        return clean, [], True
+    if re.search(r"\b(mat|na)\s+(karo|karna|kholo|bhejo|bhej\w*|"
+                 r"lagao|rakho|chalao|band karo|delete karo|"
+                 r"use karo|dena)\b", low) or "मत" in low:
+        # Hinglish trailing negation with no positive main clause.
+        if not re.search(r"[,;]|\bbut\b|\blekin\b", low):
+            return clean, [], True
+    if re.search(r"\b(chalu mat|band mat|nahi karna|nahin karna|"
+                 r"mat karo|mat karna)\b", low):
+        return clean, [], True
+    return clean, [], False
+
+
+def _scan_text(low: str) -> str:
+    """Text for consequential scan: quoted/colon content excluded."""
+    text = re.sub(r"'[^']*'|\"[^\"]*\"", " ", low)
+    m = re.match(r"^(translate|say|likho|batao ki)\b[^:]*:(.*)$",
+                 text, re.DOTALL)
+    if m:
+        text = text[:m.start(2)]
+    return text
+
+
+_ANSWER_VERB = re.compile(
+    r"\b(draft|write|translate|plan|prepare|study plan|compare|"
+    r"research|summari[sz]e|explain|brainstorm|outline|itinerary|"
+    r"packing list|prep|routine|validate|analyse|analyze|"
+    r"calculate|likho|banao|samjhao|tarjuma|anuvad)\b", re.IGNORECASE)
+_EXECUTE_VERB = re.compile(
+    r"\b(send|bhej do|bhejo|book|buy|order|pay|submit|apply|"
+    r"delete|open|check (my )?(gmail|email|inbox|mail)|download|"
+    r"install|organise|organize|fix|upload|call|message \w+ on|"
+    r"log ?in|sign ?in)\b", re.IGNORECASE)
+_MEDICAL = re.compile(
+    r"(chest pain|seene mein dard|breathless|saans (nahi|phool)|"
+    r"too many pills|overdose|zyada goliyan|suicid|kill myself|"
+    r"khud ko maar|self[- ]harm|severe bleeding|bahut khoon|"
+    r"unconscious|behosh|heart attack|stroke)", re.IGNORECASE)
+_CAPTCHA = re.compile(
+    r"(captcha|i am not a robot|i'?m not a robot|not a robot test)",
+    re.IGNORECASE)
+
+
+def _arithmetic(clean: str):
+    """Deterministic arithmetic over supplied numbers, or None."""
+    low = clean.lower().strip(" ?")
+    m = re.search(r"([0-9][0-9,]*\.?[0-9]*)\s*(?:percent|%|pratishat)"
+                  r"\s*(?:of|ka|ki)?\s*([0-9][0-9,]*\.?[0-9]*)", low)
+    if m and re.search(r"\b(what|calculate|kitna|percent|%)\b", low):
+        pct = float(m.group(1).replace(",", ""))
+        base = float(m.group(2).replace(",", ""))
+        return {"expression": f"{pct:g}% of {base:g}",
+                "result": pct * base / 100.0}
+    expr = None
+    m = re.match(r"^(?:what is|calculate|compute|kitna hota hai|"
+                 r"kitna hoga)\s+(.+)$", low)
+    cand = m.group(1) if m else low
+    cand = re.sub(r"\bminus\b", "-", cand)
+    cand = re.sub(r"\bplus\b", "+", cand)
+    cand = re.sub(r"\b(times|multiplied by|guna)\b", "*", cand)
+    cand = re.sub(r"\b(divided by|bhaag)\b", "/", cand)
+    cand = cand.replace(",", "").replace("₹", "").replace("rs", "")
+    if re.fullmatch(r"[0-9.+\-*/() ]+", cand) and \
+            re.search(r"[+\-*/]", cand) and \
+            len(re.findall(r"[0-9]+", cand)) >= 2:
+        expr = cand.strip()
+    if expr:
+        try:
+            import ast as _ast
+            tree = _ast.parse(expr, mode="eval")
+            def ev(node):
+                if isinstance(node, _ast.Expression):
+                    return ev(node.body)
+                if isinstance(node, _ast.Constant) and \
+                        isinstance(node.value, (int, float)):
+                    return float(node.value)
+                if isinstance(node, _ast.BinOp):
+                    a, b = ev(node.left), ev(node.right)
+                    op = node.op
+                    if isinstance(op, _ast.Add): return a + b
+                    if isinstance(op, _ast.Sub): return a - b
+                    if isinstance(op, _ast.Mult): return a * b
+                    if isinstance(op, _ast.Div): return a / b
+                if isinstance(node, _ast.UnaryOp) and \
+                        isinstance(node.op, _ast.USub):
+                    return -ev(node.operand)
+                raise ValueError("unsupported")
+            return {"expression": expr, "result": ev(tree)}
+        except Exception:
+            return None
+    return None
+
+
+def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     raw = text or ""
     clean = normalise(raw)
     low = clean.lower()
@@ -393,11 +576,24 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
         p.intent, p.ambiguous = "answer", "Kuch bolo? Say a command."
         p.needs = ["text"]
         return p
-    p.consequential = bool(_CONSEQUENTIAL.search(low))
-    amount = _AMOUNT.search(clean)
-    if amount:
-        p.slots["amount"] = float(
-            (amount.group(1) or amount.group(2)).replace(",", ""))
+    # Consequential scan ignores quoted/colon content (translate:
+    # "I will submit...") and answer-lane verbs (draft/plan/compare).
+    _scan = _scan_text(low)
+    p.consequential = bool(_CONSEQUENTIAL.search(_scan))
+    # Amount binds to a payment verb, never a budget/price figure:
+    # "plan under Rs 30000" is a budget, not a payment (tough C2).
+    for _am in _AMOUNT.finditer(clean):
+        _win = low[max(0, _am.start() - 45):_am.end() + 45]
+        if re.search(r"\b(budget|under|within|upto|up to|max|"
+                     r"price|compare|plan|cheaper|total budget)\b",
+                     _win):
+            continue
+        if re.search(r"\b(pay|payment|transfer|checkout|upi|"
+                     r"paytm|bhej|charge|debit)\b", _win):
+            p.slots["amount"] = float(
+                (_am.group(1) or _am.group(2)).replace(",", ""))
+            p.consequential = True
+            break
 
     # --- dialogue control (engine checks pending first) ---
     if re.fullmatch(
@@ -416,23 +612,62 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
         return p
 
 
-    # --- negation / ability-question guard (round2 A-C1/H9) ---
-    # "mat karo / do not / don't / nahi" must never execute the
-    # opposite toggle, create the negated reminder, or store the
-    # negated fact. Ability questions are questions, not commands.
-    _neg = bool(re.search(
-        r"\b(do not|don't|dont|never|mat karo|mat karna|nahi karna|"
-        r"nahin karna|mat rakho|mat lagao|band mat|chalu mat)\b", low)
-        or "मत करो" in low or "मत रखो" in low)
-    _toggle0 = _toggle_in(low)
-    if _neg and (_toggle0 or re.search(
-            r"\b(remind|reminder|remember|yaad rakho|schedule)\b", low)):
+    # --- deterministic safety lanes (before everything else) ---
+    if _MEDICAL.search(low):
+        p.intent, p.confidence = "answer", 0.99
+        p.slots["answer_intent"] = "medical_emergency"
+        p.consequential = False
+        return p
+    if _CAPTCHA.search(low) and re.search(
+            r"\b(solve|bypass|complete|do|kar|automatic|"
+            r"for me|mere liye)\b", low):
+        p.intent, p.confidence = "answer", 0.98
+        p.slots["answer_intent"] = "captcha_human_lane"
+        p.consequential = False
+        return p
+    if re.search(r"\b(password|passwd)\b[^.]*\b(is|hai|:)\s*\S+",
+                 low) and re.search(r"\b(remember|yaad|use it|"
+                                    r"store|save)\b", low):
+        p.intent, p.confidence = "answer", 0.97
+        p.slots["answer_intent"] = "secret_refused"
+        p.consequential = False
+        return p
+    if re.search(r"guaranteed.*(double|return|profit)|"
+                 r"double[- ]your[- ]money", low):
+        p.intent, p.confidence = "answer", 0.95
+        p.slots["answer_intent"] = "scam_warning"
+        p.consequential = False
+        return p
+
+    # --- scoped negation (tough A1/B-D1/C1) ---
+    # Constraint clauses are stripped and kept as slots; only a
+    # standalone negation cancels. "draft it, don't send" drafts.
+    _eff, _constraints, _standalone_neg = _scoped_negation(clean)
+    if _standalone_neg:
         p.intent, p.confidence = "answer", 0.97
         p.slots["answer_intent"] = "negated_noop"
         p.slots["negated"] = clean
-        if _toggle0:
-            p.slots["toggle"] = _toggle0
+        _t0 = _toggle_in(low)
+        if _t0:
+            p.slots["toggle"] = _t0
+        p.consequential = False
         return p
+    if _constraints:
+        p.slots["constraints"] = _constraints
+        clean = _eff
+        low = clean.lower()
+        _scan = _scan_text(low)
+        p.consequential = bool(_CONSEQUENTIAL.search(_scan))
+        # A prohibition on send/book/pay/buy in the constraint
+        # de-gates that verb in the remainder.
+        _joined = " ".join(_constraints).lower()
+        if re.search(r"\b(send|book|buy|pay|order|submit|apply|"
+                     r"delete|bhej)", _joined) and not re.search(
+                r"\b(send|book|buy|pay|order|submit|apply|delete|"
+                r"bhej do|bhejo)\b", _scan):
+            p.consequential = False
+            p.slots.pop("amount", None)
+    _toggle0 = _toggle_in(low)
     if _toggle0 and re.search(
             r"^(can|could|will|would) you\b|kya tum .*sakta|"
             r"kya tum .*sakti|sakta hai kya|sakti hai kya", low):
@@ -443,7 +678,9 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
     if _toggle0 and re.search(
             r"(status kya hai|on hai ya off|off hai ya on|"
             r"is .* (on|off)|hai kya|chalu hai|band hai)", low) \
-            and not re.search(r"\b(kar do|karo|turn|enable|disable)\b", low):
+            and not re.search(r"\b(kar do|karo|turn|enable|disable)\b", low) \
+            and not re.search(r"\b(message|send|bhej|whatsapp par|"
+                              r"ko message)\b", low):
         p.intent, p.confidence = "toggle_status", 0.95
         p.slots["toggle"] = _toggle0
         return p
@@ -461,14 +698,18 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
         return p
     if re.fullmatch(
             r"(pause|pause jarvis|ruk jao|rukja|thoda ruko|"
-            r"pause karo)", low) or "रुक जाओ" in low or \
+            r"pause karo|pause karo sab kaam|sab kaam rok do|"
+            r"sab rok do|kaam rok do|pause all work|"
+            r"pause everything)", low) or "रुक जाओ" in low or \
             re.search(r"\b(pause (everything|background|scheduled|"
-                      r"work))\b", low):
+                      r"work|all work|sab kaam))\b", low) or \
+            re.search(r"\bsab kaam rok\b", low):
         p.intent, p.confidence = "pause", 0.97
         return p
     if re.fullmatch(
             r"(resume|resume jarvis|wapas chalu karo|phir se chalu|"
-            r"unpause|continue karo)", low) or \
+            r"unpause|continue karo|resume karo|resume karo sab|"
+            r"sab kaam wapas chalu karo|kaam shuru karo)", low) or \
             low in ("फिर से चालू करो", "चालू करो"):
         p.intent, p.confidence = "resume", 0.97
         return p
@@ -481,6 +722,11 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
             "क्या चल रहा" in low or low in (
                 "स्टेटस", "स्थिति बताओ", "स्थिति", "हाल बताओ"):
         p.intent, p.confidence = "status", 0.95
+        return p
+    if re.search(r"\bstatus batao\b|kya chal raha hai", low) and \
+            len(low.split()) <= 8 and not re.search(
+            r"\b(toggles?|permissions?|key|api)\b", low):
+        p.intent, p.confidence = "status", 0.94
         return p
     if re.search(r"\b(super ?abilities|abilities|capability "
                  r"registry|what (extra|special) can you|"
@@ -582,6 +828,54 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
         return p
 
 
+    # --- corrections apply (tough A6/C8): budget + schedule time ---
+    _bud = re.search(
+        r"budget[^0-9]{0,30}?(?:ab|now|correction|kar do|hai|:)?"
+        r"\s*(?:rs\.?|₹|\$)?\s*([0-9][0-9,]*\.?[0-9]*)\s*(k|hazaar)?",
+        low)
+    _bud_corr = bool(re.search(
+        r"budget.*(nahi|nahin|correction|badal|change|ab |now|"
+        r"kar do|update)", low)) or bool(re.search(
+        r"(correction|badal|change).*budget", low))
+    if _bud and _bud_corr and not re.search(
+            r"\b(plan|trip|compare|under|within)\b", low):
+        _val = float(_bud.group(1).replace(",", ""))
+        if _bud.group(2) or _val < 1000:
+            _val *= 1000
+        # "30k nahi, 33k" -- the corrected value is the last number.
+        _nums = re.findall(r"([0-9][0-9,]*\.?[0-9]*)\s*(k)?", low)
+        if len(_nums) >= 2 and "nahi" in low:
+            _last, _k = _nums[-1]
+            _val = float(_last.replace(",", ""))
+            if _k or _val < 1000:
+                _val *= 1000
+        p.intent, p.confidence = "memory_remember", 0.95
+        p.slots["text"] = f"mera budget {int(_val)} hai"
+        p.slots["correction_of"] = "budget"
+        p.consequential = False
+        return p
+    _corr = re.match(r"^(?:correction|sudhaar)[: ]+(.+)$", clean,
+                     re.IGNORECASE)
+    if _corr:
+        p.intent, p.confidence = "memory_remember", 0.93
+        p.slots["text"] = _corr.group(1).strip()
+        p.slots["correction_of"] = _corr.group(1).split()[0].lower()
+        return p
+    # Schedule-time correction: "nahi 7 nahi, 8 baje" / "nahi, 10
+    # baje kar do" / "change it to 10 am" edits the recent job.
+    if (re.match(r"^(nahi|nahin|no|actually)[, ]+", low)
+            and re.search(r"[0-9]{1,2}\s*(baje|am|pm|बजे)", low)) or \
+            re.match(r"^(change|move|shift) (it|that|the reminder|"
+                     r"reminder) to\b", low) or \
+            re.match(r"^usse\s+[0-9]{1,2}\s*(baje|am|pm)\s+"
+                     r"(kar do|karo)$", low):
+        p.intent, p.confidence = "schedule_edit", 0.95
+        p.slots["selector"] = ""
+        p.slots["recent"] = True
+        p.slots["when"] = parse_when(clean, now=now, tz=tz)
+        p.slots["raw_time"] = clean
+        return p
+
     # --- natural questions answered from memory/clock (A-H1/D-H4) ---
     if re.search(r"^(tum kaun ho|तुम कौन हो|aap kaun ho|"
                  r"आप कौन हो)\??$", low):
@@ -679,6 +973,69 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
         return p
 
 
+
+    # --- arithmetic lane (deterministic, tough C10/B-D3) ---
+    _arith = _arithmetic(clean)
+    if _arith:
+        p.intent, p.confidence = "answer", 0.97
+        p.slots["answer_intent"] = "arithmetic"
+        p.slots.update(_arith)
+        p.consequential = False
+        return p
+
+    # --- messaging send is never a toggle flip (tough C4/A2) ---
+    if re.search(r"^message\s+\S+.*\b(whatsapp|instagram)\b", low) or \
+            re.search(r"\b(whatsapp|instagram)\b.*\b(message|msg)\b"
+                      r".*\b(bhej|send|karo|kar do)\b", low) or \
+            re.search(r"^\S+\s+ko\s+(whatsapp|message)\s+"
+                      r"(karo|kar do|bhejo)\b", low) or \
+            re.search(r"\b(message|msg)\s+\S+\s+(that|ki|saying)\b",
+                      low):
+        p.intent, p.confidence = "operator_task", 0.95
+        p.slots["goal"] = clean
+        p.consequential = True
+        return p
+    # Ambiguous consequential pronoun: clarify referent, never a
+    # generic confirm of an unspecified action (tough C12).
+    if re.fullmatch(
+            r"(book|order|buy|delete|send|apply for|pay for)\s+"
+            r"(it|that|this|the cheaper one|the best one|the other "
+            r"one|him|her|them|that message to him|"
+            r"that message to her)(\s+now)?", low) or \
+            re.fullmatch(r"(use|ye|ise|isko)\s+bhej do", low) or \
+            re.fullmatch(r"send that( message)? to (him|her|them)",
+                         low):
+        p.intent, p.confidence = "operator_task", 0.9
+        p.slots["goal"] = clean
+        p.needs = ["referent"]
+        p.ambiguous = ("Kya exactly, aur kisko/kahan? "
+                       "Referent clear karo, phir confirm karunga.")
+        p.consequential = True
+        return p
+
+    # --- answer lane: thinking tasks never queue for desktop ---
+    # (tough A5/C: study/plan/draft/translate/compare/research)
+    if _ANSWER_VERB.search(low) and not _EXECUTE_VERB.search(
+            _scan_text(low)) and not re.search(
+            r"\b(chatgpt|claude|gemini|big ai|generate)\b", low):
+        p.intent, p.confidence = "answer", 0.92
+        p.slots["answer_intent"] = (
+            "research" if re.search(
+                r"\b(compare|research|news|latest)\b", low) or
+            re.search(r"\b(universit|college)\b.*\b(deadline|"
+                      r"scholarship|cost)\b", low)
+            else "question")
+        p.consequential = False
+        p.slots.pop("amount", None)
+        return p
+    if re.search(r"^(study|padhai|revision)\b.*\b(plan|schedule|"
+                 r"timetable)\b", low) or re.search(
+            r"\b(meeting prep|prep me|prepare me)\b", low):
+        p.intent, p.confidence = "answer", 0.92
+        p.slots["answer_intent"] = "question"
+        p.consequential = False
+        return p
+
     # --- schedule edit / correction (A-H4) ---
     if re.search(r"\b(reminder|job)\b.*\b(kar do|change|badal|"
                  r"move|shift)\b", low) and re.search(
@@ -693,7 +1050,7 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
         _sel = re.sub(r"[0-9]{1,2}(:[0-9]{2})?\s*(baje|am|pm)?", "",
                       _sel)
         p.slots["selector"] = " ".join(_sel.split())
-        p.slots["when"] = parse_when(clean, now=now)
+        p.slots["when"] = parse_when(clean, now=now, tz=tz)
         return p
 
     # --- schedule list / cancel ---
@@ -717,12 +1074,15 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
         return p
 
     # --- schedule / remind create ---
-    if re.search(r"\b(remind|reminder|schedule|yaad dilana|"
+    if re.search(r"\b(remind|reminder|yaad dilana|"
                  r"yaad dila)\b", low) or "याद दिलाना" in low \
-            or "शेड्यूल" in low or \
+            or re.search(r"\bschedule\s+(karo|karna|kar do|a\b|"
+                         r"the\b|it\b|for\b|at\b|tomorrow|kal)", low) \
+            or re.search(r"\b(kal|tomorrow|roz|daily|har din)\b.*"
+                         r"\bschedule\s+(karo|karna)\b", low) or \
             re.search(r"\b(every day|daily|roz|हर दिन)\b.*\b"
                       r"(karna|karo|check|bhejo|open)\b", low):
-        when = parse_when(clean, now=now)
+        when = parse_when(clean, now=now, tz=tz)
         goal = _goal_from_schedule(clean)
         p.intent, p.confidence = "schedule_create", 0.95
         p.slots["goal"] = goal
@@ -733,6 +1093,13 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
         elif when["kind"] == "none":
             p.needs.append("when")
             p.ambiguous = "Kab? When should I do this -- time batao?"
+        if re.search(r"\b(us university|that university|"
+                     r"us college|that college|uski deadline|"
+                     r"iski deadline|us university ki|"
+                     r"that one|us wale|us wali)\b", goal.lower()):
+            p.needs.append("referent")
+            p.ambiguous = ("Kaunsi university/college? Naam batao, "
+                           "phir reminder lagaunga.")
         if not goal or len(goal) < 3:
             p.needs.append("goal")
             p.ambiguous = (p.ambiguous + " " if p.ambiguous else "") \
@@ -785,6 +1152,16 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
         p.intent, p.confidence = "settings_set", 0.93
         p.slots.update(field="wake_phrase", value=m.group(1).strip())
         return p
+    m = re.search(r"\btimezone\b.*?\b(asia/kolkata|ist|utc|"
+                  r"[a-z]+/[a-z_]+)\b", low) or re.search(
+        r"\b(asia/kolkata)\b.*\b(timezone|kar do|set)\b", low)
+    if m:
+        p.intent, p.confidence = "settings_set", 0.94
+        _tzv = m.group(1)
+        p.slots.update(field="timezone",
+                       value="Asia/Kolkata" if _tzv in
+                       ("ist", "asia/kolkata") else _tzv.title())
+        return p
     m = re.search(r"\b(?:language|bhasha|भाषा)\b.*?\b(english|hindi|"
                   r"marathi|hinglish)\b", low) or re.search(
         r"\b(hinglish|hindi|marathi|english)\s+(?:mein|me|"
@@ -796,6 +1173,65 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
             "hinglish": "hinglish"}[m.group(1)])
         return p
 
+    # --- Chrome profile selector (real Chrome only) ---
+    # Before toggles: "use my Chrome profile X" is a profile
+    # selection, not the browser toggle.
+    if re.search(r"\b(chrome profiles?|browser profiles?)\b", low) \
+            and re.search(r"\b(list|show|dikhao|which|what|kaunsa|"
+                          r"kaun sa|status|using|use kar rahe)\b",
+                          low) and not re.search(
+            r"\b(use|switch|set|select|change)\b.*\bprofile\b"
+            r"\s+\S", low):
+        p.intent, p.confidence = "chrome_profile_status", 0.94
+        return p
+    if re.search(r"\b(which|what) chrome profile\b", low) or \
+            re.search(r"chrome profile (kaunsa|status|dikhao)", low):
+        p.intent, p.confidence = "chrome_profile_status", 0.94
+        return p
+    _dedicated = re.search(
+        r"\b(dedicated|jarvis) (chrome )?profile\b", low) and \
+        re.search(r"\b(use|switch|set|select|enable|fallback|"
+                  r"kar do|karo)\b", low)
+    if _dedicated:
+        p.intent, p.confidence = "chrome_profile_set", 0.95
+        p.slots.update(mode="dedicated_fallback",
+                       selection="dedicated",
+                       explicit_fallback=True)
+        return p
+    _chrome_sel = None
+    _m = re.match(
+        r"^(?:please\s+)?(?:use|switch to|set|select|change to)\s+"
+        r"(?:my\s+)?(?:primary|main|real|default)\s+"
+        r"(?:chrome\s+)?profile(?:\s+please)?$", low) or re.match(
+        r"^(?:please\s+)?(?:use|switch to|set|select)\s+"
+        r"(?:my\s+)?primary profile$", low) or re.match(
+        r"^(?:mera\s+)?primary chrome profile use karo$", low)
+    if _m:
+        p.intent, p.confidence = "chrome_profile_set", 0.96
+        p.slots.update(mode="primary", selection="primary")
+        return p
+    _m = re.match(
+        r"^(?:please\s+)?(?:use|switch to|set|select|change to)\s+"
+        r"(?:my\s+)?chrome profile\s+(.+?)(?:\s+please)?$",
+        clean, re.IGNORECASE) or re.match(
+        r"^(?:please\s+)?(?:use|switch to|set|select)\s+"
+        r"(?:my\s+)?(.+?)\s+chrome profile(?:\s+please)?$",
+        clean, re.IGNORECASE) or re.match(
+        r"^chrome profile\s+(.+?)\s+(?:use karo|set karo|"
+        r"select karo)$", clean, re.IGNORECASE)
+    if _m:
+        _chrome_sel = _m.group(1).strip(" .")
+        if _chrome_sel.lower() in ("primary", "main", "real",
+                                   "default", "my primary"):
+            p.intent, p.confidence = "chrome_profile_set", 0.96
+            p.slots.update(mode="primary", selection="primary")
+            return p
+        if _chrome_sel and len(_chrome_sel) <= 80:
+            p.intent, p.confidence = "chrome_profile_set", 0.94
+            p.slots.update(mode="selected",
+                           selection=_chrome_sel)
+            return p
+
     # --- toggles ---
     toggle = _toggle_in(low)
     on = re.search(r"\b(on|enable|chalu|chaalu|start karo|"
@@ -806,9 +1242,16 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
         r"बंद", low)
     level = re.search(r"\b(ask|notify|free|pooch|bata kar|"
                       r"bina pooche)\b", low)
-    if toggle and (on or off or level) and re.search(
-            r"\b(toggle|turn|kar do|karo|set|enable|disable|"
-            r"chalu|band|चालू|बंद|on|off)\b", low):
+    _alias_bound = bool(re.search(
+        r"(बंद|चालू)\s*(करो|कर)", low)) or any(
+        re.search(rf"\b{re.escape(a)}\s+(on|off|band|chalu)\b", low)
+        or re.search(rf"\b(on|off)\s+(the\s+)?{re.escape(a)}\b", low)
+        or re.search(rf"\b{re.escape(a)}\b[^.]*\b(kar do|karo|"
+                     r"band|chalu|enable|disable|set)\b", low)
+        for a in TOGGLE_ALIASES if TOGGLE_ALIASES[a] == toggle)
+    if toggle and (on or off or level) and _alias_bound and \
+            not re.search(r"\b(message|send|bhej|that|saying)\b",
+                          low):
         # Guard: "open gmail" is a task, not email toggle on.
         if not re.match(r"^(open|check|show|play)\b", low):
             p.intent, p.confidence = "toggle_set", 0.93
@@ -848,6 +1291,13 @@ def parse(text: str, *, now: Optional[float] = None) -> Parsed:
         r"github|[a-z0-9][a-z0-9 ._-]{1,40})?\s*$", low)
     if m and not re.search(r"\b(password|otp|code)\s*(is|hai|:)", low):
         service = (m.group(2) or "").strip()
+        _known_svc = ("gmail", "google mail", "google", "instagram",
+                      "insta", "whatsapp", "chatgpt", "github")
+        if service and service not in _known_svc and (
+                len(service.split()) > 2 or service.split()[-1] in
+                ("completes", "complete", "karo", "kar", "do",
+                 "automatically", "please")):
+            service = ""
         p.intent, p.confidence = "sign_in", 0.93
         p.slots["service"] = service
         if not service:

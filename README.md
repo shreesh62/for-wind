@@ -32,13 +32,16 @@ builds a profile, a surface (desktop plus Chrome over CDP on
 Windows, honest failure elsewhere), and the paste-key model router
 that powers planning, answers and operator tasks. Open `/panel`.
 
-Chrome lanes: a dedicated JARVIS Chrome profile over CDP is the
-default background lane. Playwright 1.66 also supports an
-extension lane for the real profile; it is opt-in
-(`browser.extension_lane=true`), needs the extension installed on
-the PC, and is never faked. Chrome 136 and later blocks remote
-debugging on the default profile, which is why the dedicated
-profile exists.
+Chrome: your real Google Chrome and primary profile are the
+default. Select another real profile in Settings -> Chrome
+profile or by conversation ("use my Chrome profile <name>").
+Auto-connect attaches to the running Chrome when you allow
+remote debugging at `chrome://inspect/#remote-debugging`
+(Chrome 136+ blocks the debugging port flag on the default
+profile directory, so auto-connect is the real-profile lane).
+JARVIS never launches Chromium. A dedicated JARVIS profile
+exists only as an explicit, labelled fallback with separate
+sign-ins.
 
 ## Models
 

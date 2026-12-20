@@ -422,30 +422,44 @@ def gather(
     # 4. Best-effort page fetch (bounded count). Untrusted -> text only, never exec.
     fetch_urls = [h.url for h in outcome.hits if h.url][:max_sources]
     if fetch_urls and httpx is not None:
-        try:
-            with httpx.Client() as client:
-                for url in fetch_urls:
-                    try:
-                        resp = client.get(
-                            url,
-                            headers={"User-Agent": _USER_AGENT},
-                            timeout=timeout,
-                            follow_redirects=True,
-                        )
-                    except Exception:
-                        continue  # skip non-reachable page, keep going
-                    if resp.status_code != 200:
-                        continue
-                    page_text = _extract_text(resp.text)
-                    if not page_text:
-                        continue
-                    bounded = page_text[:max_chars_per_source]
-                    evidence.add_gathered_info(bounded, source=url)
-                    result.gathered_text += f"[Source: {url}]\n{bounded}\n\n"
-                    result.sources_read += 1
-                    findings.append(bounded)
-        except Exception:  # pragma: no cover - client construction failure
-            pass
+        # Some environments export NO_PROXY entries old httpx cannot
+        # parse (bracketed IPv6), which makes every GET raise
+        # InvalidURL before any socket opens. Detect that once and
+        # retry the whole fetch loop ignoring env proxies, instead
+        # of silently gathering nothing.
+        for trust_env in (True, False):
+            env_proxy_broken = False
+            try:
+                with httpx.Client(trust_env=trust_env) as client:
+                    for url in fetch_urls:
+                        try:
+                            resp = client.get(
+                                url,
+                                headers={"User-Agent": _USER_AGENT},
+                                timeout=timeout,
+                                follow_redirects=True,
+                            )
+                        except Exception as exc:
+                            if trust_env and type(exc).__name__ == \
+                                    "InvalidURL":
+                                env_proxy_broken = True
+                                break
+                            continue  # skip unreachable page
+                        if resp.status_code != 200:
+                            continue
+                        page_text = _extract_text(resp.text)
+                        if not page_text:
+                            continue
+                        bounded = page_text[:max_chars_per_source]
+                        evidence.add_gathered_info(bounded, source=url)
+                        result.gathered_text += \
+                            f"[Source: {url}]\n{bounded}\n\n"
+                        result.sources_read += 1
+                        findings.append(bounded)
+            except Exception:  # client construction failure
+                env_proxy_broken = trust_env
+            if not env_proxy_broken:
+                break
 
     # 5. Beliefs from findings (provenance + freshness).
     if findings:

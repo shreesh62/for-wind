@@ -91,7 +91,8 @@ def _build_desktop_controller_for_web(target_browser: Optional[str]):
         if target_browser.lower() in ("chrome", "google chrome"):
             try:
                 from friday.actions.chrome_launcher import ensure_chrome_debug
-                r = ensure_chrome_debug(force_dedicated=True)
+                r = ensure_chrome_debug(force_dedicated=True,
+        explicit_dedicated_fallback=True)
                 launched = bool(getattr(r, "ok", False))
                 if launched:
                     print("[info] opened a clean Chrome window (dedicated profile, no picker).")
@@ -350,9 +351,9 @@ def _real_execute_factory(model_router, browser_controller=None):
 def _maybe_start_browser():
     """Start a real browser controller when --browser is passed (opt-in).
 
-    By default uses a fresh Playwright Chromium (require_real_chrome=False) so
-    live benchmark navigation of PUBLIC pages never touches the user's logged-in
-    Chrome session.
+    Always the user's real Google Chrome (never Chromium, no fresh
+    profile fallback); failure is loud and the run falls back to the
+    browserless path.
 
     With --real-chrome, connects to the user's ALREADY-RUNNING Chrome over CDP
     (require_real_chrome=True) on CHROME_REMOTE_DEBUG_PORT (default 9222). This
@@ -372,7 +373,7 @@ def _maybe_start_browser():
     use_real = "--real-chrome" in sys.argv
     port = int(os.environ.get("CHROME_REMOTE_DEBUG_PORT", "9222"))
     controller = BrowserController(
-        require_real_chrome=use_real,
+        require_real_chrome=True,
         remote_debug_port=port,
     )
     if controller.start():

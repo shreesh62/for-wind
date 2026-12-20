@@ -338,7 +338,12 @@ def test_chrome_real_vs_dedicated_and_office(tmp_path):
     assert bridge.connect_real_profile().mode == "real_profile"
     with pytest.raises(SurfaceUnavailable):
         bridge.connect_real_profile(user_present=False)
-    assert bridge.connect_dedicated_profile().connected
+    with pytest.raises(SurfaceUnavailable):
+        bridge.connect_dedicated_profile()  # explicit fallback only
+    dedicated = bridge.connect_dedicated_profile(
+        explicit_fallback=True)
+    assert dedicated.connected and dedicated.is_dedicated_fallback
+    assert "explicit fallback" in dedicated.profile_label
     office = OfficeAdapter(factory=lambda progid: type(
         "Fake", (), {"AutomationSecurity": 0})())
     instance = office.open_private_instance("excel")

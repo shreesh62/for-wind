@@ -99,8 +99,13 @@ def test_command_fastpath_and_operator_task(client):
     r = client.post("/api/panel/command", json={"text": "open gmail"})
     assert r.json()["path"] == "fast"
     assert r.json()["routine"] == "open_gmail"
+    # Research/compare is the answer lane (tough A5), never a
+    # desktop queue; real desktop work still queues as operator.
     r = client.post("/api/panel/command",
                     json={"text": "research colleges and compare fees"})
+    assert r.json()["path"] == "answer"
+    r = client.post("/api/panel/command",
+                    json={"text": "organise my downloads folder"})
     assert r.json()["path"] == "operator"
     task_id = r.json()["task"]["id"]
     r = client.get(f"/api/panel/tasks/{task_id}")

@@ -4,7 +4,8 @@ Encodes the owner's decision matrix:
 - CDP reachable                          -> CDP_REUSE
 - Chrome closed                          -> CDP_LAUNCH (user's profile)
 - Chrome open (locked) + needs logins    -> DESKTOP_CONTROL (operate visible Chrome)
-- Chrome open (locked) + no logins needed -> CDP_DEDICATED (clean profile)
+- Chrome open (locked) + no logins needed -> DESKTOP_CONTROL
+  (dedicated JARVIS profile only on explicit opt-in, labelled)
 """
 
 from __future__ import annotations
@@ -92,16 +93,27 @@ class TestStrategyMatrix:
         assert s.uses_desktop
         assert s.needs_user_session is True
 
-    def test_locked_chrome_no_login_uses_dedicated(self):
+    def test_locked_chrome_no_login_never_silent_dedicated(self):
         s = resolve_browser_strategy(
             "research best gaming laptops and summarize",
             cdp_reachable_fn=lambda port: False,
             chrome_running_fn=lambda port: True,
             cdp_enabled_fn=lambda: True,
         )
+        assert s.mode == BrowserMode.DESKTOP_CONTROL
+        assert not s.is_dedicated_fallback
+
+    def test_locked_chrome_explicit_dedicated_labelled(self):
+        s = resolve_browser_strategy(
+            "research best gaming laptops and summarize",
+            cdp_reachable_fn=lambda port: False,
+            chrome_running_fn=lambda port: True,
+            cdp_enabled_fn=lambda: True,
+            explicit_dedicated_fallback=True,
+        )
         assert s.mode == BrowserMode.CDP_DEDICATED
-        assert s.needs_user_session is False
-        assert s.uses_cdp
+        assert s.is_dedicated_fallback
+        assert "explicit fallback" in s.profile_label
 
     def test_strategy_always_has_reason(self):
         for goal, cdp, running in [

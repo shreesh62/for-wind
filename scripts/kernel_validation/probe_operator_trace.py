@@ -42,7 +42,8 @@ def main() -> int:
     from friday.models.providers.nvidia_provider import NvidiaProvider
     from friday.verification.evidence_law import EvidenceKind
 
-    r = ensure_chrome_debug(force_dedicated=True)
+    r = ensure_chrome_debug(force_dedicated=True,
+        explicit_dedicated_fallback=True)
     print(f"clean window ok={getattr(r,'ok',None)}")
     time.sleep(3.0)
 

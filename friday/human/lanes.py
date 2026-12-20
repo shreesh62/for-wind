@@ -161,13 +161,29 @@ class FakeDesktopBackend:
 # ---------------------------------------------------------------- Chrome
 def dedicated_chrome_command(chrome_exe: str, profile_dir: Path, *,
                              debugging_port: int = 9333,
-                             start_url: str = "about:blank") -> dict:
+                             start_url: str = "about:blank",
+                             explicit_fallback: bool = False) -> dict:
     """Launch flags for the dedicated JARVIS Chrome profile.
 
-    Refuses the default profile directory: since Chrome 136 remote
-    debugging is ignored there, and JARVIS must never trample the
-    user's real tabs/sessions. Debug port binds localhost only.
+    Explicit-fallback only and labelled as such; refuses a
+    Chromium executable and the user's real profile directory.
+    Debug port binds localhost only.
     """
+    from friday.actions.chrome_profiles import (
+        DEDICATED_LABEL, is_real_chrome_executable)
+    if not explicit_fallback:
+        return {"status": "refused",
+                "label": DEDICATED_LABEL,
+                "is_dedicated_fallback": True,
+                "detail": f"{DEDICATED_LABEL} is explicit-fallback "
+                          "only; choose it in Settings or say 'use "
+                          "the dedicated JARVIS Chrome profile'"}
+    if not is_real_chrome_executable(chrome_exe):
+        return {"status": "refused",
+                "label": DEDICATED_LABEL,
+                "is_dedicated_fallback": True,
+                "detail": f"refusing {chrome_exe!r}: not real Google "
+                          "Chrome (JARVIS never launches Chromium)"}
     profile_dir = Path(profile_dir)
     lowered = str(profile_dir).lower().replace("\\", "/")
     if "google/chrome/user data" in lowered or \
@@ -196,8 +212,12 @@ def dedicated_chrome_command(chrome_exe: str, profile_dir: Path, *,
         start_url,
     ]
     return {"status": "ok", "args": args, "shell": False,
+            "label": DEDICATED_LABEL,
+            "is_dedicated_fallback": True,
+            "explicit_fallback": True,
             "user_data_dir": str(user_data),
-            "note": "separate sign-ins in this profile; pin "
+            "note": "explicit fallback: separate sign-ins in this "
+                    "profile, not your real profile; pin "
                     "WhatsApp/Instagram/task tabs against Memory "
                     "Saver discard"}
 

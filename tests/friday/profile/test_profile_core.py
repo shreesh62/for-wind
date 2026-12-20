@@ -126,11 +126,17 @@ def test_gate_integrates_existing_action_gate():
 def test_broker_handle_isolation_and_inject():
     p = Profile(autonomy_preset="balanced")
     broker = CredentialBroker(p, backend=InMemoryBackend())
-    handle = broker.store("example.com", "user@example.com", "s3cr3t-value")
+    handle = broker.store("example.com", "user@example.com",
+                          "s3cr3t-value",
+                          origin="https://example.com")
     # The handle the brain sees carries no secret anywhere.
     assert "s3cr3t-value" not in json.dumps(handle.to_dict())
     seen = []
-    assert broker.inject(handle, toggle="browser", sink=seen.append)
+    # Password injection without a page origin fails closed.
+    assert not broker.inject(handle, toggle="browser",
+                             sink=seen.append)
+    assert broker.inject(handle, toggle="browser", sink=seen.append,
+                         origin="https://example.com/login")
     assert seen == ["s3cr3t-value"]
     # Audit records the event, never the value.
     assert "s3cr3t-value" not in json.dumps(
@@ -138,7 +144,9 @@ def test_broker_handle_isolation_and_inject():
     # Toggle off -> refused, sink never called.
     p.set_enabled("browser", False)
     seen.clear()
-    assert not broker.inject(handle, toggle="browser", sink=seen.append)
+    assert not broker.inject(handle, toggle="browser",
+                             sink=seen.append,
+                             origin="https://example.com/login")
     assert seen == []
     assert broker.audit[-1].action == "refused"
 

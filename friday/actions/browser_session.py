@@ -49,7 +49,7 @@ class BrowserSession:
                     "friday_browser",
                     headless=False,
                     use_chrome_profile=True,
-                    chrome_profile="Default",
+                    chrome_profile=None,  # primary real profile
                     auto_launch=True,
                 )
                 # Ensure Chrome is running with remote debugging

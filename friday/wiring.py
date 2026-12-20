@@ -30,22 +30,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-# Playwright 1.66 real-profile lane note (Dec 2026): Chrome 136+
-# ignores --remote-debugging-port on the default profile directory.
-# Two honest lanes: (a) dedicated JARVIS profile + CDP (default,
-# separate sign-ins), (b) Playwright 1.66 extension lane attaching
-# to the user's real profile via the Playwright extension
-# (connect_over_cdp through the extension relay) which keeps real
-# sign-ins without the debug-port flag. Lane (b) is opt-in in
-# settings (browser.extension_lane) and needs the extension
-# installed in real Chrome on the PC; it is never faked here.
+# Real-Chrome lane: the primary/selected profile of the installed
+# Google Chrome is the default, attached via auto-connect
+# (chrome://inspect remote debugging -> DevToolsActivePort) or a
+# verified CDP endpoint. Never Chromium. The dedicated JARVIS
+# profile is an explicit, labelled fallback only (Settings ->
+# Chrome profile), never the silent default.
 EXTENSION_LANE_NOTE = (
-    "Playwright 1.66 extension lane: real Chrome profile via the "
-    "Playwright extension relay (Chrome 136+ blocks the debug port "
-    "on the default profile). Opt-in: settings "
-    "browser.extension_lane=true + extension installed on the PC. "
-    "Default lane stays dedicated-profile CDP.")
-
+    "Real Chrome profile via auto-connect: allow remote debugging "
+    "at chrome://inspect/#remote-debugging in your real Chrome. "
+    "JARVIS uses your primary profile unless you select another "
+    "in Settings; the dedicated JARVIS profile is explicit-"
+    "fallback only and labelled. Never Chromium.")
 
 class CompositeSurface:
     """One surface, two hands: URLs go to real Chrome (CDP),
@@ -125,12 +121,26 @@ def make_surface(settings: Optional[Dict[str, Any]] = None, *,
     settings = settings or {}
     env = environ if environ is not None else os.environ
     plat = platform or sys.platform
+    # Resolve the Chrome profile selection up front so status/UI
+    # always label which profile JARVIS would use.
+    from friday.actions.chrome_profiles import (
+        ChromeProfileError, devtools_active_port,
+        selection_from_settings)
+    try:
+        selection = selection_from_settings(settings)
+        chrome_profile = selection.to_dict()
+    except ChromeProfileError as exc:
+        selection = None
+        chrome_profile = {"mode": "unresolved", "label": str(exc),
+                          "is_dedicated_fallback": False,
+                          "never_chromium": True}
     status: Dict[str, Any] = {
         "platform": plat, "browser": "not_attempted",
         "desktop": "not_attempted", "errors": [],
         "extension_lane": EXTENSION_LANE_NOTE,
         "extension_lane_enabled": bool(
             settings.get("browser.extension_lane")),
+        "chrome_profile": chrome_profile,
     }
     if plat != "win32" and browser_factory is None \
             and desktop_factory is None:
@@ -141,23 +151,47 @@ def make_surface(settings: Optional[Dict[str, Any]] = None, *,
         return SurfaceResult(None, status)
 
     browser = desktop = None
+    # Endpoint order: explicit setting/env, then auto-connect
+    # (DevToolsActivePort of the real profile), then the dedicated
+    # fallback port only when that fallback was explicitly chosen.
     endpoint = (str(settings.get("browser.cdp_endpoint") or "")
-                or env.get("JARVIS_CDP_ENDPOINT", "")
-                or "http://127.0.0.1:9333")
+                or env.get("JARVIS_CDP_ENDPOINT", ""))
+    autoconnect = None
+    if not endpoint and selection is not None and \
+            not selection.is_dedicated_fallback:
+        autoconnect = devtools_active_port(selection.user_data_dir)
+        if autoconnect:
+            endpoint = autoconnect["endpoint"]
+    if not endpoint and selection is not None and \
+            selection.is_dedicated_fallback:
+        endpoint = "http://127.0.0.1:9333"
     status["cdp_endpoint"] = endpoint
+    status["autoconnect"] = bool(autoconnect)
     try:
+        if selection is None:
+            raise RuntimeError(chrome_profile["label"])
+        if not endpoint:
+            raise RuntimeError(
+                f"no auto-connect endpoint for "
+                f"{selection.label}; allow remote debugging at "
+                "chrome://inspect/#remote-debugging in your real "
+                "Chrome")
         if browser_factory is not None:
             browser = browser_factory(endpoint)
         else:
             from friday.human.surfaces import BrowserSurface
-            browser = BrowserSurface.connect_cdp(endpoint)
+            browser = BrowserSurface.connect_cdp(
+                endpoint, profile_label=selection.label,
+                is_dedicated_fallback=
+                selection.is_dedicated_fallback)
         status["browser"] = "attached" if browser else "unavailable"
     except Exception as exc:  # CDP not up yet is normal pre-launch
         status["browser"] = "unavailable"
         status["errors"].append(
-            f"real Chrome CDP at {endpoint}: {type(exc).__name__}: "
-            f"{exc} (launch dedicated Chrome or enable the "
-            "Playwright 1.66 extension lane)")
+            f"real Chrome ({chrome_profile.get('label')}): "
+            f"{type(exc).__name__}: {exc} (allow auto-connect in "
+            "your real Chrome, or explicitly choose the dedicated "
+            "JARVIS fallback in Settings; never Chromium)")
     try:
         if desktop_factory is not None:
             desktop = desktop_factory()

@@ -122,7 +122,10 @@ def test_schedule_clarification_ambig_time(tmp_path):
     out = say(panel, "pm")
     assert out["status"] == "done"
     job = panel.scheduler.list()[0]
-    assert datetime.fromtimestamp(job.next_run).hour == 17
+    # Profile timezone defaults to Asia/Kolkata (tough A4).
+    from zoneinfo import ZoneInfo
+    assert datetime.fromtimestamp(
+        job.next_run, ZoneInfo("Asia/Kolkata")).hour == 17
     assert job.goal == "call mom"
 
 
@@ -301,7 +304,11 @@ def test_memory_ask_unknown_honest(tmp_path):
 # --------------------------------------------------------------- operator/escalation
 def test_operator_task_queued_honest(tmp_path):
     panel = make_panel(tmp_path)
+    # Research/compare is answer lane now (tough A5), not a
+    # desktop queue; desktop work still queues honestly.
     out = say(panel, "research colleges and compare fees")
+    assert out["intent"] == "answer"
+    out = say(panel, "open gmail and check inbox")
     assert out["intent"] == "operator_task"
     assert out["task"]["status"] == "queued"
 

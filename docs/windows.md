@@ -48,7 +48,7 @@ human-like where the human surface is the point.
 | `capture.py` | Tree-first, then WGC -> DXGI -> PrintWindow -> BitBlt |
 | `notify.py` | Toast approvals: HMAC-signed, expiring, panel is source of truth |
 | `packages.py` | winget exact-id, approval-gated, list-verified |
-| `chrome.py` | Real-profile auto-connect, dedicated profile unattended |
+| `chrome.py` | Real-profile (primary/selected) auto-connect; dedicated profile explicit labelled fallback only |
 | `office.py` | Office COM private instance, macros force-disabled |
 | `credentials.py` | Credential Manager via keyring/DPAPI broker |
 | `matrix.py` | 24-task capability matrix, planner routing, ladder, human lane |

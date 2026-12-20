@@ -220,8 +220,29 @@ def core_registry() -> SettingsRegistry:
                     "never a connector)"),
         SettingSpec("background.dedicated_chrome_enabled", "bool",
                     False,
-                    "Use a dedicated JARVIS Chrome profile for "
-                    "background work"),
+                    "Explicit fallback only: use the dedicated "
+                    "JARVIS Chrome profile (not your real profile) "
+                    "for background work"),
+        # Real-Chrome profile selector: primary by default, never
+        # Chromium, dedicated only as explicit labelled fallback.
+        SettingSpec("browser.chrome_profile_mode", "choice",
+                    "primary",
+                    "Which real Chrome profile JARVIS uses: your "
+                    "primary profile, a selected profile, or the "
+                    "dedicated JARVIS profile (explicit fallback "
+                    "only, not your real profile)",
+                    choices=["primary", "selected",
+                             "dedicated_fallback"]),
+        SettingSpec("browser.chrome_profile_directory", "str", "",
+                    "Selected Chrome profile directory "
+                    "(e.g. Profile 1); empty = primary"),
+        SettingSpec("browser.chrome_profile_name", "str", "",
+                    "Selected Chrome profile display name"),
+        SettingSpec("browser.allow_dedicated_fallback", "bool",
+                    False,
+                    "You explicitly chose the dedicated JARVIS "
+                    "Chrome profile fallback instead of your real "
+                    "profile"),
         SettingSpec("hardening.offline_drill_enabled", "bool", True,
                     "Periodically verify what still works offline"),
     ])

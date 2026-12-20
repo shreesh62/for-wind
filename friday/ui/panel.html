@@ -145,6 +145,22 @@
   </section>
 
   <section>
+    <h2>Chrome profile (real Chrome only)</h2>
+    <p class="muted">JARVIS uses your real Google Chrome and your
+       real profile, never Chromium. Primary is the default. The
+       dedicated JARVIS profile is an explicit fallback only and
+       does not have your real profile's logins.</p>
+    <div class="row">
+      <label for="chromeProfileSelect">Chrome profile</label>
+      <select id="chromeProfileSelect"
+              aria-label="Chrome profile"></select>
+      <button id="chromeProfileSave" class="ghost">Use this profile</button>
+    </div>
+    <p id="chromeProfileStatus" class="muted" role="status">
+      Loading Chrome profiles…</p>
+  </section>
+
+  <section>
     <h2>Model providers</h2>
     <p class="muted">Paste a free provider key once; it is stored in
        your OS keychain, never shown again. Jarvis routes each task
@@ -426,6 +442,7 @@ async function refresh() {
       refresh();
     });
   await refreshProviders();
+  await refreshChromeProfiles();
   if (!profile.onboarded) startWizard();
 }
 
@@ -485,6 +502,58 @@ async function refreshProviders() {
     $("providers").textContent = "Providers unavailable: " + e.message;
   }
 }
+
+
+async function refreshChromeProfiles() {
+  try {
+    const view = await api("/api/panel/chrome-profiles");
+    const sel = view.selection || {};
+    const options = [
+      `<option value="primary">${esc(view.primary_option.label)}</option>`,
+      ...(view.profiles || []).map(p =>
+        `<option value="selected:${esc(p.directory)}">${esc(p.label)}</option>`),
+      `<option value="dedicated_fallback">${esc(view.dedicated_option.label)}</option>`,
+    ];
+    $("chromeProfileSelect").innerHTML = options.join("");
+    $("chromeProfileSelect").value =
+      sel.mode === "selected" && sel.profile_directory
+        ? "selected:" + sel.profile_directory
+        : (sel.mode || "primary");
+    const auto = view.autoconnect || {};
+    $("chromeProfileStatus").textContent =
+      "Current: " + (sel.label || "Primary real Chrome profile")
+      + (view.selection_error ? " — " + view.selection_error : "")
+      + (auto.available
+          ? " · Auto-connect endpoint found in your real Chrome."
+          : " · " + (auto.hint || ""))
+      + (view.chrome_executable_found
+          ? "" : " · Google Chrome executable not found on this device.");
+  } catch (e) {
+    $("chromeProfileStatus").textContent =
+      "Chrome profiles unavailable: " + e.message;
+  }
+}
+$("chromeProfileSave").onclick = async () => {
+  const value = $("chromeProfileSelect").value;
+  let body;
+  if (value === "dedicated_fallback") {
+    if (!confirm("Use the dedicated JARVIS Chrome profile? "
+        + "This is an explicit fallback: it does not have your "
+        + "real profile's logins.")) return;
+    body = {mode: "dedicated_fallback", explicit_fallback: true};
+  } else if (value.startsWith("selected:")) {
+    body = {mode: "selected",
+            profile_directory: value.slice("selected:".length)};
+  } else {
+    body = {mode: "primary"};
+  }
+  try {
+    const view = await api("/api/panel/chrome-profile",
+      {method: "POST", body: JSON.stringify(body)});
+    log("Chrome profile: " + view.selection.label);
+    await refreshChromeProfiles();
+  } catch (e) { log("Chrome profile not saved: " + e.message); }
+};
 
 $("memsearch").onclick = async () => {
   const q = $("memq").value.trim();

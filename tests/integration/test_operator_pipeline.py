@@ -107,9 +107,14 @@ class TestRequirementsVerification:
 
     def test_a_file_goal_is_not_satisfied_without_a_file(self):
         """If no file is created, the goal must NOT report completed."""
-        # A goal that asks for a file but can't possibly create one (no target name)
+        # A goal that asks for a file where one cannot possibly be
+        # created: the parent is /dev/null, a device file, so even
+        # root cannot mkdir through it (a plain /nonexistent/... path
+        # IS creatable when tests run as root, which made this test
+        # report "fabricated" evidence for a file that really was
+        # created).
         outcome = _operator(max_iterations=1).run(
-            "Save a file to /nonexistent/path/that/cannot/exist.txt"
+            "Save a file to /dev/null/cannot/exist.txt"
         )
         # The goal may still "complete" via fallback, but the evidence should NOT
         # contain a FILE_ARTIFACT for that path
@@ -117,7 +122,7 @@ class TestRequirementsVerification:
 
         files = [a.detail for a in outcome.evidence.of_kind(EvidenceKind.FILE_ARTIFACT)]
         for f in files:
-            if "/nonexistent/" in f:
+            if "/dev/null/cannot" in f:
                 pytest.fail("fabricated evidence for a file that cannot exist")
 
     def test_generated_content_evidence_is_recorded(self):

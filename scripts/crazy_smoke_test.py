@@ -92,7 +92,7 @@ def main():
             break
         # Simpler: just build one ourselves
         from friday.actions.browser_controller import BrowserController
-        browser = BrowserController(require_real_chrome=False)
+        browser = BrowserController(require_real_chrome=True)  # never Chromium
         if not browser.start():
             # Try CDP
             browser = BrowserController(require_real_chrome=True)

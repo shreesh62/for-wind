@@ -98,12 +98,22 @@ class TestConfigPersistence:
 
 
 class TestResolveBrowserChoice:
-    def test_dedicated_fallback_when_unset(self, tmp_path, monkeypatch):
+    def test_dedicated_only_when_explicitly_opted_in(
+            self, tmp_path, monkeypatch):
         monkeypatch.setenv("FRIDAY_CONFIG_DIR", str(tmp_path))
         monkeypatch.delenv("FRIDAY_CHROME_PROFILE", raising=False)
-        choice = bc.resolve_browser_choice(use_dedicated_if_unset=True)
-        assert choice.source == "dedicated"
-        assert choice.profile_directory == "Default"
+        monkeypatch.delenv("JARVIS_CHROME_PROFILE", raising=False)
+        monkeypatch.setenv("JARVIS_CHROME_USER_DATA_DIR",
+                           str(tmp_path / "no-chrome"))
+        # Default: never a silent dedicated fallback.
+        choice = bc.resolve_browser_choice()
+        assert choice.source in ("primary", "none")
+        assert not choice.is_dedicated_fallback
+        explicit = bc.resolve_browser_choice(
+            explicit_dedicated_fallback=True)
+        assert explicit.source == "dedicated"
+        assert explicit.is_dedicated_fallback
+        assert "explicit fallback" in explicit.label
 
     def test_none_when_unset_and_no_dedicated(self, tmp_path, monkeypatch):
         monkeypatch.setenv("FRIDAY_CONFIG_DIR", str(tmp_path))

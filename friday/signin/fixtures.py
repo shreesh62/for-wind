@@ -10,6 +10,7 @@ they are never printed, logged or written to disk.
 
 from __future__ import annotations
 
+import html
 import secrets
 import threading
 from http.cookies import SimpleCookie
@@ -74,7 +75,7 @@ class FixtureSite:
 
             def _home(self, user: str) -> bytes:
                 return _page("Home", f"""
-                  <p>Welcome {user}</p><p>Inbox Compose Search mail</p>
+                  <p>Welcome {html.escape(user)}</p><p>Inbox Compose Search mail</p>
                   <nav>Home Search Explore Messages Profile</nav>
                   <form method="post" action="/logout">
                     <button id="logout" type="submit">Sign out</button>
@@ -161,7 +162,7 @@ class FixtureSite:
                         return self._send(_page("Mail", f"""
                           <p>Inbox</p><button>Compose</button>
                           <input placeholder="Search mail">
-                          <p>{user}</p>
+                          <p>{html.escape(user)}</p>
                           <form method="post" action="/logout">
                             <button id="logout" type="submit">
                               Sign out</button></form>"""))
@@ -190,10 +191,10 @@ class FixtureSite:
                 if path == "/username-step":
                     user = get("username")
                     return self._send(_page("Welcome", f"""
-                      <p>{user}</p>
+                      <p>{html.escape(user)}</p>
                       <form method="post" action="/login">
                         <input id="username" name="username"
-                               type="hidden" value="{user}">
+                               type="hidden" value="{html.escape(user, quote=True)}">
                         <label>Password
                           <input id="password" name="password"
                             type="password" placeholder="Password">

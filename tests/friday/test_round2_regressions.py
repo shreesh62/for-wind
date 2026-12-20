@@ -120,7 +120,9 @@ def test_a_edit_cancel_by_name_weekly(tmp_path):
     say(panel, "dentist reminder ko kal shaam 9 baje kar do")
     jobs = panel.scheduler.list()
     assert len(jobs) == 1
-    assert datetime.fromtimestamp(jobs[0].next_run).hour == 21
+    from zoneinfo import ZoneInfo
+    assert datetime.fromtimestamp(
+        jobs[0].next_run, ZoneInfo('Asia/Kolkata')).hour == 21
     say(panel, "dentist wala reminder cancel karo")
     say(panel, "haan")
     assert panel.scheduler.list() == []

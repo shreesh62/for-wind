@@ -37,9 +37,14 @@ class FakeSurface:
         self.typed = []
 
     def observe(self):
-        from friday.human.surfaces import Observation
-        return Observation(text="Inbox Maps YouTube results",
-                           elements=[])
+        from friday.human.perception import Element, Observation
+        return Observation(
+            surface="browser",
+            url="https://accounts.google.com/signin",
+            text="Inbox Maps YouTube results",
+            elements=(Element(ref="pw", role="textbox",
+                              name="Password",
+                              attrs={"type": "password"}),))
 
     def open(self, target):
         self.opened.append(target)
@@ -72,7 +77,8 @@ def test_surface_factory_composite_fake():
     from friday.wiring import CompositeSurface, make_surface
     browser, desktop = FakeSurface(), FakeSurface()
     result = make_surface(
-        {}, platform="win32",
+        {"browser.cdp_endpoint": "http://127.0.0.1:9333"},
+        platform="win32",
         browser_factory=lambda endpoint: browser,
         desktop_factory=lambda: desktop)
     assert isinstance(result.surface, CompositeSurface)

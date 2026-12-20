@@ -1,4 +1,9 @@
-"""One-command launcher: bring up FRIDAY's dedicated Chrome on the CDP debug port.
+"""Explicit-fallback launcher: dedicated JARVIS Chrome profile on CDP.
+
+This is NOT the default path. JARVIS normally uses your real
+Chrome primary/selected profile via auto-connect
+(chrome://inspect/#remote-debugging). Running this script is the
+explicit choice of the dedicated fallback (separate sign-ins).
 
 Usage (from repo root):
     python scripts/launch_chrome_debug.py
@@ -24,17 +29,14 @@ def main() -> int:
         print(f"[OK] CDP already reachable on {port}. FRIDAY can use real Chrome.")
         return 0
 
-    # Reliable path (Chrome 127+/136+): drive FRIDAY's PERSISTENT dedicated
-    # profile. CDP is blocked on the default User-Data dir and App-Bound
-    # Encryption stops cookie cloning, so the user's live profile can't be
-    # attached to. The dedicated profile always attaches and keeps its own
-    # logins (sign in once via scripts/friday_browser_login.py).
-    print("Launching FRIDAY's dedicated Chrome profile with the debug port ...")
-    result = ensure_chrome_debug(port=port, force_dedicated=True)
+    print("Explicit fallback: launching the dedicated JARVIS "
+          "Chrome profile (not your real profile) ...")
+    result = ensure_chrome_debug(port=port, force_dedicated=True,
+        explicit_dedicated_fallback=True)
 
     print(f"  chrome_path   : {result.chrome_path or '(not found)'}")
     print(f"  user_data_dir : {result.user_data_dir or '(default)'}")
-    print(f"  dedicated     : {result.used_dedicated_profile}")
+    print(f"  profile       : {result.profile_label}")
     print(f"  already_running: {result.already_running}")
     print(f"  launched      : {result.launched}")
 

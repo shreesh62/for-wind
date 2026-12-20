@@ -50,6 +50,8 @@ class RouteRequest:
     needs_tools: bool = False
     modalities: Sequence[str] = ("text",)
     hard: bool = False             # explicit hard task: reasoning up
+    deadline_s: Optional[float] = None   # override (subtask share)
+    isolated: bool = False         # already an isolated subtask
 
 
 @dataclass
@@ -103,6 +105,8 @@ class ExecuteResult:
     used_fallback: bool = False
     bypass: bool = False
     detail: str = ""
+    verified: bool = False         # figures checked deterministically
+    corrected: bool = False        # model figures replaced/leak cut
     decision: Optional[RouteDecision] = None
 
     def to_dict(self) -> dict:
@@ -111,6 +115,8 @@ class ExecuteResult:
                 "tool_calls": self.tool_calls,
                 "used_fallback": self.used_fallback,
                 "bypass": self.bypass, "detail": self.detail,
+                "verified": self.verified,
+                "corrected": self.corrected,
                 "decision": self.decision.to_dict()
                 if self.decision else None}
 
@@ -127,7 +133,8 @@ class ModelRouter:
     def __init__(self, registry: ProviderRegistry, vault: KeyVault,
                  ledger: QuotaLedger, health: HealthStore,
                  lifecycle: Optional[Lifecycle] = None,
-                 fastpath: Optional[FastPathRouter] = None) -> None:
+                 fastpath: Optional[FastPathRouter] = None,
+                 data_roots: Sequence[Any] = ()) -> None:
         self.registry = registry
         self.vault = vault
         self.ledger = ledger
@@ -139,14 +146,19 @@ class ModelRouter:
         self.known_routines = set(KNOWN_ROUTINES)
         self._concurrency: Dict[str, threading.Semaphore] = {}
         self._lock = threading.Lock()
+        # Roots a chat data question may resolve data files under
+        # (profile dir first; cwd is added by the data adapter).
+        from pathlib import Path as _Path
+        self.data_roots = [_Path(r) for r in data_roots]
 
     # -- decision -------------------------------------------------------
     def route(self, request: RouteRequest,
               now: Optional[float] = None) -> RouteDecision:
         started = time.perf_counter()
         now = time.time() if now is None else now
-        decision = RouteDecision(
-            deadline_s=float(ROLE_BUDGETS[request.role]["deadline_s"]))
+        decision = RouteDecision(deadline_s=float(
+            request.deadline_s
+            or ROLE_BUDGETS[request.role]["deadline_s"]))
         # 1. fastpath / routine bypass: no model at all.
         if request.routine and request.routine in self.known_routines:
             decision.bypass = True
@@ -239,12 +251,17 @@ class ModelRouter:
         if candidates:
             decision.primary = candidates[0]
         if len(candidates) > 1:
-            # Single fallback, prefer a different provider so one
-            # provider outage cannot take both.
+            # Single fallback, prefer a different provider and a
+            # different model family so one upstream outage (e.g.
+            # Super-VL image 503 on two providers) cannot take both.
             decision.fallback = next(
                 (c for c in candidates[1:]
-                 if c.provider != candidates[0].provider),
-                candidates[1])
+                 if c.provider != candidates[0].provider
+                 and _model_family(c.model)
+                 != _model_family(candidates[0].model)),
+                next((c for c in candidates[1:]
+                      if c.provider != candidates[0].provider),
+                     candidates[1]))
         decision.explain = self._explain(request, decision)
         decision.decision_ms = (time.perf_counter() - started) * 1000
         return decision
@@ -296,6 +313,13 @@ class ModelRouter:
             reasons.append("pinned by user")
         if spec.privacy.value == "local":
             reasons.append("local")
+        if "image" in request.modalities and \
+                "super-vl" in model.id.lower():
+            # Verified live 2026-12-20: image calls 503 (content
+            # safety screening) on both providers carrying it.
+            score -= 1.0
+            reasons.append("super-vl image 503 known; OCR/doc "
+                           "fallback preferred")
         # Lightning is the verified fast primary (Dec 2026 live).
         if "lightning" in model.id.lower():
             score += 0.08
@@ -339,6 +363,37 @@ class ModelRouter:
                 tool_choice: Any = None,
                 structured: bool = False,
                 now: Optional[float] = None) -> ExecuteResult:
+        question = _last_user_text(messages)
+        # Chat data questions go to exact DuckDB/SQL when data is
+        # present; a model never totals a CSV (tough-b D3). This is
+        # the chat path: panel -> router adapter -> here.
+        if request.role in (Role.EXECUTOR, Role.PLANNER) \
+                and not tools and question:
+            data = self._data_answer(question)
+            if data is not None:
+                return data
+            # Multi-subtask prompts contaminate each other (a travel
+            # budget leaked into shopping, tough-c): answer each
+            # subtask isolated, with only its own constraints.
+            if not request.isolated:
+                split = self._execute_subtasks(
+                    request, messages, question, now=now)
+                if split is not None:
+                    return split
+            # Pure arithmetic over supplied numbers needs no model
+            # (tough-c: finance queued/no-model offline). Computed
+            # figures are authoritative; model narration is not
+            # allowed to restate them wrong.
+            from friday.router.answer_verification import solve
+            solution = solve(question)
+            if solution is not None:
+                return ExecuteResult(
+                    ok=True, text=solution.rendered, bypass=True,
+                    provider="abilities",
+                    model=f"deterministic-{solution.kind}",
+                    detail="computed deterministically; no model "
+                           "arithmetic trusted",
+                    verified=True)
         decision = self.route(request, now=now)
         if decision.bypass:
             return ExecuteResult(
@@ -351,30 +406,116 @@ class ModelRouter:
         if decision.fallback is not None:
             attempts.append(decision.fallback)   # exactly one fallback
         last_detail = ""
+        last_status = 0
         # One shared deadline for semaphore wait + primary +
-        # fallback: never 4x the role deadline.
+        # fallback: never 4x the role deadline. The primary may use
+        # at most 60% of it when a fallback exists, so a slow or
+        # degraded primary (103s escalation, tough-b D6) cannot
+        # starve the fallback; a fast 429/degraded/503 failure hands
+        # the fallback everything that remains. Never sleep out a
+        # Retry-After inside the deadline.
         budget_end = time.monotonic() + decision.deadline_s
         for index, candidate in enumerate(attempts):
             remaining = budget_end - time.monotonic()
             if remaining <= 0:
                 last_detail = "role deadline exhausted"
                 break
+            timeout_s = remaining
+            if index == 0 and len(attempts) > 1:
+                timeout_s = min(remaining, decision.deadline_s * 0.6)
             result = self._attempt(candidate, request, messages,
                                    tools=tools,
                                    tool_choice=tool_choice,
                                    structured=structured, now=now,
-                                   timeout_s=remaining)
+                                   timeout_s=timeout_s)
             if result.ok:
+                text, verified, corrected = result.text, False, False
+                if request.role in (Role.EXECUTOR, Role.PLANNER) \
+                        and not result.tool_calls and question:
+                    from friday.router.answer_verification import (
+                        verify_answer)
+                    check = verify_answer(question, text)
+                    text = check.text
+                    verified, corrected = check.verified, \
+                        check.corrected
                 return ExecuteResult(
-                    ok=True, text=result.text,
+                    ok=True, text=text,
                     provider=candidate.provider,
                     model=candidate.model,
                     tool_calls=result.tool_calls,
-                    used_fallback=index > 0, decision=decision)
+                    used_fallback=index > 0, decision=decision,
+                    verified=verified, corrected=corrected)
             last_detail = result.detail or result.error_kind
+            last_status = result.status
+        detail = f"primary and fallback failed: {last_detail}"
+        if request.role is Role.VISION or \
+                "image" in request.modalities:
+            detail += (
+                "; vision lane unavailable"
+                + (f" (HTTP {last_status})" if last_status else "")
+                + ": use the OCR/document path instead (offline "
+                  "RapidOCR, pip install rapidocr==3.10.0, or share "
+                  "the PDF/DOCX/TXT version); no image text was "
+                  "guessed")
+        return ExecuteResult(ok=False, decision=decision,
+                             detail=detail)
+
+    def _data_answer(self, question: str) -> Optional[ExecuteResult]:
+        try:
+            from friday.abilities.adapters import chat_data_answer
+            data = chat_data_answer(question, self.data_roots)
+        except Exception:
+            return None
+        if data is None:
+            return None
         return ExecuteResult(
-            ok=False, decision=decision,
-            detail=f"primary and fallback failed: {last_detail}")
+            ok=True, text=data.get("text", ""), bypass=True,
+            provider="abilities", model=data.get("engine", "data"),
+            detail=("exact data answer via "
+                    + str(data.get("engine", "data"))
+                    + ("; " + data["detail"] if data.get("detail")
+                       else "")),
+            verified=bool(data.get("ok")),
+            corrected=not bool(data.get("ok")))
+
+    def _execute_subtasks(self, request, messages, question, *,
+                          now) -> Optional[ExecuteResult]:
+        from friday.router.answer_verification import (
+            isolated_prompt, split_subtasks)
+        subtasks = split_subtasks(question)
+        if len(subtasks) < 2:
+            return None
+        deadline = float(request.deadline_s
+                         or ROLE_BUDGETS[request.role]["deadline_s"])
+        share = max(5.0, deadline / len(subtasks))
+        parts, failures = [], []
+        for i, subtask in enumerate(subtasks, 1):
+            sub_request = RouteRequest(
+                role=request.role, sensitivity=request.sensitivity,
+                est_context_tokens=request.est_context_tokens,
+                needs_tools=request.needs_tools,
+                modalities=request.modalities, hard=request.hard,
+                deadline_s=share, isolated=True)
+            result = self.execute(
+                sub_request,
+                [{"role": "user",
+                  "content": isolated_prompt(subtask)}],
+                now=now)
+            if result.ok:
+                parts.append(f"{i}) {result.text}")
+            else:
+                failures.append(i)
+                parts.append(
+                    f"{i}) I could not complete this part: "
+                    f"{result.detail}")
+        return ExecuteResult(
+            ok=not failures, text="\n\n".join(parts),
+            provider="router", model="subtask-isolation",
+            detail=(f"{len(subtasks)} subtasks answered in "
+                    "isolation (constraints not shared)"
+                    + (f"; failed parts: {failures}"
+                       if failures else "")),
+            corrected=bool(failures))
 
     def _attempt(self, candidate: Candidate, request: RouteRequest,
                  messages: List[dict], *, tools, tool_choice,
@@ -458,3 +599,27 @@ class ModelRouter:
 
 def decision_timeout(request: RouteRequest) -> float:
     return float(ROLE_BUDGETS[request.role]["deadline_s"])
+
+
+def _model_family(model: str) -> str:
+    """Upstream family key: same weights on two providers are the
+    same outage, not a fallback."""
+    import re as _re
+    base = model.rsplit("/", 1)[-1].lower().replace(":free", "")
+    base = _re.sub(r"-\d+(\.\d+)?b(-a\d+b)?$", "", base)
+    return base
+
+
+def _last_user_text(messages: List[dict]) -> str:
+    """The user's actual question, without injected memory context
+    (memory numbers must not pollute arithmetic verification)."""
+    for message in reversed(messages or []):
+        if message.get("role") != "user":
+            continue
+        content = message.get("content", "")
+        if not isinstance(content, str):
+            return ""
+        if "\n\nUser: " in content:
+            return content.rsplit("\n\nUser: ", 1)[1].strip()
+        return content.strip()
+    return ""

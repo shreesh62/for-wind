@@ -38,7 +38,8 @@ def main() -> int:
     print(f"[1] launching {browser} (clean window) ...")
     if browser.lower() in ("chrome", "google chrome"):
         from friday.actions.chrome_launcher import ensure_chrome_debug
-        r = ensure_chrome_debug(force_dedicated=True)
+        r = ensure_chrome_debug(force_dedicated=True,
+        explicit_dedicated_fallback=True)
         print(f"    clean-window launch ok={getattr(r, 'ok', None)}")
     else:
         SystemActions().launch_app(browser)

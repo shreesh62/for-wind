@@ -238,7 +238,8 @@ class ProfileStore:
                 stripped.append(f"{toggle} capped at ask")
         settings = dict(profile.settings or {})
         for key in list(settings):
-            if key.startswith(("terminal.", "cloud.", "escalation.")):
+            if key.startswith(("terminal.", "cloud.", "escalation.",
+                               "browser.")):
                 del settings[key]
                 stripped.append(f"setting {key} removed")
         profile.settings = settings

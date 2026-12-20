@@ -44,9 +44,11 @@ class RouterService:
         self.lifecycle = Lifecycle()
         self.budgets = BuddyBudgets()
         self.qos = WindowsQoS()
-        self.router = ModelRouter(self.registry, self.vault,
-                                  self.ledger, self.health,
-                                  self.lifecycle)
+        self.router = ModelRouter(
+            self.registry, self.vault, self.ledger, self.health,
+            self.lifecycle,
+            data_roots=[Path(profile_dir),
+                        Path(profile_dir).parent])
         self._seed_chains()
         self._apply_pins(merged)
 

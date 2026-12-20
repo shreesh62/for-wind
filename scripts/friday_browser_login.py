@@ -1,4 +1,8 @@
-"""One-time setup: log into your sites in FRIDAY's dedicated browser profile.
+"""Explicit fallback setup: logins for the dedicated JARVIS profile.
+
+Not the default: JARVIS normally uses your real Chrome
+primary/selected profile via auto-connect. This script is only
+for the explicitly chosen dedicated fallback.
 
 Why this exists (Chrome 127+/136+ reality):
   * Chrome ignores --remote-debugging-port on your default profile dir, so FRIDAY
@@ -54,8 +58,9 @@ def main() -> int:
         print("     Use that window to sign into your sites, then leave it open.")
         return 0
 
-    print("\nOpening FRIDAY's Chrome profile ...")
-    result = ensure_chrome_debug(port=port, force_dedicated=True)
+    print("\nExplicit fallback: opening the dedicated JARVIS Chrome profile (not your real profile) ...")
+    result = ensure_chrome_debug(port=port, force_dedicated=True,
+        explicit_dedicated_fallback=True)
     print(f"  chrome_path   : {result.chrome_path or '(not found)'}")
     print(f"  user_data_dir : {result.user_data_dir or '(default)'}")
     print(f"  launched      : {result.launched}")

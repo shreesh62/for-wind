@@ -537,6 +537,7 @@ class PanelState:
             "escalation_lane": "sanctioned CLI handoff",
             "agents": True, "repair": True,
             "kill_tripped": self.kill.tripped,
+            "chrome_profile": self.chrome_profile_summary(),
             "heartbeat": self.heartbeat.status(),
         }
 
@@ -580,16 +581,22 @@ class PanelState:
     def briefing(self) -> dict:
         """Morning briefing composed from local state only.
 
-        Jobs, notifications, approvals, tasks, queue and daemon --
-        no GUI, no model, no invented mail/calendar content. When
-        no desktop surface is attached that limit is stated, not
-        papered over.
+        Profile timezone (Asia/Kolkata default) governs the date
+        and "due today" counts; the listed jobs are exactly the
+        counted ones (tough A4/A13). No invented mail/calendar.
         """
         from datetime import datetime as _dt
-        now = _dt.now()
+        from friday.conversation.parser import (
+            profile_timezone, tzinfo_for)
+        tz_name = profile_timezone(self.profile)
+        tz = tzinfo_for(tz_name)
+        self.scheduler.timezone_name = tz_name
+        now = _dt.now(tz)
         jobs = self.scheduler.list()
-        today = [j for j in jobs if j.next_run and
-                 _dt.fromtimestamp(j.next_run).date() == now.date()]
+        today = sorted(
+            (j for j in jobs if j.next_run and
+             _dt.fromtimestamp(j.next_run, tz).date() == now.date()),
+            key=lambda j: j.next_run)
         upcoming = sorted((j for j in jobs if j.next_run),
                           key=lambda j: j.next_run)[:5]
         unread = self.scheduler.notifications(unread_only=True)
@@ -600,21 +607,42 @@ class PanelState:
         queue = self.cloud_queue.status_view()
         daemon = self.daemon.status() if getattr(
             self, "daemon", None) is not None else {}
-        lines = [f"Briefing -- {now.strftime('%a %d %b, %I:%M %p')}."]
+        lines = [f"Briefing -- {now.strftime('%a %d %b, %I:%M %p')} "
+                 f"({tz_name})."]
         lines.append(
             f"Scheduled: {len(today)} job(s) due today, "
             f"{len(jobs)} active total.")
-        for j in upcoming:
+        for j in today:
             lines.append(
                 f"- {j.goal} at "
-                f"{_dt.fromtimestamp(j.next_run).strftime('%a %I:%M %p')}")
+                f"{_dt.fromtimestamp(j.next_run, tz).strftime('%a %I:%M %p')}")
+        # Same-time conflicts are called out, not listed silently.
+        _seen = {}
+        for j in jobs:
+            if j.next_run:
+                _seen.setdefault(int(j.next_run // 60), []).append(j)
+        for group in _seen.values():
+            if len(group) > 1:
+                lines.append(
+                    "Conflict: same time par "
+                    + ", ".join(f"'{j.goal}'" for j in group) + ".")
+        later = [j for j in upcoming if j not in today]
+        if later:
+            lines.append("Next up: " + "; ".join(
+                f"{j.goal} ({_dt.fromtimestamp(j.next_run, tz).strftime('%a %I:%M %p')})"
+                for j in later[:3]) + ".")
         lines.append(f"Notifications: {len(unread)} unread.")
         for n in unread[:3]:
             lines.append(f"- {n['title']}")
+        _qcounts = queue.get("counts", {}) or {}
+        _qtext = ", ".join(f"{k} {v}" for k, v in _qcounts.items()
+                           if v) or "empty"
         lines.append(
             f"Approvals pending: {len(approvals)}. "
-            f"Active tasks: {len(active)}. "
-            f"Offline queue: {queue.get('counts', {})}.")
+            f"Active tasks: {len(active)}"
+            + (" (yeh laptop surface par chalenge)" if active
+               and self.operator is None else "")
+            + f". Offline queue: {_qtext}.")
         lines.append(
             f"Daemon: {daemon.get('state', 'unknown')}; "
             f"models ready: "
@@ -624,6 +652,7 @@ class PanelState:
                 "Mail/calendar are not in this briefing: no "
                 "desktop surface on this machine yet (PC lane).")
         return {"text": "\n".join(lines),
+                "timezone": tz_name,
                 "jobs_today": len(today), "jobs_active": len(jobs),
                 "unread_notifications": len(unread),
                 "pending_approvals": len(approvals),
@@ -721,7 +750,120 @@ class PanelState:
             "orb_state": self.orb_state.value,
             "degraded_notices": list(
                 getattr(self, "degraded_notices", [])),
+            "chrome_profile": self.chrome_profile_summary(),
         }
+
+    def chrome_profile_summary(self) -> dict:
+        """Settings-derived label only (no discovery I/O)."""
+        settings = self.profile.settings or {}
+        mode = str(settings.get("browser.chrome_profile_mode")
+                   or "primary")
+        if mode == "dedicated_fallback" and settings.get(
+                "browser.allow_dedicated_fallback"):
+            from friday.actions.chrome_profiles import DEDICATED_LABEL
+            return {"mode": mode, "label": DEDICATED_LABEL,
+                    "is_dedicated_fallback": True,
+                    "explicit_fallback": True,
+                    "never_chromium": True}
+        name = str(settings.get("browser.chrome_profile_name") or "")
+        directory = str(
+            settings.get("browser.chrome_profile_directory") or "")
+        if mode == "selected" and (name or directory):
+            label = (f"Real Chrome profile: {name or directory} "
+                     f"[{directory}] (selected)" if directory
+                     else f"Real Chrome profile: {name} (selected)")
+        else:
+            mode = "primary"
+            label = "Primary real Chrome profile"
+        return {"mode": mode, "label": label,
+                "is_dedicated_fallback": False,
+                "explicit_fallback": False,
+                "profile_directory": directory or None,
+                "display_name": name or None,
+                "never_chromium": True}
+
+    def chrome_profile_view(self) -> dict:
+        """Discovered real Chrome profiles (emails masked) plus the
+        current selection and the explicit dedicated option."""
+        from friday.actions.chrome_profiles import (
+            DEDICATED_LABEL, ChromeProfileError,
+            default_user_data_dir, devtools_active_port,
+            discover_profiles, find_chrome_executable,
+            selection_from_settings)
+        udd = default_user_data_dir()
+        profiles = discover_profiles(udd) if udd else []
+        try:
+            selection = selection_from_settings(
+                self.profile.settings or {}, user_data_dir=udd,
+                profiles=profiles)
+            selection_view = selection.to_dict()
+            selection_error = ""
+        except ChromeProfileError as exc:
+            selection_view = self.chrome_profile_summary()
+            selection_error = str(exc)
+        auto = devtools_active_port(udd) if udd else None
+        return {
+            "selection": selection_view,
+            "selection_error": selection_error,
+            "profiles": [prof.to_dict() for prof in profiles],
+            "primary_option": {
+                "mode": "primary",
+                "label": "Primary real Chrome profile"
+                         + (f": {profiles[0].label}"
+                            if profiles else
+                            " (not discovered yet)"),
+            },
+            "dedicated_option": {
+                "mode": "dedicated_fallback",
+                "label": DEDICATED_LABEL,
+                "explicit_fallback": True,
+                "requires_explicit_confirmation": True,
+            },
+            "chrome_executable_found":
+                find_chrome_executable() is not None,
+            "autoconnect": {
+                "available": auto is not None,
+                "endpoint": auto["endpoint"] if auto else None,
+                "hint": "Allow remote debugging at "
+                        "chrome://inspect/#remote-debugging in "
+                        "your real Chrome for auto-connect.",
+            },
+            "never_chromium": True,
+            "notice": "JARVIS uses your real Google Chrome and "
+                      "real profile. It never launches Chromium; "
+                      "the dedicated JARVIS profile is an "
+                      "explicit, labelled fallback only.",
+        }
+
+    def set_chrome_profile(self, mode: str,
+                           selection_text: str = "",
+                           *, explicit_fallback: bool = False
+                           ) -> dict:
+        """Validate + persist a Chrome profile selection to
+        profile.toml. Raises ValueError on refusal (nothing saved)."""
+        from friday.actions.chrome_profiles import (
+            ChromeProfileError, apply_selection_to_settings,
+            default_user_data_dir, discover_profiles, make_selection)
+        udd = default_user_data_dir()
+        profiles = discover_profiles(udd) if udd else []
+        try:
+            selection = make_selection(
+                mode, selection_text,
+                explicit_fallback=explicit_fallback,
+                user_data_dir=udd, profiles=profiles)
+        except ChromeProfileError as exc:
+            raise ValueError(str(exc)) from exc
+        settings = dict(self.profile.settings or {})
+        apply_selection_to_settings(settings, selection)
+        self.profile.settings = settings
+        self.save()
+        try:
+            self.memory.add_event(
+                f"Chrome profile selection: {selection.label}",
+                kind="settings")
+        except Exception:
+            pass
+        return self.chrome_profile_view()
 
 
 class ProfileUpdate(BaseModel):
@@ -738,6 +880,15 @@ class ToggleUpdate(BaseModel):
 
 class PresetUpdate(BaseModel):
     preset: str
+
+
+class ChromeProfileUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # primary | selected | dedicated_fallback
+    mode: str = Field(min_length=1, max_length=40)
+    selection: str = Field(default="", max_length=200)
+    profile_directory: str = Field(default="", max_length=200)
+    explicit_fallback: bool = False
 
 
 class ApprovalCreate(BaseModel):
@@ -868,12 +1019,14 @@ class CredentialCreate(BaseModel):
     origin: str = Field(default="", max_length=300)
     label: str = Field(default="", max_length=120)
     kind: str = Field(default="", max_length=20)
-    secret: str = Field(min_length=1, max_length=4000)
+    # Any, validated in-route: a pydantic length error would echo
+    # the full secret value in the 422 body.
+    secret: Any = None
 
 
 class CredentialRotate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    secret: str = Field(min_length=1, max_length=2000)
+    secret: Any = None  # validated in-route, never echoed
 
 
 class SignInRun(BaseModel):
@@ -1077,6 +1230,21 @@ def build_router(ctx, auth) -> APIRouter:
         panel.save()
         return panel.profile_view()
 
+    @router.get("/chrome-profiles", dependencies=[Depends(auth)])
+    async def chrome_profiles() -> dict:
+        return panel.chrome_profile_view()
+
+    @router.post("/chrome-profile", dependencies=[Depends(auth)])
+    async def set_chrome_profile(
+            update: ChromeProfileUpdate) -> dict:
+        try:
+            return panel.set_chrome_profile(
+                update.mode,
+                update.selection or update.profile_directory,
+                explicit_fallback=update.explicit_fallback)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+
     @router.get("/standing-rules", dependencies=[Depends(auth)])
     async def standing_rules() -> dict:
         return {"rules": [r.to_dict()
@@ -1137,6 +1305,8 @@ def build_router(ctx, auth) -> APIRouter:
         from friday.signin import SERVICES
         handles = []
         for h in panel.broker.handles():
+            if h.kind != "password":
+                continue  # provider/cloud keys live elsewhere
             row = h.to_dict()
             try:
                 row["present"] = panel.broker.presence(h)
@@ -1150,6 +1320,7 @@ def build_router(ctx, auth) -> APIRouter:
             "services": [
                 {"id": spec.id, "toggle": spec.toggle,
                  "origin": spec.hosts[0],
+                 "origins": [f"https://{h}" for h in spec.hosts],
                  "username_hint": spec.username_hint}
                 for spec in SERVICES.values()],
             "profile": panel.broker.profile_slug,
@@ -1743,16 +1914,59 @@ def build_router(ctx, auth) -> APIRouter:
     @router.post("/credentials", dependencies=[Depends(auth)])
     async def credential_create(req: CredentialCreate) -> dict:
         from friday.profile.credentials import (
-            CredentialBackendUnavailable)
-        from friday.signin import resolve_service
-        spec = resolve_service(req.service)
-        origin = req.origin or (
-            f"https://{spec.hosts[0]}" if spec else "")
-        service = spec.id if spec else req.service
+            CredentialBackendUnavailable, origin_hosts,
+            validate_origin)
+        from friday.signin import parse_service_request, resolve_service
+        if not isinstance(req.secret, str) or not (
+                1 <= len(req.secret) <= 4000):
+            raise HTTPException(422, "secret must be 1-4000 characters")
+        name, _user, secret_supplied = parse_service_request(req.service)
+        if secret_supplied or not name:
+            raise HTTPException(422, "invalid service name")
+        spec = resolve_service(name)
+        # Web logins are always passwords; api_key relabelling would
+        # exempt a password from origin binding, so it is rejected
+        # here (provider/cloud keys have their own routes).
+        if req.kind not in ("", "password"):
+            raise HTTPException(
+                422, "kind must be password for web logins")
+        if spec:
+            service = spec.id
+            if req.origin:
+                try:
+                    supplied = validate_origin(req.origin)
+                except ValueError as exc:
+                    raise HTTPException(422, str(exc))
+                host = origin_hosts(supplied)[0]
+                if not any(host == h or host.endswith("." + h)
+                           for h in spec.hosts):
+                    raise HTTPException(
+                        422, f"origin host {host} is not a real "
+                             f"{spec.id} host ({', '.join(spec.hosts)})")
+            # Bind the full vetted host set (Gmail: mail + accounts,
+            # where the password form actually lives).
+            origin = " ".join(f"https://{h}" for h in spec.hosts)
+            vetted = spec.hosts
+        else:
+            service = name
+            if not req.origin:
+                raise HTTPException(
+                    422, "generic services require an https origin")
+            try:
+                origin = validate_origin(req.origin)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc))
+            vetted = ()
         try:
+            existing = panel.broker.find(service, req.username)
+            if existing is not None and existing.origin != origin:
+                # Bind first (widening only to vetted hosts); if this
+                # raises, the secret is not stored.
+                panel.broker.bind_origin(existing, origin,
+                                         vetted_hosts=vetted)
             handle = panel.broker.store(
                 service, req.username, req.secret, origin=origin,
-                label=req.label, kind=req.kind)
+                label=req.label, kind="password")
         except CredentialBackendUnavailable as exc:
             raise HTTPException(503, str(exc))
         except ValueError as exc:
@@ -1776,6 +1990,9 @@ def build_router(ctx, auth) -> APIRouter:
         handle = panel.broker.get_handle(handle_id)
         if handle is None:
             raise HTTPException(404, "no such credential handle")
+        if not isinstance(req.secret, str) or not (
+                1 <= len(req.secret) <= 2000):
+            raise HTTPException(422, "secret must be 1-2000 characters")
         try:
             rotated = panel.broker.rotate(handle, req.secret)
         except CredentialBackendUnavailable as exc:
@@ -1802,27 +2019,37 @@ def build_router(ctx, auth) -> APIRouter:
 
     @router.get("/signin/plan", dependencies=[Depends(auth)])
     async def signin_plan(service: str = "gmail") -> dict:
-        from friday.signin import plan_sign_in, resolve_service
-        spec = resolve_service(service)
-        handle = panel.broker.find(spec.id if spec else service)
-        return {"service": spec.id if spec else service,
-                "plan": plan_sign_in(service),
+        from friday.signin import (
+            clean_service_name, plan_sign_in, resolve_service)
+        name = clean_service_name(service)
+        spec = resolve_service(name)
+        handle = panel.broker.find(spec.id if spec else name)
+        return {"service": spec.id if spec else name,
+                "plan": plan_sign_in(name),
                 "saved_login": bool(handle),
                 "username": handle.username if handle else "",
                 "surface_attached": panel.surface is not None}
 
     @router.post("/signin", dependencies=[Depends(auth)])
     async def signin_run(req: SignInRun) -> dict:
-        from friday.signin import SignInExecutor, plan_sign_in
+        from friday.signin import (
+            SignInExecutor, parse_service_request, plan_sign_in)
         if panel.kill.tripped:
             raise HTTPException(409, "kill switch is tripped")
+        name, _u, secret_supplied = parse_service_request(req.service)
+        if secret_supplied:
+            return {"status": "refused", "service": name or "unknown",
+                    "detail": "passwords in chat are never accepted "
+                              "or echoed; save the login in Settings "
+                              "> Credentials",
+                    "whatsapp_flag": True}
         if panel.surface is None:
             return {"status": "needs_surface",
-                    "service": req.service,
+                    "service": name,
                     "detail": "no browser surface attached here; "
                               "sign-in runs in your real Chrome on "
                               "the laptop",
-                    "plan": plan_sign_in(req.service),
+                    "plan": plan_sign_in(name),
                     "whatsapp_flag": True}
         executor = SignInExecutor(panel.surface, panel.broker,
                                   panel.profile, kill=panel.kill)
@@ -1833,16 +2060,17 @@ def build_router(ctx, auth) -> APIRouter:
 
     @router.post("/signout", dependencies=[Depends(auth)])
     async def signout_run(req: SignInRun) -> dict:
-        from friday.signin import SignInExecutor
+        from friday.signin import SignInExecutor, clean_service_name
         if panel.kill.tripped:
             raise HTTPException(409, "kill switch is tripped")
         if panel.surface is None:
-            return {"status": "needs_surface", "service": req.service,
+            return {"status": "needs_surface",
+                    "service": clean_service_name(req.service),
                     "detail": "no browser surface attached here",
                     "whatsapp_flag": True}
         executor = SignInExecutor(panel.surface, panel.broker,
                                   panel.profile, kill=panel.kill)
-        return executor.sign_out(req.service,
+        return executor.sign_out(req.service, username=req.username,
                                  approved=req.approved).to_dict()
 
     @router.post("/credentials/{handle_id}/inject",
@@ -1858,38 +2086,33 @@ def build_router(ctx, auth) -> APIRouter:
         if panel.surface is None:
             return {"injected": False,
                     "detail": panel.surface_status}
-        # Resolve the real password element + current origin;
-        # client toggle/element names are hints, not authority.
+        # Toggle is derived from the service, never client-chosen;
+        # only a real type=password element on a verified origin
+        # receives the secret. Client toggle/element are ignored.
+        from friday.signin import resolve_service
+        spec = resolve_service(handle.service)
+        toggle = spec.toggle if spec else "browser"
         try:
             obs = panel.surface.observe()
         except Exception:
-            # Legacy surface that cannot observe: hint-only target,
-            # no origin to bind (real surfaces always observe).
-            obs = type("Obs", (), {"elements": [], "url": ""})()
-        element = None
-        for cand in obs.elements:
-            if cand.attrs.get("type") == "password" or \
-                    "password" in cand.label.lower():
-                element = cand
-                break
-        if element is None and req.element:
-            try:
-                element = obs.find(req.element)
-            except (LookupError, AttributeError):
-                element = None
-        if element is None and not obs.elements and req.element:
-            # Surface cannot enumerate elements (legacy/fake):
-            # hint string is the only target available.
-            element = req.element
+            return {"injected": False,
+                    "detail": "cannot observe current page; "
+                              "refusing to inject blind"}
+        element = next((c for c in obs.elements
+                        if c.attrs.get("type") == "password"), None)
         if element is None:
             return {"injected": False,
                     "detail": "no password field in current "
                               "observation"}
+        if not getattr(obs, "url", ""):
+            return {"injected": False,
+                    "detail": "no page origin; refusing to inject"}
         def sink(secret: str) -> None:
             panel.surface.type_text(element, secret)
+        # Explicit authenticated panel action = approval for ASK.
         return {"injected": panel.broker.inject(
-            handle, toggle=req.toggle, sink=sink,
-            origin=getattr(obs, "url", ""))}
+            handle, toggle=toggle, sink=sink, approved=True,
+            origin=obs.url)}
 
     # -- profile export/import/switch ---------------------------------
     @router.get("/profiles", dependencies=[Depends(auth)])

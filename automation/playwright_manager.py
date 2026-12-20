@@ -1,4 +1,11 @@
-"""Playwright automation manager for web app control."""
+"""Playwright automation manager for web app control.
+
+Real Google Chrome only, never Playwright's bundled Chromium:
+attaches over CDP to the running real Chrome (verified endpoint)
+or launches the installed Chrome (channel="chrome") on the
+primary/selected profile. use_chrome_profile=False is the
+explicit dedicated JARVIS fallback and is labelled as such.
+"""
 
 from __future__ import annotations
 
@@ -54,8 +61,8 @@ class PlaywrightManager:
         storage_name: str,
         headless: bool = True,
         *,
-        use_chrome_profile: bool = False,
-        chrome_profile: str = "Default",
+        use_chrome_profile: bool = True,
+        chrome_profile: Optional[str] = None,
         remote_debug_port: int = 9222,
         auto_launch: bool = False,
     ) -> None:
@@ -71,10 +78,14 @@ class PlaywrightManager:
         self._context: Optional[BrowserContext] = None
         self._chrome_process: Optional[subprocess.Popen] = None
         self._page: Optional[Page] = None
+        # Real Chrome User Data dir (discovered per-OS), unless the
+        # explicit dedicated fallback was chosen.
         self._chrome_user_data_dir = os.getenv(
-            "JARVIS_CHROME_USER_DATA_DIR",
-            str(Path(r"C:\Projects\JARVIS\chrome_user_data"))
-        )
+            "JARVIS_CHROME_USER_DATA_DIR", "")
+        self.profile_label = (
+            "Real Chrome profile" if use_chrome_profile else
+            "Dedicated JARVIS Chrome profile "
+            "(explicit fallback — not your real profile)")
 
     async def close_async(self) -> None:
         """Best-effort cleanup to avoid Playwright driver broken-pipe errors on exit."""
@@ -134,48 +145,43 @@ class PlaywrightManager:
         Returns:
             True if Chrome is available, False otherwise
         """
-        # Check if Chrome DevTools port is already open
+        # Auto-connect / already-running real Chrome first.
         try:
-            sock = socket.create_connection(
-                ("127.0.0.1", self.remote_debug_port),
-                timeout=1.0
-            )
-            sock.close()
+            from friday.actions.chrome_profiles import (
+                devtools_active_port, verify_cdp_is_real_chrome)
+            auto = devtools_active_port(
+                self._chrome_user_data_dir or None)
+            if auto:
+                self.remote_debug_port = auto["port"]
+            verify_cdp_is_real_chrome(
+                f"http://127.0.0.1:{self.remote_debug_port}",
+                timeout=1.0)
             return True
-        except (socket.error, socket.timeout, OSError):
+        except Exception:
             pass
         
         # Auto-launch Chrome with remote debugging
         if not self.auto_launch:
             return False
         
-        # Find Chrome executable
-        chrome_paths = [
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-            os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
-        ]
-        
-        chrome_path = None
-        for path in chrome_paths:
-            if os.path.exists(path):
-                chrome_path = path
-                break
-        
+        from friday.actions.chrome_profiles import (
+            find_chrome_executable)
+        chrome_path = find_chrome_executable()
         if not chrome_path:
-            return False
+            return False  # refuse: never substitute Chromium
         
         # Launch Chrome with remote debugging
         try:
-            user_data_dir = Path(self._chrome_user_data_dir)
-            user_data_dir.mkdir(parents=True, exist_ok=True)
-            
+            user_data_dir = self._resolve_user_data_dir()
+            profile_directory = self._resolve_profile_directory(
+                user_data_dir)
             subprocess.Popen(
                 [
                     chrome_path,
                     f"--remote-debugging-port={self.remote_debug_port}",
+                    "--remote-debugging-address=127.0.0.1",
                     f"--user-data-dir={user_data_dir}",
-                    f"--profile-directory={self.chrome_profile}",
+                    f"--profile-directory={profile_directory}",
                 ],
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
                 stdout=subprocess.DEVNULL,
@@ -263,18 +269,30 @@ class PlaywrightManager:
             yield page
             return
 
+        # Explicit dedicated fallback (use_chrome_profile=False):
+        # installed Google Chrome only, labelled, never Chromium.
+        from friday.actions.chrome_profiles import (
+            ChromeProfileSelection, playwright_real_chrome_kwargs)
+        dedicated_dir = STORAGE_DIR.parent / "chrome-jarvis-dedicated"
+        dedicated_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            kwargs = playwright_real_chrome_kwargs(
+                ChromeProfileSelection(
+                    mode="dedicated_fallback",
+                    explicit_fallback=True),
+                dedicated_user_data_dir=str(dedicated_dir),
+                headless=self.headless)
+        except Exception as exc:
+            raise PlaywrightUnavailable(str(exc)) from exc
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=self.headless)
-            context = await browser.new_context(
-                storage_state=str(self.storage_path) if self.storage_path.exists() else None
-            )
+            context = await p.chromium.launch_persistent_context(
+                **kwargs)
             try:
-                page = await context.new_page()
+                page = context.pages[-1] if context.pages else \
+                    await context.new_page()
                 yield page
             finally:
-                await context.storage_state(path=str(self.storage_path))
                 await context.close()
-                await browser.close()
 
     async def _ensure_playwright(self):
         if self._playwright is not None:
@@ -346,7 +364,7 @@ class PlaywrightManager:
                         chrome=chrome_path,
                         port=self.remote_debug_port,
                         user_data=user_data_dir,
-                        profile=self.chrome_profile,
+                        profile=self.chrome_profile or "primary",
                     )
                 )
             launch_lock = _get_chrome_launch_lock(self.remote_debug_port, user_data_dir)
@@ -379,9 +397,8 @@ class PlaywrightManager:
                             str(chrome_path),
                             "--remote-debugging-address=127.0.0.1",
                             f"--remote-debugging-port={self.remote_debug_port}",
-                            "--remote-allow-origins=*",
                             f"--user-data-dir={user_data_dir}",
-                            f"--profile-directory={self.chrome_profile}",
+                            f"--profile-directory={self._resolve_profile_directory(user_data_dir)}",
                             "--start-maximized",
                             "--disable-features=DialMediaRouteController",
                         ]
@@ -417,9 +434,12 @@ class PlaywrightManager:
 
     async def _try_connect_existing(self, playwright) -> Optional[Browser]:
         try:
-            return await playwright.chromium.connect_over_cdp(
-                f"http://127.0.0.1:{self.remote_debug_port}"
-            )
+            from friday.actions.chrome_profiles import (
+                verify_cdp_is_real_chrome)
+            endpoint = f"http://127.0.0.1:{self.remote_debug_port}"
+            verify_cdp_is_real_chrome(endpoint, timeout=1.0)
+            # Playwright API naming only; verified real Chrome.
+            return await playwright.chromium.connect_over_cdp(endpoint)
         except Exception:
             return None
 
@@ -434,44 +454,59 @@ class PlaywrightManager:
         )
 
     def _resolve_chrome_executable(self) -> Path:
-        candidates = [
-            Path(os.environ.get("PROGRAMFILES", "")) / "Google/Chrome/Application/chrome.exe",
-            Path(os.environ.get("PROGRAMFILES(X86)", "")) / "Google/Chrome/Application/chrome.exe",
-            Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
-        ]
-        for candidate in candidates:
-            if candidate and candidate.exists():
-                return candidate
+        from friday.actions.chrome_profiles import (
+            find_chrome_executable)
+        found = find_chrome_executable()
+        if not found:
+            raise PlaywrightUnavailable(
+                "Google Chrome was not found on this system. "
+                "JARVIS only uses real Chrome (never Chromium): "
+                "install Chrome or set JARVIS_CHROME_EXE.")
+        return Path(found)
 
-        found = shutil.which("chrome") or shutil.which("google-chrome")
-        if found:
-            return Path(found)
-
-        raise PlaywrightUnavailable("Google Chrome executable was not found on this system.")
+    def _resolve_profile_directory(self, user_data_dir: Path) -> str:
+        from friday.actions.chrome_profiles import (
+            discover_profiles, primary_profile, resolve_profile)
+        profiles = discover_profiles(str(user_data_dir))
+        if self.chrome_profile:
+            profile = resolve_profile(
+                self.chrome_profile, profiles=profiles)
+            if profile is None:
+                raise PlaywrightUnavailable(
+                    f"Chrome profile {self.chrome_profile!r} was "
+                    "not found in your real Chrome; refusing to "
+                    "substitute another profile or Chromium.")
+            self.profile_label = f"Real Chrome profile: {profile.label}"
+            return profile.directory
+        profile = primary_profile(profiles=profiles)
+        if profile is None:
+            raise PlaywrightUnavailable(
+                "No real Chrome profile discovered; open your "
+                "real Chrome once so its primary profile exists.")
+        self.profile_label = f"Real Chrome profile: {profile.label}"
+        return profile.directory
 
     def _resolve_user_data_dir(self) -> Path:
-        override = os.environ.get("JARVIS_CHROME_USER_DATA_DIR") or os.environ.get("CHROME_USER_DATA_DIR")
+        override = os.environ.get("JARVIS_CHROME_USER_DATA_DIR") or \
+            os.environ.get("CHROME_USER_DATA_DIR")
         if override:
-            try:
-                base = Path(override).expanduser().resolve()
-            except Exception:
-                base = Path(override)
+            base = Path(override).expanduser()
+            if not base.is_dir():
+                raise PlaywrightUnavailable(
+                    f"Chrome user data directory not found: {base}")
+            return base
+        if not self.use_chrome_profile:
+            # Explicit dedicated fallback only.
+            base = STORAGE_DIR.parent / "chrome-jarvis-dedicated"
             base.mkdir(parents=True, exist_ok=True)
             return base
-
-        if self.auto_launch:
-            base = STORAGE_DIR.parent / "chrome_user_data"
-            base.mkdir(parents=True, exist_ok=True)
-            return base
-
-        base = Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/User Data"
-        if not base.exists():
+        from friday.actions.chrome_profiles import (
+            default_user_data_dir)
+        found = default_user_data_dir()
+        if not found:
             raise PlaywrightUnavailable(
-                "Chrome user data directory not found. Launch Chrome at least once with the desired profile."
-            )
-        profile_dir = base / self.chrome_profile
-        if not profile_dir.exists():
-            raise PlaywrightUnavailable(
-                f"Chrome profile '{self.chrome_profile}' not found in {base}."
-            )
-        return base
+                "Real Chrome user data directory not found. "
+                "Launch your real Chrome at least once with the "
+                "desired profile; JARVIS will not substitute "
+                "Chromium or a dedicated profile.")
+        return Path(found)

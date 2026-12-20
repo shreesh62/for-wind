@@ -239,7 +239,7 @@ def test_executor_already_signed_in_touches_no_password():
     profile, broker = broker_for(preset="limitless")
     broker.store("instagram", "u", "pw-123456",
                  origin="https://instagram.com")
-    surface = FakeSurface([obs("Home Search Explore Messages Profile",
+    surface = FakeSurface([obs("Home Search Explore Messages Profile u",
                                [el("Sign out")])])
     result = SignInExecutor(surface, broker, profile).sign_in(
         "instagram", background=True)
@@ -441,7 +441,7 @@ def test_fixture_phishing_page_refused(fixture_site, browser_surface):
     before = fixture_site.login_posts
     result = ex.sign_in("instagram",
                         start_url=fixture_site.url("/phish"))
-    assert result.status == "phishing", result.to_dict()
+    assert result.status in ("phishing", "refused"), result.to_dict()
     assert fixture_site.login_posts == before
 
 
@@ -506,3 +506,400 @@ def test_stored_fact_question_routes_to_memory():
         assert parsed.intent == "memory_ask", (text, parsed.intent)
     # Action questions still act.
     assert parse("open gmail and check mail").intent == "operator_task"
+
+
+# -- audit fixes: Critical/High ----------------------------------------------
+def test_origin_matches_https_port_punycode_and_gmail_set():
+    gmail = "https://mail.google.com https://accounts.google.com"
+    assert origin_matches(gmail, "https://accounts.google.com/signin")
+    assert origin_matches(gmail, "https://mail.google.com/")
+    assert not origin_matches(gmail, "https://docs.google.com/")
+    assert not origin_matches("https://instagram.com",
+                              "http://www.instagram.com/accounts/login/")
+    assert not origin_matches("https://instagram.com",
+                              "https://www.instagram.com:8080/")
+    assert origin_matches("https://instagram.com",
+                          "https://www.instagram.com:443/")
+    assert not origin_matches("https://instagram.com",
+                              "https://xn--nstagram-9we.example/")
+    assert not origin_matches(
+        "https://instagram.com",
+        "https://instagram.com@evil.example/")
+    assert is_phishing_host("xn--nstagram-9we.example",
+                            SERVICES["instagram"].hosts)
+    assert "google.com" not in SERVICES["gmail"].hosts
+
+
+def test_broker_password_origin_mandatory_and_apikey_not_exempt():
+    _, broker = broker_for(preset="limitless")
+    with pytest.raises(ValueError):
+        broker.store("instagram", "u", "pw-123456", kind="api_key")
+    handle = broker.store("instagram", "u", "pw-123456",
+                          origin="https://instagram.com")
+    seen = []
+    assert not broker.inject(handle, toggle="messaging",
+                             sink=seen.append)  # no origin: refused
+    assert seen == []
+    key = broker.store("provider:test", "api-key", "sk-test-123")
+    assert key.kind == "api_key"
+    assert not broker.inject(key, toggle="browser", sink=seen.append,
+                             origin="https://evil.example/login")
+    assert broker.inject(key, toggle="browser", sink=seen.append)
+    assert seen == ["sk-test-123"]
+    with pytest.raises(ValueError):
+        broker.handle_for("instagram", "someone")
+
+
+def test_broker_profile_scoping_all_operations_and_legacy_claim():
+    backend = InMemoryBackend()
+    pa = Profile(user_name="Alice", autonomy_preset="limitless")
+    pb = Profile(user_name="Bob", autonomy_preset="limitless")
+    ba, bb = CredentialBroker(pa, backend), CredentialBroker(pb, backend)
+    ha = ba.store("instagram", "alice", "pw-alice-123",
+                  origin="https://instagram.com")
+    with pytest.raises(ValueError):
+        bb.rotate(ha, "pw-hijack-999")
+    with pytest.raises(ValueError):
+        bb.bind_origin(ha, "https://evil.example")
+    with pytest.raises(ValueError):
+        bb.record_auth_result(ha, False)
+    assert bb.delete(ha) is False
+    assert bb.presence(ha) is False
+    assert ba.presence(ha) is True  # untouched by Bob's attempts
+    # Legacy unscoped value: claimed+deleted on first inject by the
+    # owning profile, then unavailable to any other profile.
+    backend.set("gmail", "a@example.com", "legacy-pw-123")
+    hg = ba.store("gmail", "other@example.com", "pw-other-123",
+                  origin="https://mail.google.com")
+    # store() for a different username must not claim/delete it; a
+    # handle for the legacy login claims it on inject.
+    ba._handles["legacy1"] = type(hg)(
+        "legacy1", "gmail", "a@example.com",
+        "https://mail.google.com https://accounts.google.com",
+        "alice", "", "password")
+    seen = []
+    assert ba.inject(ba.get_handle("legacy1"), toggle="email",
+                     sink=seen.append,
+                     origin="https://accounts.google.com/signin")
+    assert seen == ["legacy-pw-123"]
+    assert backend.get("gmail", "a@example.com") is None
+    # Slug-colliding profiles never share a keychain key.
+    backend2 = InMemoryBackend()
+    b1 = CredentialBroker(Profile(user_name="Alice User",
+                                  autonomy_preset="limitless"), backend2)
+    b2 = CredentialBroker(Profile(user_name="alice-user",
+                                  autonomy_preset="limitless"), backend2)
+    h1 = b1.store("instagram", "same", "pw-one-123",
+                  origin="https://instagram.com")
+    h2 = b2.store("instagram", "same", "pw-two-456",
+                  origin="https://instagram.com")
+    seen1, seen2 = [], []
+    assert b1.inject(h1, toggle="messaging", sink=seen1.append,
+                     origin="https://instagram.com/")
+    assert b2.inject(h2, toggle="messaging", sink=seen2.append,
+                     origin="https://instagram.com/")
+    assert seen1 == ["pw-one-123"] and seen2 == ["pw-two-456"]
+
+
+def test_broker_bind_widening_refused_vetted_gmail_upgrade():
+    _, broker = broker_for(preset="limitless")
+    handle = broker.store("gmail", "a@example.com", "pw-123456",
+                          origin="https://accounts.google.com")
+    with pytest.raises(ValueError):
+        broker.bind_origin(handle, "https://google.com")
+    with pytest.raises(ValueError):
+        broker.bind_origin(handle, "https://docs.google.com")
+    upgraded = broker.bind_origin(
+        handle,
+        "https://mail.google.com https://accounts.google.com",
+        vetted_hosts=SERVICES["gmail"].hosts)
+    seen = []
+    assert broker.inject(upgraded, toggle="email", sink=seen.append,
+                         origin="https://accounts.google.com/signin")
+    assert not broker.inject(upgraded, toggle="email",
+                             sink=seen.append,
+                             origin="https://docs.google.com/")
+    # Re-store clears lockout like rotate does.
+    broker.record_auth_result(upgraded, False)
+    assert broker.locked_seconds(upgraded) > 0
+    broker.store("gmail", "a@example.com", "fresh-pw-789",
+                 origin="https://mail.google.com")
+    assert broker.locked_seconds(upgraded) == 0
+
+
+def test_identity_already_signed_in_wrong_or_unverifiable():
+    profile, broker = broker_for(preset="limitless")
+    broker.store("gmail", "bob@example.com", "pw-123456",
+                 origin="https://mail.google.com")
+    page = obs("Inbox Compose Search mail alice@example.com",
+               [el("Sign out")], url="https://mail.google.com/",
+               title="Gmail")
+    result = SignInExecutor(FakeSurface([page]), broker,
+                            profile).sign_in(
+        "gmail", username="bob@example.com")
+    assert result.status == "wrong_account"
+    unverifiable = obs("Inbox Compose Search mail", [el("Sign out")],
+                       url="https://mail.google.com/", title="Gmail")
+    result = SignInExecutor(FakeSurface([unverifiable]), broker,
+                            profile).sign_in("gmail")
+    assert result.status == "wrong_account"
+
+
+def test_identity_oneclick_and_chooser_exact_match():
+    profile, broker = broker_for(preset="limitless")
+    buttons = [el("Continue as alice@example.com"),
+               el("Continue as bob@example.com")]
+    page = obs("Continue as alice@example.com Continue as "
+               "bob@example.com", buttons,
+               url="https://accounts.google.com/", title="Sign in")
+    home = obs("Inbox Compose Search mail bob@example.com",
+               [el("Sign out")], url="https://mail.google.com/",
+               title="Gmail")
+    surface = FakeSurface([page, home])
+    result = SignInExecutor(surface, broker, profile).sign_in(
+        "gmail", username="bob@example.com")
+    assert result.status == "signed_in", result.to_dict()
+    assert ("click", "Continue as bob@example.com") in surface.actions
+    # Wrong-account one-click only: never clicked.
+    surface = FakeSurface([obs(
+        "Continue as alice@example.com",
+        [el("Continue as alice@example.com")],
+        url="https://accounts.google.com/", title="Sign in")])
+    result = SignInExecutor(surface, broker, profile).sign_in(
+        "gmail", username="bob@example.com")
+    assert result.status == "needs_choice"
+    assert surface.actions == []
+    # Chooser substring is not a match.
+    chooser = obs("Choose an account alicebob@example.com",
+                  [el("alicebob@example.com")],
+                  url="https://accounts.google.com/", title="Sign in")
+    surface = FakeSurface([chooser])
+    result = SignInExecutor(surface, broker, profile).sign_in(
+        "gmail", username="bob@example.com")
+    assert result.status == "needs_choice"
+    assert surface.actions == []
+
+
+def test_username_not_typed_before_injectability():
+    profile, broker = broker_for(preset="limitless")
+    handle = broker.store("instagram", "fixture.user", "pw-123456",
+                          origin="https://instagram.com")
+    broker.record_auth_result(handle, False)  # locked
+    surface = FakeSurface([obs("Log in", [USER, PW, LOGIN])])
+    result = SignInExecutor(surface, broker, profile).sign_in(
+        "instagram")
+    assert result.status == "locked"
+    assert surface.typed == {} and surface.actions == []
+    # Origin mismatch on an SSO host: username stays untyped.
+    profile2, broker2 = broker_for(preset="limitless")
+    broker2.store("instagram", "fixture.user", "pw-123456",
+                  origin="https://instagram.com")
+    page = obs("Log in", [USER, PW, LOGIN],
+               url="https://accounts.google.com/signin",
+               title="Sign in")
+    surface = FakeSurface([page])
+    result = SignInExecutor(surface, broker2, profile2).sign_in(
+        "instagram", start_url="https://accounts.google.com/signin")
+    assert result.status == "refused"
+    assert surface.typed == {}
+
+
+def test_http_downgrade_and_punycode_refused_nothing_clicked():
+    profile, broker = broker_for(preset="limitless")
+    broker.store("instagram", "fixture.user", "pw-123456",
+                 origin="https://instagram.com")
+    page = obs("Log in", [USER, PW, LOGIN],
+               url="http://www.instagram.com/accounts/login/")
+    surface = FakeSurface([page])
+    result = SignInExecutor(surface, broker, profile).sign_in(
+        "instagram",
+        start_url="http://www.instagram.com/accounts/login/")
+    assert result.status in ("refused", "phishing")
+    assert surface.typed == {}
+    # Punycode homograph with no handle: one-click never clicked.
+    profile2, broker2 = broker_for(preset="limitless")
+    page = obs("Continue as alice@example.com",
+               [el("Continue as alice@example.com")],
+               url="https://xn--nstagram-9we.example/")
+    surface = FakeSurface([page])
+    result = SignInExecutor(surface, broker2, profile2).sign_in(
+        "instagram", start_url="https://xn--nstagram-9we.example/")
+    assert result.status == "phishing"
+    assert not any(a[0] == "click" for a in surface.actions)
+
+
+def _submit_then(profile, broker, final_page):
+    form = obs("Log in", [USER, PW, LOGIN])
+    surface = FakeSurface([form, form, final_page])
+    result = SignInExecutor(surface, broker, profile).sign_in(
+        "instagram")
+    return result, surface
+
+
+def test_lockout_on_captcha_and_unknown_after_submit():
+    for final, status in (
+            (obs("Verify you are human reCAPTCHA",
+                 [el("I'm not a robot", role="input",
+                     type_="checkbox")]), "human_lane"),
+            (obs("Something unexpected", [el("About")]), "unknown")):
+        profile, broker = broker_for(preset="limitless")
+        handle = broker.store("instagram", "fixture.user",
+                              "pw-123456",
+                              origin="https://instagram.com")
+        result, surface = _submit_then(profile, broker, final)
+        assert result.status == status, result.to_dict()
+        assert result.attempts == 1
+        assert broker.locked_seconds(handle) > 0
+        # A second ask must not resubmit while locked.
+        form = obs("Log in", [USER, PW, LOGIN])
+        again = SignInExecutor(FakeSurface([form]), broker,
+                               profile).sign_in("instagram")
+        assert again.status == "locked" and again.attempts == 0
+
+
+def test_chat_password_never_echoed():
+    profile, broker = broker_for(preset="limitless")
+    surface = FakeSurface([obs("Log in", [USER, PW, LOGIN])])
+    result = SignInExecutor(surface, broker, profile).sign_in(
+        "gmail with password SYNTHCHATPW9")
+    assert result.status == "refused"
+    assert "SYNTHCHATPW9" not in json.dumps(result.to_dict())
+    assert "synthchatpw9" not in " ".join(
+        plan_sign_in("gmail with password SYNTHCHATPW9")).lower()
+    assert surface.typed == {}
+
+
+def test_sign_out_origin_check_and_generic_sso_chooser():
+    profile, broker = broker_for(preset="limitless")
+    broker.store("instagram", "fixture.user", "pw-123456",
+                 origin="https://instagram.com")
+    evil = obs("Home Search Explore Messages Profile fixture.user",
+               [el("Sign out")], url="https://evil.example/")
+    surface = FakeSurface([evil])
+    result = SignInExecutor(surface, broker, profile).sign_out(
+        "instagram", start_url="https://evil.example/")
+    assert result.status in ("refused", "phishing")
+    assert not any(a[0] == "click" for a in surface.actions)
+    # Generic service redirecting to a vetted SSO chooser works.
+    profile2, broker2 = broker_for(preset="limitless")
+    broker2.store("mybank", "alice@example.com", "pw-123456",
+                  origin="https://bank.example")
+    chooser = obs("Choose an account alice@example.com",
+                  [el("alice@example.com")],
+                  url="https://login.microsoftonline.com/",
+                  title="Sign in")
+    home = obs("Welcome alice@example.com", [el("Sign out")],
+               url="https://bank.example/home", title="Bank")
+    surface = FakeSurface([chooser, chooser, home])
+    result = SignInExecutor(surface, broker2, profile2).sign_in(
+        "mybank", start_url="https://bank.example/login")
+    assert result.status == "signed_in", result.to_dict()
+
+
+def test_state_detection_mediums():
+    spec = resolve_service("instagram")
+    signed = obs("Home Search Explore Messages Profile "
+                 "security check recaptcha", [el("Sign out")])
+    assert detect_state(signed, spec) == "signed_in"
+    help_form = obs("Log in Forgot username or password?",
+                    [USER, PW, LOGIN])
+    assert detect_state(help_form, spec) == "form"
+    twofa_pw = obs("Enter the verification code", [PW, LOGIN])
+    assert detect_state(twofa_pw, spec) == "two_factor"
+    hotpot = obs("Hotpot recipes", [el("About")])
+    assert detect_state(hotpot, spec) != "two_factor"
+    passkey = obs("Use your passkey to sign in", [el("Continue")])
+    assert detect_state(passkey, spec) == "passkey"
+    profile, broker = broker_for(preset="limitless")
+    result = SignInExecutor(FakeSurface([passkey]), broker,
+                            profile).sign_in("instagram")
+    assert result.status == "human_lane" and result.whatsapp_flag
+
+
+def test_username_first_next_clicked_once_and_multiple_handles():
+    profile, broker = broker_for(preset="limitless")
+    broker.store("gmail", "alice@example.com", "pw-123456",
+                 origin="https://accounts.google.com")
+    user_form = obs("Sign in Email Next",
+                    [el("Email", role="input", type_="email"),
+                     el("Next")],
+                    url="https://accounts.google.com/signin",
+                    title="Sign in")
+    surface = FakeSurface([user_form, user_form, user_form])
+    result = SignInExecutor(surface, broker, profile).sign_in("gmail")
+    assert result.status == "unknown"
+    assert surface.actions.count(("click", "Next")) == 1
+    # Multiple saved logins: ask, don't pick the first.
+    profile2, broker2 = broker_for(preset="limitless")
+    broker2.store("instagram", "one.user", "pw-123456",
+                  origin="https://instagram.com")
+    broker2.store("instagram", "two.user", "pw-123456",
+                  origin="https://instagram.com")
+    surface = FakeSurface([obs("Log in", [USER, PW, LOGIN])])
+    result = SignInExecutor(surface, broker2, profile2).sign_in(
+        "instagram")
+    assert result.status == "needs_choice"
+    assert set(result.accounts) == {"one.user", "two.user"}
+    assert surface.typed == {}
+
+
+def test_panel_rejects_arbitrary_origin_kind_and_secret_echo(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("JARVIS_ALLOW_UNAUTHENTICATED_LOCAL", "1")
+    monkeypatch.setenv("JARVIS_DRY_RUN", "1")
+    from fastapi.testclient import TestClient
+    from friday.api.app import create_jarvis_api
+    from friday.api.routes.panel import PanelState
+    from friday.profile.store import ProfileStore
+    profile = Profile(user_name="Panel User",
+                      autonomy_preset="limitless")
+    store = ProfileStore(tmp_path)
+    store.create(profile)
+    panel = PanelState(profile=profile, store=store,
+                       broker=CredentialBroker(profile,
+                                               InMemoryBackend()))
+    client = TestClient(create_jarvis_api(panel=panel))
+    # Arbitrary origin / api_key kind for a known service: rejected.
+    for payload in (
+            {"service": "gmail", "username": "a@example.com",
+             "secret": "pw-123456", "origin": "https://evil.example"},
+            {"service": "gmail", "username": "a@example.com",
+             "secret": "pw-123456", "kind": "api_key"},
+            {"service": "gmail", "username": "a@example.com",
+             "secret": "pw-123456", "origin": "http://mail.google.com"},
+            {"service": "gmail", "username": "a@example.com",
+             "secret": "pw-123456",
+             "origin": "https://docs.google.com"},
+            {"service": "mybank", "username": "alice",
+             "secret": "pw-123456"},  # generic needs https origin
+            {"service": "mybank", "username": "alice",
+             "secret": "pw-123456",
+             "origin": "https://xn--bank-9we.example"}):
+        r = client.post("/api/panel/credentials", json=payload)
+        assert r.status_code == 422, (payload, r.text)
+    # Gmail auto-binds the full host set incl. accounts.google.com.
+    r = client.post("/api/panel/credentials", json={
+        "service": "gmail", "username": "a@example.com",
+        "secret": "pw-123456"})
+    assert r.status_code == 200, r.text
+    assert r.json()["handle"]["origin"] == (
+        "https://mail.google.com https://accounts.google.com")
+    # Overlong secret: 422 without echoing the value.
+    long_secret = "SYNTHLONG" + "x" * 5000
+    r = client.post("/api/panel/credentials", json={
+        "service": "gmail", "username": "b@example.com",
+        "secret": long_secret})
+    assert r.status_code == 422 and long_secret not in r.text
+    handle_id = client.get(
+        "/api/panel/credentials").json()["handles"][0]["id"]
+    r = client.post(f"/api/panel/credentials/{handle_id}/rotate",
+                    json={"secret": long_secret})
+    assert r.status_code == 422 and long_secret not in r.text
+    # Chat password in the service slot is refused, never echoed.
+    r = client.post("/api/panel/signin", json={
+        "service": "gmail with password SYNTHCHATPW9"})
+    assert r.json()["status"] == "refused"
+    assert "SYNTHCHATPW9" not in r.text
+    r = client.get("/api/panel/signin/plan", params={
+        "service": "gmail with password SYNTHCHATPW9"})
+    assert "SYNTHCHATPW9" not in r.text

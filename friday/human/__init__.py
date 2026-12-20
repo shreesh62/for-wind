@@ -8,7 +8,8 @@ governance, kill switch always within reach.
 """
 
 from friday.human.executor import (
-    HumanOperator, KillSwitch, StepResult, TaskResult,
+    HumanOperator, KillSwitch, StepResult, SubmitGuard,
+    TaskResult,
 )
 from friday.human.perception import (
     Element, Observation, ObservationDiff, diff,
@@ -25,6 +26,7 @@ __all__ = [
     "Element", "Observation", "ObservationDiff", "diff",
     "Surface", "BrowserSurface", "DesktopSurface", "OcrFallback",
     "VisionFallback", "SurfaceUnavailable",
-    "HumanOperator", "KillSwitch", "StepResult", "TaskResult",
+    "HumanOperator", "KillSwitch", "StepResult", "SubmitGuard",
+    "TaskResult",
     "Routine", "RoutineStep", "RoutineStore", "goal_key",
 ]

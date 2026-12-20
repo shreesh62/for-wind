@@ -7,7 +7,13 @@ config (~/.friday/config.json). No profile is hardcoded.
 Usage:
     python scripts/select_chrome_profile.py            # interactive
     python scripts/select_chrome_profile.py --list     # just list
-    python scripts/select_chrome_profile.py "Shreesh"  # set directly
+    python scripts/select_chrome_profile.py "Work"  # set directly
+    python scripts/select_chrome_profile.py primary  # primary profile
+
+Real Google Chrome profiles only (emails masked in the list);
+never Chromium. The panel/conversation selector persists to
+profile.toml and is the primary mechanism; this CLI writes the
+legacy device config.
 """
 
 import sys
@@ -23,7 +29,7 @@ def main(argv) -> int:
     profiles = discover_profiles()
     if not profiles:
         print("No Chrome profiles found on this device.")
-        print("Set FRIDAY_CHROME_USER_DATA_DIR if Chrome is installed elsewhere.")
+        print("Set JARVIS_CHROME_USER_DATA_DIR if Chrome is installed elsewhere.")
         return 1
 
     current = get_configured_profile()
@@ -43,8 +49,8 @@ def main(argv) -> int:
         if not p:
             print(f"No profile matches '{sel}'.")
             return 1
-        set_configured_profile(p.display_name)
-        print(f"[OK] FRIDAY will use profile: {p.label}")
+        set_configured_profile(p.directory)
+        print(f"[OK] JARVIS will use real Chrome profile: {p.label}")
         return 0
 
     # Interactive
@@ -63,8 +69,8 @@ def main(argv) -> int:
         print("Invalid selection.")
         return 1
 
-    set_configured_profile(p.display_name)
-    print(f"[OK] FRIDAY will use profile: {p.label}")
+    set_configured_profile(p.directory)
+    print(f"[OK] JARVIS will use real Chrome profile: {p.label}")
     print("Tip: this is stored in ~/.friday/config.json and can be changed anytime.")
     return 0
 
