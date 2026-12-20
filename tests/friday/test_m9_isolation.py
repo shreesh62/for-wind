@@ -1,8 +1,7 @@
 """M9 Import-Boundary and Site-Agnosticism Tests.
 
 Static-analysis tests that structurally guarantee the M9 subsystem boundaries
-(Ch 15 learning proposes / memory decides + Ch 43 background isolation +
-Axiom 15 site-agnosticism). They extend the M8 AST pattern (see
+(Ch 15 learning proposes / memory decides + Axiom 15 site-agnosticism). They extend the M8 AST pattern (see
 ``test_m8_isolation.py``) with the M9 boundaries:
 
 1. ``friday/learning/*.py`` import NONE of ``friday.memory.controller``,
@@ -10,11 +9,8 @@ Axiom 15 site-agnosticism). They extend the M8 AST pattern (see
    neither the ``FridayMemory`` nor ``MemoryStore`` symbol (Req 5.2). Learning
    proposes procedural writes ONLY by emitting the ``memory.candidate`` kernel
    event; it never touches memory directly.
-2. ``friday/background/runtime.py`` imports ONLY ``friday.events*``,
-   ``friday.kernel.contracts*``, and standard-library modules (Req 5.1/5.3).
-   Communication flows only through kernel-published events (Ch 52).
-3. Each new M9 module carries a "Ch NN - ..." module docstring (Req 7.3).
-4. The M9 file set contains no hardcoded URL scheme literals and no banned
+2. Each new M9 module carries a "Ch NN - ..." module docstring (Req 7.3).
+3. The M9 file set contains no hardcoded URL scheme literals and no banned
    site/application names in string literals (Axiom 15, Req 5.4).
 
 Requirements: 5.1, 5.2, 5.3, 5.4, 7.3
@@ -47,12 +43,6 @@ _LEARNING_FORBIDDEN_PACKAGES = (
 # ...nor reference these storage symbols anywhere in its source (Req 5.2).
 _LEARNING_FORBIDDEN_SYMBOLS = ("FridayMemory", "MemoryStore")
 
-# Background/runtime.py may import ONLY these friday.* prefixes plus stdlib
-# modules (Req 5.1/5.3). Any friday.* import outside these is a violation.
-_BACKGROUND_ALLOWED_FRIDAY_PREFIXES = (
-    "friday.events",
-    "friday.kernel.contracts",
-)
 
 # ---------------------------------------------------------------------------
 # Site-agnosticism configuration - scoped to the M9 file set
@@ -83,12 +73,6 @@ _M9_FILE_SET = (
     "temporal/aging.py",
     "temporal/deadlines.py",
     "temporal/__init__.py",
-    # Horizon (Ch 42)
-    "horizon/planner.py",
-    "horizon/__init__.py",
-    # Background (Ch 43)
-    "background/runtime.py",
-    "background/__init__.py",
 )
 
 # Matches a module docstring that starts with "Ch <number>" (e.g. "Ch 15 - ...",
@@ -291,32 +275,6 @@ def test_learning_does_not_reference_storage_symbols():
 # ---------------------------------------------------------------------------
 
 
-def test_background_runtime_imports_only_allowed_modules():
-    """friday/background/runtime.py imports only events, kernel.contracts, stdlib.
-
-    The BackgroundRuntime communicates ONLY through kernel-published events
-    (Ch 52). Every import must be either standard-library, or a ``friday.*``
-    module under ``friday.events`` / ``friday.kernel.contracts`` (Req 5.1/5.3).
-    """
-    runtime = _FRIDAY_ROOT / "background" / "runtime.py"
-    assert runtime.exists(), "friday/background/runtime.py not found"
-
-    violations = []
-    for module, _name in _parse_imports(runtime):
-        if _top_level_name(module) == "friday":
-            allowed = any(
-                _module_matches(module, prefix)
-                for prefix in _BACKGROUND_ALLOWED_FRIDAY_PREFIXES
-            )
-            if not allowed:
-                violations.append(f"imports disallowed friday module '{module}'")
-        elif not _is_stdlib_module(module):
-            violations.append(f"imports non-stdlib module '{module}'")
-
-    assert violations == [], (
-        "Background runtime isolation violated - disallowed imports found:\n"
-        + "\n".join(f"  - {v}" for v in violations)
-    )
 
 
 # ---------------------------------------------------------------------------

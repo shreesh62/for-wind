@@ -52,6 +52,7 @@ class RouteRequest:
     hard: bool = False             # explicit hard task: reasoning up
     deadline_s: Optional[float] = None   # override (subtask share)
     isolated: bool = False         # already an isolated subtask
+    language: str = ""             # answer language/script, if any
 
 
 @dataclass
@@ -263,6 +264,13 @@ class ModelRouter:
             # Single fallback, prefer a different provider and a
             # different model family so one upstream outage (e.g.
             # Super-VL image 503 on two providers) cannot take both.
+            if request.role is Role.ANSWER and request.language \
+                    in ("hinglish", "hi-devanagari",
+                        "mr-devanagari", "mr-roman", "hi-roman"):
+                decision.fallback = next(
+                    (c for c in candidates[1:]
+                     if any(k in c.model.lower() for k in
+                            ("super-vl", "qwen", "gemma"))), None)
             decision.fallback = decision.fallback or next(
                 (c for c in candidates[1:]
                  if c.provider != candidates[0].provider
@@ -356,6 +364,27 @@ class ModelRouter:
                 score -= 0.04
                 reasons.append("openrouter fallback (deny "
                                "per-model, 50/day quota)")
+        # Indic answer quality is model-bound, measured live
+        # 2026-12-20 (53-case eval): Lightning garbles
+        # Hinglish/Marathi and claims to be Nemotron in
+        # Marathi; Super-VL answers all five language/scripts
+        # correctly at ~1.7s median; Qwen is correct but
+        # 7-23s. Route Indic answers accordingly; English
+        # keeps the fast Lightning primary. A user pin (+10)
+        # still wins; privacy/quota gates already applied.
+        if request.role is Role.ANSWER and request.language \
+                in ("hinglish", "hi-devanagari", "mr-devanagari",
+                    "mr-roman", "hi-roman"):
+            mid = model.id.lower()
+            if "super-vl" in mid:
+                score += 0.25
+                reasons.append("indic answer quality (measured)")
+            elif "qwen" in mid or "gemma" in mid:
+                score += 0.10
+                reasons.append("indic-capable fallback (measured)")
+            elif "lightning" in mid:
+                score -= 0.10
+                reasons.append("lightning garbles indic (measured)")
         return Candidate(spec.id, model.id, score, reasons)
 
     @staticmethod

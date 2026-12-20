@@ -403,8 +403,7 @@ class InterruptResumeProbe:
                 "synchronously inside the goal.created handler with no cooperative "
                 "cancellation point, and CognitiveKernel._apply_event only ever assigns "
                 "the goal state 'created', so a kernel goal has no suspended state to "
-                "reach. friday.goals.goal.GoalState.SUSPENDED and Goal.suspend()/resume() "
-                "exist in the Goal Graph subsystem but are not wired into kernel goal "
+                "reach, and no suspended goal state exists in kernel goal "
                 "execution. C3's interrupt/resume component is therefore UNPROVEN."
             ),
         )

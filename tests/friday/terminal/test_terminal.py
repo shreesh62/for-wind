@@ -263,20 +263,6 @@ def test_parse_command_string_quotes():
     assert argv == ["git", "commit", "-m", "hello world"]
 
 
-def test_software_domain_uses_allowlist(tmp_path):
-    from friday.domains.software import SoftwareDomain
-    # Without injection it refuses rather than free-shelling.
-    bare = SoftwareDomain(root=tmp_path)
-    assert not bare.run(["git", "--version"])["ok"]
-    domain = SoftwareDomain(root=tmp_path,
-                            terminal_runner=TerminalRunner(tmp_path))
-    out = domain.run(["git", "--version"])
-    assert out["ok"]
-    out = domain.run(["rm", "-rf", "/"], approved=True)
-    assert not out["ok"] and out["classification"] == "refused"
-    out = domain.run(["python", "-c", "print(1)"], approved=True)
-    assert not out["ok"]
-
 
 def test_powershell_template_timeout_honest():
     from friday.windows.system import PowerShellWorker

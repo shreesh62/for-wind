@@ -114,6 +114,7 @@ def test_command_fastpath_and_operator_task(client):
 
 def test_auth_fail_closed_without_local_optin(tmp_path, monkeypatch):
     monkeypatch.delenv("FRIDAY_ALLOW_UNAUTHENTICATED_LOCAL", raising=False)
+    monkeypatch.delenv("JARVIS_ALLOW_UNAUTHENTICATED_LOCAL", raising=False)
     profile = Profile(user_name="Test User")
     store = ProfileStore(tmp_path)
     store.create(profile)

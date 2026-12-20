@@ -103,7 +103,8 @@ def test_answer_prompt_language_brevity_detail():
         "आकाश निळं का असतं", language="mr-devanagari")
     assert sens == "public"
     assert "Marathi in Devanagari" in prompt
-    assert "Two or three" in prompt
+    assert "At most three" in prompt
+    assert "उत्तर फक्त मराठीत दे" in prompt
     prompt, _ = build_answer_prompt(
         "explain photosynthesis in detail", language="en")
     assert "thorough" in prompt

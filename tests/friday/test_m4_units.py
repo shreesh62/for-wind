@@ -1,7 +1,7 @@
 """M4-Gaps unit tests — concrete examples and edge cases.
 
-Plain example-based tests for the four M4 subsystems (Safety & Permission,
-Resource Model, Cognitive Identity, Cognitive State), complementing the
+Plain example-based tests for the M4 subsystems (Safety & Permission,
+Cognitive State), complementing the
 universal Hypothesis properties in ``test_m4_properties.py``.
 
 All tests run under FRIDAY_DRY_RUN=1 — no real credential store or I/O.
@@ -18,9 +18,6 @@ from friday.safety.permission import (
     PermissionRequest,
     TrustZone,
 )
-from friday.resources.registry import ResourceRegistry
-from friday.resources.scheduler import ResourceManager
-from friday.resources.types import Resource, ResourceKind
 from friday.cognition.state import (
     CognitiveMode,
     CognitiveStateManager,
@@ -85,81 +82,18 @@ def test_financial_level_requires_confirmation():
     assert verdict.decision == Decision.CONFIRM
 
 
-# ======================================================================
-# ResourceRegistry — register / get / by_kind / unregister
-# ======================================================================
-def test_registry_register_and_get():
-    registry = ResourceRegistry()
-    resource = Resource(id="r1", kind=ResourceKind.COMPUTE, exclusive=False)
-    rid = registry.register(resource)
-    assert rid == "r1"
-    assert registry.get("r1") is resource
 
 
-def test_registry_by_kind():
-    registry = ResourceRegistry()
-    registry.register(Resource(id="c1", kind=ResourceKind.COMPUTE, exclusive=False))
-    registry.register(Resource(id="c2", kind=ResourceKind.COMPUTE, exclusive=False))
-    registry.register(Resource(id="m1", kind=ResourceKind.MODEL, exclusive=False))
-    compute = registry.by_kind(ResourceKind.COMPUTE)
-    assert {r.id for r in compute} == {"c1", "c2"}
-    assert [r.id for r in registry.by_kind(ResourceKind.MODEL)] == ["m1"]
 
 
-def test_registry_unregister():
-    registry = ResourceRegistry()
-    registry.register(Resource(id="r1", kind=ResourceKind.STORAGE, exclusive=False))
-    registry.unregister("r1")
-    assert registry.get("r1") is None
-    # Unregistering an unknown id is a no-op.
-    registry.unregister("does-not-exist")
 
 
-# ======================================================================
-# ResourceManager — unknown / unhealthy / non-exclusive
-# ======================================================================
-def test_manager_unknown_resource_denied():
-    manager = ResourceManager(ResourceRegistry())
-    allocation = manager.allocate("nope", holder="h1")
-    assert allocation.granted is False
-    assert allocation.reason == "unknown"
 
 
-def test_manager_unhealthy_resource_denied():
-    registry = ResourceRegistry()
-    registry.register(
-        Resource(id="sick", kind=ResourceKind.NETWORK, exclusive=False, healthy=False)
-    )
-    manager = ResourceManager(registry)
-    allocation = manager.allocate("sick", holder="h1")
-    assert allocation.granted is False
-    assert allocation.reason == "unhealthy"
 
 
-def test_manager_non_exclusive_shared_by_many():
-    registry = ResourceRegistry()
-    registry.register(Resource(id="pool", kind=ResourceKind.COMPUTE, exclusive=False))
-    manager = ResourceManager(registry)
-    for holder in ("a", "b", "c"):
-        allocation = manager.allocate("pool", holder=holder)
-        assert allocation.granted is True
-    # Non-exclusive resources track no single exclusive holder.
-    assert manager.holder_of("pool") is None
 
 
-def test_manager_exclusive_grant_and_idempotent():
-    registry = ResourceRegistry()
-    registry.register(Resource(id="excl", kind=ResourceKind.BROWSER, exclusive=True))
-    manager = ResourceManager(registry)
-    first = manager.allocate("excl", holder="a")
-    assert first.granted is True
-    # Same holder re-allocating is idempotent.
-    again = manager.allocate("excl", holder="a")
-    assert again.granted is True
-    # A different holder is denied.
-    other = manager.allocate("excl", holder="b")
-    assert other.granted is False
-    assert manager.holder_of("excl") == "a"
 
 
 # ======================================================================

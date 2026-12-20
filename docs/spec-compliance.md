@@ -13,7 +13,7 @@ mirror legacy FRIDAY_* names.
 | Discussed feature | Where | Evidence | Status |
 |---|---|---|---|
 | Any laptop task from high-level command, multi-agent, own brain | friday/human executor, friday/brain planner/agents, operator | human/brain/slice8 tests; QA retest | partial: sequential planner/executor/verifier/curator on PC; no operator replan, agent resume or parallel research wired in production (Stream E) |
-| Real Chrome profile/desktop, human GUI, no connectors (Gmail in Chrome) | friday/human, friday/windows/chrome, fastpath routines | route planner + operator tests; CDP attach opens JARVIS's own tab in the real profile context (never reuses the user's tab, never a fresh context labelled real); no Gmail/Maps API in path | works on PC; live Gmail/Maps/IG/WA pages PC-verify |
+| Real Chrome profile/desktop, human GUI, no connectors (Gmail in Chrome) | friday/human, friday/windows/chrome, fastpath routines | operator tests; CDP attach opens JARVIS's own tab in the real profile context (never reuses the user's tab, never a fresh context labelled real); no Gmail/Maps API in path | works on PC; live Gmail/Maps/IG/WA pages PC-verify |
 | Speak vs act: who are you / what can you do / hello / time / memory answered directly | friday/self_awareness.py, POST /api/panel/command path=answer, panel answer box | test_qa_fixes speak-vs-act + headless retest | works |
 | Self-awareness capability/limit registry | friday/self_awareness CAPABILITIES/LIMITS, GET /api/panel/capabilities | test_qa_fixes; honest surface/model state | works |
 | Profile-based, nothing hard-coded, friend installs own profile | friday/profile store/model, active-profile pointer, onboarding wizard | rename-restart regression test | works |
@@ -25,7 +25,7 @@ mirror legacy FRIDAY_* names.
 | Free APIs many providers, NVIDIA primary, model lifecycle/expiry updates | friday/router providers/lifecycle; lightning primary per live test 2026-12-20, ultra/bolt/minimax/kimi demoted, vision image 503 + embeddings degraded noted | real-nvidia-test report; router tests | works (live-verified seeds) |
 | Groq removed | no seed/UI/server registration; legacy groq config ignored | test_groq_removed | works |
 | Smart model-per-task routing, privacy (secret local only), quota/breaker, deadlines | friday/router routing/quota | deadline/probe/unknown-routine regressions | works |
-| Lightweight, fast, no lag; fast path bypasses planning | fastpath, route planner latency learning, buddy budgets | routing <5ms test; panel load | works |
+| Lightweight, fast, no lag; fast path bypasses planning | fastpath, human lanes, buddy budgets | routing <5ms test; panel load | works |
 | Best memory: personal/friends/knowledge/IG/WA/Gmail domains, consent, relevant recall, never stale | friday/memory_brain, brain/memory, memory_import, people | domain-filter regression; memory tests | partial: consent/recall/forget verified on VM; hashing embeddings only (no real embedder injected), observer live-read stub, legacy FridayMemory removed from production wiring (profile-scoped singular memory, stream B); live IG/WA/Gmail reading needs PC sign-in + toggles |
 | Memory import ChatGPT/Gemini/Claude/Muse + WhatsApp/Instagram exports | friday/memory_import, POST /api/panel/memory-import/import (consent-gated) + candidates + GET /people/told-whom | slice8 import tests + production-gate integration tests | works (export-first; candidate approval before long-term memory) |
 | Background work, own Task View desktop, zero focus/cursor theft | friday/human background/lanes, FocusGuard, friday/windows/operator | unverified-without-snapshot regression; foreground rung reports foreground_disturbed honestly; UIA Window pattern requires announced foreground lane | partial: VirtualDesktopManager IID corrected + interface requested explicitly, placement PC-verify pending; creating desktops has no stable documented API, owner creates once |
@@ -68,4 +68,5 @@ instance lock before PanelState side effects, second instance
 degraded without surface/voice/scheduler). Legacy API routes
 execute through conversation/profile memory in production.
 Module matrix + quarantine enforcement: docs/legacy-quarantine.md
-(353 modules, 275 reachable, 1 CLI-only, 77 quarantined).
+(288 modules, 276 reachable, 12 explicit CLI/packaging-only,
+zero quarantined; legacy top-level tree deleted).

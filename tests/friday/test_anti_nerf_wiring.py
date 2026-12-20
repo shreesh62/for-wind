@@ -296,20 +296,25 @@ def test_memory_devanagari_alias(tmp_path):
     assert recall["items"]
 
 
-def test_people_graph_case_direction_dedupe(tmp_path):
-    from friday.brain.people import Interaction, PeopleGraph
-    graph = PeopleGraph(tmp_path)
-    first = graph.record(
-        Interaction("Asha", "whatsapp", "told about exam",
-                    direction="sent"),
-        messaging_enabled=True, learning_enabled=True)
-    second = graph.record(
-        Interaction("asha", "whatsapp", "told about exam",
-                    direction="told_them"),
-        messaging_enabled=True, learning_enabled=True)
-    assert first == second
-    assert graph.for_person("ASHA")[0].direction == "told_them"
-    assert len(graph.people()) == 1
+def test_people_knowledge_case_direction_dedupe(tmp_path):
+    # Wired PeopleKnowledge: re-import dedupes, direction
+    # distinguishes told/heard.
+    from friday.memory_import import PeopleKnowledge, parse_bytes
+    wa = ("12/01/2026, 10:00 am - Asha: told about exam\n"
+          "12/01/2026, 10:01 am - Alex Example: thanks\n")
+    parsed = parse_bytes(wa.encode(), "WhatsApp Chat with Asha.txt")
+    people = PeopleKnowledge(tmp_path, self_name="Alex Example")
+    out = people.import_conversation(parsed.conversations[0],
+                                     "whatsapp", consent=True)
+    assert out["imported"] == 2
+    again = people.import_conversation(parsed.conversations[0],
+                                       "whatsapp", consent=True)
+    assert again["imported"] == 0 and again["duplicates"] == 2
+    told = people.told_whom(person="asha", topic="exam")
+    assert told and told[0]["direction"] == "told_self"
+    names = [p["name"] for p in people.people()["people"]]
+    assert names.count("Asha") == 1
+
 
 
 def test_embedding_ab_harness():
@@ -426,15 +431,6 @@ def test_mechanisms():
     assert exact_approval_binding("pay", 10) != \
         exact_approval_binding("pay", 11)
 
-
-def test_promoted_capability_no_fake_success():
-    from types import SimpleNamespace
-    from friday.capabilities.registry import PromotedCapability
-    cap = PromotedCapability(SimpleNamespace(
-        proposed_id="x", confidence=0.9, affordance=None))
-    result = asyncio.run(cap.execute({}, None))
-    assert not result.is_success
-    assert not cap.verify(result, None)
 
 
 def test_cli_escalation_adapter():

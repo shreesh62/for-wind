@@ -267,6 +267,12 @@ class OpenAIAdapter:
             "messages": messages,
             "stream": bool(stream),
         }
+        # Short factual answers at provider-default temperature
+        # (~1.0) garble low-resource languages (measured live:
+        # Hinglish/Marathi word salad). Answer/classifier roles
+        # sample cool; planner/coder keep provider defaults.
+        if role in (Role.ANSWER, Role.CLASSIFIER):
+            payload["temperature"] = 0.2
         cap = max_tokens if max_tokens is not None \
             else int(budget["max_tokens"])
         if cap > 0:

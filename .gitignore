@@ -1,10 +1,5 @@
-# Playwright
+# Node (Tauri shell)
 node_modules/
-/test-results/
-/playwright-report/
-/blob-report/
-/playwright/.cache/
-/playwright/.auth/
 
 # Env / secrets
 .env
@@ -35,7 +30,6 @@ baseline.local.json
 friday/benchmarks/capability/baseline.local.json
 
 # Secrets and credential stores
-security/credentials.dat
 # Runtime memory stores (local state, may contain personal data)
 jarvis_memory/
 memory_store/
@@ -47,8 +41,6 @@ logs/
 screenshots/
 *.log
 edge_temp.wav
-test.png
-test_out.txt
 
 # Generated installer dry-run output
 packaging/build-manifest.json

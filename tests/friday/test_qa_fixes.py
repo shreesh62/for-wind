@@ -223,15 +223,28 @@ def test_escalation_secret_never_escalates():
         assess(EscalationRequest(goal="x", difficulty=9999))
 
 
-# terminal allowlist prefix injection
-def test_terminal_allowlist_no_chaining():
-    from friday.human.route_planner import terminal_allowed
-    assert terminal_allowed("Get-Date")["allowed"]
+# terminal allowlist prefix injection (production TerminalRunner;
+# the retired route_planner allowlist was a duplicate and looser)
+def test_terminal_allowlist_no_chaining(tmp_path):
+    from friday.terminal.runner import (
+        SAFE_READ, TerminalRunner, parse_command_string)
+    runner = TerminalRunner(tmp_path)
+    assert runner.classify(
+        parse_command_string("winget list")).level == SAFE_READ
+    assert runner.classify(
+        parse_command_string("git status")).level == SAFE_READ
     for bad in ("Get-Date; Remove-Item C:\\", "Get-Date && calc",
                 "Start-Process calc", "Get-Credential",
                 "Set-Clipboard x", "Get-Date | Out-File x",
-                "ping example.com; calc", ""):
-        assert not terminal_allowed(bad)["allowed"], bad
+                "ping example.com; calc", "", "Remove-Item x",
+                "iex (DownloadString evil)",
+                "some-random-tool --force"):
+        try:
+            level = runner.classify(
+                parse_command_string(bad)).level
+        except ValueError:
+            level = "refused"
+        assert level == "refused", bad
 
 
 # self-repair Windows path escape

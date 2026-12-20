@@ -435,7 +435,18 @@ class DesktopSurface:
                 })
             except Exception:
                 continue
-        return observation_from_uia(win.window_text(), rows)
+        geometry = {}
+        try:
+            rect = win.rectangle()
+            geometry["window_rect_screen"] = [
+                rect.left, rect.top, rect.width(), rect.height()]
+            # Minimised windows park at (-32000, -32000) on Windows.
+            geometry["window_minimized"] = bool(
+                rect.left <= -30000 or rect.top <= -30000)
+        except Exception:
+            pass
+        return observation_from_uia(win.window_text(), rows,
+                                    geometry=geometry)
 
     def open(self, target: str) -> None:
         # One validated launch path (allowlist in shell_launch):
@@ -473,6 +484,19 @@ class DesktopSurface:
             ctypes.windll.user32.SetCursorPos(point[0], point[1])
 
         with PointerReturn(_get, _set):
+            # Foreground sync: the real pointer travels the same
+            # eased path the virtual cursor draws, then clicks,
+            # then PointerReturn restores the user's position.
+            if element.bounds:
+                from friday.human.pointer_layout import animate_pointer
+                bx, by, bw, bh = element.bounds
+                try:
+                    animate_pointer(
+                        _get, _set,
+                        (int(bx + bw / 2), int(by + bh / 2)),
+                        fast=True)
+                except Exception:
+                    pass  # click_input still lands the action
             matches[0].click_input()
 
     def type_text(self, element: Optional[Element], text: str,

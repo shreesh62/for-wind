@@ -1,0 +1,126 @@
+"""Explicit benchmark CLI: python -m friday.benchmarks [name|all]
+
+These benchmarks measure production subsystems (retrieval routing,
+reflection, skill evolution, failure recovery, capability suites,
+speed) hermetically. They are an opt-in developer/owner entrypoint,
+never imported by the production daemon: running one is a deliberate
+act, and capability scores are reported as unmeasured unless real
+execution evidence exists (scripts/kernel_validation/
+run_capability_benchmarks.py drives those on a real machine).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import tempfile
+from pathlib import Path
+
+NAMES = ("retrieval", "reflection", "skill-evolution", "recovery",
+         "capability", "speed")
+
+
+def _retrieval() -> dict:
+    from friday.benchmarks.retrieval import RetrievalBenchmark
+    return RetrievalBenchmark().run().to_dict()
+
+
+def _reflection() -> dict:
+    from friday.benchmarks.reflection import ReflectionBenchmark
+    return ReflectionBenchmark().run().to_dict()
+
+
+def _skill_evolution() -> dict:
+    from friday.benchmarks.skill_evolution import (
+        SkillEvolutionBenchmark)
+    return SkillEvolutionBenchmark().run().to_dict()
+
+
+def _recovery() -> dict:
+    from friday.benchmarks.recovery import RecoveryBenchmark
+    from friday.kernel.kernel import CognitiveKernel
+    with tempfile.TemporaryDirectory() as tmp:
+        kernel = CognitiveKernel(
+            store_path=str(Path(tmp) / "recovery.jsonl"))
+        return RecoveryBenchmark(kernel).run().to_payload()
+
+
+def _capability() -> dict:
+    """Suite inventory + ratchet baselines. No evidence is invented:
+    domains stay unmeasured until a real run records a score."""
+    from friday.benchmarks.capability import (
+        CompetenceRatchet, all_domain_suites)
+    from friday.benchmarks.capability.domains import (
+        web_independence_suite)
+    from friday.benchmarks.capability.scoring import (
+        score_benchmark, score_domain)
+    from friday.verification.evidence_law import ExecutionEvidence
+    suites = all_domain_suites()
+    empty = ExecutionEvidence()
+    domains = {}
+    for name, benchmarks in sorted(suites.items()):
+        results = tuple(
+            (b, score_benchmark(b, empty)) for b in benchmarks)
+        domains[name] = {
+            "benchmarks": len(benchmarks),
+            "score_without_evidence": score_domain(results),
+            "measured": False,
+        }
+    baseline = (Path(__file__).parent / "capability"
+                / "baseline.json")
+    ratchet = CompetenceRatchet(str(baseline))
+    baselines = {
+        name: {"score": ds.score, "measured": ds.measured}
+        for name, ds in sorted(ratchet.load().items())}
+    verdict = ratchet.check({})
+    return {
+        "domains": domains,
+        "web_independence_benchmarks":
+            len(web_independence_suite()),
+        "baselines": baselines,
+        "ratchet_passed": verdict.passed,
+        "note": "unmeasured until a real-machine run records "
+                "evidence; see scripts/kernel_validation/"
+                "run_capability_benchmarks.py",
+    }
+
+
+def _speed(reps: int) -> dict:
+    from friday.benchmarks.speed import run_benchmarks
+    return run_benchmarks(reps=max(4, reps))
+
+
+_RUNNERS = {
+    "retrieval": lambda reps: _retrieval(),
+    "reflection": lambda reps: _reflection(),
+    "skill-evolution": lambda reps: _skill_evolution(),
+    "recovery": lambda reps: _recovery(),
+    "capability": lambda reps: _capability(),
+    "speed": _speed,
+}
+
+
+def run(name: str = "all", reps: int = 40) -> dict:
+    if name == "all":
+        return {n: _RUNNERS[n](reps) for n in NAMES}
+    if name not in _RUNNERS:
+        raise ValueError(
+            f"unknown benchmark {name!r}; choose from "
+            f"{', '.join(NAMES + ('all',))}")
+    return {name: _RUNNERS[name](reps)}
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Run JARVIS benchmarks (explicit, opt-in).")
+    parser.add_argument("name", nargs="?", default="all",
+                        choices=NAMES + ("all",))
+    parser.add_argument("--reps", type=int, default=40,
+                        help="speed benchmark repetitions")
+    args = parser.parse_args(argv)
+    print(json.dumps(run(args.name, reps=args.reps),
+                     indent=1, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

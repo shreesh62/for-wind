@@ -1,4 +1,4 @@
-# Legacy quarantine + singular architecture (stream B, 2026-12-20)
+# Singular architecture; quarantine resolved (2026-12-20)
 
 One JARVIS: PanelState (profile, paste-key router, conversation,
 profile memory + MemoryBrain) is the composition root. Legacy
@@ -10,74 +10,97 @@ global cwd-relative FridayMemory, no env-key kernel operator,
 and no legacy Playwright/automation resurrection path in
 production wiring.
 
-## Module matrix (recomputed 2026-12-20, static + dynamic/string)
+## Module matrix (after stream B other-quarantine, 2026-12-20)
 
 Entrypoints: main.py, start_jarvis.py, python -m friday.api.server,
 python -m jarvis.api.server, python -m friday.daemon.
-353 production modules (friday/ + jarvis/): 276 reachable,
-1 explicit-CLI-only (friday.benchmarks.speed; hardening.doctor is
-also reachable), 76 quarantined-unreachable. The earlier
-"123 unreachable" count did not include the kernel tree that
-server wiring imports inside functions; AST walk over all
-entrypoints (incl. function-level and string-literal imports)
-is the evidence here. Guard: tests/friday/test_nonvoice_wiring_guard.py
-fails if the unreachable set changes without updating this file.
+288 production modules (friday/ + jarvis/): 276 reachable from
+production entrypoints, 12 explicit-CLI/packaging-only,
+**zero quarantined-unreachable**. Guard:
+tests/friday/test_nonvoice_wiring_guard.py fails on any new dead
+module, on CLI-only drift, and if a retired path resurrects.
 
-### Quarantined packages (zero production inbound; test/library only)
+Explicit entrypoints (justified, never daemon wiring):
 
-| Package | Modules | Classification |
+- `python -m friday.benchmarks [name|all]`: opt-in hermetic
+  measurement of production subsystems (retrieval, reflection,
+  skill evolution, recovery, capability suites, speed).
+  Capability scores stay honest-unmeasured without real-machine
+  evidence; scripts/kernel_validation/run_capability_benchmarks.py
+  is the real-machine driver.
+- `scripts/build_installer.py --dry-run`: packaging gate; imports
+  friday.shell.validate to validate the Tauri shell tree
+  (orb/panel windows, least-privilege capabilities, CSP, signed
+  updater). Placeholder updater pubkey is an owner release
+  warning; any other shell problem fails the dry run.
+
+## Disposition of the former 76 quarantined modules
+
+| Former package | Modules | Disposition |
 |---|---|---|
-| friday.environments | 18 | quarantine: chapter library, superseded by human/windows surface |
-| friday.benchmarks (non-speed) | 8 | quarantine: benchmark library; speed is explicit CLI |
-| friday.domains | 6 | quarantine: capability compositions, no production caller |
-| friday.plugins | 5 | quarantine: marketplace-ready design, not wired; do not claim |
-| friday.resources | 5 | quarantine: resource registry/scheduler library |
-| friday.evolution | 4 | quarantine: frozen per audit direction |
-| friday.goals | 4 | quarantine: goal graph library; panel tasks/scheduler are production |
-| friday.intent | 4 | quarantine: conversation parser is production intent |
-| friday.federation | 3 | quarantine: frozen per audit direction |
-| friday.capabilities contracts/motor/registry | 3 | quarantine: abilities registry is production |
-| friday.background | 2 | quarantine: daemon loops are production background |
-| friday.brain people/memory_import | 2 | quarantine duplicates: memory_import.PeopleKnowledge / MemoryImportStore are wired; delete after porting script/test refs |
-| friday.horizon | 2 | quarantine: long-horizon library |
-| friday.identity | 2 | quarantine: profile store is production identity |
-| friday.shell | 2 | quarantine: shell config validation, packaging-test only |
-| friday.verification engine/evidence_repo | 2 | quarantine: verification publisher is wired, engine is not |
-| friday.actions.browser_factory | 1 | quarantine: safety rule (never wrong-profile desktop) not yet wired into bridge; wire-or-delete decision for operator stream |
-| friday.human.route_planner | 1 | quarantine: fastpath/operator routing is production |
-| friday.perception.contracts | 1 | quarantine |
-| friday.signin.fixtures | 1 | keep explicit test fixture (tests + hard-task script import it) |
+| friday.benchmarks capability/recovery/reflection/retrieval/skill_evolution | 8 | wired as explicit CLI above |
+| friday.shell + validate | 2 | wired into installer dry-run gate |
+| friday.signin.fixtures | 1 | moved to tests/friday/signin/fixtures.py (test-only fixture server; script imports it from tests) |
+| friday.actions.browser_factory | 1 | safety rule ported into friday.bridge.desktop_fallback_allowed + _execute_multi_step (failed CDP for a logged-in-profile goal refuses generic desktop control); duplicate factory deleted |
+| friday.human.route_planner | 1 | deleted duplicate; production routing is profile fastpath + human lanes + operator, terminal allowlist is friday.terminal (stricter); tests ported |
+| friday.environments | 18 | deleted chapter library; human/windows surface is production. Executor exploration hook removed with it; unresolved targets still fail cleanly, never guess |
+| friday.domains | 6 | deleted; abilities registry + operator are production |
+| friday.plugins | 5 | deleted frozen chapter design; not a product feature, do not claim |
+| friday.resources | 5 | deleted; router quota/budget + daemon are production |
+| friday.evolution | 4 | deleted frozen chapter design; skill candidates are recorded events, never auto-promoted |
+| friday.goals | 4 | deleted; panel tasks/scheduler/planner are production |
+| friday.intent | 4 | deleted; conversation parser is production intent |
+| friday.federation | 3 | deleted frozen chapter design |
+| friday.capabilities contracts/motor/registry | 3 | deleted; abilities registry + human executor are production |
+| friday.background | 2 | deleted; daemon loops are production background |
+| friday.brain people/memory_import | 2 | deleted duplicates; wired friday.memory_import PeopleKnowledge/MemoryImportStore; test/script refs ported |
+| friday.horizon | 2 | deleted; scheduler/planner are production |
+| friday.identity | 2 | deleted; profile store is production identity |
+| friday.verification engine/evidence_repo | 2 | deleted facade/store; operator EvidenceVerifier + core ActionVerifier + publisher are production |
+| friday.perception.contracts | 1 | deleted; human perception is production |
 
-### Deleted in stream B (evidence: zero references)
+Chapter tests for deleted packages were deleted with them;
+mixed tests were trimmed to their production coverage (m4/m9
+properties/units/isolation) and duplicate usages ported to the
+wired implementations. Nothing was kept alive by tests alone.
 
-- friday/actions/browser_session.py: legacy Playwright wrapper
-  importing quarantined automation.playwright_manager.
-- friday/actions/profile_clone.py: copied Cookies/Login Data
-  session state into a clone profile; credential-copying dead
-  code, contrary to broker/real-profile design.
-- friday/api/schemas/perception.py: unreferenced schema.
-- Root junk: "pytest - Copy.ini", "New Text Document.txt".
+Earlier stream B deletions (still deleted): legacy Playwright
+browser session, profile cookie/Login Data cloning, dead
+perception schema, root junk files.
 
-GitHub snapshot push cannot represent deletions: these 5 paths
-must be deleted in the integration/push step or they will
-resurrect on GitHub. Local tree is correct.
+## Legacy top-level tree: deleted
 
-### Legacy top-level tree (importable, never production-imported)
+Deleted 2026-12-20: automation/, awareness/, core/, services/,
+plugins/, remote/, security/, server/, ui/, memory/,
+mobile_dashboard/, desktop_tauri/ (duplicate shell; shell/ is
+the packaged Tauri shell), e2e/ + playwright.config.ts + root
+package.json (stock Playwright example), testsprite_tests/,
+wake_words/ (Porcupine assets; wake is LiveKit), config/ +
+config.py, root legacy modules (capabilities.py, memory_core.py,
+vector_memory.py, voice_io.py, wake_word_listener.py,
+jarvis_io.py, personality.py, tts_formatter.py), root ad-hoc
+*_test.py scripts, jarvis_backend.spec (legacy PyInstaller spec;
+packaging/jarvis-daemon.spec is production), ui_patterns.json,
+legacy scripts (taskbar_debug_run, reality_check,
+self_repair_test, start_telegram_relay, test_runtime_fixes)
+and their tests. wake_word_listener.py contained a hard-coded
+Porcupine access key and an owner-machine path: the file is
+deleted, but the key remains in git history and should be
+rotated/revoked by the owner (value not reproduced here).
 
-automation/ (26 py), core/ (14), awareness/ (12), services/ (6),
-plugins/ (5), memory/ (3), server/ (2), ui/ (2), remote/ (2),
-security/ (2), mobile_dashboard/, plus root legacy modules
-(capabilities.py, memory_core.py, vector_memory.py, voice_io.py,
-wake_word_listener.py, *_test.py scripts). Guard test forbids
-friday/jarvis/entrypoint imports of these trees. Deleting the
-whole tree is a separate owner-visible decision (tests still
-reference parts); quarantine is enforced, not just documented.
-start_remote_server.py is a refusal stub (was: legacy server
-behind a hard-coded key). start_friday.py delegates to the
-singular launcher. FRIDAY_ENABLE_LEGACY_PLAYWRIGHT is ignored
-with a warning. Bridge legacy-automation fallback removed.
+Kept top-level, justified: friday/ + jarvis/ (product), shell/
+(packaged Tauri orb/panel), cloudflare-queue/ (laptop-off worker
+design, deploy is an owner account action), packaging/,
+scripts/ (production diagnostics/build), docs/, research/
+(evaluation reports), tests/, root history/design documents
+(stale; not code, not a product claim).
 
-### Compatibility behaviour (honest)
+start_remote_server.py is a refusal stub. start_friday.py
+delegates to the singular launcher. FRIDAY_ENABLE_LEGACY_PLAYWRIGHT
+is ignored with a warning. Bridge legacy-automation fallback
+removed.
+
+## Compatibility behaviour (honest)
 
 - ?token= WS auth still accepted for the existing Tauri client;
   X-API-Key header / Sec-WebSocket-Protocol preferred.

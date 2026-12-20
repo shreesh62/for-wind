@@ -139,40 +139,74 @@ class TestClickSemanticFirst:
         assert res["ok"] is False and "not found" in res["error"].lower()
 
 
-class TestBrowserFactory:
-    def test_desktop_mode_builds_desktop_browser_controller(self, monkeypatch):
-        import friday.actions.browser_factory as bf
-        from friday.actions.browser_strategy import BrowserStrategy, BrowserMode
+class TestDesktopFallbackSafety:
+    """Bridge rule (ported from the retired browser_factory):
+    a failed CDP attach must never degrade to generic desktop
+    control for a logged-in-profile goal, because that drives
+    whatever window is foreground (possibly the wrong profile).
+    """
 
-        strat = BrowserStrategy(mode=BrowserMode.DESKTOP_CONTROL,
-                                reason="locked profile", needs_user_session=True)
-        monkeypatch.setattr(bf, "resolve_browser_strategy", lambda *a, **k: strat)
+    def _bridge(self, monkeypatch, strat):
+        import friday.actions.browser_strategy as bs
+        import friday.operator as op
+        from friday.bridge import FridayBridge
+        monkeypatch.setattr(bs, "resolve_browser_strategy",
+                            lambda *a, **k: strat)
+        bridge = FridayBridge()
+        bridge._get_browser_controller = lambda strategy=None: None
+        bridge._last_browser_error = "cdp unavailable"
+        seen = {}
 
-        class _Desktop:
-            available = True
-            def start(self): return True
-        monkeypatch.setattr(bf, "_build_desktop_controller", lambda: _Desktop())
+        class _Outcome:
+            completed = True
+            summary = "done"
+            created_files = []
 
-        ctrl, strategy = bf.build_browser_for_goal("reply to my dm")
-        assert strategy.mode == BrowserMode.DESKTOP_CONTROL
-        assert isinstance(ctrl, _Desktop)
+        class _Operator:
+            def __init__(self, **kw):
+                seen.update(kw)
+            def run(self, text):
+                return _Outcome()
+        monkeypatch.setattr(op, "Operator", _Operator)
+        return bridge, seen
 
-    def test_cdp_failure_for_session_goal_never_wrong_profile_desktop(self, monkeypatch):
-        import friday.actions.browser_factory as bf
-        from friday.actions.browser_strategy import BrowserStrategy, BrowserMode
-
-        strat = BrowserStrategy(mode=BrowserMode.CDP_LAUNCH, reason="closed",
+    def test_session_goal_cdp_failure_refuses_desktop(self, monkeypatch):
+        from friday.actions.browser_strategy import (
+            BrowserMode, BrowserStrategy)
+        strat = BrowserStrategy(mode=BrowserMode.CDP_LAUNCH,
+                                reason="closed",
                                 needs_user_session=True)
-        monkeypatch.setattr(bf, "resolve_browser_strategy", lambda *a, **k: strat)
-        monkeypatch.setattr(bf, "_build_cdp_controller", lambda *a, **k: None)
-        sentinel = object()
-        monkeypatch.setattr(bf, "_build_desktop_controller", lambda: sentinel)
+        bridge, seen = self._bridge(monkeypatch, strat)
+        out = bridge._execute_multi_step("open my gmail", None)
+        assert out.startswith("Partial:")
+        assert "wrong browser or profile" in out
+        assert seen == {}  # operator never ran on a substitute
 
-        ctrl, strategy = bf.build_browser_for_goal("open my gmail")
-        # Generic desktop drives whatever window is foreground:
-        # for a logged-in-profile goal that could be the wrong
-        # browser/profile, so refuse instead of substituting.
-        assert ctrl is None
+    def test_dedicated_goal_cdp_failure_refuses_desktop(
+            self, monkeypatch):
+        from friday.actions.browser_strategy import (
+            BrowserMode, BrowserStrategy)
+        strat = BrowserStrategy(mode=BrowserMode.CDP_DEDICATED,
+                                reason="explicit fallback",
+                                needs_user_session=False,
+                                is_dedicated_fallback=True)
+        bridge, seen = self._bridge(monkeypatch, strat)
+        out = bridge._execute_multi_step("open a page", None)
+        assert out.startswith("Partial:")
+        assert seen == {}
+
+    def test_public_goal_cdp_failure_may_use_desktop(
+            self, monkeypatch):
+        from friday.actions.browser_strategy import (
+            BrowserMode, BrowserStrategy)
+        strat = BrowserStrategy(mode=BrowserMode.CDP_LAUNCH,
+                                reason="closed",
+                                needs_user_session=False)
+        bridge, seen = self._bridge(monkeypatch, strat)
+        out = bridge._execute_multi_step("open example page", None)
+        assert out.startswith("Completed:")
+        assert seen["browser_strategy"].mode == \
+            BrowserMode.DESKTOP_CONTROL
 
 
 class TestSearch:

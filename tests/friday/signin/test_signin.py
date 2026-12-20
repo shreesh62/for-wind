@@ -310,7 +310,7 @@ playwright = pytest.importorskip("playwright.sync_api")
 
 @pytest.fixture(scope="module")
 def fixture_site():
-    from friday.signin.fixtures import FixtureSite
+    from tests.friday.signin.fixtures import FixtureSite
     site = FixtureSite().start()
     yield site
     site.stop()

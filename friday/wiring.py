@@ -353,36 +353,45 @@ class RouterServiceAdapter:
         return bool(self.keyed_providers())
 
     # -- completion ---------------------------------------------------
-    def complete_text(self, prompt: str, *, role: str = "executor",
+    def complete_text(self, prompt: str = "", *,
+                      role: str = "executor",
                       sensitivity: str = "personal",
                       system_prompt: Optional[str] = None,
-                      command: str = "") -> Any:
+                      command: str = "",
+                      messages: Optional[list] = None,
+                      language: str = "") -> Any:
         from friday.router.providers import Role, Sensitivity
         from friday.router.routing import RouteRequest
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system",
-                             "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
+        if messages is None:
+            messages = []
+            if system_prompt:
+                messages.append({"role": "system",
+                                 "content": system_prompt})
+            messages.append({"role": "user", "content": prompt})
         return self.service.router.execute(
             RouteRequest(role=Role(role),
                          sensitivity=Sensitivity(sensitivity),
-                         command=command), messages)
+                         command=command,
+                         language=language), messages)
 
-    def complete_text_stream(self, prompt: str, *,
+    def complete_text_stream(self, prompt: str = "", *,
                              role: str = "executor",
                              sensitivity: str = "personal",
-                             system_prompt: Optional[str] = None):
+                             system_prompt: Optional[str] = None,
+                             messages: Optional[list] = None,
+                             language: str = ""):
         from friday.router.providers import Role, Sensitivity
         from friday.router.routing import RouteRequest
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system",
-                             "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
+        if messages is None:
+            messages = []
+            if system_prompt:
+                messages.append({"role": "system",
+                                 "content": system_prompt})
+            messages.append({"role": "user", "content": prompt})
         yield from self.service.router.execute_stream(
             RouteRequest(role=Role(role),
-                         sensitivity=Sensitivity(sensitivity)),
+                         sensitivity=Sensitivity(sensitivity),
+                         language=language),
             messages)
 
     async def complete(self, prompt: str, *, capability: Any = None,

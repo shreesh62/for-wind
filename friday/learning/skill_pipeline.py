@@ -6,10 +6,12 @@ capability lifecycle. It consumes the events those subsystems already emit — M
 ``learning.validated`` (a skill has generalized) and M20 ``reflection.skill`` (a
 capability accrued verified low-error experience) — tracks each skill's stage, and
 when a skill carries BOTH signals it emits a single ``skill.candidate`` **proposal**
-offering the skill to the existing M11 evidence-gated ``PromotionPipeline``.
+event. There is no promotion consumer: the chapter evolution pipeline
+was retired unwired, so candidates are recorded on the kernel event
+log for review, never auto-promoted.
 
 Isolation invariant (Req 4.1/4.2, mirroring the M9/M20 rule): this module MUST NOT
-import ``friday.memory.*``, ``friday.competence.*``, or ``friday.evolution.*``, MUST
+import ``friday.memory.*`` or ``friday.competence.*``, MUST
 NOT reference ``FridayMemory``/``MemoryStore``, and MUST NOT call any
 lifecycle/promotion API. Its ONLY side effect is emitting ``skill.candidate`` events
 via ``kernel.publish_event(make_event(...))``. Every handler is defensive and never

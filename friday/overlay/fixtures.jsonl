@@ -1,0 +1,12 @@
+{"schema": "jarvis.progress/1", "seq": 1, "kind": "task_queued", "task_id": "fixture1", "at": 1700000000.0, "data": {"goal": "Open Gmail and find the invoice", "lane": "background", "kind": "operator", "state": "queued"}}
+{"schema": "jarvis.progress/1", "seq": 2, "kind": "task_started", "task_id": "fixture1", "at": 1700000000.2, "data": {"detail": ""}}
+{"schema": "jarvis.progress/1", "seq": 3, "kind": "plan_ready", "task_id": "fixture1", "at": 1700000000.3, "data": {"steps": ["Opening mail.google.com", "Clicking Compose", "Typing in Recipients"], "steps_total": 3}}
+{"schema": "jarvis.progress/1", "seq": 4, "kind": "step_started", "task_id": "fixture1", "at": 1700000000.4, "data": {"index": 0, "label": "Opening mail.google.com", "action": "open", "attempt": 1}}
+{"schema": "jarvis.progress/1", "seq": 5, "kind": "cursor_intent", "task_id": "fixture1", "at": 1700000000.5, "data": {"visible": false, "phase": "moving", "label": "Opening mail.google.com", "reason": "no visible target for this step; progress only", "delivery": "background", "target": null, "highlight": null}}
+{"schema": "jarvis.progress/1", "seq": 6, "kind": "step_done", "task_id": "fixture1", "at": 1700000001.4, "data": {"index": 0, "evidence": "evidence: surface changed", "steps_done": 1, "steps_total": 3}}
+{"schema": "jarvis.progress/1", "seq": 7, "kind": "step_started", "task_id": "fixture1", "at": 1700000001.5, "data": {"index": 1, "label": "Clicking Compose", "action": "click", "attempt": 1}}
+{"schema": "jarvis.progress/1", "seq": 8, "kind": "cursor_intent", "task_id": "fixture1", "at": 1700000001.55, "data": {"visible": true, "phase": "click", "label": "Clicking Compose", "reason": "", "delivery": "background", "target": {"x": 240.0, "y": 310.0}, "highlight": {"x": 180.0, "y": 290.0, "w": 120.0, "h": 40.0}}}
+{"schema": "jarvis.progress/1", "seq": 9, "kind": "step_verifying", "task_id": "fixture1", "at": 1700000002.2, "data": {"index": 1}}
+{"schema": "jarvis.progress/1", "seq": 10, "kind": "waiting_approval", "task_id": "fixture1", "at": 1700000002.4, "data": {"approval_id": "appr1", "detail": "Waiting for your approval"}}
+{"schema": "jarvis.progress/1", "seq": 11, "kind": "approval_decided", "task_id": "fixture1", "at": 1700000005.0, "data": {"approved": true}}
+{"schema": "jarvis.progress/1", "seq": 12, "kind": "task_done", "task_id": "fixture1", "at": 1700000006.0, "data": {"detail": "Done", "verified": true, "steps_done": 3, "steps_total": 3}}

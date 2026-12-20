@@ -144,40 +144,236 @@ class Parsed:
                 "consequential": self.consequential}
 
 
-def detect_language(text: str) -> str:
-    """Language + script, because the answer must mirror both.
-    Marathi and Hindi share Devanagari; marker words separate
-    them. Roman Marathi/Hinglish likewise by marker words, not
-    by assuming English."""
-    if re.search(r"[\u0900-\u097F]", text):
-        marathi = ("म्हणजे", "आहे", "नाही", "काय", "सांग", "माझा",
-                   "माझी", "माझे", "आता", "किती", "केव्हा", "कोण",
-                   "असतं", "असते", "मला", "तू", "निळं", "वाजले",
-                   "करायचं", "हवं", "नको", "आणि")
-        hindi = ("क्या", "क्यों", "कैसे", "मुझे", "मेरा", "मेरी",
-                 "है", "हैं", "कब", "कौन", "बताओ", "सुनाओ", "अभी")
-        mr = sum(1 for w in marathi if w in text)
-        hi = sum(1 for w in hindi if w in text)
-        return "mr-devanagari" if mr > hi else "hi-devanagari"
-    words = set(re.findall(r"[a-z]+", text.lower()))
-    marathi_roman = {"mala", "majha", "majhi", "majhe", "maza",
-                     "sang", "sanga", "asta", "aste", "aahe",
-                     "ahe", "kay", "kiti", "kevha", "vajle",
-                     "mhanje", "nila", "aakash", "ani", "nako",
-                     "pahije", "karaycha", "aata", "aahes", "ahes", "kon"}
-    hinglish = {"kar", "karo", "hai", "hain", "nahi", "mujhe",
-                "baje", "baad", "yaad", "bhejo", "chalu", "band",
-                "kal", "aaj", "mera", "meri", "tum", "kya",
-                "kyun", "kaise", "kitna", "kab", "kaun", "rakho",
-                "batao", "sunao", "samjhao", "aasmaan", "neela",
-                "hota", "hoti", "karna", "chahiye", "bhai", "mat",
-                "kholo", "khol", "dikhao", "lagao", "rakhna"}
-    if len(words & marathi_roman) >= 1 and \
-            len(words & marathi_roman) >= len(words & hinglish):
-        return "mr-roman"
-    if len(words & hinglish) >= 1:
-        return "hinglish"
+# Weighted marker lexicons. Strong markers (2) are function words
+# / verb forms that only occur in that language; weak markers (1)
+# also occur in English or the sibling language (band, sang, mat,
+# kay-as-a-name, ani-as-a-name) and can never decide alone.
+# Spelling variants are first-class: roman Indic has no standard
+# spelling (kyu/kyun, ahe/aahe, ast/asta, kese/kaise).
+_MR_ROMAN_STRONG = {
+    "mala", "majha", "majhi", "majhe", "majhya", "maza", "mazi",
+    "mhanje", "mhanun", "ahe", "aahe", "ahet", "aahet", "aahes",
+    "ahes", "asta", "aste", "astat", "ast", "asata", "asate",
+    "nako", "pahije", "pahijel", "karaycha", "karayche",
+    "karaychi", "kevha", "kiti", "vajle", "vajta", "udya",
+    "aata", "ata", "mag", "tar", "pan", "khup", "jast", "sarvat",
+    "tyamule", "tyabaddal", "baddal", "madhe", "sathi", "pasun",
+    "paryant", "kade", "kadun", "sobat", "barobar", "changla",
+    "changli", "sopa", "sope", "kasa", "kashi", "kase", "kasehi",
+    "kuthe", "kuthun", "konacha", "konachi", "tumhi", "aamhi",
+    "aapan", "tyacha", "tyachi", "tyache", "ticha", "hicha",
+    "yacha", "aajcha", "hawaman", "paus", "chaha", "abhyas",
+    "pariksha", "athvan", "gheu", "ghyava", "karava", "karavi",
+    "banavtat", "banavta", "banavto", "yete", "yeto", "yetat",
+    "dista", "diste", "distat", "hoto", "hote", "hotat", "ughad",
+    "ughadte", "ughadto", "dakhav", "ankhi", "aanakhi", "nantar",
+    "aadhi", "adhi", "nakki", "kadachit", "sahaj", "rojcha",
+    "gharat", "shale", "vel", "veli", "divas", "aathvada",
+    "aathvadyat", "hafte", "shabdant", "shabdat"}
+_MR_ROMAN_WEAK = {"kay", "kon", "sang", "sanga", "ani", "nila",
+                  "aakash", "akash", "karu", "kara", "kar", "ho",
+                  "nahi", "aaj", "paani", "pani", "vaaf", "surya",
+                  "prakash", "rang", "havet", "hava", "vinod",
+                  "mahit", "baghu", "bagh", "de", " ghe", "thev"}
+_HG_ROMAN_STRONG = {
+    "mujhe", "muje", "mera", "meri", "mere", "tumhara", "tumhari",
+    "kyun", "kyu", "kyon", "kaise", "kese", "kaisa", "kaisi",
+    "kitna", "kitni", "kitne", "kaun", "kahan", "kaha", "kabhi",
+    "chahiye", "chahie", "batao", "bata", "batana", "sunao",
+    "samjhao", "samjha", "aasmaan", "asman", "neela", "nila",
+    "hota", "hoti", "hote", "hain", "tha", "thi", "raha", "rahi",
+    "rahe", "gaya", "gayi", "hoga", "hogi", "kyunki", "isliye",
+    "bahut", "bohut", "sabse", "zyada", "jyada", "karna", "karo",
+    "karun", "karne", "mein", "liye", "wala", "wali",
+    "abhi", "phir", "baad", "pehle", "aaj", "kal", "subah",
+    "shaam", "raat", "mausam", "baarish", "barish", "chai",
+    "padhai", "taiyari", "baje", "yaad", "rakho", "rakhna",
+    "bhejo", "kholo", "khol", "dikhao", "lagao", "chalu",
+    "shayad", "shaayad", "accha", "theek", "thik", "bilkul",
+    "zaroor", "jarur", "dhyan", "samajh", "aaya", "aayi",
+    "ubalne", "ubalta", "nikalti", "bhaap", "roshni", "suraj",
+    "hawa", "rang", "aapka", "aapki", "tumhe", "tumko", "uska",
+    "uski", "iska", "iski", "kiska", "kiski", "haftee", "hafte",
+    "dinon", "logon", "baare", "baat", "bolo", "bolna",
+    "rahega", "rahegi", "sahi", "lun", "lu", "lena", "dena"}
+_HG_ROMAN_WEAK = {"kya", "hai", "he", "tum", "aap", "nahi", "mat",
+                  "band", "kar", "ho", "aur", "bhi", "se", "ko",
+                  "ka", "ki", "ke", "par",
+                  "paani", "pani", "kab", "din", "ghar"}
+_EN_STRONG = {
+    "the", "is", "are", "was", "were", "what", "why", "how",
+    "when", "where", "who", "which", "please", "tell", "explain",
+    "should", "would", "could", "does", "did", "because",
+    "coming", "played", "along", "near", "door", "tomorrow",
+    "morning", "today", "friend", "school", "home", "search",
+    "open", "close", "remind", "meeting", "prepare", "buy",
+    "wait", "right", "now", "more",
+    "about", "that", "this", "with", "from", "your", "you",
+    "and", "but", "for", "not", "can", "will", "have", "has"}
+_MR_DEV_STRONG = {
+    "आहे", "आहेत", "असतं", "असते", "असतो", "असतात", "म्हणजे",
+    "म्हणून", "मला", "माझा", "माझी", "माझे", "माझ्या", "सांग",
+    "सांगा", "काय", "किती", "केव्हा", "नको", "पाहिजे", "मध्ये",
+    "आणि", "आणखी", "तर", "पण", "खूप", "जास्त", "सर्वात",
+    "त्यामुळे", "त्याबद्दल", "बद्दल", "साठी", "पासून", "पर्यंत",
+    "कडे", "सोबत", "बरोबर", "चांगला", "सोपी", "सोप्या", "कसा",
+    "कशी", "कसे", "कसं", "कुठे", "कोण", "तुम्ही", "आम्ही",
+    "आपण", "त्याचा", "त्याची", "हवामान", "पाऊस", "चहा",
+    "अभ्यास", "परीक्षा", "परीक्षेची", "आठवण", "घेऊ", "करावा",
+    "बनवतात", "बनवता", "येते", "येतो", "दिसतं", "दिसते",
+    "होतो", "होते", "उघडते", "दाखव", "नंतर", "आधी", "नक्की",
+    "कदाचित", "आता", "उद्या", "वाजले", "वाजता", "करायचं",
+    "करायचे", "हवं", "निळं", "निळा", "माहित", "बघू", "ठेव",
+    "शब्दांत", "आठवड्यात", "विनोद", "मंद", "उकळल्यावर",
+    "वाफ", "पाणी", "हवेत", "विखुरतो", "रोजची"}
+_MR_DEV_WEAK = {"नाही", "हो", "तू", "मी", "आकाश", "रंग", "सूर्य",
+                "प्रकाश", "करू", "करा", "दे", "घर", "दिवस", "वेळ"}
+_HI_DEV_STRONG = {
+    "है", "हैं", "होता", "होती", "होते", "था", "थी", "रहा",
+    "रही", "गया", "गयी", "होगा", "क्या", "क्यों", "कैसे",
+    "कैसा", "कैसी", "कितना", "कितनी", "कौन", "कहाँ", "कहां",
+    "कब", "मुझे", "मेरा", "मेरी", "मेरे", "तुम", "तुम्हारा",
+    "आप", "आपका", "चाहिए", "बताओ", "बता", "सुनाओ", "समझाओ",
+    "नीला", "हवा", "रोशनी", "सूरज", "क्योंकि", "इसलिए", "बहुत",
+    "सबसे", "ज़्यादा", "ज्यादा", "करना", "करो", "करूँ", "करूं",
+    "में", "लिए", "वाला", "वाली", "अभी", "फिर", "बाद", "पहले",
+    "आज", "कल", "सुबह", "शाम", "रात", "मौसम", "बारिश", "चाय",
+    "पढ़ाई", "तैयारी", "बजे", "याद", "रखो", "भेजो", "खोलो",
+    "दिखाओ", "शायद", "अच्छा", "ठीक", "बिल्कुल", "ज़रूर",
+    "ध्यान", "समझ", "आया", "भाप", "उबाल", "आसान", "शब्दों",
+    "हफ़्ते", "हफ्ते", "धीमा", "चुटकुला", "बारे", "बोलो",
+    "नहीं", "पता", "उसका", "इसका", "किसका"}
+_HI_DEV_WEAK = {"का", "की", "के", "को", "से", "पर", "और", "भी",
+                "हो", "आकाश", "रंग", "पानी", "घर", "दिन", "समय"}
+
+# Explicit answer-language/script requests. A request names the
+# language for THIS answer ("marathi madhe sang, why is..."),
+# which beats the language the question itself is written in.
+_EXPLICIT_ROMAN = [
+    (r"\benglish\s+(?:mein|me|madhe|madhye)\b", "en"),
+    (r"\b(?:in|answer in|reply in)\s+english\b", "en"),
+    (r"\bhinglish\s+(?:mein|me|madhe|madhye)\b", "hinglish"),
+    (r"\bmarathi\s+(?:madhe|madhye|mein|me)\b", "mr-roman"),
+    (r"\bhindi\s+(?:mein|me|madhe|madhye)\b", "hinglish"),
+]
+_EXPLICIT_DEV = [
+    (r"अंग्रेज़ी\s*में|अंग्रेजी\s*में|इंग्रजीत", "en"),
+    (r"मराठीत|मराठी\s*मध्ये", "mr-devanagari"),
+    (r"हिंदी\s*में|हिन्दी\s*में", "hi-devanagari"),
+]
+_SCRIPT_REQUEST = [
+    (r"\bdevanagari\s+(?:madhe|madhye|mein|me)\b|देवनागरीत|"
+     r"देवनागरी\s*में", "devanagari"),
+    (r"\broman\s+(?:madhe|madhye|mein|me|script)\b|रोमनमध्ये|"
+     r"रोमन\s*में", "roman"),
+]
+
+
+def explicit_language_request(text: str) -> Optional[str]:
+    """Answer language explicitly requested, or None.
+
+    Script-only requests ("devanagari madhe sang") keep the
+    language of the rest of the text and change only the script.
+    """
+    low = (text or "").lower()
+    for pattern, lang in _EXPLICIT_ROMAN + _EXPLICIT_DEV:
+        if re.search(pattern, low):
+            return lang
+    for pattern, script in _SCRIPT_REQUEST:
+        if re.search(pattern, low):
+            rest = re.sub(pattern, " ", low)
+            rest = re.sub(r"\b(sang|sanga|batao|bolo|jawab|"
+                          r"lih|liha|likho)\b", " ", rest)
+            base = _detect_language_scored(rest)
+            family = ("mr" if base.startswith("mr") else
+                      "hi" if base in ("hinglish", "hi-devanagari")
+                      else "mr")
+            if script == "devanagari":
+                return f"{family}-devanagari"
+            return "mr-roman" if family == "mr" else "hinglish"
+    return None
+
+
+def language_scores(text: str) -> Dict[str, int]:
+    """Weighted marker scores per language/script family."""
+    low = (text or "").lower()
+    roman = re.findall(r"[a-z]+", low)
+    dev = re.findall(r"[\u0900-\u097F]+", text or "")
+    scores = {"en": 0, "hinglish": 0, "mr-roman": 0,
+              "hi-devanagari": 0, "mr-devanagari": 0}
+    for w in roman:
+        if w in _MR_ROMAN_STRONG:
+            scores["mr-roman"] += 2
+        elif w in _MR_ROMAN_WEAK:
+            scores["mr-roman"] += 1
+        if w in _HG_ROMAN_STRONG:
+            scores["hinglish"] += 2
+        elif w in _HG_ROMAN_WEAK:
+            scores["hinglish"] += 1
+        if w in _EN_STRONG:
+            scores["en"] += 2
+    # Verb/postposition suffixes: Marathi -cha/-chi/-che/-la/-le,
+    # -to/-te/-tat; Hindi -ka/-ki/-ke/-ko/-wala, -ta/-ti.
+    for w in roman:
+        if len(w) >= 5 and w.endswith(("cha", "chi", "che",
+                                       "chya", "madhe", "sathi")):
+            scores["mr-roman"] += 1
+        elif len(w) >= 5 and w.endswith(("wala", "wali", "wale")):
+            scores["hinglish"] += 1
+    for w in dev:
+        if w in _MR_DEV_STRONG:
+            scores["mr-devanagari"] += 2
+        elif w in _MR_DEV_WEAK:
+            scores["mr-devanagari"] += 1
+        if w in _HI_DEV_STRONG:
+            scores["hi-devanagari"] += 2
+        elif w in _HI_DEV_WEAK:
+            scores["hi-devanagari"] += 1
+        # Marathi possessive/postposition suffixes on any stem.
+        if len(w) >= 4 and w.endswith(("चा", "ची", "चे", "च्या",
+                                       "ला", "मध्ये", "साठी")):
+            scores["mr-devanagari"] += 1
+    if "ळ" in (text or ""):
+        scores["mr-devanagari"] += 3   # ळ is Marathi-distinctive
+    return scores
+
+
+def _detect_language_scored(text: str) -> str:
+    scores = language_scores(text)
+    dev_words = len(re.findall(r"[\u0900-\u097F]+", text or ""))
+    roman_words = len(re.findall(r"[a-zA-Z]+", text or ""))
+    # Script follows the dominant word count; a couple of quoted
+    # Devanagari words inside a roman sentence stay roman.
+    if dev_words and dev_words > roman_words:
+        return ("mr-devanagari"
+                if scores["mr-devanagari"] > scores["hi-devanagari"]
+                else "hi-devanagari")
+    mr, hg, en = (scores["mr-roman"], scores["hinglish"],
+                  scores["en"])
+    # Indic needs a real frame: one weak collision word (band,
+    # sang, mat, a name) never flips an English sentence.
+    if max(mr, hg) >= 2 and max(mr, hg) >= en:
+        return "mr-roman" if mr > hg else "hinglish"
+    if dev_words and max(scores["mr-devanagari"],
+                         scores["hi-devanagari"]) >= 2:
+        return ("mr-devanagari"
+                if scores["mr-devanagari"] > scores["hi-devanagari"]
+                else "hi-devanagari")
     return "en"
+
+
+def detect_language(text: str) -> str:
+    """Language + script the ANSWER should be in.
+
+    Explicit requests win ("english mein batao..."), then the
+    weighted marker score of the text itself. Marathi and Hindi
+    share Devanagari and much vocabulary; function words, verb
+    forms and suffixes separate them, never a single weak word.
+    """
+    explicit = explicit_language_request(text or "")
+    if explicit:
+        return explicit
+    return _detect_language_scored(text or "")
 
 
 def normalise(text: str) -> str:
@@ -1011,7 +1207,9 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # Remember clause anywhere wins over question shape:
     # "mera naam yaad rakho, main Aarav hun" stores, never asks.
     _rem = re.search(r"\b(yaad rakho|yaad rakhna|remember that|"
-                     r"remember|note kar lo|याद रखो)\b", low)
+                     r"remember|note kar lo|lakshat thev|"
+                     r"lakshat theva|athvan thev|याद रखो|"
+                     r"लक्षात ठेव)\b", low)
     if _rem and not re.search(r"\b(kya|what|do you)\b[^.]*"
                               r"\b(yaad hai|remember)\b", low):
         _before = clean[:_rem.start()].strip(" ,;:")
@@ -1046,8 +1244,13 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.intent, p.confidence = "answer", 0.96
         p.slots["answer_intent"] = "date"
         return p
-    if re.search(r"(मेरा|मेरी|मेरे|मुझे)", low) and re.search(
-            r"(कब|क्या|कौन|कहाँ|कहां)", low):
+    _advice = re.search(
+        r"\b(kya karu|kya karun|kaise|kese|kasa|kashi|how do|"
+        r"how can|slow hai|slow ahe|theek kar|fix)\b|"
+        r"(क्या करूँ|क्या करूं|कैसे|काय करू|कशी|कसा|धीमा है|"
+        r"मंद आहे)", low)
+    if not _advice and re.search(r"(मेरा|मेरी|मेरे|मुझे)", low) \
+            and re.search(r"(कब|क्या|कौन|कहाँ|कहां)", low):
         p.intent, p.confidence = "memory_ask", 0.93
         p.slots["query"] = clean.rstrip("?")
         p.slots["natural_question"] = True
@@ -1063,7 +1266,7 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     _m = re.match(
         r"^(?:what|when|where|which|mera|meri|मेरा|मेरी)\b.*\??$",
         clean, re.I)
-    if _mq is None and _m and re.search(
+    if _mq is None and _m and not _advice and re.search(
             r"\b(my|mera|meri|मेरा|मेरी|मुझे)\b", low) and \
             not re.search(r"\b(open|send|delete|pay|book|download|"
                           r"remind|schedule|turn|browser|email|chrome|"
@@ -1339,7 +1542,22 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     m = re.search(r"\b(?:language|bhasha|भाषा)\b.*?\b(english|hindi|"
                   r"marathi|hinglish)\b", low) or re.search(
         r"\b(hinglish|hindi|marathi|english)\s+(?:mein|me|"
-        r"में)\s+(?:baat|bolo|jawab)", low)
+        r"madhe|madhye|में)\s+(?:baat|bolo|bol|jawab|sang)", low)
+    # Per-answer request ("hindi mein jawab do, aakash nila ka
+    # asta") is a question in a requested language, not a
+    # persistent setting. Only a standing instruction (no topic
+    # beyond the request, or "from now/always/baat karo") sets it.
+    if m and not re.search(
+            r"\b(from now|always|hamesha|baat karo|baat karna|"
+            r"language (set|change)|bhasha badal)\b", low):
+        _rest = re.sub(
+            r"\b(hinglish|hindi|marathi|english|language|bhasha|"
+            r"mein|me|madhe|madhye|jawab|baat|bolo|bol|sang|"
+            r"sanga|batao|do|de|kar|karo|please)\b", " ", low)
+        _rest = re.sub(r"(में|मध्ये|बात|बोलो|जवाब|सांग|बताओ|"
+                       r"मराठीत|हिंदी|मराठी|भाषा)", " ", _rest)
+        if len(re.findall(r"[a-z\u0900-\u097f]{2,}", _rest)) > 2:
+            m = None
     if m:
         p.intent, p.confidence = "settings_set", 0.93
         p.slots.update(field="language", value={
@@ -1565,14 +1783,21 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         return p
 
     # --- follow-ups continue the previous answer, never queue ---
+    # A trailing about-phrase ("aur batao iske baare mein",
+    # "ankhi sang tyabaddal") is still a follow-up, not a new
+    # topic; bare "mag?/phir?/ani?/aur?" likewise.
     if re.fullmatch(
             r"(tell me more( about (that|it))?|more( please)?|"
-            r"aur batao|aur bolo|aur sunao|phir kya|uske baad|"
-            r"uska matlab kya hai|iska matlab kya hai|"
+            r"aur batao|aur bolo|aur sunao|phir kya|phir|aur|"
+            r"uske baad|uska matlab kya hai|iska matlab kya hai|"
             r"what does that mean|why( is that)?|how so|"
-            r"और बताओ|आणि सांग|आणखी सांग|मग काय|"
-            r"ani sang|aanakhi sang|mag kay|continue|"
-            r"go on|elaborate|explain more|detail mein batao)",
+            r"और बताओ|आणि सांग|आणखी सांग|मग काय|मग|आणि|और|"
+            r"ani sang|aanakhi sang|ankhi sang|mag kay|mag|ani|"
+            r"continue|go on|elaborate|explain more|"
+            r"detail mein batao|detail madhe sang)"
+            r"(\s+(iske baare mein|uske baare mein|is baare mein|"
+            r"tyabaddal|yabaddal|त्याबद्दल|याबद्दल|इसके बारे में|"
+            r"उसके बारे में|about (that|it)))?",
             low.rstrip("?")):
         p.intent, p.confidence = "answer", 0.9
         p.slots["answer_intent"] = "question"
@@ -1646,16 +1871,20 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # Subject-first Indic questions (normal voice transcript shape,
     # often no '?'): interrogative marker anywhere + no execute verb
     # is a question, never a queued laptop task.
-    if re.search(r"\b(kyun|kaise|kya|kitna|kitni|kab|kaun|kahan|"
-                 r"sunao|samjhao|sang|sanga|ka|kay|kasa|kiti|"
-                 r"kevha|kon|asta|aste|mhanje)\b", low) and not \
+    if re.search(r"\b(kyun|kyu|kyon|kaise|kese|kaisa|kaisi|"
+                 r"kya|kitna|kitni|kitne|kab|kaun|kahan|kaha|"
+                 r"sunao|samjhao|sang|sanga|ka|kay|kasa|kashi|"
+                 r"kase|kiti|kevha|kon|asta|aste|ast|mhanje|"
+                 r"yete|yeto|banavtat|banavta|karu|karun|"
+                 r"mausam|hawaman|vinod|joke sunao)\b", low) and not \
             _EXECUTE_VERB.search(low) and not _CONSEQUENTIAL.search(low) and not re.search(r"\b(gmail|instagram|whatsapp|email|mail|chrome|youtube|maps|file|folder|check|kholo|open|send|message)\b", low):
         p.intent, p.confidence = "answer", 0.86
         p.slots["answer_intent"] = "question"
         return p
-    if re.search(r"(क्यों|कैसे|क्या|कितना|कितनी|कब|कौन|कहाँ|"
-                 r"का|काय|कसे|किती|केव्हा|कोण|म्हणजे|सांग|बताओ|"
-                 r"सुनाओ|असतं|आहे)", low) and not \
+    if re.search(r"(क्यों|कैसे|कैसा|क्या|कितना|कितनी|कब|कौन|"
+                 r"कहाँ|काय|कसा|कशी|कसे|कसं|किती|केव्हा|कोण|"
+                 r"म्हणजे|सांग|बताओ|सुनाओ|असतं|असते|आहे|येते|"
+                 r"बनवतात|विनोद|चुटकुला|हवामान|मौसम)", low) and not \
             _EXECUTE_VERB.search(low) and not _CONSEQUENTIAL.search(low) and not re.search(r"\b(gmail|instagram|whatsapp|email|mail|chrome|youtube|maps|file|folder|check|kholo|open|send|message)\b", low):
         p.intent, p.confidence = "answer", 0.86
         p.slots["answer_intent"] = "question"

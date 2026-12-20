@@ -246,10 +246,17 @@ SEED_PROVIDERS: List[ProviderSpec] = [
                [Role.CLASSIFIER, Role.EXECUTOR, Role.PLANNER,
                 Role.CODER],
                1048576, quality=0.9),
+            # Image 503 live, text ok. Measured 2026-12-20
+            # language eval: Super-VL is the only fast free
+            # route that answers Hinglish/Marathi (both
+            # scripts) correctly; Lightning garbles them.
+            # ANSWER role + router Indic bonus use it there.
             _m("nvidia/nemotron-3.5-super-vl-120b-a12b",
-               [Role.VISION], 1048576, ("text", "image", "video"), 0.6),  # image 503 live, text ok
+               [Role.VISION, Role.ANSWER], 1048576,
+               ("text", "image", "video"), 0.85),
             _m("qwen/qwen4-35b-a3b",
-               [Role.CODER, Role.PLANNER, Role.VISION],
+               [Role.CODER, Role.PLANNER, Role.VISION,
+                Role.ANSWER],
                1048576, ("text", "image"), quality=0.88),
             _m("z-ai/glm-5.3-flash",
                [Role.EXECUTOR, Role.PLANNER], 1048576,
@@ -367,7 +374,8 @@ SEED_PROVIDERS: List[ProviderSpec] = [
                [Role.CLASSIFIER, Role.EXECUTOR, Role.PLANNER,
                 Role.CODER], 1048576, quality=0.9),
             _m("nvidia/nemotron-3.5-super-vl:free",
-               [Role.VISION], 1048576, ("text", "image"), 0.6),
+               [Role.VISION, Role.ANSWER], 1048576,
+               ("text", "image"), 0.85),
             _m("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
                [Role.CLASSIFIER], quality=0.35),
             _m("google/gemma-4-26b-a4b-it:free",

@@ -102,8 +102,6 @@ class GoalExecutor:
         file_tool=None,
         delivery_gate=None,
         state_cache=None,
-        exploration_engine=None,
-        environment_provider=None,
         permission_gate=None,
         registry=None,
     ) -> None:
@@ -115,15 +113,12 @@ class GoalExecutor:
         # Awareness UIA state cache (production path) — feeds the Accessibility tier
         # of Universal Perception. None on the standalone benchmark runner.
         self._state_cache = state_cache
-        # M23 Req 6 — Exploration on low confidence. When a target cannot be
-        # resolved confidently, the executor invokes this generic ExplorationEngine
-        # over an abstract EnvironmentContract (from environment_provider) instead of
-        # performing a blind action. Both default to None: when unwired the executor
-        # still NEVER guesses — it fails cleanly. Real safe-experiments are therefore
-        # opt-in (inject a live environment_provider) so the live real-action path is
-        # explicit, while the mechanism itself is present and unit-verified.
-        self._exploration_engine = exploration_engine
-        self._environment_provider = environment_provider
+        # An unresolved target fails cleanly: the executor never
+        # guesses a blind click/type. (The chapter exploration
+        # engine was never wired into production and was retired
+        # with the quarantine cleanup; the human operator's
+        # perception/planning loop is the production path for
+        # unknown apps.)
         # Ch 35 — the permission gate is consulted before EVERY dispatched step.
         # It is constructed by default (not opt-in): a gate you have to remember to
         # enable is a gate that withholds nothing. Pass a gate with an approval_fn
@@ -785,13 +780,7 @@ class GoalExecutor:
             t = Target(text=target)
             result = self._run_async(P.click(t, ws))
             if not result.is_success:
-                # M23 Req 6: the resolver could not confidently resolve the target.
-                # Explore (observe -> hypothesize -> safe-experiment -> verify ->
-                # update World Model) instead of a blind action — never guess.
-                if getattr(result, "error_category", "") == "target_not_found":
-                    explored = self._explore_on_low_confidence(target, ctx)
-                    if explored is not None:
-                        return explored
+                # Unresolved target: fail cleanly, never guess.
                 return f"Click failed: {result.error}"
             # M23 verified-success (Req 7): on the live path with a REAL WorldState,
             # success requires an OBSERVED change in the World Model — never inferred
@@ -822,11 +811,7 @@ class GoalExecutor:
             ws = self._build_world_state()
             result = self._run_async(P.type_text(target, ws))
             if not result.is_success:
-                # M23 Req 6: unresolved target -> explore, never blind-type.
-                if getattr(result, "error_category", "") == "target_not_found":
-                    explored = self._explore_on_low_confidence(target, ctx)
-                    if explored is not None:
-                        return explored
+                # Unresolved target: fail cleanly, never blind-type.
                 return f"Type failed: {result.error}"
             # M23 verified-success (Req 7): observed change required on the live path.
             if not self._dry_run and self._worldstate_is_real(ws):
@@ -836,48 +821,6 @@ class GoalExecutor:
             return f"Typed text (via {result.metadata.get('adapter', 'unknown')})"
         except Exception as exc:
             return f"Type failed: {exc}"
-
-    def _explore_on_low_confidence(
-        self, target: str, ctx: ExecutionContext
-    ) -> Optional[str]:
-        """M23 Req 6 — explore an unresolved target instead of a blind action.
-
-        Invoked when the resolver cannot resolve a target above confidence (the
-        primitive returns ``target_not_found``). Drives the generic
-        ``ExplorationEngine`` over an abstract ``EnvironmentContract`` supplied by
-        ``environment_provider`` — Observe → hypothesize → risk-ordered safe
-        experiment → verify → update the World Model. The engine only runs
-        confidence/risk-permitted experiments, so this is never a blind action, and
-        it uses ONLY the abstract contract surface (no app/browser heuristics —
-        Axiom 15).
-
-        Returns a status string when exploration ran (or attempted), or ``None``
-        when no exploration path is wired — in which case the caller reports the
-        clean resolution failure (still no guess). Never raises.
-        """
-        engine = self._exploration_engine
-        provider = self._environment_provider
-        if engine is None or provider is None:
-            return None
-        try:
-            environment = provider()
-        except Exception:  # noqa: BLE001 - provider is best-effort
-            environment = None
-        if environment is None:
-            return None
-        try:
-            outcome = engine.explore(environment)
-        except Exception as exc:  # noqa: BLE001 - exploration must never crash a step
-            note = f"Exploration failed for unresolved target '{target}': {exc}"
-            ctx.step_log.append(f"[explore] {note}")
-            return note
-        note = (
-            f"Explored environment for unresolved target '{target}': "
-            f"{getattr(outcome, 'budget_spent', 0)} safe experiment(s), "
-            f"confidence {getattr(outcome, 'confidence', 0.0):.2f}"
-        )
-        ctx.step_log.append(f"[explore] {note}")
-        return note
 
     @staticmethod
     def _worldstate_is_real(ws) -> bool:

@@ -38,7 +38,7 @@ from friday.profile.credentials import CredentialBroker, InMemoryBackend
 from friday.profile.model import Profile
 from friday.profile.store import ProfileStore
 from friday.signin import SignInExecutor
-from friday.signin.fixtures import FixtureSite
+from tests.friday.signin.fixtures import FixtureSite
 
 EVIDENCE = Path(tempfile.mkdtemp(prefix="jarvis-hard-"))
 REAL_MODELS = False
@@ -276,23 +276,21 @@ def task4_files_undo(ctx) -> dict:
 
 def task5_people(ctx) -> dict:
     t = Task(5, "people recall + message draft + schedule")
-    from friday.brain.people import Interaction, PeopleGraph
-    graph = PeopleGraph(ctx["root"])
-    graph.record(Interaction(
-        person="Fixture Friend", app="whatsapp",
-        direction="they_told_me",
-        summary="Cricket practice moved to Sunday 7 am",
-        ts=time.time()),
-                 messaging_enabled=True, learning_enabled=True)
-    graph.record(Interaction(
-        person="Fixture Friend", app="whatsapp",
-        direction="told_them", summary="I will bring the kit bag",
-        ts=time.time()),
-                 messaging_enabled=True, learning_enabled=True)
-    history = graph.for_person("Fixture Friend")
-    t.check("people graph recall",
+    from friday.memory_import import PeopleKnowledge, parse_bytes
+    wa = ("12/01/2026, 10:00 am - Fixture Friend: Cricket "
+          "practice moved to Sunday 7 am\n"
+          "12/01/2026, 10:01 am - Alex Example: I will bring "
+          "the kit bag\n")
+    parsed = parse_bytes(
+        wa.encode(), "WhatsApp Chat with Fixture Friend.txt")
+    people = PeopleKnowledge(ctx["root"], self_name="Alex Example")
+    people.import_conversation(parsed.conversations[0],
+                               "whatsapp", consent=True)
+    history = people.told_whom(person="Fixture Friend")
+    t.check("people knowledge recall",
             len(history) == 2
-            and "Sunday" in history[0].summary, f"{len(history)} entries")
+            and "Sunday" in history[0]["claim"],
+            f"{len(history)} entries")
     draft = EVIDENCE / "task5-message-draft.txt"
     draft.write_text("Draft (not sent): Sunday 7 am works, I will "
                      "bring the kit bag. See you there.\n")

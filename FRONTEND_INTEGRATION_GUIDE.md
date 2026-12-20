@@ -1,5 +1,13 @@
 # FRIDAY — Frontend Integration Guide
 
+> **Superseded (2026-12-20):** historical snapshot. The legacy
+> top-level tree it describes (incl. `desktop_tauri/`,
+> `mobile_dashboard/`, `core/`, `ui/`) was deleted in stream B
+> other-quarantine; production is `friday/` + `shell/` +
+> `cloudflare-queue/`. See `docs/legacy-quarantine.md` and
+> `README.md` for current state.
+
+
 Everything a frontend engineer needs to build a client (desktop, mobile, web)
 against the FRIDAY backend. The backend contains ALL business logic.
 Frontends are thin clients that consume these APIs.

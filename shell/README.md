@@ -16,12 +16,13 @@ Windows 10).
 
 ```powershell
 cd shell
-npm install
+npm ci   # committed package-lock.json; do not drift versions
 # one-time update signing key (private key stays OUT of git,
 # in a password manager + GitHub Actions secret):
 npm run tauri signer generate -- -w $env:USERPROFILE\.tauri\jarvis.key
 # paste the .pub contents into src-tauri/tauri.conf.json plugins.updater.pubkey
 # replace OWNER/REPO in the updater endpoint with the real repo
+# full sequence: docs/release-signing.md (currently unsigned)
 npm run tauri dev     # orb + panel against a running daemon
 npm run tauri build   # NSIS installer + signed updater artifacts
 ```

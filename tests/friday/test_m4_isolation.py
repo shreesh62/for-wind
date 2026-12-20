@@ -7,16 +7,12 @@ Requirement 6.2 import contract per subsystem:
 
 1. ``friday/safety/*.py`` import ONLY the standard library, ``friday.events*``,
    ``friday.safety*`` (intra-package), and an OPTIONAL guarded ``keyring``. They
-   MUST NOT import memory/competence/learning/resources/identity/cognition.
-2. ``friday/resources/*.py`` import ONLY the standard library, ``friday.events*``,
-   ``friday.kernel.contracts*``, and ``friday.resources*`` (intra-package).
-3. ``friday/identity/*.py`` import ONLY the standard library, ``friday.events*``,
-   and ``friday.identity*`` (intra-package).
-4. ``friday/cognition/state.py`` imports ONLY the standard library and
+   MUST NOT import memory/competence/learning/cognition.
+2. ``friday/cognition/state.py`` imports ONLY the standard library and
    ``friday.events*`` (scoped to state.py — other cognition/ modules such as
    reflection.py legitimately import friday.deliberation).
-5. Every module in the M4 file set carries a 'Ch NN' module docstring.
-6. No hardcoded application/site names or URLs appear anywhere in the M4 file
+3. Every module in the M4 file set carries a 'Ch NN' module docstring.
+4. No hardcoded application/site names or URLs appear anywhere in the M4 file
    set (Axiom 15).
 
 Requirements: 6.1, 6.2, 6.3, 7.3
@@ -43,12 +39,6 @@ _FRIDAY_ROOT = Path(__file__).resolve().parent.parent.parent / "friday"
 # extra top-level modules allowed beyond stdlib). ``friday.events`` is allowed
 # everywhere; each subsystem may also import its own package.
 _SAFETY_ALLOWED_FRIDAY = ("friday.events", "friday.safety")
-_RESOURCES_ALLOWED_FRIDAY = (
-    "friday.events",
-    "friday.kernel.contracts",
-    "friday.resources",
-)
-_IDENTITY_ALLOWED_FRIDAY = ("friday.events", "friday.identity")
 _COGNITION_STATE_ALLOWED_FRIDAY = ("friday.events",)
 
 # keyring is the ONLY optional non-stdlib top-level import permitted (safety).
@@ -75,12 +65,6 @@ _M4_FILE_SET = (
     "safety/policy.py",
     "safety/vault.py",
     "safety/__init__.py",
-    "resources/types.py",
-    "resources/registry.py",
-    "resources/scheduler.py",
-    "resources/__init__.py",
-    "identity/identity.py",
-    "identity/__init__.py",
     "cognition/state.py",
 )
 
@@ -240,8 +224,7 @@ def _boundary_violations(files, allowed_friday, extra_toplevel=()):
 
 def test_safety_imports_only_events_stdlib_and_optional_keyring():
     """friday/safety/*.py import only stdlib + friday.events* + friday.safety* +
-    an optional guarded ``keyring`` — never memory/competence/learning/resources/
-    identity/cognition (Req 6.2)."""
+    an optional guarded ``keyring`` — never memory/competence/learning/cognition (Req 6.2)."""
     safety_dir = _FRIDAY_ROOT / "safety"
     assert safety_dir.exists(), "friday/safety/ not found"
 
@@ -257,49 +240,7 @@ def test_safety_imports_only_events_stdlib_and_optional_keyring():
 
 
 # ---------------------------------------------------------------------------
-# 2. Resources import boundary
-# ---------------------------------------------------------------------------
-
-
-def test_resources_import_only_events_contracts_and_stdlib():
-    """friday/resources/*.py import only stdlib + friday.events* +
-    friday.kernel.contracts* + friday.resources* (Req 6.2)."""
-    resources_dir = _FRIDAY_ROOT / "resources"
-    assert resources_dir.exists(), "friday/resources/ not found"
-
-    violations = _boundary_violations(
-        list(_python_files(resources_dir)),
-        _RESOURCES_ALLOWED_FRIDAY,
-    )
-    assert violations == [], (
-        "Resources import boundary violated:\n"
-        + "\n".join(f"  - {v}" for v in violations)
-    )
-
-
-# ---------------------------------------------------------------------------
-# 3. Identity import boundary
-# ---------------------------------------------------------------------------
-
-
-def test_identity_imports_only_events_and_stdlib():
-    """friday/identity/*.py import only stdlib + friday.events* + friday.identity*
-    (Req 6.2)."""
-    identity_dir = _FRIDAY_ROOT / "identity"
-    assert identity_dir.exists(), "friday/identity/ not found"
-
-    violations = _boundary_violations(
-        list(_python_files(identity_dir)),
-        _IDENTITY_ALLOWED_FRIDAY,
-    )
-    assert violations == [], (
-        "Identity import boundary violated:\n"
-        + "\n".join(f"  - {v}" for v in violations)
-    )
-
-
-# ---------------------------------------------------------------------------
-# 4. Cognitive-state import boundary (scoped to state.py)
+# 2. Cognitive-state import boundary (scoped to state.py)
 # ---------------------------------------------------------------------------
 
 
@@ -323,7 +264,7 @@ def test_cognition_state_imports_only_events_and_stdlib():
 
 
 # ---------------------------------------------------------------------------
-# 5. Chapter docstrings on every M4 module
+# 3. Chapter docstrings on every M4 module
 # ---------------------------------------------------------------------------
 
 
@@ -345,7 +286,7 @@ def test_m4_modules_have_chapter_docstrings(rel_path):
 
 
 # ---------------------------------------------------------------------------
-# 6. No hardcoded URLs or app names in the M4 file set
+# 4. No hardcoded URLs or app names in the M4 file set
 # ---------------------------------------------------------------------------
 
 

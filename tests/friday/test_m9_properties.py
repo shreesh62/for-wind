@@ -1,4 +1,4 @@
-"""M9 — Property-based tests (Hypothesis) for learning/temporal/horizon/background.
+"""M9 — Property-based tests (Hypothesis) for learning/temporal.
 
 Realizes the correctness properties from the M9 design document
 (``.kiro/specs/m9-learning-temporal-background/design.md``) as Hypothesis
@@ -496,14 +496,13 @@ def test_property_10_measurable_improvement_is_real(
 # --------------------------------------------------------------------------- #
 # Property 8 — Determinism
 # --------------------------------------------------------------------------- #
-from friday.horizon import LongHorizonPlanner, Milestone, Project  # noqa: E402
 
 
-def _build_m9_subsystems() -> Tuple[FakeKernel, LearningEngine, DeadlineTracker, LongHorizonPlanner]:
+def _build_m9_subsystems() -> Tuple[FakeKernel, LearningEngine, DeadlineTracker]:
     """Freshly construct and attach the kernel-driven M9 subsystems.
 
     Each call builds a brand-new :class:`FakeKernel` and a fresh set of M9
-    subsystems (``LearningEngine`` / ``DeadlineTracker`` / ``LongHorizonPlanner``)
+    subsystems (``LearningEngine`` / ``DeadlineTracker``)
     with default configuration, attached via ``subscribe`` — exactly the wiring a
     real kernel uses. Replaying an identical event log through two independent
     such sets must produce identical emissions and identical internal state.
@@ -513,20 +512,7 @@ def _build_m9_subsystems() -> Tuple[FakeKernel, LearningEngine, DeadlineTracker,
     engine.attach(kernel)
     deadlines = DeadlineTracker()
     deadlines.attach(kernel)
-    planner = LongHorizonPlanner()
-    planner.attach(kernel)
-    # A registered roadmap so goal/checkpoint events reach a non-empty planner.
-    planner.define_project(
-        Project(
-            id="proj",
-            vision="deterministic vision",
-            milestones=(
-                Milestone(id="m1", text="first"),
-                Milestone(id="m2", text="second", prerequisites=("m1",)),
-            ),
-        )
-    )
-    return kernel, engine, deadlines, planner
+    return kernel, engine, deadlines
 
 
 def _payload_modulo_volatile(payload: dict) -> dict:
@@ -553,7 +539,7 @@ def _emission_fingerprint(kernel: FakeKernel) -> List[Tuple[str, tuple]]:
 
 
 def _internal_state(
-    engine: LearningEngine, deadlines: DeadlineTracker, planner: LongHorizonPlanner
+    engine: LearningEngine, deadlines: DeadlineTracker
 ) -> dict:
     """A comparable snapshot of the M9 subsystems' internal state after replay."""
     return {
@@ -567,7 +553,6 @@ def _internal_state(
         "last_emitted": {
             k: v.value for k, v in sorted(deadlines._last_emitted.items())
         },
-        "planner": planner.checkpoint(),
     }
 
 
@@ -659,7 +644,7 @@ def _m9_event_log(draw: Any) -> List[Tuple[str, dict]]:
 
 def _replay(log: List[Tuple[str, dict]]) -> Tuple[FakeKernel, dict]:
     """Replay an event log through a fresh set of M9 subsystems; return kernel+state."""
-    kernel, engine, deadlines, planner = _build_m9_subsystems()
+    kernel, engine, deadlines = _build_m9_subsystems()
     for event_type, payload in log:
         kernel.publish_event(
             make_event(
@@ -669,7 +654,7 @@ def _replay(log: List[Tuple[str, dict]]) -> Tuple[FakeKernel, dict]:
                 payload=payload,
             )
         )
-    return kernel, _internal_state(engine, deadlines, planner)
+    return kernel, _internal_state(engine, deadlines)
 
 
 @settings(max_examples=150, deadline=None)
@@ -691,7 +676,7 @@ def test_property_8_determinism(log: List[Tuple[str, dict]]) -> None:
     # Identical emitted event types + payloads, in identical order.
     assert _emission_fingerprint(kernel_a) == _emission_fingerprint(kernel_b)
 
-    # Identical internal state across all three kernel-driven subsystems.
+    # Identical internal state across the kernel-driven subsystems.
     assert state_a == state_b
 
 
@@ -701,112 +686,11 @@ def test_property_8_determinism(log: List[Tuple[str, dict]]) -> None:
 import json  # noqa: E402
 
 
-@st.composite
-def _roadmap_projects(draw: Any) -> List[Project]:
-    """Generate a well-formed list of Projects with milestone roadmaps.
-
-    Each project carries an immutable ``vision`` and a tuple of milestones with
-    unique ids (within the project), goal_ids, prerequisites drawn from the
-    project's own milestone ids, and a ``reached`` flag. Project ids are unique
-    across the roadmap so ``define_project`` never clobbers an entry.
-    """
-    project_ids = draw(
-        st.lists(st.text(min_size=1, max_size=6), min_size=1, max_size=4, unique=True)
-    )
-    projects: List[Project] = []
-    for pid in project_ids:
-        vision = draw(st.text(min_size=0, max_size=20))
-        milestone_ids = draw(
-            st.lists(st.text(min_size=1, max_size=6), min_size=0, max_size=5, unique=True)
-        )
-        milestones: List[Milestone] = []
-        for index, mid in enumerate(milestone_ids):
-            text = draw(st.text(min_size=0, max_size=20))
-            goal_ids = tuple(
-                draw(
-                    st.lists(
-                        st.text(min_size=1, max_size=8), min_size=0, max_size=4, unique=True
-                    )
-                )
-            )
-            # Prerequisites reference earlier milestones in this project (if any).
-            earlier = milestone_ids[:index]
-            prerequisites = (
-                tuple(draw(st.lists(st.sampled_from(earlier), max_size=len(earlier), unique=True)))
-                if earlier
-                else ()
-            )
-            reached = draw(st.booleans())
-            milestones.append(
-                Milestone(
-                    id=mid,
-                    text=text,
-                    goal_ids=goal_ids,
-                    prerequisites=prerequisites,
-                    reached=reached,
-                )
-            )
-        projects.append(Project(id=pid, vision=vision, milestones=tuple(milestones)))
-    return projects
 
 
-def _goal_id_set(planner: LongHorizonPlanner) -> set:
-    """The union of every goal id referenced by every milestone in the planner."""
-    ids: set = set()
-    for project in planner._projects.values():
-        for milestone in project.milestones:
-            ids.update(milestone.goal_ids)
-    return ids
 
 
-def _reached_milestone_set(planner: LongHorizonPlanner) -> set:
-    """The set of (project_id, milestone_id) pairs whose milestone is reached."""
-    return {
-        (project.id, milestone.id)
-        for project in planner._projects.values()
-        for milestone in project.milestones
-        if milestone.reached
-    }
 
 
-def _vision_by_project(planner: LongHorizonPlanner) -> dict:
-    """Map each project id to its immutable vision outcome."""
-    return {pid: project.vision for pid, project in planner._projects.items()}
 
 
-@settings(max_examples=200, deadline=None)
-@given(projects=_roadmap_projects())
-def test_property_7_long_horizon_goal_survives_restart(projects: List[Project]) -> None:
-    """Property 7: Long-horizon goal survives restart.
-
-    For any generated roadmap (multiple projects, milestones carrying goal_ids /
-    prerequisites, some reached), ``LongHorizonPlanner.checkpoint()`` followed by a
-    fresh ``LongHorizonPlanner.restore(state)`` reproduces the identical set of goal
-    ids, goal states, and reached milestones, plus each project's immutable vision.
-    The checkpoint state is JSON-serializable and round-trips cleanly.
-
-    Validates: Requirements 3.5, 3.6, 6.1
-    """
-    original = LongHorizonPlanner()
-    for project in projects:
-        original.define_project(project)
-
-    state = original.checkpoint()
-
-    # The checkpoint state must round-trip cleanly through JSON.
-    assert json.loads(json.dumps(state)) == state
-
-    restored = LongHorizonPlanner()
-    restored.restore(state)
-
-    # Identical set of goal ids across all projects/milestones.
-    assert _goal_id_set(restored) == _goal_id_set(original)
-
-    # Identical reached-milestone set (project_id, milestone_id).
-    assert _reached_milestone_set(restored) == _reached_milestone_set(original)
-
-    # Identical immutable vision per project.
-    assert _vision_by_project(restored) == _vision_by_project(original)
-
-    # And the full serialized roadmaps agree (goal states included).
-    assert restored.checkpoint() == state

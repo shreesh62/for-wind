@@ -75,6 +75,55 @@
   select:focus-visible,textarea:focus-visible,summary:focus-visible{
     outline:2px solid var(--accent2)}
   label{font-size:13px;color:var(--muted)}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .progress{height:14px;background:#0d1222;border:1px solid var(--line);
+    border-radius:999px;overflow:hidden;margin:10px 0 6px}
+  .progress>div{height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent2));
+    transition:width .4s ease}
+  .warn{color:var(--warn)}
+  .doctor-check{padding:9px 0;border-bottom:1px solid var(--line)}
+  .doctor-check:last-child{border-bottom:0}
+  .doctor-check .next{color:var(--muted);margin-top:2px}
+  @media (max-width:560px){
+    main{padding:18px 12px 48px}
+    header{gap:12px} #orb{width:64px;height:64px}
+    section{padding:14px}
+    #cmd{min-width:0;flex:1 1 100%}
+    button{min-height:44px}
+    .row>button{flex:1 1 auto}
+    .summary li{flex-direction:column;gap:2px}
+    .summary span{text-align:left}
+    input,select{flex:1 1 100%}
+  .taskcard{border:1px solid var(--line);border-radius:14px;
+    padding:12px 14px;margin:10px 0;background:#0d1222}
+  .taskcard .goal{font-weight:600}
+  .taskcard .meta{color:var(--muted);font-size:13px}
+  .taskcard .now{margin-top:4px}
+  .taskcard .steps{list-style:none;margin:8px 0 0;padding:0;
+    font-size:13.5px}
+  .taskcard .steps li{padding:2px 0;color:var(--muted)}
+  .taskcard .steps li.done{color:var(--ok)}
+  .taskcard .steps li.current{color:var(--text);font-weight:600}
+  .taskcard .steps li.failed{color:var(--err)}
+  .taskcard .bar{height:8px;border-radius:99px;background:#2a3352;
+    margin-top:10px;overflow:hidden}
+  .taskcard .bar>i{display:block;height:100%;border-radius:99px;
+    background:linear-gradient(90deg,var(--accent),var(--accent2));
+    transition:width .4s ease}
+  .taskcard .bar.indeterminate>i{width:38%!important;
+    animation:slide 1.4s ease-in-out infinite alternate}
+  @keyframes slide{from{margin-left:0}to{margin-left:62%}}
+  .taskcard .actions{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+  .taskcard .actions button{padding:7px 14px;font-size:13.5px}
+  .pill{display:inline-block;border:1px solid var(--line);
+    border-radius:99px;padding:1px 9px;font-size:12px;
+    color:var(--accent2);margin-left:6px}
+  .pill.warn{color:var(--warn)} .pill.err{color:var(--err)}
+  .pill.ok{color:var(--ok)}
+  @media (prefers-reduced-motion: reduce){
+    .taskcard .bar.indeterminate>i{animation:none;width:100%!important}
+    .taskcard .bar>i{transition:none}
+  }
   .skip{position:absolute;left:-9999px}.skip:focus{left:12px;top:12px;background:var(--card);color:var(--text);padding:8px;z-index:9}
 </style>
 </head>
@@ -209,6 +258,37 @@
   </section>
 
   <section>
+    <h2>Doctor</h2>
+    <p class="muted">A plain-English health check of sign-in,
+       providers, Chrome, voice models, downloads and safety.
+       It never shows secret values.</p>
+    <div class="row">
+      <button id="doctorBtn" class="ghost">Run doctor check</button>
+    </div>
+    <div id="doctorOut" class="muted" aria-live="polite">
+      Doctor has not run yet.</div>
+    <h2>What Jarvis is doing</h2>
+    <div id="progress" aria-live="polite">
+      <p class="muted">Nothing running right now.</p>
+    </div>
+    <details>
+      <summary>Cursor and progress display</summary>
+      <p class="muted">When Jarvis acts on your laptop, a second
+        cursor shows where it is about to click or type. Your real
+        mouse is never moved for background work. Progress below
+        comes from real steps, never a guessed percentage.</p>
+      <div class="row">
+        <label><input type="checkbox" id="ovEnabled"> Show cursor</label>
+        <label><input type="checkbox" id="ovLabels"> Labels</label>
+        <label><input type="checkbox" id="ovTrail"> Trail</label>
+        <label><input type="checkbox" id="ovReduced"> Reduced motion</label>
+        <button class="ghost" id="ovDemo">Try the cursor demo</button>
+      </div>
+      <p id="ovStatus" class="muted" role="status"></p>
+    </details>
+  </section>
+
+  <section>
     <h2>Tasks</h2>
     <div id="tasks" class="muted">No tasks yet.</div>
   </section>
@@ -285,8 +365,11 @@
   <section>
     <h2>Voice</h2>
     <div id="voiceOut" class="muted">Voice status loading…</div>
+    <div id="downloadOut" aria-live="polite"></div>
     <div class="row">
       <button id="voiceDownload" class="ghost">Download voice models</button>
+      <button id="voiceCancel" class="ghost" hidden>Cancel download</button>
+      <button id="voiceRetry" class="ghost" hidden>Resume download</button>
       <button id="voiceStart" class="ghost">Start listening</button>
       <button id="voiceStop" class="ghost">Stop listening</button>
     </div>
@@ -354,7 +437,9 @@ function drawOrb(t) {
   const [a, b] = COLORS[orbState] || COLORS.idle;
   const speed = {idle:.001, listening:.004, thinking:.006, acting:.005,
                  waiting:.002, error:.008, offline:0}[orbState] ?? .001;
-  const pulse = 1 + Math.sin(t * speed * 6.28) * (orbState === "idle" ? .04 : .1);
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const pulse = reduced ? 1
+    : 1 + Math.sin(t * speed * 6.28) * (orbState === "idle" ? .04 : .1);
   ctx.clearRect(0, 0, 184, 184);
   for (let i = 3; i >= 0; i--) {
     const r = (34 + i * 13) * pulse;
@@ -656,6 +741,9 @@ $("saveKey").onclick = async () => {
   try {
     await refresh();
     $("authBox").hidden = true;
+    runDoctor();
+    api("/api/panel/voice/download").then(r => renderDownload(r.job))
+      .catch(() => {});
     log("Connected.");
   } catch (e) {
     $("authErr").textContent = "That key was rejected. Check it and try again.";
@@ -931,18 +1019,148 @@ $("queueSync").onclick = () => runInto($("opsOut"), "Queue sync",
 $("repairBtn").onclick = () => runInto($("opsOut"), "Repair diagnosis",
   () => api("/api/panel/repair/propose", {method:"POST",
     body: JSON.stringify({error_text: $("repairError").value})}));
+/* --- voice model download: progress, cancel, resume --- */
+const DOWNLOAD_LABELS = {queued: "Waiting", downloading: "Downloading",
+  installed: "Installed", already_present: "Already installed",
+  cancelled: "Cancelled (partial kept)", interrupted: "Interrupted",
+  checksum_failed: "Checksum failed, file quarantined",
+  disk_full: "Not enough disk space", error: "Failed",
+  needs_consent: "Waiting for your consent",
+  unverified_hash: "No pinned checksum"};
+function fmtBytes(n) {
+  if (!n) return "0 MB";
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + " GB";
+  if (n >= 1e6) return Math.round(n / 1e6) + " MB";
+  return Math.max(1, Math.round(n / 1e3)) + " KB";
+}
+function fmtEta(seconds) {
+  if (seconds == null) return "";
+  if (seconds < 60) return "about " + Math.max(1, seconds) + "s left";
+  return "about " + Math.ceil(seconds / 60) + " min left";
+}
+let downloadPoll = null, unverifiedAsked = false;
+function renderDownload(job) {
+  const out = $("downloadOut");
+  if (!job || job.status === "idle") { out.innerHTML = ""; return; }
+  const running = job.status === "running" || job.status === "cancelling";
+  const head = running
+    ? `Downloading voice models: ${job.percent}% ` +
+      `(${fmtBytes(job.bytes_downloaded)} of ${fmtBytes(job.total_bytes)})` +
+      (job.bytes_per_second
+        ? ` at ${fmtBytes(job.bytes_per_second)}/s` : "") +
+      (job.eta_seconds != null ? ", " + fmtEta(job.eta_seconds) : "")
+    : job.status === "done"
+      ? "Voice models downloaded and checksum-verified."
+      : esc(job.detail || ("Download " + job.status));
+  const rows = (job.models || []).map(m =>
+    `<li><b>${esc(m.id)}</b><span>${esc(
+      DOWNLOAD_LABELS[m.status] || m.status)} · ${m.percent}% ` +
+    `(${fmtBytes(m.bytes_downloaded)} of ${fmtBytes(m.total_bytes)})` +
+    (m.detail && m.status !== "installed" &&
+     m.status !== "already_present" && m.status !== "downloading"
+      ? `<br><span class="muted">${esc(m.detail)}</span>` : "") +
+    `</span></li>`).join("");
+  out.innerHTML = `<p>${running || job.status === "done" ? esc(head) : head}</p>`
+    + `<div class="progress" role="progressbar" `
+    + `aria-label="Voice model download progress" aria-valuemin="0" `
+    + `aria-valuemax="100" aria-valuenow="${Math.round(job.percent || 0)}">`
+    + `<div style="width:${Math.min(100, job.percent || 0)}%"></div></div>`
+    + (rows ? `<ul class="summary">${rows}</ul>` : "");
+  $("voiceCancel").hidden = !job.can_cancel;
+  $("voiceRetry").hidden = !job.can_retry;
+  $("voiceRetry").textContent = job.resumable
+    ? "Resume download" : "Retry download";
+  $("voiceDownload").disabled = running;
+}
+async function pollDownload() {
+  try {
+    const r = await api("/api/panel/voice/download");
+    renderDownload(r.job);
+    if (r.job.status === "running" || r.job.status === "cancelling") {
+      downloadPoll = setTimeout(pollDownload, 1000);
+      return;
+    }
+    downloadPoll = null;
+    const results = r.job.results || [];
+    if (!unverifiedAsked &&
+        results.some(r => r.status === "unverified_hash")) {
+      unverifiedAsked = true;
+      if (confirm("Some models have no pinned checksum yet. " +
+          "Download them anyway from their official sources?")) {
+        await startDownload({consent: true, allow_unverified: true});
+        return;
+      }
+    }
+    refreshOps();
+  } catch (e) {
+    downloadPoll = setTimeout(pollDownload, 3000);
+  }
+}
+async function startDownload(body) {
+  try {
+    const r = await api("/api/panel/voice/download",
+      {method: "POST", body: JSON.stringify(body)});
+    renderDownload(r.job);
+    if (downloadPoll) clearTimeout(downloadPoll);
+    downloadPoll = setTimeout(pollDownload, 500);
+  } catch (e) {
+    if (e.status === 409) { pollDownload(); return; }
+    $("downloadOut").innerHTML =
+      `<p class="err">Download could not start: ${esc(e.message)}</p>`;
+  }
+}
 $("voiceDownload").onclick = () => {
-  if (!confirm("Download voice models (about 1.9 GB)?")) return;
-  runInto($("voiceOut"), "Voice download", async () => {
-    const first = (await api("/api/panel/voice/download",
-      {method:"POST", body: JSON.stringify({consent: true,
-        allow_unverified: false})})).results;
-    if (!first.some(r => r.status === "unverified_hash")) return first;
-    if (!confirm("Some models have no pinned checksum yet. " +
-      "Download them anyway from their official sources?")) return first;
-    return (await api("/api/panel/voice/download", {method:"POST",
-      body: JSON.stringify({consent: true,
-        allow_unverified: true})})).results; }); };
+  if (!confirm("Download voice models (about 1.9 GB)? " +
+      "You can cancel anytime and resume where it stopped. " +
+      "Each file is checksum-verified before it is used.")) return;
+  unverifiedAsked = false;
+  startDownload({consent: true, allow_unverified: false});
+};
+$("voiceCancel").onclick = async () => {
+  try {
+    const r = await api("/api/panel/voice/download/cancel",
+      {method: "POST"});
+    renderDownload(r.job);
+    if (!downloadPoll) downloadPoll = setTimeout(pollDownload, 500);
+  } catch (e) {
+    $("downloadOut").innerHTML =
+      `<p class="err">Cancel failed: ${esc(e.message)}</p>`;
+  }
+};
+$("voiceRetry").onclick = () => {
+  // The tap is the consent; partial files resume, damaged
+  // files are replaced, installed files are skipped.
+  unverifiedAsked = false;
+  startDownload({consent: true, allow_unverified: false});
+};
+
+/* --- doctor: plain-English health check --- */
+function renderDoctor(report) {
+  const cls = {ok: "ok", warn: "warn", fail: "err"};
+  const word = {ok: "OK", warn: "Needs attention", fail: "Fix this"};
+  $("doctorOut").innerHTML =
+    `<p class="${cls[report.status] || ""}"><b>${esc(report.summary)}</b></p>`
+    + (report.checks || []).map(c =>
+      `<div class="doctor-check"><b>${esc(c.label || c.name)}</b> `
+      + `<span class="${cls[c.status] || ""}">${esc(word[c.status] || c.status)}</span>`
+      + `<div>${esc(c.detail)}</div>`
+      + (c.next_step
+          ? `<div class="next">Next: ${esc(c.next_step)}</div>` : "")
+      + `</div>`).join("");
+}
+async function runDoctor() {
+  $("doctorBtn").disabled = true;
+  $("doctorOut").textContent = "Running doctor check…";
+  try {
+    const r = await api("/api/panel/doctor");
+    renderDoctor(r.doctor);
+  } catch (e) {
+    $("doctorOut").innerHTML =
+      `<p class="err">Doctor could not run: ${esc(e.message)}</p>`;
+  }
+  $("doctorBtn").disabled = false;
+}
+$("doctorBtn").onclick = runDoctor;
 $("voiceStart").onclick = () => runInto($("voiceOut"), "Start listening",
   () => api("/api/panel/voice/start", {method:"POST"}));
 $("voiceStop").onclick = () => runInto($("voiceOut"), "Stop listening",
@@ -968,7 +1186,145 @@ $("profileSwitch").onclick = async () => {
   await api("/api/panel/profiles/switch", {method:"POST",
     body: JSON.stringify({name: $("profileSwitchName").value})});
   refreshOps(); };
+
+/* --- task progress + virtual cursor settings --- */
+const STATE_WORDS = {queued:"Queued", planning:"Planning",
+  running:"Working", verifying:"Checking it worked",
+  retrying:"Trying again", repairing:"Fixing that",
+  waiting_approval:"Waiting for your approval", blocked:"Blocked",
+  paused:"Paused", cancelling:"Stopping", done:"Done",
+  error:"Something went wrong", denied:"Not allowed",
+  killed:"Stopped", interrupted:"Interrupted",
+  unverified:"Done, but not verified"};
+function elapsedWords(sec) {
+  if (sec == null) return "";
+  if (sec < 60) return Math.round(sec) + "s";
+  return Math.floor(sec / 60) + "m " +
+    String(Math.floor(sec % 60)).padStart(2, "0") + "s";
+}
+function stepMark(st) {
+  return {done:"✓", current:"●", failed:"✕", skipped:"–",
+          pending:"○"}[st] || "○";
+}
+function renderProgress(snap) {
+  const box = $("progress");
+  if (!snap.tasks || !snap.tasks.length) {
+    box.innerHTML = '<p class="muted">Nothing running right now.</p>';
+    return;
+  }
+  box.innerHTML = snap.tasks.map(t => {
+    const warn = ["waiting_approval","blocked","paused"]
+      .includes(t.state);
+    const bad = ["error","denied","killed"].includes(t.state);
+    const pill = `<span class="pill ${warn ? "warn" : bad ? "err"
+      : t.state === "done" ? "ok" : ""}">${
+      esc(STATE_WORDS[t.state] || t.state)}</span>`;
+    const lane = t.lane && t.lane !== "foreground"
+      ? `<span class="pill">${esc(t.lane)}</span>` : "";
+    const queue = t.queue_position
+      ? ` · #${t.queue_position} in queue` : "";
+    const now = t.current_step
+      ? `<div class="now">Now: <b>${esc(t.current_step.label)}</b>${
+          t.next_step ? ` <span class="muted">then ${
+            esc(t.next_step.label)}</span>` : ""}</div>`
+      : t.detail ? `<div class="now">${esc(t.detail)}</div>` : "";
+    const steps = t.steps && t.steps.length
+      ? `<ul class="steps">${t.steps.map(st =>
+          `<li class="${esc(st.status)}">${stepMark(st.status)} ${
+            esc(st.label)}${st.attempts > 1
+            ? ` <span class="muted">(try ${st.attempts})</span>` : ""}${
+            st.evidence && st.status !== "pending"
+            ? `<br><span class="muted">${esc(st.evidence)}</span>` : ""
+          }</li>`).join("")}</ul>` : "";
+    const bar = t.fraction != null
+      ? `<div class="bar" role="progressbar" aria-valuemin="0"
+           aria-valuemax="${t.steps_total}"
+           aria-valuenow="${t.steps_done}"
+           aria-label="${t.steps_done} of ${t.steps_total} steps done">
+           <i style="width:${Math.round(t.fraction * 100)}%"></i></div>
+         <div class="meta">${t.steps_done}/${t.steps_total} steps
+           verified</div>`
+      : ["running","verifying","retrying","repairing","planning"]
+          .includes(t.state)
+        ? `<div class="bar indeterminate" aria-hidden="true"><i></i></div>`
+        : "";
+    const cursorNote = t.cursor && !t.cursor.visible &&
+        t.cursor.reason && ["running","verifying"].includes(t.state)
+      ? `<div class="meta">Cursor hidden: ${esc(t.cursor.reason)}</div>`
+      : "";
+    const actions = [
+      t.can_pause && !t.pause_requested
+        ? `<button class="ghost" data-pause="${esc(t.id)}">Pause</button>` : "",
+      t.can_resume
+        ? `<button class="ghost" data-resume="${esc(t.id)}">Resume</button>` : "",
+      t.can_cancel
+        ? `<button class="ghost" data-cancel="${esc(t.id)}">Cancel</button>` : "",
+    ].join("");
+    return `<article class="taskcard" aria-label="${esc(t.goal)}">
+      <div class="goal">${esc(t.goal)}${pill}${lane}</div>
+      <div class="meta">${esc(t.agent || "JARVIS")} · ${
+        elapsedWords(t.elapsed_s)}${queue}</div>
+      ${now}${steps}${bar}${cursorNote}
+      ${t.error ? `<div class="err">${esc(t.error)}</div>` : ""}
+      ${actions ? `<div class="actions">${actions}</div>` : ""}
+    </article>`;
+  }).join("");
+  for (const [attr, verb] of [["data-cancel","cancel"],
+      ["data-pause","pause"], ["data-resume","resume"]]) {
+    box.querySelectorAll("[" + attr + "]").forEach(el =>
+      el.onclick = async () => {
+        await api("/api/panel/progress/" +
+          el.getAttribute(attr) + "/" + verb, {method: "POST"});
+        refreshProgress();
+      });
+  }
+  if (snap.orb_state) setState(snap.orb_state === "background_busy"
+    ? "acting" : snap.orb_state);
+}
+async function refreshProgress() {
+  try { renderProgress(await api("/api/panel/progress")); }
+  catch (e) {}
+}
+async function refreshOverlay() {
+  try {
+    const r = await api("/api/panel/overlay");
+    const st = r.cursor.settings;
+    $("ovEnabled").checked = !!st.enabled;
+    $("ovLabels").checked = !!st.show_labels;
+    $("ovTrail").checked = !!st.show_trail;
+    $("ovReduced").checked = !!st.reduced_motion ||
+      matchMedia("(prefers-reduced-motion: reduce)").matches;
+    $("ovStatus").textContent = r.service.running
+      ? "Cursor overlay is running on this laptop."
+      : r.service.detail;
+  } catch (e) {}
+}
+async function saveOverlay() {
+  await api("/api/panel/overlay/settings", {method: "PUT",
+    body: JSON.stringify({enabled: $("ovEnabled").checked,
+      show_labels: $("ovLabels").checked,
+      show_trail: $("ovTrail").checked,
+      reduced_motion: $("ovReduced").checked})});
+  refreshOverlay();
+}
+for (const id of ["ovEnabled","ovLabels","ovTrail","ovReduced"])
+  $(id).onchange = saveOverlay;
+$("ovDemo").onclick = async () => {
+  const r = await api("/api/panel/overlay/demo", {method: "POST"});
+  $("ovStatus").textContent = r.detail;
+  refreshProgress();
+};
+refreshProgress();
+refreshOverlay();
+setInterval(refreshProgress, 1200);
+
 refreshOps();
+api("/api/panel/voice/download").then(r => {
+  renderDownload(r.job);
+  if (r.job.status === "running" || r.job.status === "cancelling")
+    downloadPoll = setTimeout(pollDownload, 1000);
+}).catch(() => {});
+runDoctor();
 setInterval(refreshOps, 5000);
 setInterval(() => api("/api/panel/orb").then(r => setState(r.state)).catch(() => {}), 4000);
 </script>

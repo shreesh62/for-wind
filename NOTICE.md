@@ -1,18 +1,42 @@
 # Third-party notices
 
-Updated 2026-12-20 from the requirements, constraints, Linux lock,
-and onboarding model manifest in this repo. Rows marked "verify"
-must be confirmed from installed package metadata before any
-community release. A Windows Python lock and Tauri shell lockfiles
-remain release work.
+JARVIS itself is licensed under the Apache License, Version 2.0;
+see `LICENSE`. Copyright 2026 Shreesh Karande and JARVIS
+contributors. This licence was implemented on the `other-release`
+branch on 2026-12-20 and is reversible until it is merged to
+`master` or a release is published: before either, the maintainer
+can still choose MIT, GPL-3.0, or dual licensing instead. After a
+public release, copies already distributed keep Apache-2.0.
 
-The project licence itself is still the maintainer's decision;
-LICENSE is a placeholder granting nothing. Licence options
-(MIT / Apache-2.0 / GPL-3.0 / dual) are analysed in
-`~/workspace/jarvis/research/nonvoice-d-operator.md` section 5.
-Model weights and external binaries keep their own licences;
-a project licence does not relicense them. Nothing below is
-bundled unless stated; Chrome and vendor CLIs are user-installed.
+Updated 2026-12-20 from the requirements, constraints, Linux and
+Windows Python lock (`requirements-lock-windows.txt`), Linux lock,
+shell `package-lock.json`, and the onboarding model
+manifest in this repo. Licences below were confirmed from package
+metadata / licence files at the exact pinned versions (installed
+metadata or the pinned wheel's `METADATA` + licence file), not
+from memory. Model weights and external binaries keep their own
+licences; the project licence does not relicense them. Nothing
+below is bundled unless stated; Chrome and vendor CLIs are
+user-installed.
+
+## Distribution warning: GPL components in the bundled installer
+
+The project code is Apache-2.0 and every direct runtime
+dependency is permissive (MIT/BSD/Apache-2.0/PSF/HPND), so the
+source distribution is licence-clean. The resolved transitive
+set, however, contains GPL-3.0-or-later components (see
+"Transitive runtime dependencies" below): `mouseinfo` (via
+pyautogui), `phonemizer` and the eSpeak NG library bundled by
+`espeakng-loader` (both via kokoro-onnx). Apache-2.0 is
+compatible with GPL-3.0, so combining them is allowed, but
+distributing a bundled installer (PyInstaller sidecar) that
+includes those components is a GPL distribution event: the
+combined work must then be offered under GPL-3.0 terms with
+corresponding source, or those components must be removed /
+replaced before a bundled community release. Do not describe a
+bundled installer as purely Apache-2.0 while they are inside.
+Installing from source with pip, where the user fetches
+dependencies themselves, does not bundle them.
 
 ## Direct runtime dependencies (`requirements.txt`)
 
@@ -27,9 +51,9 @@ bundled unless stated; Chrome and vendor CLIs are user-installed.
 | playwright | Apache-2.0 (drives user-installed Google Chrome; bundled Chromium is never downloaded or used) | `playwright==1.66.0` |
 | numpy | BSD-3-Clause + bundled components (see package licence files) | `numpy==2.1.3` |
 | psutil | BSD-3-Clause | `psutil==5.9.8` |
-| pyautogui | BSD-3-Clause | `pyautogui==0.9.54` |
+| pyautogui | BSD-3-Clause (but see GPL transitive `mouseinfo`) | `pyautogui==0.9.54` |
 | pywinauto | BSD-3-Clause | `pywinauto==0.6.9` (platform_system == "Windows") |
-| pillow | HPND | `pillow==10.4.0` |
+| pillow | HPND (MIT-CMU in newer metadata) | `pillow==10.4.0` |
 | uiautomation | Apache-2.0 | `uiautomation==2.0.29` (platform_system == "Windows") |
 | pytesseract | Apache-2.0 (Tesseract binary Apache-2.0, user-installed) | `pytesseract==0.3.10` |
 | httpx | BSD-3-Clause | `httpx==0.25.2` |
@@ -43,15 +67,15 @@ bundled unless stated; Chrome and vendor CLIs are user-installed.
 | sounddevice | MIT (PortAudio MIT) | `sounddevice==0.5.6` |
 | livekit-wakeword | Apache-2.0 | `livekit-wakeword==2.1.2` |
 | onnxruntime | MIT | `onnxruntime==1.32.0` |
-| kokoro-onnx | Apache-2.0 | `kokoro-onnx==0.6.1` |
+| kokoro-onnx | MIT (licence file in the 0.6.1 wheel; Kokoro-82M model weights are Apache-2.0, see Models) | `kokoro-onnx==0.6.1` |
 | comtypes | MIT | `comtypes==1.5` (platform_system == "Windows") |
 
-
 Direct runtime pins are constrained by `constraints.txt`; the
-resolved Linux set is `requirements-lock-linux.txt`. Playwright is used
-only to attach over CDP to the user's installed Google Chrome
-(real profile, or the explicitly labelled dedicated fallback);
-no `playwright install` step may download bundled Chromium.
+resolved sets are `requirements-lock-linux.txt` and
+`requirements-lock-windows.txt`. Playwright is used only to
+attach over CDP to the user's installed Google Chrome (real
+profile, or the explicitly labelled dedicated fallback); no
+`playwright install` step may download bundled Chromium.
 
 ## Windows extras (`requirements-windows.txt`)
 
@@ -63,13 +87,56 @@ no `playwright install` step may download bundled Chromium.
 | comtypes | MIT | `comtypes==1.5` (platform_system == "Windows") |
 | keyring | MIT | `keyring==25.5.0` |
 | sounddevice | MIT (PortAudio MIT) | `sounddevice==0.5.6` (platform_system == "Windows") |
-| pycaw | MIT | `pycaw==20240210` (platform_system == "Windows") |
+| pycaw | MIT (licence file in the 20240210 wheel) | `pycaw==20240210` (platform_system == "Windows") |
 | winsdk | MIT (beta pin, flagged) | `winsdk==1.0.0b10` (platform_system == "Windows") |
-| dxcam | verify from installed package metadata before release | `dxcam==0.0.5` (platform_system == "Windows") |
-| windows-capture | verify from installed package metadata before release | `windows-capture==1.5.0` (platform_system == "Windows") |
+| dxcam | MIT, verified 2026-12-20 from the `dxcam==0.0.5` wheel `METADATA` (`License: MIT`) and its bundled `LICENSE` (Copyright (c) 2022 Rain); upstream github.com/ra1nty/DXcam is MIT | `dxcam==0.0.5` (platform_system == "Windows") |
+| windows-capture | MIT, verified 2026-12-20 from the `windows-capture==1.5.0` wheel `METADATA` (`License: MIT`) and its bundled `LICENCE` (Copyright (c) 2023 NiiightmareXD); PyPI 1.5.0 page and github.com/NiiightmareXD/windows-capture state MIT | `windows-capture==1.5.0` (platform_system == "Windows") |
 
-Windows direct pins are exact; a resolved Windows lockfile and
-`dxcam`/`windows-capture` licence verification remain release work.
+Both `dxcam==0.0.5` and `windows-capture==1.5.0` require
+`opencv-python` (unpinned upstream), so OpenCV is a real
+transitive Windows dependency: `opencv-python==5.1.0.95`,
+Apache-2.0 (wheel metadata `License: Apache 2.0`), resolved in
+`requirements-lock-windows.txt`. It is large; replacing the two
+capture backends or pinning/forking them is the way to drop it.
+
+## Transitive runtime dependencies (resolved locks)
+
+From `requirements-lock-windows.txt` (72 packages) and
+`requirements-lock-linux.txt` (77 packages), licences confirmed
+from package metadata at the locked versions on 2026-12-20.
+Permissive unless flagged:
+
+- MIT: annotated-doc, annotated-types, anyio, attrs,
+  charset-normalizer, dlinfo, et-xmlfile, greenlet (MIT AND
+  PSF-2.0), h11, iniconfig (dev), jaraco.classes,
+  jaraco.context, jaraco.functools, more-itertools, mss,
+  onnxruntime, openpyxl, pydantic-core, pyscreeze, pytweening,
+  six, sniffio (MIT OR Apache-2.0), typing-inspection, urllib3.
+- BSD-3-Clause / BSD: click, cloudpickle, httpcore, httpx,
+  idna, itsdangerous (dev), Jinja2 (dev), joblib, MarkupSafe
+  (dev), protobuf, pycparser, pygetwindow, pymsgbox (BSD-3
+  licence file; its PyPI classifier saying GPLv3+ is stale),
+  pyperclip, pyrect, pywin32-ctypes, starlette, Werkzeug (dev).
+- Apache-2.0: flatbuffers, opencv-python (Windows, via dxcam /
+  windows-capture), packaging (Apache-2.0 OR BSD-2-Clause),
+  sortedcontainers (Linux dev chain).
+- PSF-2.0: typing-extensions. cffi: MIT-0. lxml: BSD-3-Clause
+  (plus libxml2/libxslt MIT-style licences in its licence files).
+- **MPL-2.0: certifi** (CA bundle; file-level copyleft,
+  compatible with Apache-2.0 distribution, keep its notices).
+  Hypothesis is also MPL-2.0 but dev-only.
+- **GPL-3.0-or-later: mouseinfo** (via pyautogui, all
+  platforms), **phonemizer** (via kokoro-onnx), and the
+  **eSpeak NG** shared library + data bundled inside
+  `espeakng-loader` (via kokoro-onnx; loader metadata states no
+  licence, eSpeak NG upstream is GPL-3.0-or-later). See the
+  distribution warning above.
+- Linux-only: python3-xlib GPL-2.0 (via pyautogui on Linux),
+  SecretStorage BSD-3-Clause, jeepney MIT (keyring chain).
+  The shipped product targets Windows; a bundled Linux build
+  would add the GPL-2.0 obligation.
+- cryptography (Linux lock, via SecretStorage chain):
+  Apache-2.0 OR BSD-3-Clause.
 
 ## Optional abilities (`requirements-abilities.txt`, consent install)
 
@@ -83,6 +150,19 @@ Windows direct pins are exact; a resolved Windows lockfile and
 | python-docx | MIT | `python-docx==1.1.2` |
 | openpyxl | MIT | `openpyxl==3.1.5` |
 
+Abilities install into a separate venv on consent and are never
+bundled in the installer. Their resolved transitive set on
+Windows/Python 3.12 (uv, 2026-12-20) is: beautifulsoup4,
+certifi, charset-normalizer, click, colorama, colorlog,
+courlan, dateparser, defusedxml, duckdb, et-xmlfile,
+flatbuffers, htmldate, idna, lxml, magika, markdownify,
+markitdown, numpy, omegaconf, onnxruntime,
+opencv-python-headless, openpyxl, packaging, pillow, polars,
+polars-runtime-32, protobuf, pyclipper, python-dateutil, pytz,
+pyyaml, rapidocr, regex, requests, shapely, six, soupsieve,
+tqdm, trafilatura, typing-extensions, tzdata, tzlocal, urllib3.
+Verify each transitive licence from package metadata before
+ever bundling abilities; do not bundle them on this list alone.
 
 Sidecar/external abilities (opt-in, never bundled): Docling MIT
 code + per-model licence check at download; IndicTrans2 MIT;
@@ -122,7 +202,7 @@ the manifest is the exact size/hash record.
 
 | Component | Licence | Notes |
 |---|---|---|
-| Tauri 2 + official plugins | MIT OR Apache-2.0 | orb/panel shell; Cargo.lock/package-lock to commit |
+| Tauri 2 + official plugins | MIT OR Apache-2.0 | orb/panel shell; `shell/package-lock.json` committed 2026-12-20 (@tauri-apps/api 2.13.0, cli 2.13.1, plugin-autostart 2.7.0, plugin-process 2.4.0, plugin-updater 2.14.1, all MIT/Apache-2.0 per lockfile). `shell/src-tauri/Cargo.lock` still to generate on a machine with Cargo (see `docs/release-signing.md`) |
 | PyInstaller | GPL-2.0-or-later with bootloader exception | build-time only; frozen-app distribution permitted |
 | NSIS | zlib/libpng-style | build-time only, via Tauri bundler |
 | SQLite FTS5 (Python stdlib) | public domain | memory search/recall |
@@ -137,3 +217,25 @@ and SearXNG (AGPL embedding), MinerU (custom terms), Marker
 Groq (owner decision). Piper (GPL), pvporcupine and edge-tts were
 dropped earlier. There is no CAPTCHA-solving component; the
 verification-wall handler pauses for the human.
+
+## Mechanism inspiration (no code copied)
+
+The virtual-cursor / task-progress overlay (`friday/overlay/`,
+`docs/overlay-cursor-progress.md`) is an original implementation.
+Mechanisms were studied from the 2026-12-20 Skydive-alternative
+survey (`github-adopt-a-skydive.md` in the research notes) and
+reimplemented from scratch; no source code, assets or text were
+copied from any of these projects:
+
+| Project | Licence | Mechanism studied |
+|---|---|---|
+| DeskDive (lymvista/DeskDive) | MIT OR Apache-2.0 | Overlay excluded from screen capture via display affinity; per-thread DPI awareness contexts |
+| Freefall (walidboulanouar/freefall) | MIT | On-screen companion showing where the agent is about to act |
+| Opensky (saadkamal/opensky) | MIT | Highlighting the candidate control before acting |
+| localdive (EschatiaLabs/localdive) | Apache-2.0 | Optional lightweight overlay; capture origin+scale coordinate mapping (PySide6 shell rejected as heavier than raw Win32 here) |
+| openSkydive (ThinkFlowLab/openSkydive) | Apache-2.0 | One shared protocol-fixture file across daemon/frontend/tests (`friday/overlay/fixtures.jsonl`, JARVIS's own schema) |
+| Jiwa (AryaBandhu/jiwa, v0.9.2; itself an Opensky derivative) | MIT (dual copyright: Aryabandhu/Yashu Developer + Saad Kamal/Opensky) | Glide movement (straight minimum-jerk, max 198ms, segment-contained, abort-per-frame), overlay mark vocabulary (pointer/pulse/numbered badges/padded clamped target box/labels, reduced motion), target re-identification after movement (bounded, fail-closed, approved clicks never follow), hover-disambiguate (right wala)-exact-confirm-re-verify flow; all reimplemented in friday/overlay/ (animation/render/tracking/hover). Its Electron shell, tremor/overshoot humanPath, hands-free send/purchase default, Gemini-Live-first/paid routes and analytics were not adopted |
+
+Electron (Opensky) and Rust/Tauri overlay stacks were explicitly
+not adopted; the Windows shell is stdlib ctypes + GDI layered
+windows, adding no new dependency.

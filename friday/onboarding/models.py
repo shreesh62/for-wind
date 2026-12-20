@@ -214,7 +214,21 @@ def _default_opener(url: str, headers: Dict[str, str]):
     if not resp.geturl().startswith("https://"):
         resp.close()
         raise DownloadError("refusing https downgrade redirect")
-    return resp.status, dict(resp.headers), resp
+
+    def _chunks():
+        # Fixed-size reads, never line iteration: progress and
+        # cancel are checked per chunk, and a binary model with
+        # no newline for megabytes must not arrive as one blob.
+        try:
+            while True:
+                chunk = resp.read(_CHUNK)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            resp.close()
+
+    return resp.status, dict(resp.headers), _chunks()
 
 
 class ModelDownloader:
@@ -254,6 +268,73 @@ class ModelDownloader:
             return (member.is_file() and member.stat().st_size > 0
                     and self._file_ok(spec, dest))
         return self._file_ok(spec, dest)
+
+    def partial_bytes(self, spec: ModelSpec) -> int:
+        """Bytes already on disk that a resume can continue from."""
+        dest = self.dir / spec.filename
+        part = dest.with_name(dest.name + ".part")
+        try:
+            size = part.stat().st_size if part.is_file() else 0
+        except OSError:
+            return 0
+        if spec.exact_bytes is not None and size > spec.exact_bytes:
+            return 0        # over-long part can never resume
+        return size
+
+    def state(self, spec: ModelSpec, *, verify: bool = False) -> dict:
+        """Cheap on-disk state for panel polling / doctor.
+
+        ``verify=False`` stats only (no hashing a 1.6 GB file on
+        every poll): a right-sized file reports ``installed`` with
+        ``hash_verified=False``. ``verify=True`` hashes, so a
+        same-size corrupt file reports ``corrupt``. A wrong-size
+        file is corrupt either way; a ``.part`` is ``partial`` and
+        resumable; a quarantined ``.part.bad`` is reported, never
+        silently treated as installed.
+        """
+        dest = self.dir / spec.filename
+        total = spec.exact_bytes or spec.approx_bytes
+        partial = self.partial_bytes(spec)
+        quarantined = dest.with_name(
+            dest.name + ".part.bad").is_file()
+        present = dest.stat().st_size if dest.is_file() else 0
+        member_missing = bool(
+            spec.required_member
+            and not (self.dir / spec.required_member).is_file())
+        if present:
+            size_ok = (present == spec.exact_bytes
+                       if spec.exact_bytes is not None
+                       else present >= int(spec.approx_bytes * 0.9))
+            if not size_ok:
+                status = "corrupt"
+            elif verify and not self.installed(spec):
+                status = "corrupt"
+            elif member_missing and not verify:
+                # Archive present, extracted member gone: a local
+                # re-extract repairs it, no network needed.
+                status = "corrupt"
+            else:
+                status = "installed"
+        elif partial:
+            status = "partial"
+        elif quarantined:
+            status = "quarantined"
+        else:
+            status = "missing"
+        done = total if status == "installed" else partial
+        return {
+            "id": spec.id, "status": status,
+            "installed": status == "installed",
+            "bytes_present": present, "partial_bytes": partial,
+            "total_bytes": total,
+            "percent": (round(100.0 * done / total, 1)
+                        if total else 0.0),
+            "resumable": bool(partial and status != "installed"),
+            "quarantined": quarantined,
+            "member_missing": member_missing,
+            "hash_verified": bool(verify
+                                  and status == "installed"),
+        }
 
     def _cap(self, spec: ModelSpec) -> int:
         if spec.exact_bytes is not None:
@@ -341,9 +422,37 @@ class ModelDownloader:
                               bytes_downloaded=downloaded)
 
     # -- download -----------------------------------------------------
+    @staticmethod
+    def _cancelled(cancel) -> bool:
+        if cancel is None:
+            return False
+        is_set = getattr(cancel, "is_set", None)
+        return bool(is_set() if callable(is_set) else cancel())
+
+    @staticmethod
+    def _report(progress, downloaded: int, total) -> None:
+        if progress is None:
+            return
+        try:
+            progress(downloaded, total)
+        except Exception:
+            pass        # a broken progress sink never kills bytes
+
     def download(self, spec: ModelSpec, *, consent: bool,
                  allow_unverified: bool = False,
+                 progress: Optional[Callable] = None,
+                 cancel=None,
                  _retried: bool = False) -> DownloadResult:
+        """Download one model.
+
+        ``progress(downloaded, total_bytes)`` fires with the
+        resumed byte count first, then per chunk. ``cancel`` is a
+        threading.Event (or callable returning bool) checked
+        before the request and per chunk; cancelling keeps the
+        ``.part`` file so the next attempt resumes instead of
+        restarting. A chunk already being read from the network
+        finishes first (bounded by the socket timeout).
+        """
         if not consent:
             return DownloadResult(
                 "needs_consent",
@@ -380,6 +489,15 @@ class ModelDownloader:
         if spec.exact_bytes is not None and existing > spec.exact_bytes:
             part.unlink()          # over-long part can never resume
             existing = 0
+        total = spec.exact_bytes or spec.approx_bytes
+        self._report(progress, existing, total)
+        if self._cancelled(cancel):
+            return DownloadResult(
+                "cancelled",
+                "download cancelled before it started; "
+                "partial file kept for resume"
+                if existing else "download cancelled",
+                bytes_downloaded=existing)
         try:
             free = self.free_space(self.dir)
         except OSError as exc:
@@ -405,6 +523,12 @@ class ModelDownloader:
                 "interrupted",
                 f"download interrupted ({exc}); partial file kept "
                 "for resume", bytes_downloaded=existing)
+        except Exception as exc:   # TLS / protocol errors
+            return DownloadResult(
+                "interrupted",
+                f"download interrupted ({type(exc).__name__}: "
+                f"{exc}); partial file kept for resume",
+                bytes_downloaded=existing)
         resp_headers = {str(k).lower(): v
                         for k, v in (resp_headers or {}).items()}
         if status == 416:
@@ -416,6 +540,7 @@ class ModelDownloader:
                     "error", "server returned 416 twice; not installed")
             return self.download(spec, consent=consent,
                                  allow_unverified=allow_unverified,
+                                 progress=progress, cancel=cancel,
                                  _retried=True)
         if status not in (200, 206):
             kind = "interrupted" if status >= 500 else "error"
@@ -433,7 +558,8 @@ class ModelDownloader:
                         "error", "bad Content-Range; not installed")
                 return self.download(
                     spec, consent=consent,
-                    allow_unverified=allow_unverified, _retried=True)
+                    allow_unverified=allow_unverified,
+                    progress=progress, cancel=cancel, _retried=True)
         expected_total = spec.exact_bytes
         clen = resp_headers.get("content-length")
         if clen is not None:
@@ -449,6 +575,12 @@ class ModelDownloader:
                 for chunk in stream:
                     if not chunk:
                         continue
+                    if self._cancelled(cancel):
+                        return DownloadResult(
+                            "cancelled",
+                            "download cancelled; partial file "
+                            "kept, resume continues from here",
+                            bytes_downloaded=downloaded)
                     downloaded += len(chunk)
                     if downloaded > cap:
                         fh.close()
@@ -459,6 +591,8 @@ class ModelDownloader:
                             f"({cap} bytes); aborted and quarantined",
                             bytes_downloaded=downloaded)
                     fh.write(chunk)
+                    self._report(progress, downloaded,
+                                 expected_total or total)
         except OSError as exc:
             if exc.errno == errno.ENOSPC:
                 return DownloadResult(
@@ -471,6 +605,12 @@ class ModelDownloader:
                 f"download interrupted ({exc}); resume will "
                 "continue from the partial file",
                 bytes_downloaded=downloaded)
+        except Exception as exc:   # IncompleteRead, TLS, reset...
+            return DownloadResult(
+                "interrupted",
+                f"download interrupted ({type(exc).__name__}: "
+                f"{exc}); resume will continue from the "
+                "partial file", bytes_downloaded=downloaded)
         if expected_total is not None and downloaded < expected_total:
             return DownloadResult(
                 "interrupted",

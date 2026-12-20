@@ -121,6 +121,22 @@ class BridgeResult:
             self.metadata = {}
 
 
+def desktop_fallback_allowed(strategy) -> bool:
+    """May a failed CDP attach degrade to generic desktop control?
+
+    Generic desktop control drives whatever browser window is in
+    the foreground. For a goal that needs the user's logged-in
+    session, or one bound to the dedicated fallback profile, that
+    could silently operate the wrong browser/profile, so the
+    fallback is refused and the failure is reported honestly
+    instead. (Rule ported from the retired
+    friday.actions.browser_factory; the bridge is the singular
+    production caller.)
+    """
+    return not (getattr(strategy, "needs_user_session", False)
+                or getattr(strategy, "is_dedicated_fallback", False))
+
+
 class FridayBridge:
     """Bridges new friday/ architecture to existing Jarvis runtime.
 
@@ -375,9 +391,25 @@ class FridayBridge:
         controller = None
         if strategy.uses_cdp:
             controller = self._get_browser_controller(strategy=strategy)
-            # M23: CDP is an optimization only. If it is unavailable, fall back
-            # to the canonical desktop pipeline (no loss of correctness).
             if controller is None:
+                if not desktop_fallback_allowed(strategy):
+                    # Never substitute generic desktop control for a
+                    # logged-in-profile goal: it drives whatever
+                    # window is foreground, which may be the wrong
+                    # browser/profile. Fail honestly instead.
+                    detail = getattr(self, "_last_browser_error", "")
+                    return (
+                        "Partial: could not attach to your real "
+                        "Chrome profile for this goal, so I did not "
+                        "fall back to generic desktop control (that "
+                        "could drive the wrong browser or profile). "
+                        "Open Chrome, or allow remote debugging at "
+                        "chrome://inspect/#remote-debugging, then "
+                        "retry."
+                        + (f" Detail: {detail}" if detail else ""))
+                # CDP is an optimization only for goals that do not
+                # need a specific session: fall back to the desktop
+                # pipeline (browser as a generic desktop app).
                 strategy = strategy.__class__(
                     mode=BrowserMode.DESKTOP_CONTROL,
                     reason="CDP optimization unavailable — using the desktop "

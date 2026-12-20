@@ -199,17 +199,20 @@ def test_memory_brain_empty_and_negative_limit_recall(tmp_path):
     assert mb.recall("scholarship", limit=-1)["items"] == []
 
 
-def test_people_whitespace_and_secret(tmp_path):
-    from friday.brain.people import Interaction, PeopleGraph
-    pg = PeopleGraph(tmp_path)
-    assert pg.record(
-        Interaction("Asha  Rao", "whatsapp", "likes chai",
-                    "they_told_me"),
-        messaging_enabled=True, learning_enabled=True)
-    assert len(pg.for_person("Asha Rao")) == 1
-    assert pg.record(
-        Interaction("Bob", "whatsapp", "password is hunter2x"),
-        messaging_enabled=True, learning_enabled=True) is None
+def test_people_knowledge_secret_redacted(tmp_path):
+    # Wired PeopleKnowledge redacts secret-looking claims on import.
+    from friday.memory_import import PeopleKnowledge, parse_bytes
+    wa = ("12/01/2026, 10:00 am - Asha Rao: likes chai\n"
+          "12/01/2026, 10:01 am - Bob: password is hunter2x\n"
+          "12/01/2026, 10:02 am - Alex Example: ok\n")
+    parsed = parse_bytes(wa.encode(), "WhatsApp Chat with Asha Rao.txt")
+    people = PeopleKnowledge(tmp_path, self_name="Alex Example")
+    people.import_conversation(parsed.conversations[0], "whatsapp",
+                               consent=True)
+    claims = " ".join(r["claim"] for r in people.told_whom())
+    assert "chai" in claims
+    assert "hunter2x" not in claims
+
 
 
 def test_legacy_store_bounds_corrupt_and_secret(tmp_path):

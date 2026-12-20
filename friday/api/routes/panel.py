@@ -175,6 +175,13 @@ class PanelState:
         self.broker.attach_index(
             profile_dir / "credentials-index.json")
         self.routines = RoutineStore(profile_dir)
+        # Voice-model downloads run as a background job with
+        # progress/cancel/resume; the panel polls its snapshot
+        # instead of holding one request open for gigabytes.
+        from friday.onboarding import DownloadManager
+        self.downloads = DownloadManager(
+            profile_dir / "models",
+            on_complete=self._after_model_download)
         self._load_inbox()
         # Production surface factory (anti-nerf #1): win32-guarded
         # DesktopSurface + CDP real Chrome, honest failure. Tests
@@ -230,12 +237,34 @@ class PanelState:
             return FocusSnapshot(foreground_hwnd=int(hwnd or 0),
                                  cursor=cursor)
         self.focus_guard = FocusGuard(snapshot_fn=_focus_snapshot)
+        # Virtual cursor + task progress overlay (friday.overlay):
+        # one tracker every executor lane reports into, one distinct
+        # JARVIS cursor, native Win32 overlay window on the PC.
+        from friday.overlay import (
+            OverlaySettings, ProgressTracker, VirtualCursor)
+        _overlay_settings = OverlaySettings.from_dict(
+            (self.profile.settings or {}).get("overlay"))
+        if os.getenv("JARVIS_OVERLAY") == "0":
+            _overlay_settings.enabled = False
+        self.progress = ProgressTracker()
+        self.cursor = VirtualCursor(_overlay_settings)
+        from friday.overlay.win32_overlay import Win32OverlayService
+        self.overlay = Win32OverlayService(
+            self.cursor, self.progress)
+        self.progress.add_listener(
+            lambda _event: self.overlay.wake())
+        if production or os.getenv("JARVIS_OVERLAY") == "1":
+            try:
+                self.overlay.start()
+            except Exception:
+                pass  # overlay failure never blocks the panel
         self.operator = (
             HumanOperator(surface, self.gate, routines=self.routines,
                           kill=self.kill, pace_seconds=0.15,
                           lane_router=self.lanes,
                           background_session=self.background,
                           focus_guard=self.focus_guard,
+                          progress=self.progress, cursor=self.cursor,
                           on_orb=lambda s: setattr(
                               self, "orb_state", OrbState(s)))
             if surface is not None else None)
@@ -636,6 +665,126 @@ class PanelState:
         self.voice_autostart = self._maybe_autostart_voice()
         return self.voice_autostart
 
+    def _after_model_download(self, results) -> None:
+        """Download finished with something installed: rewire
+        voice components. Listening itself still follows the
+        toggle/kill/autostart policy; a download alone never
+        opens the microphone. Runs on the download thread."""
+        was_running = bool(
+            self.voice_loop.status().get("running"))
+        if was_running:
+            self.voice_loop.stop()
+        self._wire_voice()
+        self.voice_autostart = (
+            self.voice_loop.start() if was_running
+            else self._maybe_autostart_voice())
+
+    def download_model_states(self, *, verify: bool = False) -> list:
+        """On-disk state of the default voice-model set.
+        ``verify=False`` is stat-only for polling; ``True``
+        hashes, so same-size corruption is caught (doctor)."""
+        from friday.onboarding import (ModelDownloader,
+                                       default_download_specs)
+        downloader = ModelDownloader(self.profile_dir / "models")
+        specs = default_download_specs(
+            language=getattr(self.profile, "language", ""))
+        return [downloader.state(spec, verify=verify)
+                for spec in specs]
+
+    def doctor_view(self) -> dict:
+        """Doctor report from this panel's real facts.
+
+        Blocking work (hashing model files, Chrome discovery)
+        happens here; the route runs it in a threadpool so the
+        event loop never stalls. No secret values are read:
+        auth is a mode, providers are key states only.
+        """
+        import platform as _platform
+        import sys as _sys
+        from friday.hardening.doctor import doctor_report
+        ctx = getattr(self, "_ctx", None)
+        api_key_set = bool(getattr(ctx, "api_key", "")
+                           or os.getenv("REMOTE_API_KEY", ""))
+        if api_key_set:
+            auth_mode, auth_enabled = "key", True
+        elif os.getenv("JARVIS_ALLOW_UNAUTHENTICATED_LOCAL") == "1" \
+                or os.getenv(
+                    "FRIDAY_ALLOW_UNAUTHENTICATED_LOCAL") == "1":
+            auth_mode, auth_enabled = "unauthenticated_local", False
+        else:
+            auth_mode, auth_enabled = "fail_closed_no_key", False
+        bind_host = "127.0.0.1"
+        try:
+            from friday.api.server import resolve_host_port
+            bind_host = resolve_host_port()[0]
+        except Exception:
+            bind_host = (os.getenv("JARVIS_HOST")
+                         or os.getenv("FRIDAY_HOST")
+                         or "127.0.0.1")
+        providers = None
+        try:
+            local_present = getattr(
+                self.router_service.vault, "local_present", {}) or {}
+            providers = [
+                {"id": p.get("id"), "needs_key": p.get("needs_key"),
+                 "local_present": local_present.get(p.get("id")),
+                 "key": {"state": (p.get("key") or {}).get("state"),
+                         "saved": (p.get("key") or {}).get("saved")}}
+                for p in self.router_service.providers_view()]
+        except Exception:
+            providers = None
+        chrome = None
+        try:
+            view = self.chrome_profile_view()
+            selection = view.get("selection") or {}
+            chrome = {
+                "mode": selection.get("mode"),
+                "label": selection.get("label"),
+                "selection_error": view.get("selection_error"),
+                "executable_found":
+                    view.get("chrome_executable_found"),
+                "profiles_found": len(view.get("profiles") or []),
+                "autoconnect_available":
+                    (view.get("autoconnect") or {}).get("available"),
+            }
+        except Exception:
+            chrome = {"mode": "unresolved",
+                      "selection_error": "Chrome profile "
+                                         "discovery failed"}
+        try:
+            voice_models = self.download_model_states(verify=True)
+        except Exception:
+            voice_models = None
+        local_model = False
+        try:
+            detected = (self.local_models or {}).get("detected") or {}
+            local_model = bool(detected)
+        except Exception:
+            pass
+        return doctor_report(
+            bind_host=bind_host,
+            auth_enabled=auth_enabled, auth_mode=auth_mode,
+            telemetry_enabled=False,
+            toggles={key: self.profile.is_enabled(key)
+                     for key in TOGGLES},
+            audit_path=(self.profile_dir / "repair"
+                        / "repair-audit.jsonl"),
+            providers=providers, chrome=chrome,
+            voice_models=voice_models,
+            downloads=self.downloads.snapshot(),
+            kill_tripped=bool(self.kill.tripped),
+            install={
+                "kind": "installer" if getattr(
+                    _sys, "frozen", False) else "source",
+                "python_version": _platform.python_version(),
+                "profile_writable": os.access(
+                    self.profile_dir, os.W_OK),
+                "degraded_notices": list(getattr(
+                    self, "degraded_notices", [])),
+            },
+            local_model=local_model,
+            queue_available=self.cloud_client is not None)
+
     def recall_context(self, query: str) -> str:
         """Core blocks + relevance-gated recall, injected (#8)."""
         parts = []
@@ -681,11 +830,32 @@ class PanelState:
         from friday.conversation.answers import is_personal_question
         return is_personal_question(text)
 
-    def _model_answer(self, text: str) -> str:
-        prompt, sensitivity = self._answer_prompt(text)
+    def _model_answer(self, text: str, *, prev=None,
+                      correction: str = "",
+                      previous_answer: str = "") -> str:
+        messages, sensitivity, language = self._answer_messages(
+            text, prev=prev, correction=correction,
+            previous_answer=previous_answer)
         result = self.router_adapter.complete_text(
-            prompt, role="answer", sensitivity=sensitivity)
+            role="answer", sensitivity=sensitivity,
+            messages=messages, language=language)
         return result.text if getattr(result, "ok", False) else ""
+
+    def _answer_messages(self, text: str, *, prev=None,
+                         correction: str = "",
+                         previous_answer: str = ""):
+        from friday.conversation.answers import (
+            build_answer_messages, is_personal_question)
+        personal = is_personal_question(text) or bool(
+            prev and is_personal_question(prev[0]))
+        return build_answer_messages(
+            text, prev=prev, correction=correction,
+            previous_answer=previous_answer,
+            memory_context=self.recall_context(text)
+            if personal else "",
+            assistant_name=getattr(
+                getattr(self, "profile", None),
+                "assistant_name", "JARVIS") or "JARVIS")
 
     def _answer_prompt(self, text: str):
         from friday.conversation.answers import build_answer_prompt
@@ -700,9 +870,11 @@ class PanelState:
                 "assistant_name", "JARVIS") or "JARVIS")
 
     def _model_answer_stream(self, text: str):
-        prompt, sensitivity = self._answer_prompt(text)
+        messages, sensitivity, language = \
+            self._answer_messages(text)
         yield from self.router_adapter.complete_text_stream(
-            prompt, role="answer", sensitivity=sensitivity)
+            role="answer", sensitivity=sensitivity,
+            messages=messages, language=language)
 
     def voice_answer_stream(self, text: str):
         """Deltas for general questions only; commands, confirms
@@ -731,8 +903,12 @@ class PanelState:
         the paste-key router. Voice transcripts and chat text
         behave identically.
         """
-        def model_answer(question: str) -> str:
-            return self._model_answer(question)
+        def model_answer(question: str, *, prev=None,
+                         correction: str = "",
+                         previous_answer: str = "") -> str:
+            return self._model_answer(
+                question, prev=prev, correction=correction,
+                previous_answer=previous_answer)
 
         result = self.conversation.handle(
             text, session=session, source="voice",
@@ -940,6 +1116,11 @@ class PanelState:
 
     def _run_job(self, job: Job) -> dict:
         """Scheduled work through the governed operator path."""
+        from friday.overlay.wiring import scheduler_job_tracked
+        return scheduler_job_tracked(
+            self.progress, self.cursor, job, self._run_job_inner)
+
+    def _run_job_inner(self, job: Job) -> dict:
         if self.kill.tripped:
             return {"status": "killed",
                     "detail": "kill switch tripped"}
@@ -955,7 +1136,9 @@ class PanelState:
             mapped = steps_for(fast.routine, fast.args)
             if mapped and self.operator is not None:
                 toggle, steps = mapped
-                result = self.operator.run(job.goal, toggle, steps)
+                result = self.operator.run(
+                    job.goal, toggle, steps, lane="background",
+                    task_id=self._scheduled_task_id(job))
                 self.memory.add_event(
                     f"Scheduled: {job.goal} -> {result.status}",
                     kind="scheduled")
@@ -966,8 +1149,9 @@ class PanelState:
                         "detail": self.surface_status}
         plan = self.planner.plan_sync(job.goal)
         if self.operator is not None and plan.steps:
-            result = self.operator.run(job.goal, plan.toggle,
-                                       plan.steps)
+            result = self.operator.run(
+                job.goal, plan.toggle, plan.steps, lane="background",
+                task_id=self._scheduled_task_id(job))
             self.memory.add_event(
                 f"Scheduled: {job.goal} -> {result.status}",
                 kind="scheduled")
@@ -975,6 +1159,12 @@ class PanelState:
         return {"status": "queued",
                 "detail": plan.rationale or
                 "no surface attached on this machine yet"}
+
+    def _scheduled_task_id(self, job) -> str:
+        """Progress card created by scheduler_job_tracked for this
+        job, so operator steps land on the same card."""
+        from friday.overlay.wiring import current_task_id
+        return current_task_id()
 
     def save(self) -> None:
         # Persist onboarded flag with the profile itself.
@@ -1211,6 +1401,20 @@ class TerminalRun(BaseModel):
 
 class OrbUpdate(BaseModel):
     state: str
+
+
+class OverlaySettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: Optional[bool] = None
+    show_labels: Optional[bool] = None
+    show_trail: Optional[bool] = None
+    show_highlight: Optional[bool] = None
+    reduced_motion: Optional[bool] = None
+    capture_excluded: Optional[bool] = None
+    fps: Optional[int] = None
+    idle_hide_s: Optional[float] = None
+    max_arrival_wait_ms: Optional[float] = None
+    fast_routines: Optional[bool] = None
 
 
 class OperatorStep(BaseModel):
@@ -1498,7 +1702,15 @@ def _decide_approval(panel: PanelState, ctx, approval_id: str,
     if decision in ("once", "always") and \
             approval.action.startswith("terminal:"):
         command = approval.action[len("terminal:"):]
-        result = panel.terminal.run_string(command, approved=True)
+        from friday.overlay.wiring import run_terminal_tracked
+        from friday.terminal.runner import parse_command_string
+        try:
+            argv = parse_command_string(command)
+        except ValueError:
+            argv = [command]
+        result = run_terminal_tracked(
+            panel.progress, panel.cursor, panel.terminal, argv,
+            approved=True)
         terminal_result = result.to_dict()
     task_view = None
     if approval.task_id and approval.task_id in panel.tasks:
@@ -1506,7 +1718,9 @@ def _decide_approval(panel: PanelState, ctx, approval_id: str,
         if decision == "deny":
             task.status = "denied"
             task.result = "approval denied"
+            panel.progress.approval_decided(task.id, approved=False)
         elif not panel.kill.tripped:
+            panel.progress.approval_decided(task.id, approved=True)
             _execute_task(panel, ctx, task)
         task_view = task.to_dict()
     panel.persist_inbox()
@@ -1529,6 +1743,14 @@ def build_router(ctx, auth) -> APIRouter:
     @router.get("/setup", dependencies=[Depends(auth)])
     async def get_setup() -> dict:
         return {"setup": panel.setup_checklist()}
+
+    @router.get("/doctor", dependencies=[Depends(auth)])
+    async def get_doctor() -> dict:
+        # Hashing model files + Chrome discovery are blocking;
+        # keep them off the event loop.
+        from starlette.concurrency import run_in_threadpool
+        return {"doctor": await run_in_threadpool(
+            panel.doctor_view)}
 
     @router.put("/profile", dependencies=[Depends(auth)])
     async def update_profile(update: ProfileUpdate) -> dict:
@@ -1837,7 +2059,8 @@ def build_router(ctx, auth) -> APIRouter:
         steps = ([RoutineStep(s.action, s.target, s.text, s.expect)
                   for s in req.steps] if req.steps else None)
         result = panel.operator.run(req.goal, req.toggle, steps)
-        return {"status": result.status, "operator": result.to_dict()}
+        return {"status": result.status, "operator": result.to_dict(),
+                "progress": panel.progress.snapshot()}
 
     @router.get("/routines", dependencies=[Depends(auth)])
     async def list_routines() -> dict:
@@ -1853,6 +2076,10 @@ def build_router(ctx, auth) -> APIRouter:
                 task.status = "killed"
                 task.result = "kill switch tripped"
                 panel.task_ledger.record(task.id, "killed")
+                panel.progress.task_error(
+                    task.id, error="kill switch tripped",
+                    state="killed")
+        panel.cursor.hide(phase="error")
         panel.voice_loop.stop()
         return {"killed": True}
 
@@ -1875,6 +2102,119 @@ def build_router(ctx, auth) -> APIRouter:
         except ValueError:
             raise HTTPException(422, f"unknown orb state: {update.state}")
         return {"state": panel.orb_state.value}
+
+
+    # -- virtual cursor + task progress overlay -------------------------
+    @router.get("/progress", dependencies=[Depends(auth)])
+    async def get_progress() -> dict:
+        return panel.progress.snapshot()
+
+    @router.get("/progress/events", dependencies=[Depends(auth)])
+    async def get_progress_events(since: int = 0) -> dict:
+        return panel.progress.events_since(max(0, since))
+
+    @router.get("/progress/stream", dependencies=[Depends(auth)])
+    async def progress_stream(since: int = 0,
+                              max_seconds: float = 25.0):
+        """SSE replay + live tail.  Panel polls instead (EventSource
+        cannot send the API-key header); Tauri/native clients with
+        headers can stream."""
+        import asyncio as _asyncio
+        import json as _json
+        from fastapi.responses import StreamingResponse
+
+        async def gen():
+            cursor_seq = max(0, since)
+            deadline = time.time() + max(0.1, min(120.0, max_seconds))
+            yield "event: snapshot\ndata: " + _json.dumps(
+                panel.progress.snapshot()) + "\n\n"
+            while time.time() < deadline:
+                batch = panel.progress.events_since(cursor_seq)
+                for event in batch["events"]:
+                    cursor_seq = event["seq"]
+                    yield "data: " + _json.dumps(event) + "\n\n"
+                if batch["gap"]:
+                    yield "event: snapshot\ndata: " + _json.dumps(
+                        panel.progress.snapshot()) + "\n\n"
+                yield ": heartbeat\n\n"
+                await _asyncio.sleep(0.5)
+
+        return StreamingResponse(
+            gen(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-store",
+                     "X-Accel-Buffering": "no"})
+
+    @router.get("/progress/{task_id}", dependencies=[Depends(auth)])
+    async def get_progress_task(task_id: str) -> dict:
+        task = panel.progress.get(task_id)
+        if task is None:
+            raise HTTPException(404, "no such progress task")
+        return {"task": task}
+
+    @router.post("/progress/{task_id}/cancel",
+                 dependencies=[Depends(auth)])
+    async def cancel_progress_task(task_id: str) -> dict:
+        if panel.progress.get(task_id) is None:
+            raise HTTPException(404, "no such progress task")
+        ok = panel.progress.request_cancel(task_id)
+        return {"cancel_requested": ok,
+                "task": panel.progress.get(task_id)}
+
+    @router.post("/progress/{task_id}/pause",
+                 dependencies=[Depends(auth)])
+    async def pause_progress_task(task_id: str) -> dict:
+        if panel.progress.get(task_id) is None:
+            raise HTTPException(404, "no such progress task")
+        ok = panel.progress.request_pause(task_id)
+        return {"pause_requested": ok,
+                "task": panel.progress.get(task_id)}
+
+    @router.post("/progress/{task_id}/resume",
+                 dependencies=[Depends(auth)])
+    async def resume_progress_task(task_id: str) -> dict:
+        if panel.progress.get(task_id) is None:
+            raise HTTPException(404, "no such progress task")
+        ok = panel.progress.request_resume(task_id)
+        return {"resumed": ok, "task": panel.progress.get(task_id)}
+
+    @router.get("/overlay", dependencies=[Depends(auth)])
+    async def get_overlay() -> dict:
+        return {"cursor": panel.cursor.status(),
+                "service": panel.overlay.status(),
+                "progress": panel.progress.snapshot()}
+
+    @router.put("/overlay/settings", dependencies=[Depends(auth)])
+    async def put_overlay_settings(
+            update: OverlaySettingsUpdate) -> dict:
+        from friday.overlay import OverlaySettings
+        merged = dict(panel.cursor.settings.to_dict())
+        for key, value in update.model_dump().items():
+            if value is not None:
+                merged[key] = value
+        panel.cursor.settings = OverlaySettings.from_dict(merged)
+        if not panel.cursor.settings.enabled:
+            panel.cursor.hide()
+        settings = dict(panel.profile.settings or {})
+        settings["overlay"] = panel.cursor.settings.to_dict()
+        panel.profile.settings = settings
+        try:
+            panel.save()
+        except Exception:
+            pass
+        panel.overlay.wake()
+        return {"settings": panel.cursor.settings.to_dict()}
+
+    @router.post("/overlay/demo", dependencies=[Depends(auth)])
+    async def overlay_demo() -> dict:
+        """Safe visual demo: cursor travels to labelled points on
+        the primary monitor and pulses.  Clicks nothing, types
+        nothing, touches no surface."""
+        if panel.kill.tripped:
+            raise HTTPException(409, "kill switch is tripped")
+        task_id = _run_overlay_demo(panel)
+        return {"task_id": task_id,
+                "detail": "demo running: pointing only, "
+                          "no clicks or typing"}
 
     # -- brain: planner, scheduler, memory (slice 4) ---------------------
     @router.post("/brain/plan", dependencies=[Depends(auth)])
@@ -2186,10 +2526,20 @@ def build_router(ctx, auth) -> APIRouter:
         from friday.onboarding import MANIFEST, manifest_view
         from friday.onboarding import ModelDownloader
         downloader = ModelDownloader(panel.profile_dir / "models")
-        view = manifest_view()
-        for item, spec in zip(view["models"], MANIFEST):
-            item["installed"] = downloader.installed(spec)
-        return {"onboarding": view}
+
+        def _view():
+            view = manifest_view()
+            for item, spec in zip(view["models"], MANIFEST):
+                # verified: hashing catches same-size corruption
+                state = downloader.state(spec, verify=True)
+                item["installed"] = state["installed"]
+                item["state"] = state["status"]
+                item["partial_bytes"] = state["partial_bytes"]
+                item["percent"] = state["percent"]
+                item["resumable"] = state["resumable"]
+            return view
+        from starlette.concurrency import run_in_threadpool
+        return {"onboarding": await run_in_threadpool(_view)}
 
     # -- slice 8: escalation, memory import/brain, lanes, hardening --
     @router.get("/escalation", dependencies=[Depends(auth)])
@@ -2465,9 +2815,12 @@ def build_router(ctx, auth) -> APIRouter:
                     "whatsapp_flag": True}
         executor = SignInExecutor(panel.surface, panel.broker,
                                   panel.profile, kill=panel.kill)
-        result = executor.sign_in(
-            req.service, username=req.username,
-            approved=req.approved, background=req.background)
+        from friday.overlay.wiring import signin_tracked
+        result = signin_tracked(
+            panel.progress, panel.cursor, name or req.service,
+            lambda: executor.sign_in(
+                req.service, username=req.username,
+                approved=req.approved, background=req.background))
         return result.to_dict()
 
     @router.post("/signout", dependencies=[Depends(auth)])
@@ -2584,47 +2937,65 @@ def build_router(ctx, auth) -> APIRouter:
                 "tts": built.get("tts_settings") or {},
                 "loop": panel.voice_loop.status()}
 
-    @router.post("/voice/download", dependencies=[Depends(auth)])
-    async def voice_download(req: VoiceDownload) -> dict:
-        from friday.onboarding import (MANIFEST, ModelDownloader,
+    def _download_specs(model_id: str):
+        from friday.onboarding import (MANIFEST,
                                        default_download_specs)
-        downloader = ModelDownloader(panel.profile_dir / "models")
-        # Download-all = default set (auto STT tier only, not the
-        # 50s full model); explicit model_id can fetch any tier.
-        specs = ([s for s in MANIFEST if s.id == req.model_id]
-                 if req.model_id else default_download_specs(
-                     language=getattr(panel.profile, "language", "")))
+        # Download-all = default set (auto STT tier only, not
+        # the full model); explicit model_id can fetch any tier.
+        specs = ([s for s in MANIFEST if s.id == model_id]
+                 if model_id else default_download_specs(
+                     language=getattr(panel.profile,
+                                      "language", "")))
         if not specs:
             raise HTTPException(404, "unknown voice model")
-        def _download_all():
-            results = []
-            for spec in specs:
-                out = downloader.download(
-                    spec, consent=req.consent,
-                    allow_unverified=req.allow_unverified)
-                results.append({
-                    "id": spec.id, "status": out.status,
-                    "detail": getattr(out, "detail", ""),
-                    "bytes_downloaded": getattr(
-                        out, "bytes_downloaded", 0),
-                    "path": getattr(out, "path", "")})
-            return results
-        from starlette.concurrency import run_in_threadpool
-        results = await run_in_threadpool(_download_all)
-        # Only rewire/autostart when something actually became
-        # available. A consent refusal or failed download must not
-        # restart voice or imply setup progressed. Voice itself
-        # remains governed by toggle/kill/autostart policy.
-        if any(r["status"] in ("installed", "already_present")
-               for r in results):
-            was_running = panel.voice_loop.status().get("running")
-            if was_running:
-                panel.voice_loop.stop()
-            panel._wire_voice()
-            panel.voice_autostart = (
-                panel.voice_loop.start() if was_running else
-                panel._maybe_autostart_voice())
-        return {"results": results,
+        return specs
+
+    def _start_download(req: VoiceDownload):
+        """Start/resume the background job; never blocks on
+        bytes. Consent is required on every start, including
+        resume after cancel or a restart."""
+        from friday.onboarding import DownloadBusy
+        specs = _download_specs(req.model_id)
+        try:
+            job = panel.downloads.start(
+                specs, consent=req.consent,
+                allow_unverified=req.allow_unverified)
+        except DownloadBusy:
+            return JSONResponse(
+                {"detail": "a voice model download is already "
+                           "running",
+                 "job": panel.downloads.snapshot(),
+                 "results": panel.downloads.snapshot()["results"]},
+                status_code=409)
+        return {"job": job, "results": job["results"],
+                "components": panel.voice_components["files"]}
+
+    @router.post("/voice/download", dependencies=[Depends(auth)])
+    async def voice_download(req: VoiceDownload):
+        return _start_download(req)
+
+    @router.post("/voice/download/retry",
+                 dependencies=[Depends(auth)])
+    async def voice_download_retry(req: VoiceDownload):
+        # Retry is resume: partial files continue via Range,
+        # damaged files are replaced, installed files are
+        # checksum-checked and skipped.
+        return _start_download(req)
+
+    @router.post("/voice/download/cancel",
+                 dependencies=[Depends(auth)])
+    async def voice_download_cancel() -> dict:
+        job = panel.downloads.cancel()
+        return {"job": job, "results": job["results"]}
+
+    @router.get("/voice/download", dependencies=[Depends(auth)])
+    async def voice_download_status() -> dict:
+        # Pollable progress. Stat-only model states (no hashing
+        # gigabytes per poll), so this stays cheap and never
+        # blocks the event loop meaningfully.
+        job = panel.downloads.snapshot()
+        return {"job": job, "results": job["results"],
+                "models": panel.download_model_states(),
                 "components": panel.voice_components["files"]}
 
     @router.post("/voice/start", dependencies=[Depends(auth)])
@@ -2960,7 +3331,10 @@ def build_router(ctx, auth) -> APIRouter:
         needs = (not decision.allowed) or (
             cls is not None and cls.level == "approval")
         if cls is not None and cls.level == "refused":
-            result = panel.terminal.run_string(req.command)
+            from friday.overlay.wiring import run_terminal_tracked
+            result = run_terminal_tracked(
+                panel.progress, panel.cursor, panel.terminal,
+                argv or [req.command])
             return {"result": result.to_dict()}
         if needs:
             if not decision.allowed and not decision.needs_approval \
@@ -2978,13 +3352,23 @@ def build_router(ctx, auth) -> APIRouter:
             panel.approvals[approval.id] = approval
             panel.orb_state = OrbState.WAITING
             panel.persist_inbox()
+            from friday.overlay.privacy import command_label
+            _tid = panel.progress.create_task(
+                command_label(argv or [req.command]),
+                lane="terminal", kind="terminal")
+            panel.progress.waiting_approval(
+                _tid, approval_id=approval.id,
+                detail="Waiting for your approval")
             return {"result": {
                 "ok": False, "classification": "approval",
                 "detail": "needs exact approval in inbox",
                 "approval_id": approval.id},
                 "approval": approval.to_dict()}
-        result = panel.terminal.run_string(
-            req.command, approved=False, timeout_s=req.timeout_s)
+        from friday.overlay.wiring import run_terminal_tracked
+        result = run_terminal_tracked(
+            panel.progress, panel.cursor, panel.terminal,
+            argv or [req.command], approved=False,
+            timeout_s=req.timeout_s)
         return {"result": result.to_dict()}
 
     return router
@@ -3052,6 +3436,7 @@ def _execute_task(panel: PanelState, ctx, task: PanelTask) -> None:
             return
         task.status = "running"
         panel.task_ledger.record(task.id, "running", task.goal)
+        panel.progress.task_started(task.id)
         try:
             if panel.operator is not None:
                 import asyncio
@@ -3077,10 +3462,23 @@ def _execute_task(panel: PanelState, ctx, task: PanelTask) -> None:
                 task.result = panel.surface_status
                 return
             panel.orb_state = OrbState.IDLE
+            if task.status == "done":
+                panel.progress.task_done(task.id, detail="Done",
+                                         verified=True)
+            elif task.status == "unverified":
+                panel.progress.task_done(
+                    task.id, detail="Done, but not verified",
+                    verified=False)
+            elif task.status == "error":
+                panel.progress.task_error(task.id, error=task.result)
+            elif task.status == "queued":
+                panel.progress.note(task.id, task.result,
+                                    state="queued")
         except Exception as exc:
             task.result = str(exc)
             task.status = "error"
             panel.orb_state = OrbState.ERROR
+            panel.progress.task_error(task.id, error=str(exc))
             # Repair diagnosis on runtime errors, governed.
             try:
                 from friday.repair import diagnose
@@ -3096,6 +3494,65 @@ def _execute_task(panel: PanelState, ctx, task: PanelTask) -> None:
         panel.task_ledger.record(task.id, task.status,
                                  task.result[:200])
     threading.Thread(target=run, daemon=True).start()
+
+
+def _run_overlay_demo(panel: PanelState) -> str:
+    """Cursor/progress demo sequence on a background thread."""
+    from friday.overlay.geometry import Monitor, Rect
+    tracker, cursor = panel.progress, panel.cursor
+    task_id = tracker.create_task(
+        "Cursor demo (pointing only, nothing clicked)",
+        lane="foreground", kind="demo")
+    monitors = cursor.monitors or panel.overlay.monitors
+    if monitors:
+        primary = next((m for m in monitors if m.primary),
+                       monitors[0])
+        area = primary.work_rect or primary.rect
+    else:
+        # No monitor known (off Windows): still exercise progress;
+        # cursor intents record the honest reason.
+        area = Rect(0, 0, 1280, 800)
+        cursor.set_monitors([Monitor(rect=area, primary=True)])
+    points = [
+        ("hover", "Demo: top left", 0.18, 0.22),
+        ("hover", "Demo: centre", 0.5, 0.45),
+        ("scroll", "Demo: scrolling here", 0.72, 0.62),
+        ("type", "Demo: typing would go here", 0.35, 0.78),
+        ("success", "Demo done, nothing was clicked", 0.5, 0.45),
+    ]
+
+    def run() -> None:
+        tracker.task_started(task_id)
+        tracker.plan_ready(task_id, [
+            {"action": "hover", "label": label}
+            for _phase, label, _fx, _fy in points])
+        for index, (phase, label, fx, fy) in enumerate(points):
+            if tracker.control_flags(task_id)["cancel"]:
+                tracker.task_error(task_id, error="demo cancelled",
+                                   state="killed")
+                cursor.hide()
+                return
+            tracker.step_started(task_id, index, action="hover",
+                                 label=label)
+            cx = area.x + area.w * fx
+            cy = area.y + area.h * fy
+            intent = cursor.intent(
+                task_id, phase, Rect(cx - 70, cy - 24, 140, 48),
+                label=label, delivery="background")
+            tracker.cursor_intent(task_id, intent.summary())
+            panel.overlay.wake()
+            wait_s = max(0.45, cursor.arrival_wait_ms() / 1000.0)
+            time.sleep(wait_s)
+            tracker.step_done(task_id, index,
+                              evidence="pointed, not clicked",
+                              delivery="none", effect="none")
+        tracker.task_done(task_id, detail="Demo done",
+                          evidence="nothing was clicked or typed")
+        panel.overlay.wake()
+
+    threading.Thread(target=run, daemon=True,
+                     name="jarvis-overlay-demo").start()
+    return task_id
 
 
 def _submit_task(panel: PanelState, ctx, goal: str,
@@ -3119,15 +3576,25 @@ def _submit_task(panel: PanelState, ctx, goal: str,
     panel.tasks[task.id] = task
     panel.persist_inbox()
     panel.task_ledger.record(task.id, "submitted", goal)
+    try:
+        panel.progress.create_task(goal, task_id=task.id,
+                                   lane="foreground",
+                                   kind="operator")
+    except Exception:
+        pass
     if panel.kill.tripped:
         task.status = "killed"
         task.result = "kill switch tripped"
+        panel.progress.task_error(task.id, error=task.result,
+                                  state="killed")
         return task
     decision = panel.gate.check(task.toggle, f"task:{goal}")
     if not decision.allowed and not decision.needs_approval:
         task.status = "denied"
         task.result = decision.reason
         panel.task_ledger.record(task.id, "denied", decision.reason)
+        panel.progress.task_error(task.id, error=decision.reason,
+                                  state="denied")
         return task
     if decision.needs_approval:
         from friday.mechanisms import exact_approval_binding
@@ -3144,6 +3611,11 @@ def _submit_task(panel: PanelState, ctx, goal: str,
         task.approval_id = approval.id
         task.status = "waiting_approval"
         panel.orb_state = OrbState.WAITING
+        panel.progress.waiting_approval(
+            task.id, approval_id=approval.id,
+            detail="Waiting for your approval")
+        panel.cursor.intent(task.id, "approval", None,
+                            label="Needs you", delivery="none")
         return task
     panel.orb_state = OrbState.THINKING
     # Legacy bridge execution is opt-in only: without a desktop
@@ -3154,6 +3626,8 @@ def _submit_task(panel: PanelState, ctx, goal: str,
             legacy_bridge and getattr(ctx, "bridge", None) is not None):
         task.status = "queued"
         task.result = panel.surface_status
+        panel.progress.note(task.id, panel.surface_status,
+                            state="queued")
         return task
     _execute_task(panel, ctx, task)
     return task

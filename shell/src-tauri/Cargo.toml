@@ -3,6 +3,7 @@ name = "jarvis-shell"
 version = "0.1.0"
 edition = "2021"
 description = "JARVIS orb + panel shell (Tauri 2). The Python daemon does the work; this is the face."
+license = "Apache-2.0"
 
 [lib]
 name = "jarvis_shell_lib"

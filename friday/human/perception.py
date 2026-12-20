@@ -60,6 +60,11 @@ class Observation:
     taken_at: float = field(default_factory=time.time)
     source: str = "dom"            # dom|uia|ocr|vision|fake
     snap_id: str = ""              # snapshot scope for element refs
+    # Coordinate anchoring for the virtual cursor (friday.overlay.
+    # geometry): viewport/DPR/scroll/window/capture facts captured
+    # with this observation.  Empty = target cannot be placed on
+    # screen honestly, progress only.  Never contains page content.
+    geometry: dict = field(default_factory=dict)
     _hash_cache: dict = field(default_factory=dict, repr=False,
                               compare=False)
 
@@ -320,7 +325,16 @@ DOM_SNAPSHOT_JS = r"""
     });
   }
   return {title: document.title, url: location.href, elements: els,
-          text: (document.body ? document.body.innerText : '').slice(0, 8000)};
+          text: (document.body ? document.body.innerText : '').slice(0, 8000),
+          geometry: {
+            viewport_css: [innerWidth, innerHeight],
+            device_pixel_ratio: devicePixelRatio || 1,
+            scroll_css: [scrollX || 0, scrollY || 0],
+            screen_x: screenX, screen_y: screenY,
+            outer_w: outerWidth, outer_h: outerHeight,
+            page_visible: document.visibilityState === 'visible',
+            page_focused: document.hasFocus(),
+          }};
 }
 """
 
@@ -337,12 +351,45 @@ def observation_from_dom(data: Dict[str, Any]) -> Observation:
                 attrs={"selector": e.get("selector", ""),
                        "type": e.get("type", "")})
         for i, e in enumerate(data.get("elements", [])))
+    raw_geo = data.get("geometry") or {}
+    geometry = {}
+    if raw_geo:
+        from friday.overlay.geometry import dom_content_origin
+        dpr = float(raw_geo.get("device_pixel_ratio") or 1.0)
+        geometry = {
+            "viewport_css": raw_geo.get("viewport_css"),
+            "device_pixel_ratio": dpr,
+            "scroll_css": raw_geo.get("scroll_css") or [0, 0],
+            "page_visible": bool(raw_geo.get("page_visible", True)),
+            "page_focused": bool(raw_geo.get("page_focused", False)),
+        }
+        try:
+            origin = dom_content_origin(
+                float(raw_geo["screen_x"]), float(raw_geo["screen_y"]),
+                float(raw_geo["outer_w"]), float(raw_geo["outer_h"]),
+                float(raw_geo["viewport_css"][0]),
+                float(raw_geo["viewport_css"][1]), dpr)
+            geometry["content_origin_screen"] = list(origin)
+            geometry["window_rect_screen"] = [
+                float(raw_geo["screen_x"]) * dpr,
+                float(raw_geo["screen_y"]) * dpr,
+                float(raw_geo["outer_w"]) * dpr,
+                float(raw_geo["outer_h"]) * dpr]
+            # Minimised Chrome reports a tiny/off-screen window.
+            geometry["window_minimized"] = bool(
+                float(raw_geo["outer_w"]) <= 0
+                or float(raw_geo["screen_x"]) < -30000)
+        except Exception:
+            pass  # no origin: cursor refuses, action unaffected
     return Observation(surface="browser", title=str(data.get("title", "")),
                        url=str(data.get("url", "")), elements=elements,
-                       text=str(data.get("text", "")), source="dom")
+                       text=str(data.get("text", "")), source="dom",
+                       geometry=geometry)
 
 
-def observation_from_uia(title: str, rows: Sequence[Dict[str, Any]]) -> Observation:
+def observation_from_uia(title: str, rows: Sequence[Dict[str, Any]],
+                         geometry: Optional[Dict[str, Any]] = None
+                         ) -> Observation:
     elements = tuple(
         Element(ref=str(r.get("ref", i)), role=str(r.get("role", "")),
                 name=str(r.get("name", "")), text=str(r.get("text", "")),
@@ -352,4 +399,4 @@ def observation_from_uia(title: str, rows: Sequence[Dict[str, Any]]) -> Observat
         for i, r in enumerate(rows))
     return Observation(surface="desktop", title=title, elements=elements,
                        text=" ".join(e.label for e in elements),
-                       source="uia")
+                       source="uia", geometry=dict(geometry or {}))

@@ -85,8 +85,8 @@ def _clamp01(value: float) -> float:
 
 
 # Documented terminal goal states that return the operator to IDLE (Req 3.3).
-# Mirrors ``friday.goals.goal.GoalState`` terminal values (completed/failed/
-# abandoned); "cancelled" is accepted defensively though not currently emitted.
+# Terminal values: completed/failed/abandoned; "cancelled" is
+# accepted defensively though not currently emitted.
 _TERMINAL_GOAL_STATES = frozenset({"completed", "failed", "abandoned", "cancelled"})
 
 

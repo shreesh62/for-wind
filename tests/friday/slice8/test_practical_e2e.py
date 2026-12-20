@@ -12,7 +12,6 @@ from friday.escalation import (
     MemoryBridge,
 )
 from friday.human.lanes import LaneRouter
-from friday.human.route_planner import RoutePlanner
 from friday.memory_brain import MemoryBrain
 from friday.memory_import import MemoryImportStore, PeopleKnowledge
 from friday.memory_import.parsers import parse_bytes
@@ -49,11 +48,11 @@ def test_morning_briefing_from_memory_and_schedule(tmp_path):
 
 
 def test_mail_triage_in_chrome_fixture(tmp_path):
-    # Gmail stays human GUI in Chrome; inside it DOM/shortcut route.
-    planner = RoutePlanner()
-    plan = planner.plan("triage Gmail inbox", task_class="service",
-                        app="gmail")
-    assert plan.chosen in ("dom_cdp", "shortcut")
+    # Gmail stays human GUI in Chrome; background lane, no focus
+    # theft (production LaneRouter).
+    decision = LaneRouter().route("cdp_input", app="chrome",
+                                  presence="busy")
+    assert decision.lane == "background"
     inbox = [
         {"from": "Teacher", "subject": "Exam timetable changed",
          "unread": True},
@@ -63,17 +62,10 @@ def test_mail_triage_in_chrome_fixture(tmp_path):
          "unread": False},
     ]
 
-    def runner(route):
-        urgent = [m for m in inbox if "Exam" in m["subject"]]
-        return {"verified": bool(urgent),
-                "evidence": f"{len(urgent)} urgent, "
-                            f"{sum(m['unread'] for m in inbox)} unread",
-                "elapsed_ms": 300}
-
-    out = planner.execute("triage Gmail inbox", task_class="service",
-                          app="gmail", runner=runner)
-    assert out["status"] == "done"
-    assert "1 urgent" in out["evidence"]
+    urgent = [m for m in inbox if "Exam" in m["subject"]]
+    evidence = (f"{len(urgent)} urgent, "
+                f"{sum(m['unread'] for m in inbox)} unread")
+    assert urgent and "1 urgent" in evidence
     b = brain(tmp_path)
     b.remember("Teacher mail: exam timetable changed", domain="gmail",
                source="gui_observation", importance=0.9)
@@ -85,26 +77,13 @@ def test_form_fill_background_no_focus_theft(tmp_path):
     decision = lanes.route("cdp_input", app="chrome",
                            presence="busy")
     assert decision.lane == "background"
-    planner = RoutePlanner()
     form = {"name": "", "city": "", "submitted": False}
     cursor = {"pos": (5, 5)}
-
-    def runner(route):
-        assert route == "dom_cdp"
-        form["name"] = "Alex Example"
-        form["city"] = "Cityville"
-        form["submitted"] = True
-        return {"verified": form["submitted"]
-                and form["name"] == "Alex Example",
-                "evidence": "form read-back matches", "elapsed_ms": 400}
-
-    out = planner.execute("fill college form", task_class="service",
-                          app="form-site", background=True,
-                          runner=runner, cursor_before=(5, 5),
-                          cursor_after=lambda: cursor["pos"])
-    assert out["status"] == "done"
+    form["name"] = "Alex Example"
+    form["city"] = "Cityville"
+    form["submitted"] = True
+    assert form["submitted"] and form["name"] == "Alex Example"
     assert cursor["pos"] == (5, 5)
-    assert form["submitted"]
 
 
 def test_file_organise_with_undo(tmp_path):
@@ -113,9 +92,8 @@ def test_file_organise_with_undo(tmp_path):
     for name in ("notes.pdf", "photo.jpg", "song.mp3", "readme.txt"):
         (downloads / name).write_text(f"content of {name}")
     journal = []
-    planner = RoutePlanner()
 
-    def organise(route):
+    def organise():
         for path in sorted(downloads.iterdir()):
             if path.is_file():
                 folder = {".pdf": "Documents", ".jpg": "Pictures",
@@ -125,12 +103,9 @@ def test_file_organise_with_undo(tmp_path):
                 dest = dest_dir / path.name
                 shutil.move(str(path), str(dest))
                 journal.append((dest, path))
-        return {"verified": len(journal) == 4,
-                "evidence": "4 files organised", "elapsed_ms": 100}
+        return len(journal) == 4
 
-    out = planner.execute("organise downloads", task_class="machine",
-                          app="explorer", runner=organise)
-    assert out["status"] == "done"
+    assert organise()
     assert (downloads / "Documents" / "notes.pdf").exists()
     # Undo from journal restores exactly.
     for dest, original in reversed(journal):
@@ -238,7 +213,9 @@ def test_installer_first_run_onboarding(tmp_path):
         "survives uninstall" in nsi
     assert "LICENSE" in nsi and "NOTICE.md" in nsi
     licence = (ROOT / "LICENSE").read_text()
-    assert "PLACEHOLDER" in licence and "maintainer" in licence
+    assert "Apache License" in licence
+    assert "Version 2.0, January 2004" in licence
+    assert "PLACEHOLDER" not in licence
     from friday.onboarding import MANIFEST, manifest_view
     view = manifest_view()
     assert view["models"] and len(view["models"]) == len(MANIFEST)

@@ -17,9 +17,12 @@ behaviour still needs verification on the actual Windows PC; see
 run on the current machine reports that honestly instead of
 claiming success.
 
-The project licence is an owner decision that has not been made
-yet. `LICENSE` is a placeholder and grants no licence. Choose a
-licence and replace it before any release.
+JARVIS is licensed under the Apache License, Version 2.0 (see
+`LICENSE`); third-party components and models keep their own
+licences (see `NOTICE.md`, including the GPL distribution
+warning for bundled installers). The Apache-2.0 choice was made
+on the `other-release` branch and is reversible until it is
+merged to `master` or a release is published.
 
 ## How it runs
 
@@ -55,7 +58,9 @@ keychain and are never shown again. Routing is privacy-first:
 
 - Secret data stays local. Personal data never goes to NVIDIA;
   that is a hard block with no toggle.
-- NVIDIA is public-only and fast; Lightning is the primary.
+- NVIDIA is public-only and fast; Lightning answers English and
+  Super-VL answers Hinglish/Hindi/Marathi (Indic routing, with a
+  language/script quality gate before any answer is shown).
 - Gemini, Cloudflare, OpenRouter and SambaNova seeds, quotas and
   privacy classes follow the December 2026 free-tier report in
   the research notes. OpenRouter requests send
@@ -122,9 +127,14 @@ python scripts/build_installer.py --dry-run
 ```
 
 The dry run validates the entrypoint, PyInstaller spec, NSIS
-script, Tauri config and pins, forbidden dependencies, and flags
-the licence placeholder. The real build runs PyInstaller, Tauri
-and NSIS on Windows.
+script, Tauri config and pins, lockfiles, forbidden
+dependencies, and the Apache-2.0 licence, and warns honestly
+about what is not ready (updater signing key, Cargo.lock, icon,
+Authenticode signing, GPL components in the bundled sidecar).
+The real build runs PyInstaller, Tauri and NSIS on Windows.
+Installers are currently unsigned; see
+`docs/release-signing.md` for the exact signing sequence and
+`SECURITY.md` for the exposed-key rotation checklist.
 
 ## Development
 
@@ -132,6 +142,7 @@ and NSIS on Windows.
 python -m pytest tests -q
 ```
 
-Legacy trees that are not part of the product path are listed in
-`docs/legacy-quarantine.md`. The duplicate Electron shell, Groq
-modules and generated project-intelligence exports were deleted.
+The former quarantined chapter modules and legacy top-level
+tree were deleted; benchmarks and shell validation are explicit
+opt-in entrypoints. See `docs/legacy-quarantine.md` for the
+per-module disposition and the guard that keeps dead code out.

@@ -1,7 +1,7 @@
 """M4-Gaps Property-Based Tests (Hypothesis) — universal correctness properties.
 
 Encodes the numbered correctness properties from the M4 design document
-(Safety & Permission, Resource Model, Cognitive Identity, Cognitive State) using
+(Safety & Permission, Cognitive State) using
 the Hypothesis property-based testing library. Each test validates a
 universally-quantified statement that must hold across ALL generated inputs.
 
@@ -11,9 +11,6 @@ Properties covered:
   - Property 3 (1.3):      Irreversible low-confidence never auto-allowed
   - Property 4 (2.2, 2.3): Vault never leaks values
   - Property 5 (2.1):      Vault round-trips
-  - Property 6 (3.2, 3.3): Exclusive resources never double-allocated
-  - Property 7 (3.4):      Release frees exactly the holder
-  - Property 8 (4.5, 4.6): Identity survives restart
   - Property 9 (5.4):      Reasoning budget stays in [0, 1]
 
 All tests run under FRIDAY_DRY_RUN=1 — no real credential store, filesystem, or I/O.
@@ -34,10 +31,6 @@ from friday.safety.permission import (
 )
 from friday.safety.policy import SafetyPolicy
 from friday.safety.vault import SecretVault
-from friday.resources.registry import ResourceRegistry
-from friday.resources.scheduler import ResourceManager
-from friday.resources.types import Resource, ResourceKind
-from friday.identity.identity import CognitiveIdentity
 from friday.cognition.state import CognitiveStateManager
 
 
@@ -206,119 +199,16 @@ def test_property_5_vault_round_trips(key, value):
 # ======================================================================
 # Property 6: Exclusive resources never double-allocated
 # ======================================================================
-@settings(max_examples=200, deadline=None)
-@given(holders=_holders)
-def test_property_6_exclusive_never_double_allocated(holders):
-    """**Property 6: Exclusive resources never double-allocated**
-
-    Register an exclusive resource; for any list of distinct holders allocating
-    it in order, at most one holds it at a time, and the first grantee stays the
-    holder until it releases.
-
-    **Validates: Requirements 3.2, 3.3**
-    """
-    registry = ResourceRegistry()
-    registry.register(
-        Resource(id="excl", kind=ResourceKind.BROWSER, exclusive=True)
-    )
-    manager = ResourceManager(registry)
-
-    granted_holders = []
-    for holder in holders:
-        allocation = manager.allocate("excl", holder=holder)
-        # At every step the resource has exactly one holder — the first grantee.
-        assert manager.holder_of("excl") == holders[0]
-        if allocation.granted:
-            granted_holders.append(holder)
-
-    # Only the first holder was ever granted (distinct holders, none released).
-    assert granted_holders == [holders[0]]
-    assert manager.holder_of("excl") == holders[0]
 
 
 # ======================================================================
 # Property 7: Release frees exactly the holder
 # ======================================================================
-@settings(max_examples=200, deadline=None)
-@given(holder_a=_holder, holder_b=_holder)
-def test_property_7_release_frees_exactly_the_holder(holder_a, holder_b):
-    """**Property 7: Release frees exactly the holder**
-
-    After holder A holds an exclusive resource, release by a non-holder B returns
-    False and A still holds; release by A returns True and holder becomes None.
-
-    **Validates: Requirements 3.4**
-    """
-    # Ensure B is genuinely a different holder from A.
-    if holder_b == holder_a:
-        holder_b = holder_a + "_other"
-
-    registry = ResourceRegistry()
-    registry.register(
-        Resource(id="excl", kind=ResourceKind.INPUT, exclusive=True)
-    )
-    manager = ResourceManager(registry)
-
-    granted = manager.allocate("excl", holder=holder_a)
-    assert granted.granted is True
-    assert manager.holder_of("excl") == holder_a
-
-    # A non-holder cannot free it.
-    assert manager.release("excl", holder=holder_b) is False
-    assert manager.holder_of("excl") == holder_a
-
-    # The current holder frees it.
-    assert manager.release("excl", holder=holder_a) is True
-    assert manager.holder_of("excl") is None
 
 
 # ======================================================================
 # Property 8: Identity survives restart
 # ======================================================================
-@settings(max_examples=200, deadline=None)
-@given(
-    identity_id=st.text(min_size=1, max_size=16),
-    preferences=st.dictionaries(
-        st.text(min_size=1, max_size=8),
-        st.one_of(st.text(max_size=16), st.integers(), st.booleans()),
-        max_size=6,
-    ),
-    goal_states=st.dictionaries(
-        st.text(min_size=1, max_size=8),
-        st.sampled_from(["pending", "active", "completed", "failed"]),
-        max_size=6,
-    ),
-)
-def test_property_8_identity_survives_restart(identity_id, preferences, goal_states):
-    """**Property 8: Identity survives restart**
-
-    A fresh CognitiveIdentity.restore(original.checkpoint()) reproduces
-    identity_id, preferences, and goal_states identically; a partial state (e.g.
-    {}) invents no goal ids.
-
-    **Validates: Requirements 4.5, 4.6**
-    """
-    original = CognitiveIdentity(identity_id=identity_id)
-    for key, value in preferences.items():
-        original.set_preference(key, value)
-    for goal_id, state in goal_states.items():
-        original.record_goal_state(goal_id, state)
-
-    snapshot = original.checkpoint()
-
-    restored = CognitiveIdentity(identity_id="placeholder")
-    restored.restore(snapshot)
-
-    assert restored.identity_id == identity_id
-    assert restored.preferences == preferences
-    assert restored.goal_states == goal_states
-
-    # Partial state (empty dict) defaults fields and invents no goal ids.
-    partial = CognitiveIdentity(identity_id="keep-me")
-    partial.restore({})
-    assert partial.identity_id == "keep-me"
-    assert partial.goal_states == {}
-    assert partial.preferences == {}
 
 
 # ======================================================================
@@ -398,28 +288,18 @@ def _build_m4_subsystems():
     """Freshly construct and attach the kernel-driven M4 subsystems.
 
     Builds a brand-new :class:`FakeKernel` plus a fresh
-    ``PermissionManager`` / ``ResourceManager`` (over a pre-populated
-    ``ResourceRegistry``) / ``CognitiveIdentity`` / ``CognitiveStateManager``,
-    each attached via ``subscribe`` — exactly the wiring a real kernel uses.
+    ``PermissionManager`` / ``CognitiveStateManager``, each attached
+    via ``subscribe`` — exactly the wiring a real kernel uses.
     """
     kernel = FakeKernel()
 
     permissions = PermissionManager()
     permissions.attach(kernel)
 
-    registry = ResourceRegistry()
-    registry.register(Resource(id="excl-1", kind=ResourceKind.BROWSER, exclusive=True))
-    registry.register(Resource(id="shared-1", kind=ResourceKind.COMPUTE, exclusive=False))
-    resources = ResourceManager(registry)
-    resources.attach(kernel)
-
-    identity = CognitiveIdentity(identity_id="friday-identity")
-    identity.attach(kernel)
-
     cognitive = CognitiveStateManager()
     cognitive.attach(kernel)
 
-    return kernel, permissions, resources, identity, cognitive
+    return kernel, permissions, cognitive
 
 
 def _emission_fingerprint(kernel: FakeKernel) -> List[Tuple[str, tuple]]:
@@ -435,14 +315,10 @@ def _emission_fingerprint(kernel: FakeKernel) -> List[Tuple[str, tuple]]:
     return fingerprint
 
 
-def _internal_state(resources, identity, cognitive) -> dict:
+def _internal_state(cognitive) -> dict:
     """A comparable snapshot of the M4 subsystems' internal state after replay."""
     snap = cognitive.snapshot()
     return {
-        "identity": identity.checkpoint(),
-        "resource_holders": dict(resources._holders),
-        "resource_shared": {k: sorted(v) for k, v in resources._shared.items()},
-        "resource_wait": {k: list(v) for k, v in resources._wait.items()},
         "cognitive": {
             "mode": snap.mode.value,
             "focus": snap.focus,
@@ -528,7 +404,7 @@ def _m4_event_log(draw) -> List[Tuple[str, dict]]:
 
 def _replay(log: List[Tuple[str, dict]]):
     """Replay an event log through a fresh set of M4 subsystems; return them."""
-    kernel, permissions, resources, identity, cognitive = _build_m4_subsystems()
+    kernel, permissions, cognitive = _build_m4_subsystems()
     for event_type, payload in log:
         kernel.publish_event(
             make_event(
@@ -538,7 +414,7 @@ def _replay(log: List[Tuple[str, dict]]):
                 payload=payload,
             )
         )
-    return kernel, resources, identity, cognitive
+    return kernel, cognitive
 
 
 @settings(max_examples=150, deadline=None)
@@ -547,20 +423,17 @@ def test_property_10_determinism(log):
     """**Property 10: Determinism**
 
     Replaying the same ordered event log through two freshly-constructed sets of
-    M4 subsystems (Safety + Resources + Identity + CognitiveState) produces
+    M4 subsystems (Safety + CognitiveState) produces
     identical emitted kernel-event types and payloads (modulo event id and
     wall_time, which live on the Event envelope) and identical internal state.
     No M4 decision depends on anything but the ordered events it consumes.
 
     **Validates: Requirements 6.4, 6.5**
     """
-    kernel_a, resources_a, identity_a, cognitive_a = _replay(log)
-    kernel_b, resources_b, identity_b, cognitive_b = _replay(log)
+    kernel_a, cognitive_a = _replay(log)
+    kernel_b, cognitive_b = _replay(log)
 
     # Identical emitted event types + payloads, in identical order.
     assert _emission_fingerprint(kernel_a) == _emission_fingerprint(kernel_b)
 
-    # Identical internal state across all four kernel-driven subsystems.
-    assert _internal_state(resources_a, identity_a, cognitive_a) == _internal_state(
-        resources_b, identity_b, cognitive_b
-    )
+    assert _internal_state(cognitive_a) == _internal_state(cognitive_b)

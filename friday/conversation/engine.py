@@ -79,24 +79,81 @@ class ConversationEngine:
     def model_answer(self, value):
         self._model_answer_var.set(value)
 
-    def _checked_model_answer(self, prompt: str) -> str:
-        """Model answer with one identity-claim retry. A model
-        answering as itself (Nemotron blurb) instead of JARVIS /
-        the topic gets exactly one corrected retry; a second
-        claim is reported honestly, never presented as fact."""
+    def _call_model_answer(self, text, *, prev=None,
+                           correction="", previous_answer=""):
+        """Structured call when the callback supports it (panel),
+        plain text for legacy fakes/callers."""
+        fn = self.model_answer
+        try:
+            import inspect
+            params = inspect.signature(fn).parameters
+            structured = "correction" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in params.values())
+        except (TypeError, ValueError):
+            structured = False
+        if structured:
+            return fn(text, prev=prev, correction=correction,
+                      previous_answer=previous_answer) or ""
+        if correction:
+            return fn(text + "\n\n(" + correction + ")") or ""
+        if prev:
+            return fn(f"Previous question: {prev[0]}\n"
+                      f"Previous answer: {prev[1]}\n"
+                      f"Follow-up: {text}") or ""
+        return fn(text) or ""
+
+    def _checked_model_answer(self, text: str, *,
+                              prev=None) -> str:
+        """Model answer behind the general quality gate.
+
+        Measured live failures (identity claims in Marathi,
+        Hindi for Marathi, wrong script, refusal, garble,
+        markdown essays) get exactly one corrected retry; a
+        correct answer in the wrong script is transliterated
+        deterministically instead of spending another call.
+        The better of the two attempts ships; an answer that is
+        only an identity claim/refusal is reported honestly as
+        no answer, never presented as fact."""
         if self.model_answer is None:
             return ""
-        ans = self.model_answer(prompt) or ""
-        from friday.conversation.answers import is_identity_claim
-        if ans and is_identity_claim(ans):
-            retry = self.model_answer(
-                prompt + "\n\n(Answer as JARVIS about the "
-                "question itself. Do not introduce yourself or "
-                "name any model or company.)") or ""
-            if retry and not is_identity_claim(retry):
-                return retry
+        from friday.conversation.answers import (
+            answer_language_for, check_answer_quality,
+            clean_display_text, correction_instruction,
+            transliterate_devanagari_to_roman, wants_detail)
+        language = answer_language_for(text, prev=prev)
+        detail = wants_detail(text)
+        ans = self._call_model_answer(text, prev=prev)
+        problems = check_answer_quality(ans, language,
+                                        detail=detail)
+        if problems == ["wrong_script"] and \
+                not language.endswith("devanagari"):
+            salvaged = transliterate_devanagari_to_roman(ans)
+            if not check_answer_quality(salvaged, language,
+                                        detail=detail):
+                return clean_display_text(salvaged,
+                                          detail=detail)
+        if problems:
+            retry = self._call_model_answer(
+                text, prev=prev,
+                correction=correction_instruction(problems,
+                                                  language),
+                previous_answer=ans)
+            retry_problems = check_answer_quality(
+                retry, language, detail=detail)
+            if retry and len(retry_problems) < len(problems):
+                ans, problems = retry, retry_problems
+            if problems == ["wrong_script"] and \
+                    not language.endswith("devanagari"):
+                salvaged = transliterate_devanagari_to_roman(ans)
+                if not check_answer_quality(salvaged, language,
+                                            detail=detail):
+                    return clean_display_text(salvaged,
+                                              detail=detail)
+        if problems and set(problems) <= {
+                "identity_claim", "refusal_language", "empty"}:
             return ""
-        return ans
+        return clean_display_text(ans, detail=detail)
 
     def _followup_context(self, session: str):
         """Last Q/A turn in this session, for follow-ups."""
@@ -2041,28 +2098,23 @@ class ConversationEngine:
                                       source="classifier",
                                       original=original)
         if self.model_answer is not None:
-            prompt = original
+            prev = None
             if parsed.slots.get("followup"):
-                prev = self._followup_context(session)
-                if prev is None:
+                found = self._followup_context(session)
+                if found is None:
                     return self._out(
                         "answer",
                         "Kis baare mein aur bataun? Pehle topic "
                         "bolo, phir detail dunga.",
                         answer_intent="question",
                         status="clarify")
-                from friday.conversation.answers import (
-                    is_personal_question)
-                marker = ("[personal context] "
-                          if is_personal_question(prev["text"])
-                          else "")
-                prompt = (
-                    f"{marker}Previous question: {prev['text']}\n"
-                    f"Previous answer: {prev['answer']}\n"
-                    f"Follow-up: {original}\n"
-                    "Continue the same topic in the same "
-                    "language and script as the follow-up.")
-            answer = self._checked_model_answer(prompt)
+                # Structured prev turns: language detection and
+                # privacy run on the real turns, never on an
+                # English instruction blob (which flipped
+                # Marathi follow-ups to English/Hindi).
+                prev = (found["text"], found["answer"])
+            answer = self._checked_model_answer(original,
+                                                prev=prev)
             if answer:
                 return self._out("answer", answer,
                                  answer_intent="question",

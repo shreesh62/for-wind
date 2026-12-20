@@ -84,4 +84,7 @@ sidecar, copy beside shell, `npm run tauri build` (NSIS currentUser
 to GitHub Releases. Daemon autostart via Task Scheduler logon task
 in the interactive session, never a Windows service. Unsigned
 installers trigger SmartScreen; document More info -> Run anyway
-for early builds, never disable SmartScreen globally.
+for early builds, never disable SmartScreen globally. Current
+status is unsigned with a placeholder updater pubkey; the exact
+signing sequence is `docs/release-signing.md`, and the GPL
+bundled-components warning is in `NOTICE.md`.

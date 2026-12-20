@@ -370,6 +370,9 @@ def start_server(host: str = None, port: int = None):
     import uvicorn
     load_env()
     host, port = resolve_host_port(host, port)
+    # Record the actual bind so the panel Doctor reports the
+    # real exposure, not just the configured default.
+    os.environ["JARVIS_HOST"] = host
     # Fail closed on exposure: never bind beyond localhost
     # without a key (checked after .env load, so a key that
     # only lives in .env counts).

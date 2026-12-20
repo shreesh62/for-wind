@@ -520,6 +520,7 @@ class JarvisDaemon:
             "pending_approvals": sum(
                 1 for a in panel.approvals.values()
                 if a.status == "pending"),
+            "progress": self._progress_summary(),
             "jobs": len(jobs), "next_job_at": nxt,
             "watchers": sum(1 for j in jobs
                             if j.kind == "watch_file"),
@@ -528,6 +529,23 @@ class JarvisDaemon:
             "log_file": str(self.state_dir / "logs" / "daemon.log"),
             "events": self.events[-20:],
         }
+
+    def _progress_summary(self) -> dict:
+        tracker = getattr(self.panel, "progress", None)
+        if tracker is None:
+            return {"active": 0, "queued": 0,
+                    "waiting_approval": 0, "orb_state": "idle"}
+        try:
+            snap = tracker.snapshot(include_finished=0)
+            return {"active": snap["active"],
+                    "queued": snap["queued"],
+                    "waiting_approval": snap["waiting_approval"],
+                    "orb_state": snap["orb_state"],
+                    "current": (snap["tasks"][0]["goal"]
+                                if snap["tasks"] else "")}
+        except Exception:
+            return {"active": 0, "queued": 0,
+                    "waiting_approval": 0, "orb_state": "idle"}
 
     def orb_status(self) -> dict:
         """Tray/orb payload: one glance, no panel needed."""
@@ -542,6 +560,7 @@ class JarvisDaemon:
             }[status["state"]],
             "pending_approvals": status["pending_approvals"],
             "active_tasks": status["active_tasks"],
+            "progress": status.get("progress", {}),
             "next_job_at": status["next_job_at"],
             "actions": ["pause", "resume", "kill", "reset_kill",
                         "open_panel"],

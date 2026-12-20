@@ -174,7 +174,8 @@ class HumanOperator:
                  lane_router=None, focus_guard=None,
                  background_session=None,
                  submit_guard: Optional[SubmitGuard] = None,
-                 submit_ttl_s: float = 600.0) -> None:
+                 submit_ttl_s: float = 600.0,
+                 progress=None, cursor=None) -> None:
         self.surface = surface
         self.gate = gate
         self.routines = routines
@@ -199,24 +200,158 @@ class HumanOperator:
         # the dominant per-step cost vs capture-speed agents).
         self._obs_cache = None
         self.observe_count = 0
+        # Virtual cursor + task progress (friday.overlay).  Optional
+        # and failure-isolated: UI trouble never breaks execution.
+        self.progress = progress
+        self.cursor = cursor
+        self._ctx = threading.local()
+
+    # -- progress / cursor plumbing --------------------------------------
+    def _emit(self, method: str, *args, **kwargs) -> None:
+        tracker = getattr(self, "progress", None)
+        task_id = getattr(self._ctx, "task_id", "")
+        if tracker is None or not task_id:
+            return
+        try:
+            getattr(tracker, method)(task_id, *args, **kwargs)
+        except Exception:
+            pass
+
+    def _cursor_to(self, step, element, obs, phase: str) -> None:
+        """Point the virtual cursor at the resolved target and let
+        it travel before the action lands.  No visible target (or a
+        stale/moved/scrolled one) = progress only, with the reason
+        recorded; the action itself is never blocked by the UI."""
+        cursor = getattr(self, "cursor", None)
+        task_id = getattr(self._ctx, "task_id", "")
+        lane = getattr(self._ctx, "lane", "foreground")
+        delivery = "foreground" if lane == "foreground" \
+            else "background"
+        if cursor is None:
+            return
+        try:
+            from friday.overlay.geometry import (
+                geometry_from_observation)
+            geometry = geometry_from_observation(
+                getattr(element, "bounds", None), obs) \
+                if element is not None else None
+            if geometry is not None:
+                geometry.layout_hash = obs.layout_hash
+            intent = cursor.intent_for_geometry(
+                task_id, phase, geometry, action=step.action,
+                target=step.target, delivery=delivery,
+                fast=bool(getattr(self._ctx, "via_routine", False)),
+                current_layout_hash=obs.layout_hash)
+            self._emit("cursor_intent", intent.summary())
+            wait_ms = cursor.arrival_wait_ms() \
+                if intent.visible else 0.0
+            if wait_ms > 0:
+                self._sleep(wait_ms / 1000.0)
+        except Exception:
+            pass
+
+    def _cursor_status(self, phase: str, label: str) -> None:
+        cursor = getattr(self, "cursor", None)
+        if cursor is None:
+            return
+        try:
+            intent = cursor.intent(
+                getattr(self._ctx, "task_id", ""), phase, None,
+                label=label, delivery="none")
+            self._emit("cursor_intent", intent.summary())
+        except Exception:
+            pass
+
+    def _cursor_scroll(self, step, obs) -> None:
+        """Scroll points at the visible window centre when known;
+        otherwise progress only.  Never a fake element target."""
+        cursor = getattr(self, "cursor", None)
+        if cursor is None:
+            return
+        try:
+            from friday.overlay.geometry import Rect
+            geo = getattr(obs, "geometry", None) or {}
+            window = geo.get("window_rect_screen")
+            if window and geo.get("page_visible", True) and \
+                    not geo.get("window_minimized"):
+                rect = Rect.from_seq(window)
+                centre = Rect(rect.center[0] - 60,
+                              rect.center[1] - 40, 120, 80)
+                intent = cursor.intent(
+                    getattr(self._ctx, "task_id", ""), "scroll",
+                    centre, label="Scrolling "
+                    + (step.target or "down"),
+                    delivery="foreground"
+                    if getattr(self._ctx, "lane", "") == "foreground"
+                    else "background")
+            else:
+                intent = cursor.intent(
+                    getattr(self._ctx, "task_id", ""), "scroll",
+                    None, label="Scrolling", delivery="none")
+                intent.reason = ("window position unknown; "
+                                 "progress only")
+            self._emit("cursor_intent", intent.summary())
+            if intent.visible:
+                wait_ms = cursor.arrival_wait_ms()
+                if wait_ms > 0:
+                    self._sleep(wait_ms / 1000.0)
+        except Exception:
+            pass
+
+    def _control_check(self) -> str:
+        """Cooperative pause/cancel between steps.  Returns
+        'run' or 'cancel'."""
+        tracker = getattr(self, "progress", None)
+        task_id = getattr(self._ctx, "task_id", "")
+        if tracker is None or not task_id:
+            return "run"
+        while True:
+            if self.kill.tripped:
+                return "cancel"
+            flags = tracker.control_flags(task_id)
+            if flags.get("cancel"):
+                return "cancel"
+            if not flags.get("pause"):
+                return "run"
+            tracker.mark_paused(task_id)
+            self._sleep(0.05)
 
     # -- public -----------------------------------------------------------
     def run(self, goal: str, toggle: str,
             steps: Optional[List[RoutineStep]] = None, *,
             lane: str = "foreground",
             replan: Optional[Callable[[str, Observation],
-                                       List[RoutineStep]]] = None
+                                       List[RoutineStep]]] = None,
+            task_id: str = "", agent: str = "JARVIS"
             ) -> TaskResult:
         """Run a goal. Learned routine first (verified replay); explicit
         steps next; replan callback supplies steps for novel goals."""
         if lane not in ("foreground", "background"):
             return TaskResult(goal, False, status="denied",
                               detail=f"unknown lane {lane!r} refused")
+        self._ctx.task_id = task_id
+        self._ctx.lane = lane
+        self._ctx.depth = 0
+        self._ctx.via_routine = False
+        if getattr(self, "progress", None) is not None:
+            try:
+                self._ctx.task_id = self.progress.create_task(
+                    goal, task_id=task_id, lane=lane, agent=agent,
+                    kind="operator")
+            except Exception:
+                pass
         decision = self.gate.check(toggle, f"operator:{goal}")
         if not decision.allowed:
             status = ("needs_approval" if decision.needs_approval
                       else "denied")
             self._on_orb("waiting" if decision.needs_approval else "idle")
+            if decision.needs_approval:
+                self._emit("waiting_approval",
+                           detail=decision.reason)
+                self._cursor_status("approval", "Needs you")
+            else:
+                self._emit("task_error", error=decision.reason,
+                           state="denied")
             return TaskResult(goal, False, status=status,
                               detail=decision.reason)
         # Consequential goal/step gate independent of caller toggle.
@@ -236,6 +371,15 @@ class HumanOperator:
                 "shopping_payments",
                 f"operator-step:{goal} {_steps_text}".strip())
             if not pay.allowed:
+                if pay.needs_approval:
+                    self._emit(
+                        "waiting_approval",
+                        detail="Consequential step needs exact "
+                               "approval")
+                    self._cursor_status("approval", "Needs you")
+                else:
+                    self._emit("task_error", error=pay.reason,
+                               state="denied")
                 return TaskResult(
                     goal, False,
                     status=("needs_approval" if pay.needs_approval
@@ -255,11 +399,46 @@ class HumanOperator:
                           else "denied")
                 return TaskResult(goal, False, status=status,
                                   detail=decision.reason)
-            return self._run_locked(goal, toggle, steps, replan, lane)
+            result = self._run_locked(goal, toggle, steps, replan,
+                                      lane)
+            self._finish_progress(result)
+            return result
+
+    def _finish_progress(self, result: TaskResult) -> None:
+        if result.ok:
+            evidence = result.steps[-1].evidence \
+                if result.steps else ""
+            self._emit("task_done", detail="Done",
+                       evidence=evidence, verified=True)
+            self._cursor_status("success", "Done")
+        elif result.status == "needs_approval":
+            self._emit("waiting_approval",
+                       detail=result.detail or
+                       "Waiting for your approval")
+            self._cursor_status("approval", "Needs you")
+        elif result.status == "needs_choice":
+            self._emit("blocked",
+                       detail=result.detail or
+                       "Which one did you mean?")
+            self._cursor_status("blocked", "Needs you")
+        elif result.status == "denied":
+            self._emit("task_error",
+                       error=result.detail or "not allowed",
+                       state="denied")
+        elif result.status == "killed":
+            self._emit("task_error",
+                       error=result.detail or "stopped",
+                       state="killed")
+            self._cursor_status("error", "Stopped")
+        else:
+            self._emit("task_error",
+                       error=result.detail or "task failed")
+            self._cursor_status("error", "Problem")
 
     def _run_locked(self, goal, toggle, steps, replan,
                     lane="foreground") -> TaskResult:
         self._on_orb("acting")
+        self._emit("task_started")
         # Background work is visible work: register it so orb/status
         # can show background-busy instead of pretending idle.
         _bg_key = ""
@@ -278,6 +457,7 @@ class HumanOperator:
                 result = self._execute(goal, routine.steps, replan,
                                        toggle=toggle, lane=lane)
                 result.via_routine = True
+                self._ctx.via_routine = True
                 if self.routines:
                     self.routines.mark(goal, success=result.ok)
                 if result.ok:
@@ -330,7 +510,29 @@ class HumanOperator:
         results: List[StepResult] = []
         final_text = ""
         completed = []
-        for step in steps:
+        depth = getattr(self._ctx, "depth", 0)
+        if depth == 0:
+            self._emit("plan_ready", [
+                {"action": st.action, "target": st.target,
+                 "typed_chars": len(st.text or "")
+                 if st.action == "type" else None}
+                for st in steps], total_known=True)
+        self._ctx.depth = depth + 1
+        try:
+            return self._execute_inner(
+                goal, steps, replan, toggle=toggle, lane=lane,
+                results=results, completed=completed, depth=depth)
+        finally:
+            self._ctx.depth = depth
+
+    def _execute_inner(self, goal, steps, replan, *, toggle, lane,
+                       results, completed, depth) -> TaskResult:
+        final_text = ""
+        for index, step in enumerate(steps):
+            if self._control_check() == "cancel":
+                return TaskResult(
+                    goal, False, results, status="killed",
+                    detail="cancelled by user")
             # Toggle revocation mid-task stops the next step. Lane
             # and toggle travel as parameters, never instance state:
             # a second run() queueing on the surface lock must not
@@ -346,10 +548,25 @@ class HumanOperator:
                 self._on_orb("error")
                 return TaskResult(goal, False, results, status="killed",
                                   detail="kill switch tripped")
+            if depth == 0:
+                self._ctx.step_index = index
+                self._emit("step_started", index, action=step.action,
+                           target=step.target,
+                           typed_chars=len(step.text or "")
+                           if step.action == "type" else None)
             result, final_text = self._step(
                 step, replan, goal, completed=completed,
                 toggle=toggle, lane=lane)
             results.append(result)
+            if depth == 0:
+                if result.ok:
+                    self._emit("step_done", index,
+                               evidence=result.evidence,
+                               delivery=result.delivery,
+                               effect=result.effect)
+                else:
+                    self._emit("step_failed", index,
+                               evidence=result.evidence)
             if result.ok:
                 completed.append((step.action, step.target))
             if not result.ok:
@@ -424,6 +641,9 @@ class HumanOperator:
                 _gate_toggle,
                 f"operator-step:{step.action} {step.target}")
             if not pay.allowed:
+                self._emit("waiting_approval",
+                           detail="Needs exact approval")
+                self._cursor_status("approval", "Needs you")
                 return StepResult(
                     step, False,
                     "needs exact approval: " + pay.reason, 1), ""
@@ -437,7 +657,13 @@ class HumanOperator:
         last_evidence = ""
         submit_key = ""
         for attempt in range(1, self.max_attempts + 1):
-            if self.kill.tripped:
+            if attempt > 1:
+                self._emit("step_started",
+                           getattr(self._ctx, "step_index", 0),
+                           action=step.action, target=step.target,
+                           attempt=attempt)
+            if self.kill.tripped or \
+                    self._control_check() == "cancel":
                 return StepResult(step, False, "killed", attempt), ""
             # Fresh eyes, always -- but a just-verified after-obs
             # from the previous step IS fresh (same surface, no
@@ -491,12 +717,24 @@ class HumanOperator:
                         status="needs_choice",
                         candidates=cands), ""
                 last_evidence = f"{type(exc).__name__}: {exc}"
+                if attempt < self.max_attempts:
+                    self._emit(
+                        "step_failed",
+                        getattr(self._ctx, "step_index", 0),
+                        evidence=last_evidence, will_retry=True)
                 self._sleep(self.pace)
                 continue
             except Exception as exc:              # surface hiccup = repair
                 last_evidence = f"{type(exc).__name__}: {exc}"
+                if attempt < self.max_attempts:
+                    self._emit(
+                        "step_failed",
+                        getattr(self._ctx, "step_index", 0),
+                        evidence=last_evidence, will_retry=True)
                 self._sleep(self.pace)
                 continue
+            self._emit("step_verifying",
+                       getattr(self._ctx, "step_index", 0))
             after, ok, evidence = self._observe_and_verify(
                 step, before, output)
             self._obs_cache = after if ok else None
@@ -540,6 +778,9 @@ class HumanOperator:
                                 else "ask")), ""
             # Repair: ask planner for a corrected tail once, if wired.
             if replan is not None and attempt == self.max_attempts - 1:
+                self._emit("step_failed",
+                           getattr(self._ctx, "step_index", 0),
+                           evidence=last_evidence, repairing=True)
                 try:
                     fixed = replan(goal, after)
                     if fixed and completed:
@@ -611,6 +852,7 @@ class HumanOperator:
             refusal = ssrf_refusal(step.target)
             if refusal:
                 raise RuntimeError(refusal)
+            self._cursor_to(step, None, obs, "moving")
             self.surface.open(step.target)
         elif action == "click":
             element = self._resolve(
@@ -618,6 +860,7 @@ class HumanOperator:
             if element is None:
                 raise LookupError(f"no element matching {step.target!r} "
                                   f"on {obs.title!r}")
+            self._cursor_to(step, element, obs, "click")
             self.surface.click(element)
         elif action == "type":
             element = None
@@ -627,6 +870,7 @@ class HumanOperator:
                     fuzzy=fuzzy)
             if step.target and element is None:
                 raise LookupError(f"no field matching {step.target!r}")
+            self._cursor_to(step, element, obs, "type")
             if getattr(step, "only_if_value", "") and \
                     element is not None:
                 _existing = (getattr(element, "value", "") or "")
@@ -681,10 +925,13 @@ class HumanOperator:
             else:
                 self.surface.type_text(element, step.text)
         elif action == "key":
+            self._cursor_to(step, None, obs, "key")
             self.surface.press_key(step.target or step.text)
         elif action == "scroll":
+            self._cursor_scroll(step, obs)
             self.surface.scroll(step.target or "down")
         elif action == "wait":
+            self._cursor_status("wait", "Waiting")
             self._sleep(self.pace * 2)
         elif action == "read":
             return obs.text
@@ -752,6 +999,8 @@ class HumanOperator:
                         else "read returned empty text")
         if step.action == "screenshot":
             return bool(output), "evidence: screenshot captured"
+        if step.action == "wait":
+            return True, "evidence: waited"
         if step.action == "type" and step.text:
             # Pre-existing text is not evidence: require it to be
             # newly present or the surface to have changed.

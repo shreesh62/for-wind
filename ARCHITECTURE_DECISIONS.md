@@ -1,5 +1,13 @@
 # Architecture Decisions
 
+> **Superseded (2026-12-20):** historical snapshot. The legacy
+> top-level tree it describes (incl. `desktop_tauri/`,
+> `mobile_dashboard/`, `core/`, `ui/`) was deleted in stream B
+> other-quarantine; production is `friday/` + `shell/` +
+> `cloudflare-queue/`. See `docs/legacy-quarantine.md` and
+> `README.md` for current state.
+
+
 ## ADR-001: Incremental Migration Over Rewrite
 
 **Status**: Approved  

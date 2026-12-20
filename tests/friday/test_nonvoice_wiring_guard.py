@@ -1,9 +1,13 @@
-"""Stream B non-voice wiring guards.
+"""Singular-architecture wiring guards.
 
-Architecture guard: production entrypoints reach one singular
-JARVIS; quarantined modules stay unreachable until a deliberate
-wire-or-delete decision updates this allowlist AND
-docs/legacy-quarantine.md. New dead code fails here.
+Production entrypoints reach one singular JARVIS. The 76-module
+quarantine was resolved 2026-12-20 (stream B other-quarantine):
+benchmarks + shell validation are explicit CLI/packaging
+entrypoints, sign-in fixtures live under tests/, the browser
+desktop-fallback safety rule was ported into the bridge, and the
+remaining chapter/duplicate modules were deleted. Zero modules
+may sit unreachable-and-unexplained: new dead code fails here.
+See docs/legacy-quarantine.md for the per-module disposition.
 """
 import ast
 import subprocess
@@ -14,92 +18,67 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# Quarantined: zero production inbound imports (see
-# docs/legacy-quarantine.md for per-package classification).
-QUARANTINED = {
-    'friday.actions.browser_factory',
-    'friday.background',
-    'friday.background.runtime',
-    'friday.benchmarks.capability',
-    'friday.benchmarks.capability.domains',
-    'friday.benchmarks.capability.ratchet',
-    'friday.benchmarks.capability.scoring',
-    'friday.benchmarks.recovery',
-    'friday.benchmarks.reflection',
-    'friday.benchmarks.retrieval',
-    'friday.benchmarks.skill_evolution',
-    'friday.brain.memory_import',
-    'friday.brain.people',
-    'friday.capabilities.contracts',
-    'friday.capabilities.motor',
-    'friday.capabilities.registry',
-    'friday.domains',
-    'friday.domains.communication',
-    'friday.domains.documents',
-    'friday.domains.models',
-    'friday.domains.research',
-    'friday.domains.software',
-    'friday.environments',
-    'friday.environments.browser',
-    'friday.environments.browser.adapter',
-    'friday.environments.contract',
-    'friday.environments.desktop',
-    'friday.environments.desktop.clipboard',
-    'friday.environments.desktop.display_manager',
-    'friday.environments.desktop.runtime',
-    'friday.environments.desktop.session',
-    'friday.environments.desktop.window_manager',
-    'friday.environments.runtime',
-    'friday.environments.stub',
-    'friday.environments.unknown',
-    'friday.environments.unknown.affordances',
-    'friday.environments.unknown.demonstration',
-    'friday.environments.unknown.experiment',
-    'friday.environments.unknown.exploration',
-    'friday.environments.unknown.object_graph',
-    'friday.evolution',
-    'friday.evolution.lifecycle',
-    'friday.evolution.pipeline',
-    'friday.evolution.rollback',
-    'friday.federation',
-    'friday.federation.directory',
-    'friday.federation.federation',
-    'friday.goals',
-    'friday.goals.goal',
-    'friday.goals.graph',
-    'friday.goals.manager',
-    'friday.horizon',
-    'friday.horizon.planner',
-    'friday.human.route_planner',
-    'friday.identity',
-    'friday.identity.identity',
-    'friday.intent',
-    'friday.intent.analyzer',
-    'friday.intent.classifier',
-    'friday.intent.intent',
-    'friday.perception.contracts',
-    'friday.plugins',
-    'friday.plugins.loader',
-    'friday.plugins.manifest',
-    'friday.plugins.registry',
-    'friday.plugins.sandbox',
-    'friday.resources',
-    'friday.resources.economics',
-    'friday.resources.registry',
-    'friday.resources.scheduler',
-    'friday.resources.types',
-    'friday.shell',
-    'friday.shell.validate',
-    'friday.signin.fixtures',
-    'friday.verification.engine',
-    'friday.verification.evidence_repo',
+# Zero unexplained quarantine: every production module is either
+# reachable from a production entrypoint or listed in CLI_ONLY
+# below as a justified explicit entrypoint.
+QUARANTINED = set()
+# Explicit entrypoints only, never daemon wiring:
+# - python -m friday.benchmarks [name] (opt-in measurement CLI)
+# - scripts/build_installer.py --dry-run (packaging gate; imports
+#   friday.shell.validate to validate the Tauri shell tree)
+# - python -m friday.overlay.harness (cursor/progress evidence)
+CLI_ONLY = {
+    "friday.benchmarks.__main__",
+    "friday.benchmarks.capability",
+    "friday.benchmarks.capability.domains",
+    "friday.benchmarks.capability.ratchet",
+    "friday.benchmarks.capability.scoring",
+    "friday.benchmarks.recovery",
+    "friday.benchmarks.reflection",
+    "friday.benchmarks.retrieval",
+    "friday.benchmarks.skill_evolution",
+    "friday.benchmarks.speed",
+    "friday.shell",
+    "friday.shell.validate",
+    # python -m friday.overlay.harness (excessive cursor/progress
+    # evidence harness; stream E other-cursor)
+    "friday.overlay.harness",
 }
-# Explicit CLI only (python -m friday.benchmarks.speed).
-CLI_ONLY = {"friday.benchmarks.speed"}
+# Retired in the quarantine cleanup; must not resurrect. Their
+# production replacements are named in docs/legacy-quarantine.md.
+RETIRED_PATHS = (
+    "friday/environments", "friday/domains", "friday/evolution",
+    "friday/federation", "friday/goals", "friday/intent",
+    "friday/identity", "friday/resources", "friday/background",
+    "friday/horizon", "friday/plugins",
+    "friday/capabilities/contracts.py",
+    "friday/capabilities/motor.py",
+    "friday/capabilities/registry.py",
+    "friday/perception/contracts.py",
+    "friday/verification/engine.py",
+    "friday/verification/evidence_repo.py",
+    "friday/brain/people.py", "friday/brain/memory_import.py",
+    "friday/human/route_planner.py",
+    "friday/actions/browser_factory.py",
+    "friday/signin/fixtures.py",
+)
 LEGACY_TOP_LEVEL = {
     "automation", "core", "server", "ui", "awareness", "memory",
     "services", "plugins", "remote", "security",
 }
+# Legacy top-level tree deleted 2026-12-20 (stream B
+# other-quarantine); production replacements are the friday
+# package, shell/ (Tauri) and cloudflare-queue/ (laptop-off).
+LEGACY_RETIRED_PATHS = (
+    "automation", "awareness", "core", "services", "plugins",
+    "remote", "security", "server", "ui", "memory",
+    "mobile_dashboard", "desktop_tauri", "e2e",
+    "testsprite_tests", "wake_words", "config", "config.py",
+    "capabilities.py", "memory_core.py", "vector_memory.py",
+    "voice_io.py", "wake_word_listener.py", "jarvis_io.py",
+    "personality.py", "tts_formatter.py", "jarvis_backend.spec",
+    "playwright.config.ts", "package.json", "ui_patterns.json",
+)
 
 
 def _modules():
@@ -113,6 +92,9 @@ def _modules():
     for name in ("main", "start_jarvis", "start_friday",
                  "start_remote_server"):
         mods[name] = ROOT / f"{name}.py"
+    # Packaging entrypoint (explicit CLI, see CLI_ONLY).
+    mods["scripts.build_installer"] = \
+        ROOT / "scripts" / "build_installer.py"
     return mods
 
 
@@ -174,15 +156,34 @@ def test_quarantine_allowlist_exact():
     reach = _reachable(mods, [
         "main", "start_jarvis", "friday.api.server",
         "jarvis.api.server", "friday.daemon.__main__"])
-    cli = _reachable(mods, ["friday.benchmarks.speed",
-                            "friday.hardening.doctor"])
+    cli = _reachable(mods, ["friday.benchmarks.__main__",
+                            "friday.benchmarks.speed",
+                            "friday.hardening.doctor",
+                            "friday.overlay.harness",
+                            "scripts.build_installer"])
     unreachable = prod - reach - (cli - reach)
     assert unreachable == QUARANTINED, (
         f"new dead: {sorted(unreachable - QUARANTINED)}; "
         f"wired/deleted quarantine: "
         f"{sorted(QUARANTINED - unreachable)} — update "
         "docs/legacy-quarantine.md with the decision")
-    assert (cli - reach) & prod == CLI_ONLY
+    assert (cli - reach) & prod == CLI_ONLY, (
+        f"cli-only drift: {sorted(((cli - reach) & prod) ^ CLI_ONLY)}")
+
+
+def test_retired_quarantine_paths_stay_deleted():
+    present = [rel for rel in RETIRED_PATHS if (ROOT / rel).exists()]
+    assert present == [], (
+        f"retired modules resurrected: {present}; wire them into "
+        "production or delete them, do not re-quarantine")
+
+
+def test_legacy_top_level_tree_stays_deleted():
+    present = [rel for rel in LEGACY_RETIRED_PATHS
+               if (ROOT / rel).exists()]
+    assert present == [], (
+        f"legacy tree resurrected: {present}; production is "
+        "friday/ + shell/ + cloudflare-queue/")
 
 
 def test_no_legacy_top_level_imports_in_production():
