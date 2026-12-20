@@ -393,3 +393,10 @@ def test_jarvis_aliases():
     assert a is b
     assert jarvis.decide("hello").mode == "answer"
     assert jarvis.decide("open gmail and send mail").mode == "act"
+
+
+def test_pc_rerun_question_and_status_wording():
+    from friday.conversation.parser import parse
+    assert parse("why is the sky blue").intent == "answer"
+    assert parse("how does photosynthesis work").intent == "answer"
+    assert parse("open gmail").intent == "operator_task"

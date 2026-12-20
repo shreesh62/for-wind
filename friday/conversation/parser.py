@@ -1400,6 +1400,14 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.intent, p.confidence = "answer", 0.85
         p.slots["answer_intent"] = "question"
         return p
+    if re.match(r"^(why|what|how|when|where|who|is|are|does|do|"
+                r"can you explain|kyun|kya|kaise)\b", low) and \
+            not re.search(r"\b(open|send|delete|pay|book|download|"
+                          r"buy|order|message|call|play|check my|"
+                          r"show my)\b", low):
+        p.intent, p.confidence = "answer", 0.88
+        p.slots["answer_intent"] = "question"
+        return p
     if clean.endswith("?") and not _CONSEQUENTIAL.search(low):
         p.intent, p.confidence = "answer", 0.75
         p.slots["answer_intent"] = "question"

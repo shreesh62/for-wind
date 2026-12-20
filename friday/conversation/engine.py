@@ -80,6 +80,11 @@ class ConversationEngine:
     @staticmethod
     def _plain_surface(value) -> str:
         text = str(value or "")
+        low = text.lower()
+        if any(w in low for w in ("attached", "ready", "'ok': true",
+                                  '"ok": true')) and "not attached" \
+                not in low and "no surface" not in low:
+            return "desktop surface attached (real Chrome profile)"
         if "{" in text or "platform" in text and "browser" in text:
             return ("your laptop surface is not attached here yet; "
                     "the task is queued honestly for the PC")
@@ -687,15 +692,21 @@ class ConversationEngine:
         if nxt:
             next_text = ", next at " + self._fmt_ts(
                 nxt, "%d %b %I:%M %p")
+        lock_note = ""
+        if state == "stopped" and getattr(
+                panel, "daemon_lock_error", ""):
+            lock_note = (" Daemon lock held by another process; "
+                         "scheduler runs there, not here.")
         answer = (
-            f"JARVIS is {state}. Orb: {panel.orb_state.value}. "
+            f"JARVIS is {state}.{lock_note} Orb: {panel.orb_state.value}. "
             f"{len(active)} active task(s), {len(approvals)} "
             f"approval(s) pending, {len(jobs)} scheduled job(s)"
             + next_text + ". "
             f"Surface: {self._plain_surface(panel.surface_status)}. "
             f"Timezone: {self._tz_name()}. "
-            f"Models ready: "
-            f"{', '.join(panel.router_adapter.keyed_providers()) or 'none yet'}.")
+            f"Model keys saved: "
+            f"{', '.join(panel.router_adapter.keyed_providers()) or 'none yet'}"
+            f" (saved is not green; provider test decides).")
         return self._out("status", answer, state=state,
                          daemon=dstatus, orb=panel.orb_state.value,
                          active_tasks=len(active),
@@ -1706,13 +1717,14 @@ class ConversationEngine:
                 "karunga. Model key save hone par main memory "
                 "constraints ke saath jawab dunga; live "
                 "costs/deadlines ke liye official sources verify "
-                "karne honge. Abhi koi provider key saved nahi hai.",
+                "karne honge. Abhi koi usable model route nahi hai.",
                 answer_intent="research", status="no_model")
         return self._out(
             "answer",
-            "I can answer that with a model, but no provider key "
-            "is saved yet. Paste one in Settings -> Model "
-            "providers, or ask me what I can do.",
+            "I can answer that with a model, but no usable "
+            "model route is available right now. Check Settings "
+            "-> Model providers (key saved, test green), or ask "
+            "me what I can do.",
             answer_intent="question", status="no_model")
 
 
