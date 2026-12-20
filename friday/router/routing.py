@@ -460,6 +460,76 @@ class ModelRouter:
         return ExecuteResult(ok=False, decision=decision,
                              detail=detail)
 
+    def execute_stream(self, request: RouteRequest,
+                       messages: List[dict], *,
+                       now: Optional[float] = None):
+        """Yield answer deltas for voice: first sentence can speak
+        before the brain finishes. Deterministic bypasses yield
+        whole. Fallback only before the first token (never speak
+        two half-answers). Arithmetic verification runs at the
+        end; a correction is yielded as a final sentence."""
+        question = _last_user_text(messages)
+        if request.role in (Role.EXECUTOR, Role.PLANNER) \
+                and question:
+            data = self._data_answer(question)
+            if data is not None:
+                yield data.text
+                return
+            from friday.router.answer_verification import solve
+            solution = solve(question)
+            if solution is not None:
+                yield solution.rendered
+                return
+        decision = self.route(request, now=now)
+        if decision.primary is None:
+            raise RuntimeError(decision.explain
+                               or "no eligible model route")
+        attempts = [decision.primary]
+        if decision.fallback is not None:
+            attempts.append(decision.fallback)
+        last = ""
+        for candidate in attempts:
+            spec = self.registry.get(candidate.provider)
+            started = time.monotonic()
+            yielded = []
+            try:
+                adapter = self.vault.adapter(spec.id)
+                for delta in adapter.chat_stream(
+                        candidate.model, messages,
+                        role=request.role,
+                        timeout_s=decision.deadline_s):
+                    yielded.append(delta)
+                    yield delta
+            except Exception as exc:
+                if yielded:
+                    raise
+                last = str(exc)[:200]
+                self.health.observe(
+                    spec.id, candidate.model, ok=False,
+                    latency_s=time.monotonic() - started,
+                    error_kind="stream", now=now)
+                continue
+            if not yielded:
+                last = "empty stream"
+                continue
+            self.ledger.record(
+                spec, candidate.model, request.role, ok=True,
+                tokens_out=max(1, len("".join(yielded)) // 4),
+                now=now)
+            self.health.observe(
+                spec.id, candidate.model, ok=True,
+                latency_s=time.monotonic() - started, now=now)
+            if question and request.role in (
+                    Role.EXECUTOR, Role.PLANNER):
+                from friday.router.answer_verification import (
+                    verify_answer)
+                check = verify_answer(question, "".join(yielded))
+                if check.corrected:
+                    yield (" Correction: " + check.text)
+            return
+        raise RuntimeError(
+            f"primary and fallback stream failed: {last}")
+
     def _data_answer(self, question: str) -> Optional[ExecuteResult]:
         try:
             from friday.abilities.adapters import chat_data_answer

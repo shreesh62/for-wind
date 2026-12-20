@@ -51,6 +51,7 @@ the placeholder LICENSE file, which grants nothing until replaced.
 |---|---|---|---|
 | LiveKit WakeWord | wake word | Apache-2.0 | 2.1.2 |
 | Silero VAD ONNX | voice activity | MIT | v6.3 |
+| Smart Turn v3.2 CPU ONNX (pipecat-ai) | optional end-of-turn | BSD-2-Clause | rev f766f81, sha256 2bb02631…e4f pinned+verified, consent download, not in default set |
 | whisper.cpp + large-v3-turbo GGML | speech-to-text | MIT | v1.9.6; Windows binary build b5907 whisper-bin-x64.zip, sha256 ecca07b2…582b pinned+verified, consent download |
 | kokoro-onnx + Kokoro-82M | text-to-speech | Apache-2.0 | 0.6.1 |
 | llama.cpp | local models, loopback only | MIT | v1.2 |

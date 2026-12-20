@@ -57,6 +57,7 @@ class VoicePipeline:
         stt=None,
         tts=None,
         on_command: Optional[Callable[[str], Optional[str]]] = None,
+        on_command_stream=None,
         play: Optional[Callable[[bytes], None]] = None,
         on_state: Optional[Callable[[OrbState], None]] = None,
         turn_detector: Optional[Callable[[bytes], bool]] = None,
@@ -67,6 +68,7 @@ class VoicePipeline:
         self.stt = stt
         self.tts = tts
         self.on_command = on_command
+        self.on_command_stream = on_command_stream
         self.play = play or (lambda _audio: None)
         self.on_state = on_state
         self.turn_detector = turn_detector
@@ -212,6 +214,16 @@ class VoicePipeline:
         if not text:
             self._set(OrbState.IDLE)
             return None
+        if self.on_command_stream is not None:
+            try:
+                stream = self.on_command_stream(text)
+            except Exception:
+                stream = None
+            if stream is not None:
+                if not self.speak_stream(stream):
+                    if self.state == OrbState.THINKING:
+                        self._set(OrbState.IDLE)
+                return text
         reply = self.on_command(text) if self.on_command else None
         if not reply or not self.speak(reply):
             # No reply, or TTS unavailable/interrupted: never wedge
@@ -239,6 +251,38 @@ class VoicePipeline:
         self._speaking = False
         self._set(OrbState.IDLE)
         return True
+
+    def speak_stream(self, chunks) -> bool:
+        """Token stream -> sentence TTS as sentences complete.
+        First audio before the brain finishes; barge-in flag
+        checked between sentences and stops consuming."""
+        if not self.enabled or not self.tts:
+            return False
+        from friday.voice.streaming import SentenceStreamer
+        self._speaking = True
+        self._set(OrbState.ACTING)
+        streamer = SentenceStreamer()
+        spoke = False
+        try:
+            for chunk in chunks:
+                if not self._speaking:
+                    return False
+                for sentence in streamer.feed(chunk):
+                    if not self._speaking:
+                        return False
+                    self.play(self.tts.synthesize(sentence))
+                    spoke = True
+            for tail in streamer.flush():
+                if tail and self._speaking:
+                    self.play(self.tts.synthesize(tail))
+                    spoke = True
+        except Exception:
+            self._speaking = False
+            self._set(OrbState.ERROR)
+            return False
+        self._speaking = False
+        self._set(OrbState.IDLE)
+        return spoke
 
     def set_waiting(self) -> None:
         self._set(OrbState.WAITING)

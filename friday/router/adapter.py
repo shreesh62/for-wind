@@ -91,6 +91,57 @@ def urllib_transport(method: str, url: str,
             latency_s=time.monotonic() - started)
 
 
+def parse_sse_lines(lines):
+    """OpenAI SSE -> content deltas. Reasoning deltas dropped
+    (thinking-off quirks already set; never speak reasoning)."""
+    for line in lines:
+        if isinstance(line, bytes):
+            line = line.decode("utf-8", "replace")
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            return
+        try:
+            obj = json.loads(data)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(obj, dict) and obj.get("error"):
+            err = obj["error"]
+            msg = err.get("message", "") if isinstance(err, dict) \
+                else str(err)
+            raise RuntimeError(f"stream error: {msg[:160]}")
+        for choice in (obj.get("choices") or []):
+            delta = choice.get("delta") or {}
+            content = delta.get("content")
+            if content:
+                yield content
+
+
+def urllib_stream_transport(url, headers, payload, timeout_s):
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"),
+        method="POST")
+    for k, v in headers.items():
+        req.add_header(k, v)
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Accept", "text/event-stream")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            if resp.status != 200:
+                raise RuntimeError(
+                    f"stream HTTP {resp.status}")
+            yield from parse_sse_lines(resp)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"stream HTTP {exc.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(
+            f"stream transport {type(exc).__name__}") from None
+
+
 def _maybe_json(raw: str) -> Any:
     try:
         return json.loads(raw)
@@ -131,12 +182,13 @@ class OpenAIAdapter:
     def __init__(self, spec: ProviderSpec, base_url: str,
                  transport: Transport,
                  headers_fn: Optional[Callable[[], Dict[str, str]]]
-                 = None) -> None:
+                 = None, stream_transport=None) -> None:
         self.spec = spec
         self.base_url = base_url.rstrip("/")
         self._transport = transport
         self._headers_fn = headers_fn or (lambda: {})
         self.learned_quirks: List[str] = []
+        self._stream_transport = stream_transport
 
     # -- request building --------------------------------------------
     def _headers(self) -> Dict[str, str]:
@@ -149,6 +201,7 @@ class OpenAIAdapter:
 
     def build_chat_payload(self, model_id: str, messages: List[dict],
                            *, role: Role = Role.EXECUTOR,
+                           stream: bool = False,
                            tools: Optional[List[dict]] = None,
                            tool_choice: Any = None,
                            max_tokens: Optional[int] = None,
@@ -177,7 +230,7 @@ class OpenAIAdapter:
         payload: Dict[str, Any] = {
             "model": model_id,
             "messages": messages,
-            "stream": False,
+            "stream": bool(stream),
         }
         cap = max_tokens if max_tokens is not None \
             else int(budget["max_tokens"])
@@ -276,6 +329,21 @@ class OpenAIAdapter:
                            detect_reroute=(
                                "silent_reroute_detect"
                                in self.spec.quirks))
+
+    def chat_stream(self, model_id: str, messages: List[dict], *,
+                    role: Role = Role.EXECUTOR,
+                    timeout_s: Optional[float] = None):
+        """Yield content deltas (SSE). Raises RuntimeError with a
+        plain detail on HTTP/transport failure before/without
+        tokens; caller falls back only if nothing was yielded."""
+        deadline = timeout_s or float(
+            ROLE_BUDGETS[role]["deadline_s"])
+        payload = self.build_chat_payload(
+            model_id, messages, role=role, stream=True)
+        transport = self._stream_transport or urllib_stream_transport
+        yield from transport(
+            self._url("/chat/completions"), self._headers(),
+            payload, deadline)
 
     def embeddings(self, model_id: str, inputs: List[str], *,
                    input_type: str = "passage",

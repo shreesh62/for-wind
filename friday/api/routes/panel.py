@@ -505,7 +505,9 @@ class PanelState:
         self.voice = VoicePipeline(
             self.profile, wake=comps["wake"], vad=comps["vad"],
             stt=comps["stt"], tts=comps["tts"],
-            on_command=on_command)
+            on_command=on_command,
+            on_command_stream=self.voice_answer_stream,
+            turn_detector=comps.get("turn"))
         self.voice_loop = VoiceLoop(self.voice, kill=self.kill)
 
     def recall_context(self, query: str) -> str:
@@ -584,17 +586,41 @@ class PanelState:
         # context. Personal-marked questions keep context and stay
         # personal (local/Cloudflare only). PC verify 2026-12-20:
         # "why is the sky blue" was blocked as personal.
-        personal = self.is_personal_question(text)
-        if personal:
-            context = self.recall_context(text)
-            prompt = (f"Memory:\n{context}\n\nUser: {text}"
-                      if context else text)
-            sensitivity = "personal"
-        else:
-            prompt, sensitivity = text, "public"
+        prompt, sensitivity = self._answer_prompt(text)
         result = self.router_adapter.complete_text(
             prompt, role="executor", sensitivity=sensitivity)
         return result.text if getattr(result, "ok", False) else ""
+
+    def _answer_prompt(self, text: str):
+        if self.is_personal_question(text):
+            context = self.recall_context(text)
+            prompt = (f"Memory:\n{context}\n\nUser: {text}"
+                      if context else text)
+            return prompt, "personal"
+        return text, "public"
+
+    def _model_answer_stream(self, text: str):
+        prompt, sensitivity = self._answer_prompt(text)
+        yield from self.router_adapter.complete_text_stream(
+            prompt, role="executor", sensitivity=sensitivity)
+
+    def voice_answer_stream(self, text: str):
+        """Deltas for general questions only; commands, confirms
+        and consequential actions keep the exact sync path."""
+        from friday.conversation.parser import parse
+        if self.conversation.pending_view("voice") is not None:
+            return None
+        parsed = parse(text)
+        if parsed.intent != "answer" or parsed.consequential \
+                or parsed.needs or parsed.ambiguous:
+            return None
+        if parsed.slots.get("answer_intent") not in (
+                "question", "explain", "general"):
+            # Deterministic answers (time/arithmetic/medical)
+            # stay sync and exact.
+            if parsed.slots.get("answer_intent"):
+                return None
+        return self._model_answer_stream(text)
 
     def handle_command_text(self, text: str,
                             session: str = "voice") -> dict:
@@ -2326,7 +2352,8 @@ def build_router(ctx, auth) -> APIRouter:
         # Download-all = default set (auto STT tier only, not the
         # 50s full model); explicit model_id can fetch any tier.
         specs = ([s for s in MANIFEST if s.id == req.model_id]
-                 if req.model_id else default_download_specs())
+                 if req.model_id else default_download_specs(
+                     language=getattr(panel.profile, "language", "")))
         if not specs:
             raise HTTPException(404, "unknown voice model")
         results = []

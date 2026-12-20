@@ -27,9 +27,12 @@ def test_manifest_licences_and_honest_unverified_hashes():
         "hey_jarvis", "silero_vad", "whisper_cpp_large_v3_turbo",
         "whisper_cpp_base_q5_1", "whisper_cpp_small_q5_1",
         "whisper_cpp_large_v3_turbo_q5_0",
-        "kokoro_voices", "kokoro_82m", "whisper_cpp_binary"}
+        "kokoro_voices", "kokoro_82m", "whisper_cpp_binary",
+        "smart_turn_v3_2"}
     # download-all ships only the auto STT tier, never full model
     assert "whisper_cpp_large_v3_turbo" not in view["default_model_ids"]
+    # Smart Turn is optional explicit-id only, never default
+    assert "smart_turn_v3_2" not in view["default_model_ids"]
     assert sum(1 for i in view["default_model_ids"]
                if i.startswith("whisper_cpp_")
                and i != "whisper_cpp_binary") == 1

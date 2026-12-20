@@ -271,6 +271,22 @@ class RouterServiceAdapter:
                          sensitivity=Sensitivity(sensitivity),
                          command=command), messages)
 
+    def complete_text_stream(self, prompt: str, *,
+                             role: str = "executor",
+                             sensitivity: str = "personal",
+                             system_prompt: Optional[str] = None):
+        from friday.router.providers import Role, Sensitivity
+        from friday.router.routing import RouteRequest
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system",
+                             "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+        yield from self.service.router.execute_stream(
+            RouteRequest(role=Role(role),
+                         sensitivity=Sensitivity(sensitivity)),
+            messages)
+
     async def complete(self, prompt: str, *, capability: Any = None,
                        provider: Optional[str] = None,
                        model: Optional[str] = None,

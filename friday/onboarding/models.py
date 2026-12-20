@@ -155,12 +155,26 @@ MANIFEST: List[ModelSpec] = [
         licence="Apache-2.0", approx_bytes=27_000_000,
         source="github.com/thewh1teagle/kokoro-onnx",
         note="bm_george/hm_omega voices"),
+    ModelSpec(
+        id="smart_turn_v3_2", role="turn",
+        filename="smart-turn-v3.2-cpu.onnx",
+        url="https://huggingface.co/pipecat-ai/smart-turn-v3/"
+            "resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/"
+            "smart-turn-v3.2-cpu.onnx",
+        licence="BSD-2-Clause", approx_bytes=8_679_182,
+        sha256="2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f",
+        hash_verified=True, pinned=True,
+        source="huggingface.co/pipecat-ai/smart-turn-v3 rev f766f81",
+        note="OPTIONAL Smart Turn v3.2 end-of-turn (Hindi+Marathi, "
+             "8MB int8 CPU); consent download by explicit id only, "
+             "never in default set; sha256 verified by VM "
+             "download+hash 2026-12-20"),
     # Dropped: Piper (GPL), pvporcupine, edge-tts. Chatterbox
     # demoted. No GPL voice path ships.
 ]
 
 
-def default_download_specs(specs=None) -> List[ModelSpec]:
+def default_download_specs(specs=None, language: str = "") -> List[ModelSpec]:
     """Consent download set: everything except non-auto STT tiers.
 
     Downloading all three STT models wastes ~2.3GB and the full
@@ -168,13 +182,14 @@ def default_download_specs(specs=None) -> List[ModelSpec]:
     quantized tier ships by default. Other tiers stay available
     by explicit model_id."""
     from friday.voice.interfaces import choose_stt_tier
-    tier = choose_stt_tier(specs)["tier"]
+    tier = choose_stt_tier(specs, language=language)["tier"]
     return [m for m in MANIFEST
-            if m.role != "stt" or m.tier == tier]
+            if m.role != "turn"
+            and (m.role != "stt" or m.tier == tier)]
 
 
-def manifest_view(specs=None) -> dict:
-    defaults = default_download_specs(specs)
+def manifest_view(specs=None, language: str = "") -> dict:
+    defaults = default_download_specs(specs, language=language)
     return {"models": [m.to_dict() for m in MANIFEST],
             "default_model_ids": [m.id for m in defaults],
             "total_approx_bytes": sum(m.approx_bytes

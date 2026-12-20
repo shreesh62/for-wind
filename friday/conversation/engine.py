@@ -1443,6 +1443,103 @@ class ConversationEngine:
         return self._confirm(session, parsed, summary, action)
 
     # -- operator / escalation / terminal ------------------------------------------------
+    def _do_dm_macro(self, parsed, *, session, original, plan):
+        """Fast DM macro: speculative pre-open (draft typed, never
+        sent) runs while confirm pending; send steps only after
+        exact confirm, joining the pre-open thread first."""
+        operator = getattr(self.panel, "operator", None)
+        state: Dict[str, Any] = {"pre": None, "done": False}
+
+        def pre_open():
+            try:
+                state["pre"] = operator.run(
+                    plan.routine_key + ":draft", plan.toggle,
+                    plan.pre_confirm_steps)
+            except Exception as exc:  # surface failure is data
+                state["pre"] = {"ok": False,
+                                "detail": type(exc).__name__}
+            state["done"] = True
+
+        gate = getattr(self.panel, "gate", None)
+        decision = gate.check(plan.toggle,
+                              f"operator:{plan.routine_key}") \
+            if gate is not None else None
+        if decision is not None and not decision.allowed \
+                and not decision.needs_approval:
+            return self._out(
+                "operator_task",
+                f"Denied by your {plan.toggle} toggle: "
+                f"{decision.reason}. Nothing opened or sent.",
+                status="denied", dm=plan.routine_key)
+        thread = None
+        if operator is not None and (decision is None
+                                     or decision.allowed):
+            thread = threading.Thread(
+                target=pre_open, daemon=True,
+                name="jarvis-dm-preopen")
+            thread.start()
+
+        def action():
+            if operator is None:
+                if self.submit_task is None:
+                    return self._out(
+                        "operator_task",
+                        "Operator lane is not wired on this machine "
+                        "yet; message not faked, nothing sent.",
+                        status="queued", dm=plan.routine_key)
+                task = self.submit_task(original)
+                return self._out(
+                    "operator_task",
+                    f"Queued confirmed DM task: '{original}'.",
+                    status=task.get("status", "queued"), task=task,
+                    dm=plan.routine_key)
+            if thread is not None:
+                thread.join(timeout=120)
+            elif not state["done"]:
+                pre_open()  # ASK toggle: draft only after confirm
+            pre = state.get("pre")
+            pre_ok = bool(getattr(pre, "ok", False)
+                          if not isinstance(pre, dict)
+                          else pre.get("ok"))
+            if not pre_ok:
+                detail = (getattr(pre, "detail", "")
+                          or (pre or {}).get("detail", "")
+                          if isinstance(pre, dict) else
+                          getattr(pre, "detail", ""))
+                return self._out(
+                    "operator_task",
+                    f"Draft could not be prepared on {plan.app} "
+                    f"for {plan.recipient} ({detail or 'unverified'}"
+                    "); nothing sent. Recipient may be ambiguous "
+                    "or the layout changed.",
+                    status="failed", dm=plan.routine_key,
+                    pre_open_done=state["done"])
+            result = operator.run(
+                plan.routine_key + ":send", plan.toggle,
+                plan.send_steps)
+            ok = bool(getattr(result, "ok", False))
+            return self._out(
+                "operator_task",
+                (f"Sent on {plan.app} to {plan.recipient}: "
+                 f"{plan.message!r}." if ok else
+                 f"Send step unverified on {plan.app} to "
+                 f"{plan.recipient}; check the thread before "
+                 "retrying (no duplicate send attempted)."),
+                status="done" if ok else "unverified",
+                dm=plan.routine_key, pre_open_done=True)
+
+        out = self._confirm(session, parsed, plan.confirm_prompt,
+                            action)
+        out["dm"] = plan.routine_key
+        out["pre_open"] = ("started" if thread is not None
+                           else "operator_unavailable")
+        out["answer"] += (
+            " Draft is being prepared in your real Chrome; "
+            "nothing sends until you say yes."
+            if thread is not None else
+            " Nothing sends until you say yes.")
+        return out
+
     def _do_operator_task(self, parsed, *, session, original):
         goal = parsed.slots.get("goal") or original
         from friday.secrets_text import contains_secret
@@ -1459,6 +1556,13 @@ class ConversationEngine:
                 "Paused hai. 'Resume' bolo, phir ye task chalega; "
                 "maine queue nahi kiya taaki surprise na ho.",
                 status="paused")
+        from friday.human.fast_dm import parse_dm_command
+        dm_plan = parse_dm_command(original) or \
+            parse_dm_command(goal)
+        if dm_plan is not None:
+            return self._do_dm_macro(
+                parsed, session=session, original=original,
+                plan=dm_plan)
         def action():
             if self.submit_task is None:
                 return self._out(

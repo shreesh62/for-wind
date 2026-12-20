@@ -111,7 +111,8 @@ def detect_specs() -> dict:
 
 
 def choose_stt_tier(specs: Optional[dict] = None, *,
-                    override: str = "") -> dict:
+                    override: str = "",
+                    language: str = "") -> dict:
     """Auto tier by specs; override wins when it names a tier.
 
     CPU-only reality (PC evidence, Ryzen 7520U 8 logical):
@@ -125,6 +126,15 @@ def choose_stt_tier(specs: Optional[dict] = None, *,
     specs = specs or detect_specs()
     cpus = int(specs.get("cpus") or 4)
     ram = float(specs.get("ram_gb") or 0)
+    lang = (language or "").lower()
+    if lang in ("hinglish", "hi", "hindi", "mr", "marathi") \
+            and cpus >= 4 and (not ram or ram >= 8):
+        # Base garbles Hindi/Hinglish (PC synthetic + tier notes);
+        # small-q5_1 with -ac sizing is ~3-10s but intelligible.
+        # Quality wins for the owner's actual language; English
+        # profiles keep the latency tier. Override still wins.
+        return dict(STT_TIER_BY_NAME["small-q5_1"],
+                    reason=f"{lang}: Hinglish quality tier")
     if cpus <= 8 or (ram and ram < 12):
         tier, why = "base-q5_1", f"{cpus} CPUs/{ram}GB: latency tier"
     else:
@@ -535,7 +545,8 @@ def build_voice_components(profile, models_dir, *,
     specs = specs or detect_specs()
     override = (os.environ.get("JARVIS_STT_TIER", "")
                 or getattr(profile, "stt_tier", "") or "")
-    chosen = choose_stt_tier(specs, override=override)
+    chosen = choose_stt_tier(specs, override=override,
+                             language=getattr(profile, "language", ""))
     installed_tiers = [t for t in STT_TIERS
                        if (models_dir / t["filename"]).is_file()]
     active = next((t for t in installed_tiers
@@ -554,6 +565,9 @@ def build_voice_components(profile, models_dir, *,
         status["stt_" + t["tier"]] = (
             "installed" if (models_dir / t["filename"]).is_file()
             else "missing")
+    from friday.voice.smart_turn import build_turn_detector
+    turn = build_turn_detector(models_dir)
+    status["smart_turn"] = "installed" if turn else "missing"
     binary = resolve_whisper_binary(models_dir)
     status["stt_binary"] = "installed" if binary else "missing"
     components = {
@@ -572,10 +586,11 @@ def build_voice_components(profile, models_dir, *,
                          str(files["tts_voices"]))
         if files["tts_model"].is_file() else None,
     }
+    components["turn"] = turn
     return {"components": components, "files": status,
             "pins": PINS, "stt_binary": binary,
             "stt_tier": active["tier"],
             "stt_tier_wanted": chosen["tier"],
             "stt_tier_reason": chosen.get("reason", ""),
             "stt_threads": stt_threads(specs), "specs": specs,
-            "ready": all(components.values()) and bool(binary)}
+            "ready": all(v for k, v in components.items() if k != "turn") and bool(binary)}
