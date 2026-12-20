@@ -203,7 +203,8 @@ def test_cooldown_then_wake_works():
     for _ in range(COOLDOWN_FRAMES):
         pipe.feed_frame(FRAME)
     assert pipe.wake.hits == hits  # deaf during echo tail
-    pipe.feed_frame(FRAME)
+    import time as _t; pipe._last_spoken_at = _t.monotonic() - 30
+    pipe.feed_frame(FRAME); pipe.feed_frame(FRAME)
     assert pipe.state == OrbState.LISTENING
 
 

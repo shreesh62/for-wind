@@ -18,7 +18,7 @@ from friday.voice.interfaces import (
     WhisperCppSTT,
     VOICE_CATALOG,
     audio_stats,
-    clean_spoken_text,
+    clean_spoken_text, verbalize_for_speech,
     resolve_voice,
     build_voice_components,
     choose_stt_tier,
@@ -38,5 +38,5 @@ __all__ = [
     "VoiceDependencyError", "build_voice_components",
     "audio_stats", "choose_stt_tier", "clean_transcript",
     "detect_specs", "is_silence", "stt_threads",
-    "VOICE_CATALOG", "clean_spoken_text", "resolve_voice",
+    "VOICE_CATALOG", "clean_spoken_text", "verbalize_for_speech", "resolve_voice",
 ]

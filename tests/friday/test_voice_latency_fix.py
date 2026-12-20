@@ -212,7 +212,7 @@ def make_pipe(probs, **kw):
     pipe = VoicePipeline(Profile(user_name="T", language="hinglish"),
                          wake=Wake(), vad=ProbVAD(probs), stt=stt,
                          on_command=lambda t: "ok", **kw)
-    pipe.feed_frame(b"wake")
+    pipe.feed_frame(b"wake"); pipe.feed_frame(b"wake")
     return pipe, stt
 
 

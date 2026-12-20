@@ -578,29 +578,68 @@ _ABBREV = [(r"\bpls\b", "please"), (r"\bplz\b", "please"),
            (r"\bdr\.?\b", "doctor"), (r"\bst\.?\b", "saint")]
 
 
-def clean_spoken_text(text: str, *, max_chars: int = 600) -> str:
-    """Speech-safe text: no markdown/URLs/code read aloud."""
+def verbalize_for_speech(text: str, *, max_chars: int = 600) -> str:
+    """Dual-channel rendering: written display text -> spoken form.
+
+    A human never says slash/dash/underscore/markdown. Every TTS
+    path must pass through here (KokoroTTS.synthesize does).
+    General mechanisms only; exact spelling/code is a deliberate
+    mode elsewhere, never a raw symbol dump."""
     t = str(text or "")
     t = re.sub(r"```.*?```", " ", t, flags=re.S)
     t = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", t)
     t = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", t)
     t = re.sub(r"https?://\S+|www\.\S+", "the link", t)
+    t = re.sub(r"\b[\w.+-]+@[\w-]+\.[\w.]+\b", "the email address", t)
+    t = re.sub(r"[A-Za-z]:\\[\w .\\-]+", "the file", t)
+    t = re.sub(r"(?<!\w)/(?:[\w.-]+/)+[\w.-]*", "the file", t)
     t = re.sub(r"`([^`]*)`", r"\1", t)
     t = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", t)
     t = re.sub(r"(?m)^\s*[-*+]\s+", "", t)
+    t = re.sub(r"(?m)^\s*\d+[.)]\s+", "", t)
     t = re.sub(r"[*_~]{1,3}([^*_~]+)[*_~]{1,3}", r"\1", t)
-    t = re.sub(r"[#>|\\]", " ", t)
-    t = t.replace("₹", " rupees ")
+    # identifiers: snake/kebab/camel -> spoken words
+    t = re.sub(r"\b\w+(?:[_-]\w+)+\b",
+               lambda m: m.group(0).replace("_", " ").replace("-", " "), t)
+    t = re.sub(r"\b[a-z]+(?:[A-Z][a-z]+)+\b",
+               lambda m: re.sub(r"(?<=[a-z])(?=[A-Z])", " ", m.group(0)).lower(), t)
+    # currency / percent / ranges / fractions / decimals / time
+    t = t.replace("₹", " rupees ").replace("$", " dollars ")
     t = re.sub(r"\brs\.?\s*(?=\d)", "rupees ", t, flags=re.I)
-    t = re.sub(r"(\d)\s*%", r"\1 percent", t)
-    for pat, repl in _ABBREV:
-        t = re.sub(pat, repl, t, flags=re.I)
-    t = " ".join(t.split()).strip()
-    if len(t) > max_chars:  # cap at sentence boundary
+    t = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"\1 percent", t)
+    t = re.sub(r"\b(\d+)\s*/\s*(\d+)\b", r"\1 out of \2", t)
+    t = re.sub(r"\b(\d+)\s*[-–—]\s*(\d+)\b", r"\1 to \2", t)
+    t = re.sub(r"\b(\d+):(\d{2})\b", r"\1 \2", t)
+    # symbols as a human would say them, never their names
+    repl = [("&", " and "), ("+", " plus "), ("=", " equals "),
+            ("<", " less than "), (">", " greater than "),
+            ("@", " at "), ("/", " or "), ("\\", " "),
+            ("#", " "), ("|", " "), ("~", " about "),
+            ("^", " "), ("*", " "), ("_", " ")]
+    for a, b in repl:
+        t = t.replace(a, b)
+    t = re.sub(r"[-–—]", " ", t)
+    t = re.sub(r"[;:]", ",", t)
+    t = re.sub(r"[\[\]{}()<>\"'“”‘’]", " ", t)
+    # emoji / pictographs / repeated punctuation
+    t = re.sub(r"[\U0001F000-\U0001FAFF☀-➿]", " ", t)
+    t = re.sub(r"([.!?,])\1+", r"\1", t)
+    for pat, r in _ABBREV:
+        t = re.sub(pat, r, t, flags=re.I)
+    # ALL-CAPS words -> normal case (acronyms TTS can handle stay
+    # only when short and known-shape; shouting is never spoken)
+    t = re.sub(r"\b[A-Z]{4,}\b", lambda m: m.group(0).lower(), t)
+    t = " ".join(t.split()).strip(" ,")
+    t = re.sub(r"\s+([,.!?])", r"\1", t)
+    if len(t) > max_chars:
         cut = t[:max_chars]
         end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
         t = cut[:end + 1] if end > 120 else cut.rsplit(" ", 1)[0] + "."
     return t
+
+
+def clean_spoken_text(text: str, *, max_chars: int = 600) -> str:
+    return verbalize_for_speech(text, max_chars=max_chars)
 
 
 def normalize_pcm(samples, volume: float = 1.0):

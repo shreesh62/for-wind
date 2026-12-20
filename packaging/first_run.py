@@ -78,6 +78,17 @@ def ensure_env() -> Path:
 def prompt_keys(env_path: Path, interactive: bool = True) -> None:
     """Prompt for required API keys if missing."""
     if not interactive:
+        # Never dead-end at 401: generate a local panel key.
+        import secrets as _secrets
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+        cur = [l.split("=",1)[1].strip() for l in lines
+               if l.startswith("REMOTE_API_KEY=")]
+        if not cur or cur[0] in ("", "change-me"):
+            key = _secrets.token_urlsafe(32)
+            lines = [l for l in lines if not l.startswith("REMOTE_API_KEY=")]
+            lines.append(f"REMOTE_API_KEY={key}")
+            env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            print("[✓] Generated REMOTE_API_KEY in .env (panel auth box)")
         return
 
     from dotenv import load_dotenv

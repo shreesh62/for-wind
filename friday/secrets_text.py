@@ -15,7 +15,7 @@ _LABEL = (r"(?:password|passwd|pwd|passcode|pin|otp|one[- ]time code|पास�
           r"auth[ _-]?token|bearer|private[ _-]?key|seed phrase|"
           r"recovery code|cvv|card number|bank password)")
 _SECRET_VALUE = re.compile(
-    _LABEL + r"\s*(?:is|hai|है|हैं|:|=|-)?\s*['\"]?([^\s'\"]{3,})",
+    _LABEL + r"\s*(is|hai|है|हैं|:|=|-)?\s*['\"]?([^\s'\"]{3,})",
     re.IGNORECASE)
 _BENIGN_VALUES = {
     "field", "fields", "manager", "reset", "page", "screen",
@@ -40,7 +40,13 @@ def contains_secret(text: Any) -> bool:
     # Every label occurrence: a benign first mention ("password
     # manager, password is X") must not mask a later real value.
     for m in _SECRET_VALUE.finditer(s):
-        if m.group(1).lower().strip(",.;") not in _BENIGN_VALUES:
+        sep, val = m.group(1), m.group(2)
+        # "env:PWD,cat:0" is a scope label, not a password value:
+        # short labels need an explicit separator.
+        label = m.group(0)[:3].lower()
+        if sep is None and label in ("pwd", "pin"):
+            continue
+        if val.lower().strip(",.;") not in _BENIGN_VALUES:
             return True
     return any(p.search(s) for p in _BARE)
 
@@ -53,7 +59,7 @@ def redact(text: Any) -> str:
     s = str(text or "")
     def _sub(m: re.Match) -> str:
         whole = m.group(0)
-        val = m.group(1)
+        val = m.group(2)
         if val.lower().strip(",.;") in _BENIGN_VALUES:
             return whole
         return whole[:len(whole) - len(val)] + "[redacted]"

@@ -172,6 +172,7 @@ def test_voice_wake_listen_transcribe_speak():
     assert pipe.feed_frame(b"noise") is None
     assert pipe.state == OrbState.IDLE
     pipe.feed_frame(b"wake")
+    pipe.feed_frame(b"wake")  # wake confirmation
     assert pipe.state == OrbState.LISTENING
     import struct as _st
     speech = b"s" + _st.pack("<511h", *([6000] * 511))

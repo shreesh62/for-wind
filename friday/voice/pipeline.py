@@ -44,6 +44,14 @@ COOLDOWN_FRAMES = 47        # ~1.5s deaf after speaking (echo tail)
 MAX_SPOKEN_SENTENCES = 6    # speaker cap per reply
 MAX_SPOKEN_CHARS = 600      # total spoken chars per reply (hard)
 ECHO_WINDOW_S = 60.0        # echo-transcript guard expiry
+POST_SPEECH_WAKE_GUARD_S = 15.0  # ignore wake on own TTS echo tail
+SHORT_GARBLE_WINDOW_S = 20.0    # drop 1-2 token garble after speaking
+_KEEP_SHORT = {"stop", "ruko", "yes", "no", "haan", "han", "nahi",
+               "cancel", "pause", "resume"}
+WAKE_CONFIRM_HITS = 2       # hits within window, or one very strong
+WAKE_CONFIRM_WINDOW = 6     # frames (~192ms)
+WAKE_STRONG_SCORE = 0.85
+ONSET_FRAMES = 3            # consecutive VAD speech frames to start
 
 
 class OrbState(str, Enum):
@@ -96,6 +104,10 @@ class VoicePipeline:
         self.on_interrupt = None  # callable -> None, set by loop
         self._pending_listen = False  # barge -> listen after cooldown
         self._turn_vetoed = False     # Smart Turn may extend once only
+        self._wake_hits = []          # frame indices of wake hits
+        self._frame_index = 0
+        self._onset_frames = 0
+        self._since_clear_frames = 0
         self._last_spoken_at = None   # monotonic; None = unset/direct
         self._component_error_logged = set()
         self.last_error = ""
@@ -149,6 +161,9 @@ class VoicePipeline:
         self._speech_frames = 0
         self._silence_frames = 0
         self._turn_vetoed = False
+        self._wake_hits = []
+        self._onset_frames = 0
+        self._since_clear_frames = 0
         if self.state in (OrbState.LISTENING, OrbState.ERROR):
             self._set(OrbState.IDLE)
 
@@ -163,7 +178,39 @@ class VoicePipeline:
         # ([a-z0-9] stripped it, so Hindi TTS could retrigger).
         norm = lambda t: set(_re.findall(r"[^\W_]+", (t or "").lower()))
         heard, said = norm(text), norm(self.last_spoken)
-        if not heard or not said:
+        if not heard:
+            return False
+        # Live PC 2026-12-20: echo tail re-woke JARVIS and STT
+        # garbled it to one token ("KJavas"), which bypassed the
+        # >=3-overlap rule and ran as a command. Short garble soon
+        # after speaking is echo, not intent (stop/yes/no kept).
+        age = (time.monotonic() - self._last_spoken_at
+               if self._last_spoken_at is not None else None)
+        if age is not None and age <= SHORT_GARBLE_WINDOW_S \
+                and len(heard) <= 2 and not (heard & _KEEP_SHORT):
+            import difflib
+            targets = said | norm(self.profile.wake_phrase) | {"jarvis"}
+            for tok in heard:
+                if tok in targets or any(
+                        len(tok) >= 4 and len(t) >= 4 and
+                        difflib.SequenceMatcher(None, tok, t).ratio() >= 0.55
+                        for t in targets):
+                    return True
+            if len(heard) == 1:
+                return True  # lone garble token right after TTS
+        # Live retest 2026-12-20: echo re-woke ~10s after answer
+        # ("A Jarvis, Hello", then "Pijavas, waters hello in Hindi").
+        # Wake phrase is consumed before STT, so a short transcript
+        # containing a Jarvis-like token soon after speaking is the
+        # room echoing the wake/answer, not a fresh command. A real
+        # follow-up repeats Hey Jarvis after the 15s guard and its
+        # command transcript normally has no Jarvis token.
+        if age is not None and age <= ECHO_WINDOW_S and len(heard) <= 6:
+            import difflib
+            if any(len(tok) >= 5 and difflib.SequenceMatcher(
+                    None, tok, "jarvis").ratio() >= 0.6 for tok in heard):
+                return True
+        if not said:
             return False
         overlap = len(heard & said) / max(1, len(heard))
         return overlap >= 0.6 and len(heard & said) >= 3
@@ -207,6 +254,8 @@ class VoicePipeline:
         self._wait_frames = 0
         self._barge_frames = 0
         self._turn_vetoed = False
+        self._onset_frames = 0
+        self._since_clear_frames = 0
         if self.vad and hasattr(self.vad, "reset"):
             try:
                 self.vad.reset()
@@ -222,6 +271,7 @@ class VoicePipeline:
                     self.state == OrbState.LISTENING:
                 self.reset_transient()
             return None
+        self._frame_index += 1
         busy = self._speaking or self._speaker_busy()
         if busy:
             self._cooldown = COOLDOWN_FRAMES
@@ -276,8 +326,34 @@ class VoicePipeline:
             log.info("voice recovering from error state")
             self._set(OrbState.IDLE)
         if self.state == OrbState.IDLE:
+            if self._last_spoken_at is not None and \
+                    time.monotonic() - self._last_spoken_at \
+                    <= POST_SPEECH_WAKE_GUARD_S:
+                # Own TTS echo tail in the room must not re-wake.
+                # Barge-in pending-listen bypasses this (it enters
+                # LISTENING directly); a real follow-up repeats
+                # the wake phrase after the guard.
+                return None
+            woke = False
             try:
-                woke = bool(self.wake and self.wake.detect(frame))
+                if self.wake is not None:
+                    score_fn = getattr(self.wake, "score", None)
+                    if callable(score_fn):
+                        score = float(score_fn(frame))
+                        threshold = float(getattr(
+                            self.wake, "threshold", 0.5))
+                        hit = score >= threshold
+                        strong = score >= WAKE_STRONG_SCORE
+                    else:
+                        hit = bool(self.wake.detect(frame))
+                        strong = False
+                    if hit:
+                        self._wake_hits = [i for i in self._wake_hits
+                            if self._frame_index - i < WAKE_CONFIRM_WINDOW]
+                        self._wake_hits.append(self._frame_index)
+                        woke = strong or len(self._wake_hits) >= WAKE_CONFIRM_HITS
+                        if woke:
+                            self._wake_hits = []
             except Exception as exc:
                 self._log_component_error("wake", exc)
                 woke = False
@@ -292,24 +368,38 @@ class VoicePipeline:
                 self._preroll = (self._preroll + [frame])[-PREROLL_FRAMES:]
                 self._wait_frames += 1
                 if prob >= START_PROB:
-                    self._buffer = list(self._preroll)
-                    self._preroll = []
-                    self._speech_frames = 1
-                    self._silence_frames = 0
-                elif self._wait_frames >= NO_SPEECH_FRAMES:
+                    self._onset_frames += 1
+                    if self._onset_frames >= ONSET_FRAMES:
+                        self._buffer = list(self._preroll)
+                        self._preroll = []
+                        self._speech_frames = self._onset_frames
+                        self._silence_frames = 0
+                        self._onset_frames = 0
+                elif prob < END_PROB:
+                    self._onset_frames = 0
+                if not self._speech_frames and \
+                        self._wait_frames >= NO_SPEECH_FRAMES:
                     self._buffer = []
                     self._preroll = []
+                    self._onset_frames = 0
                     self._set(OrbState.IDLE)
                 return None
             self._buffer.append(frame)
-            if prob >= END_PROB:
+            if prob >= 0.65:
                 self._speech_frames += 1
                 self._silence_frames = 0
+                self._since_clear_frames = 0
+            elif prob >= END_PROB:
+                self._speech_frames += 1
+                self._silence_frames = max(0, self._silence_frames - 1)
+                self._since_clear_frames += 1
             else:
                 self._silence_frames += 1
+                self._since_clear_frames += 1
             if len(self._buffer) >= MAX_FRAMES:
                 return self._finish_utterance()
-            if self._silence_frames >= HANGOVER_FRAMES:
+            if self._silence_frames >= HANGOVER_FRAMES or \
+                    self._since_clear_frames >= HANGOVER_FRAMES * 2:
                 if self._speech_frames < MIN_SPEECH_FRAMES:
                     # Cough/click, not a command: drop, keep waiting
                     # briefly for real speech after wake.
@@ -374,10 +464,13 @@ class VoicePipeline:
             except Exception:
                 stream = None
             if stream is not None:
-                if not self.speak_stream(stream):
-                    if self.state == OrbState.THINKING:
-                        self._set(OrbState.IDLE)
-                return text
+                if self.speak_stream(stream):
+                    return text
+                # Stream failed/empty/no TTS: never silence.
+                # Fall through to sync path for honest answer.
+                log.info("voice stream no speech, sync fallback")
+                if self.state in (OrbState.ERROR, OrbState.ACTING):
+                    self._set(OrbState.THINKING)
         try:
             reply = self.on_command(text) if self.on_command else None
         except Exception as exc:  # brain failure must not kill loop
@@ -434,6 +527,8 @@ class VoicePipeline:
             self._set(OrbState.ERROR)
             return False
         self._speaking = False
+        self._last_spoken_at = time.monotonic()
+        self._cooldown = COOLDOWN_FRAMES
         self._set(OrbState.IDLE)
         return True
 
@@ -506,6 +601,8 @@ class VoicePipeline:
             self._set(OrbState.ERROR)
             return False
         self._speaking = False
+        self._last_spoken_at = time.monotonic()
+        self._cooldown = COOLDOWN_FRAMES
         self._set(OrbState.IDLE)
         return spoke
 

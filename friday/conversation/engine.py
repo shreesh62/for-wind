@@ -1404,6 +1404,17 @@ class ConversationEngine:
                 if t.lower() not in seen:
                     seen.add(t.lower()); uniq.append(t)
             if not uniq:
+                # Public facts fall through to the model; only
+                # genuinely personal questions get no-memory.
+                try:
+                    personal = self.panel.is_personal_question(original)
+                except Exception:
+                    personal = True
+                if not personal and self.model_answer is not None:
+                    ans = self.model_answer(original)
+                    if ans:
+                        return self._out("answer", ans,
+                                         answer_intent="question")
                 return self._out(
                     "memory_ask",
                     f"'{query}' ke baare mein kuch yaad nahi hai. "

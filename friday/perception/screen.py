@@ -60,12 +60,15 @@ class ScreenCapture:
     def __init__(self) -> None:
         self._sct: Optional[object] = None
         if MSS_AVAILABLE:
-            self._sct = mss.mss()
+            try:
+                self._sct = mss.mss()
+            except Exception:
+                self._sct = None  # headless/no display: unavailable, not fatal
 
     @property
     def available(self) -> bool:
         """Whether screen capture is available."""
-        return MSS_AVAILABLE or PIL_AVAILABLE
+        return self._sct is not None or PIL_AVAILABLE
 
     def grab(
         self,

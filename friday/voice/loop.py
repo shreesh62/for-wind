@@ -155,6 +155,8 @@ class VoiceLoop:
                                   "download them (chat works "
                                   "without voice)"}
         self._stop.clear()
+        self.commands = []  # no stale commands across restarts
+        self.frames_fed = 0
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="jarvis-voice-loop")
         self._thread.start()

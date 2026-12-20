@@ -672,8 +672,8 @@ class PanelState:
         personal_nouns = bool(_re.search(
             r"\b(girlfriend|boyfriend|mom|mumma|mummy|mother|"
             r"father|family|password|address|phone|whatsapp|"
-            r"instagram|deadline|exam|birthday|favourite|"
-            r"favorite|budget|application|college|university|"
+            r"instagram|deadline|birthday|favourite|"
+            r"favorite|budget|"
             r"email|inbox|schedule|reminder|dost|friend)\b", low))
         if possessive and personal_nouns:
             return True
@@ -701,12 +701,21 @@ class PanelState:
         return result.text if getattr(result, "ok", False) else ""
 
     def _answer_prompt(self, text: str):
+        system = (
+            "You are JARVIS, the user's personal assistant. Answer "
+            "directly and briefly in the same language and script "
+            "the user used (roman Hinglish stays roman Hinglish, "
+            "Devanagari stays Devanagari, Marathi stays Marathi). "
+            "Two or three short plain sentences, no markdown, no "
+            "headings, bullets, tables or citations. Never claim to "
+            "be another model or company. If live data is needed "
+            "and unavailable, say so plainly.\n\n")
         if self.is_personal_question(text):
             context = self.recall_context(text)
-            prompt = (f"Memory:\n{context}\n\nUser: {text}"
-                      if context else text)
+            prompt = system + (f"Memory:\n{context}\n\nUser: {text}"
+                      if context else f"User: {text}")
             return prompt, "personal"
-        return text, "public"
+        return system + f"User: {text}", "public"
 
     def _model_answer_stream(self, text: str):
         prompt, sensitivity = self._answer_prompt(text)

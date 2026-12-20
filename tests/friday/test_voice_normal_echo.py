@@ -275,3 +275,122 @@ def test_panel_voice_settings_preview_persist(tmp_path, monkeypatch):
         assert r.status_code == 200 and r.json()["voice"] == "af_bella"
         assert r.json()["lang"] == "en-us" and played
         assert tts.voice == "am_michael" or True  # restored after preview
+
+
+def test_live_echo_garble_kjavas_dropped():
+    # PC live ear 2026-12-20: answer spoken, echo tail re-woke,
+    # STT garbled to "KJavas" and it ran as a second command.
+    import time as _time
+    commands = []
+    pipe, _ = make_pipe(stt_text="KJavas", commands=commands)
+    pipe.last_spoken = "The time in Thane is eight ten in the evening."
+    pipe._last_spoken_at = _time.monotonic()
+    assert pipe.is_echo_transcript("KJavas")
+    assert not pipe.is_echo_transcript("stop")
+    assert not pipe.is_echo_transcript("open instagram please now")
+    pipe._begin_listening(); pipe._speech_frames = 10
+    pipe._buffer = [FRAME] * 20
+    assert pipe._finish_utterance() is None and commands == []
+
+
+def test_post_speech_wake_guard_blocks_echo_tail():
+    import time as _time
+    pipe, _ = make_pipe()
+    assert pipe.speak("The time in Thane is eight ten.")
+    for _ in range(COOLDOWN_FRAMES):
+        pipe.feed_frame(FRAME)
+    hits = pipe.wake.hits
+    pipe.feed_frame(FRAME)  # echo tail within guard: no wake check
+    assert pipe.wake.hits == hits and pipe.state.value == "idle"
+    pipe._last_spoken_at = _time.monotonic() - 30  # guard expired
+    pipe.feed_frame(FRAME)  # one hit is not confirmation
+    assert pipe.state.value == "idle"
+    pipe.feed_frame(FRAME)
+    assert pipe.state.value == "listening"
+
+
+def test_live_retest_echo_jarvis_variants_dropped():
+    import time as _time
+    pipe, _ = make_pipe()
+    pipe.last_spoken = "The time in Thane is eight thirteen in the evening."
+    pipe._last_spoken_at = _time.monotonic() - 10
+    assert pipe.is_echo_transcript("A Jarvis, Hello")
+    assert pipe.is_echo_transcript("Pijavas, waters hello in Hindi.")
+    assert not pipe.is_echo_transcript("open instagram please now")
+    assert not pipe.is_echo_transcript("what is the weather tomorrow morning")
+
+
+def test_single_wake_false_positive_ignored():
+    pipe, _ = make_pipe()
+    pipe.feed_frame(FRAME)
+    assert pipe.state.value == "idle"
+    pipe.feed_frame(FRAME)
+    assert pipe.state.value == "listening"
+
+
+def test_ambient_vad_does_not_hold_listening_20s():
+    commands = []
+    pipe, _ = make_pipe(stt_text="open the notes app", commands=commands)
+    pipe._begin_listening()
+    pipe.vad.p = 1.0
+    for _ in range(10):
+        pipe.feed_frame(FRAME)
+    # Ambient murmur 0.4 interleaved with silence: endpoint must
+    # still arrive in ~1-2s, not reset forever.
+    done = None
+    for i in range(120):
+        pipe.vad.p = 0.4 if i % 3 == 0 else 0.1
+        done = pipe.feed_frame(FRAME) or done
+        if done:
+            break
+    assert done == "open the notes app" and commands == [done]
+
+
+
+def test_onset_needs_sustained_speech():
+    pipe, _ = make_pipe()
+    pipe._begin_listening()
+    pipe.vad.p = 0.9; pipe.feed_frame(FRAME)
+    pipe.vad.p = 0.1; pipe.feed_frame(FRAME)
+    assert pipe._speech_frames == 0
+    pipe.vad.p = 0.9
+    for _ in range(3):
+        pipe.feed_frame(FRAME)
+    assert pipe._speech_frames >= 3
+
+
+def test_silence_after_wake_times_out():
+    pipe, _ = make_pipe()
+    pipe._begin_listening(); pipe.vad.p = 0.0; pipe.wake = None
+    for _ in range(200):
+        pipe.feed_frame(FRAME)
+    assert pipe.state.value == "idle"
+
+
+def test_alternating_ambient_endpoints_bounded():
+    commands = []
+    pipe, _ = make_pipe(stt_text="open the notes app", commands=commands)
+    pipe._begin_listening(); pipe.vad.p = 1.0
+    for _ in range(10): pipe.feed_frame(FRAME)
+    done = None
+    for i in range(80):
+        pipe.vad.p = 0.4 if i % 2 == 0 else 0.1
+        done = pipe.feed_frame(FRAME) or done
+        if done: break
+    assert done == "open the notes app"
+
+
+@pytest.mark.parametrize("raw", [
+    "**Bold** #tag a/b c_d e-f @home 50% & more + plus = equals",
+    "see https://example.com/x_y and mail a@b.com",
+    "file_name-testCase.py at 8:30, cost ₹500/-",
+    "## Heading\n- item one\n- item two 😀!!!",
+    "range 10-20, fraction 3/4, ratio < 5 > 2",
+])
+def test_speech_verbalizer_no_symbol_leak(raw):
+    from friday.voice.interfaces import verbalize_for_speech
+    out = verbalize_for_speech(raw)
+    for bad in ["**", "#", "/", "_", "@", "%", "&", "=", "<", ">",
+                "slash", "dash", "underscore", "markdown", "😀"]:
+        assert bad not in out, (raw, out)
+    assert out and out == out.strip()

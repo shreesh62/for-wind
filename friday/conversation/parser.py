@@ -1538,6 +1538,23 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.intent, p.confidence = "answer", 0.88
         p.slots["answer_intent"] = "question"
         return p
+    # Subject-first Indic questions (normal voice transcript shape,
+    # often no '?'): interrogative marker anywhere + no execute verb
+    # is a question, never a queued laptop task.
+    if re.search(r"\b(kyun|kaise|kya|kitna|kitni|kab|kaun|kahan|"
+                 r"sunao|samjhao|ka|kay|kasa|kiti|"
+                 r"kevha|kon|asta|aste|mhanje)\b", low) and not \
+            _EXECUTE_VERB.search(low) and not _CONSEQUENTIAL.search(low) and not re.search(r"\b(gmail|instagram|whatsapp|email|mail|chrome|youtube|maps|file|folder|check|kholo|open|send|message)\b", low):
+        p.intent, p.confidence = "answer", 0.86
+        p.slots["answer_intent"] = "question"
+        return p
+    if re.search(r"(क्यों|कैसे|क्या|कितना|कितनी|कब|कौन|कहाँ|"
+                 r"का|काय|कसे|किती|केव्हा|कोण|म्हणजे|सांग|बताओ|"
+                 r"सुनाओ|असतं|आहे)", low) and not \
+            _EXECUTE_VERB.search(low) and not _CONSEQUENTIAL.search(low) and not re.search(r"\b(gmail|instagram|whatsapp|email|mail|chrome|youtube|maps|file|folder|check|kholo|open|send|message)\b", low):
+        p.intent, p.confidence = "answer", 0.86
+        p.slots["answer_intent"] = "question"
+        return p
     if clean.endswith("?") and not _CONSEQUENTIAL.search(low):
         p.intent, p.confidence = "answer", 0.75
         p.slots["answer_intent"] = "question"
