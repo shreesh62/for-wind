@@ -65,3 +65,12 @@ def test_cards_cannot_overflow_horizontally():
     assert "overflow-wrap:anywhere" in section_css
     assert "min-width:0" in section_css
     assert ".row>*{min-width:0}" in HTML
+
+
+def test_voice_download_consent_retries_unverified():
+    # PC consent defect: confirm text promised acceptance but the
+    # request always sent allow_unverified=false, so download could
+    # never proceed. Verified first, explicit second consent retries.
+    assert 'r.status === "unverified_hash"' in HTML
+    assert "allow_unverified: true" in HTML
+    assert "no pinned checksum yet" in HTML

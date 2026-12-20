@@ -2303,8 +2303,16 @@ def build_router(ctx, auth) -> APIRouter:
     # -- voice ---------------------------------------------------------
     @router.get("/voice", dependencies=[Depends(auth)])
     async def voice_status() -> dict:
+        built = panel.voice_components or {}
         return {"voice": panel.voice.status(),
-                "components": panel.voice_components,
+                "components": {
+                    "components": {
+                        k: (type(v).__name__ if v else None)
+                        for k, v in (built.get("components")
+                                     or {}).items()},
+                    "files": built.get("files", {}),
+                    "pins": built.get("pins", {}),
+                    "ready": bool(built.get("ready"))},
                 "loop": panel.voice_loop.status()}
 
     @router.post("/voice/download", dependencies=[Depends(auth)])

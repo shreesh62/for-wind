@@ -916,11 +916,17 @@ $("repairBtn").onclick = () => runInto($("opsOut"), "Repair diagnosis",
   () => api("/api/panel/repair/propose", {method:"POST",
     body: JSON.stringify({error_text: $("repairError").value})}));
 $("voiceDownload").onclick = () => {
-  if (!confirm("Download voice models? Unverified hashes will be refused unless you accept.")) return;
-  runInto($("voiceOut"), "Voice download", async () =>
-    (await api("/api/panel/voice/download", {method:"POST",
+  if (!confirm("Download voice models (about 1.9 GB)?")) return;
+  runInto($("voiceOut"), "Voice download", async () => {
+    const first = (await api("/api/panel/voice/download",
+      {method:"POST", body: JSON.stringify({consent: true,
+        allow_unverified: false})})).results;
+    if (!first.some(r => r.status === "unverified_hash")) return first;
+    if (!confirm("Some models have no pinned checksum yet. " +
+      "Download them anyway from their official sources?")) return first;
+    return (await api("/api/panel/voice/download", {method:"POST",
       body: JSON.stringify({consent: true,
-        allow_unverified: false})})).results); };
+        allow_unverified: true})})).results; }); };
 $("voiceStart").onclick = () => runInto($("voiceOut"), "Start listening",
   () => api("/api/panel/voice/start", {method:"POST"}));
 $("voiceStop").onclick = () => runInto($("voiceOut"), "Stop listening",

@@ -223,6 +223,23 @@ def test_voice_download_consent(tmp_path):
                    for x in r["results"])
 
 
+def test_voice_status_serializes_installed_components(tmp_path):
+    # PC defect: GET /voice 500 after models installed because raw
+    # component objects were returned (None before install hid it).
+    panel = make_panel(tmp_path)
+    panel.voice_components = {
+        "components": {"wake": object(), "vad": None,
+                       "stt": object(), "tts": object()},
+        "files": {"wake": "installed"}, "pins": {},
+        "ready": True}
+    with TestClient(create_jarvis_api(api_key="", panel=panel)) as c:
+        r = c.get("/api/panel/voice")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["components"]["ready"] is True
+        assert body["components"]["components"]["wake"] == "object"
+
+
 # ---------------------------------------------------------- memory
 def test_memory_graphiti_add_only_hypothetical(tmp_path):
     from friday.memory_brain import MemoryBrain
