@@ -16,7 +16,8 @@ from friday.overlay.render import (
     draw_commands, label_pill_rect, progress_card_commands,
     render_preview_png)
 from friday.overlay.win32_overlay import (
-    HTTRANSPARENT, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
+    HTTRANSPARENT, MAX_MESSAGES_PER_FRAME, SW_SHOWNOACTIVATE,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, Win32OverlayService, _LayeredWindow,
     commands_bbox, hit_test_result, overlay_ex_style)
@@ -138,6 +139,82 @@ def test_service_with_fake_dlls_runs_and_stops():
     assert service.frames_rendered >= 1
     service.stop()
     assert service.running is False
+
+
+def test_pump_messages_bounded_when_peek_always_truthy():
+    # Regression: FakeDll.PeekMessageW returns 1 forever (real Win32
+    # returns 0 on an empty queue); the unbounded pump hung the
+    # overlay thread on Windows for 20m.  One frame must dispatch at
+    # most MAX_MESSAGES_PER_FRAME and return.
+    service = Win32OverlayService(VirtualCursor(), ProgressTracker())
+    user32 = FakeDll("user32")
+    dispatched = service._pump_messages(user32)
+    assert dispatched == MAX_MESSAGES_PER_FRAME
+    assert len(user32.called("PeekMessageW")) == MAX_MESSAGES_PER_FRAME
+    assert len(user32.called("DispatchMessageW")) == \
+        MAX_MESSAGES_PER_FRAME
+
+
+def test_pump_messages_stops_when_queue_empty():
+    class FiniteDll(FakeDll):
+        def __init__(self, pending):
+            super().__init__("user32")
+            self.pending = pending
+
+        def PeekMessageW(self, *args):
+            self.calls.append(("PeekMessageW", args))
+            if self.pending:
+                self.pending -= 1
+                return 1
+            return 0
+
+    service = Win32OverlayService(VirtualCursor(), ProgressTracker())
+    user32 = FiniteDll(3)
+    assert service._pump_messages(user32) == 3
+    assert len(user32.called("DispatchMessageW")) == 3
+    assert service._pump_messages(FiniteDll(0)) == 0
+
+
+def test_capture_affinity_toggle_reapplies_once():
+    window, user32, _gdi, _kernel = make_window(capture_excluded=True)
+    assert [a[1] for a in user32.called("SetWindowDisplayAffinity")] == \
+        [WDA_EXCLUDEFROMCAPTURE]
+    # Demo mode: screenshots must actually see the cursor.
+    window.set_capture_excluded(False)
+    assert [a[1] for a in user32.called("SetWindowDisplayAffinity")] == \
+        [WDA_EXCLUDEFROMCAPTURE, WDA_NONE]
+    assert window.affinity_applied is False
+    # Unchanged setting: no per-frame API spam.
+    window.set_capture_excluded(False)
+    assert len(user32.called("SetWindowDisplayAffinity")) == 2
+    window.set_capture_excluded(True)
+    assert user32.called("SetWindowDisplayAffinity")[-1][1] == \
+        WDA_EXCLUDEFROMCAPTURE
+    assert window.affinity_applied is True
+
+
+def test_render_once_reapplies_affinity_to_both_windows():
+    cursor = VirtualCursor(monitors=[
+        Monitor(Rect(0, 0, 1920, 1080), primary=True)])
+    service = Win32OverlayService(cursor, ProgressTracker())
+    cursor_window, cursor_user32, _g, _k = make_window()
+    card_window, card_user32, _g2, _k2 = make_window()
+    service._cursor_window = cursor_window
+    service._card_window = card_window
+    cursor.settings.capture_excluded = False
+    service._render_once()
+    for dll in (cursor_user32, card_user32):
+        affinities = [a[1] for a in
+                      dll.called("SetWindowDisplayAffinity")]
+        assert affinities == [WDA_EXCLUDEFROMCAPTURE, WDA_NONE]
+    service._render_once()  # unchanged: still no extra calls
+    for dll in (cursor_user32, card_user32):
+        assert len(dll.called("SetWindowDisplayAffinity")) == 2
+    cursor.settings.capture_excluded = True
+    service._render_once()
+    for dll in (cursor_user32, card_user32):
+        assert dll.called("SetWindowDisplayAffinity")[-1][1] == \
+            WDA_EXCLUDEFROMCAPTURE
 
 
 def test_service_off_windows_honest_status(monkeypatch):

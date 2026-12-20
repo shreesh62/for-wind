@@ -67,6 +67,10 @@ SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
 MONITORINFOF_PRIMARY = 0x00000001
 MDT_EFFECTIVE_DPI = 0
+# Per-frame message-pump bound: a message flood (or a DLL whose
+# PeekMessageW never reports an empty queue) must not starve
+# stop/render; leftover messages are handled next frame.
+MAX_MESSAGES_PER_FRAME = 64
 
 
 def overlay_ex_style() -> int:
@@ -177,6 +181,10 @@ class _LayeredWindow:
         self.capture_excluded = capture_excluded
         self.hwnd = None
         self.affinity_applied = False
+        # Desired-state last sent to SetWindowDisplayAffinity, so a
+        # settings toggle reapplies exactly once (no per-frame spam,
+        # and no stale affinity after demo mode flips the setting).
+        self._affinity_state: Optional[bool] = None
         self.last_error = ""
         self.visible = False
 
@@ -228,9 +236,20 @@ class _LayeredWindow:
         except Exception:
             ok = False
         # Probed, not assumed: older Windows may refuse; the overlay
-        # still works, status reports the truth.
+        # still works, status reports the truth.  The attempted state
+        # is recorded either way so a refusing OS is not retried
+        # every frame; the next toggle reapplies.
         self.affinity_applied = ok and self.capture_excluded
+        self._affinity_state = self.capture_excluded
         return ok
+
+    def set_capture_excluded(self, excluded: bool) -> bool:
+        """Apply a capture-exclusion setting change to the live
+        window.  No-op (no API call) when already in that state."""
+        self.capture_excluded = bool(excluded)
+        if self._affinity_state == self.capture_excluded:
+            return False
+        return self.apply_capture_affinity()
 
     def hide(self) -> None:
         if self.hwnd and self.visible:
@@ -251,6 +270,8 @@ class _LayeredWindow:
                 pass
             self.hwnd = None
             self.visible = False
+            self._affinity_state = None
+            self.affinity_applied = False
 
     def render(self, commands: Sequence[dict]) -> bool:
         """Draw commands into a DIB and present via
@@ -683,9 +704,18 @@ class Win32OverlayService:
         self._wndproc_ref = proc_type(_proc)
         return self._wndproc_ref
 
-    def _pump_messages(self, user32) -> None:
-        if sys.platform != "win32":
-            return
+    def _pump_messages(self, user32,
+                       max_messages: int = MAX_MESSAGES_PER_FRAME
+                       ) -> int:
+        """Dispatch at most ``max_messages`` queued messages.
+
+        Bounded by construction: PeekMessageW returning truthy
+        forever (message flood, or a fake DLL in tests) cannot
+        starve the stop queue or rendering.  Returns the number
+        dispatched.  No platform guard: this only runs on the
+        overlay thread with real DLLs on Windows, and injected
+        fakes must exercise the same code path in tests."""
+        dispatched = 0
         try:
             class _Msg(ctypes.Structure):
                 _fields_ = [("hwnd", ctypes.c_void_p),
@@ -695,12 +725,17 @@ class Win32OverlayService:
                             ("time", ctypes.c_uint),
                             ("pt", _Point)]
             msg = _Msg()
-            while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0,
-                                      1):  # PM_REMOVE
+            for _ in range(max(0, max_messages)):
+                if not user32.PeekMessageW(
+                        ctypes.byref(msg), None, 0, 0,
+                        1):  # PM_REMOVE; 0 = queue empty
+                    break
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
+                dispatched += 1
         except Exception:
             pass
+        return dispatched
 
     def _card_visible(self) -> bool:
         if self.tracker is None or not self.cursor.settings.enabled:
@@ -711,12 +746,15 @@ class Win32OverlayService:
     def _render_once(self) -> None:
         # Drain monitor-refresh requests.
         settings = self.cursor.settings
+        # Reapply display affinity on toggle (demo screenshots need
+        # WDA_NONE actually sent, not just the attribute flipped);
+        # set_capture_excluded is a no-op when unchanged.
         if self._cursor_window:
-            self._cursor_window.capture_excluded = \
-                settings.capture_excluded
+            self._cursor_window.set_capture_excluded(
+                settings.capture_excluded)
         if self._card_window:
-            self._card_window.capture_excluded = \
-                settings.capture_excluded
+            self._card_window.set_capture_excluded(
+                settings.capture_excluded)
         frame = self.cursor.tick()
         bounds = None
         if self.monitors:

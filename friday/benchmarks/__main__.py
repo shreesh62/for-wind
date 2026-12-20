@@ -44,9 +44,14 @@ def _recovery() -> dict:
         return RecoveryBenchmark(kernel).run().to_payload()
 
 
-def _capability() -> dict:
+def _capability(baseline_path=None) -> dict:
     """Suite inventory + ratchet baselines. No evidence is invented:
-    domains stay unmeasured until a real run records a score."""
+    domains stay unmeasured until a real run records a score.
+
+    ``baseline_path`` overrides the committed seed (its
+    ``.local.json`` sibling is overlaid by the ratchet, as usual);
+    tests pass a tmp path so a measured local baseline on the
+    owner's machine cannot leak into hermetic assertions."""
     from friday.benchmarks.capability import (
         CompetenceRatchet, all_domain_suites)
     from friday.benchmarks.capability.domains import (
@@ -65,7 +70,8 @@ def _capability() -> dict:
             "score_without_evidence": score_domain(results),
             "measured": False,
         }
-    baseline = (Path(__file__).parent / "capability"
+    baseline = (Path(baseline_path) if baseline_path is not None
+                else Path(__file__).parent / "capability"
                 / "baseline.json")
     ratchet = CompetenceRatchet(str(baseline))
     baselines = {
@@ -94,19 +100,28 @@ _RUNNERS = {
     "reflection": lambda reps: _reflection(),
     "skill-evolution": lambda reps: _skill_evolution(),
     "recovery": lambda reps: _recovery(),
-    "capability": lambda reps: _capability(),
+    "capability": lambda reps, baseline_path=None:
+        _capability(baseline_path),
     "speed": _speed,
 }
 
 
-def run(name: str = "all", reps: int = 40) -> dict:
+def run(name: str = "all", reps: int = 40,
+        baseline_path=None) -> dict:
+    """Run one suite (or all).  ``baseline_path`` only affects the
+    capability suite; default behaviour is unchanged."""
+    def _one(n):
+        if n == "capability":
+            return _RUNNERS[n](reps, baseline_path)
+        return _RUNNERS[n](reps)
+
     if name == "all":
-        return {n: _RUNNERS[n](reps) for n in NAMES}
+        return {n: _one(n) for n in NAMES}
     if name not in _RUNNERS:
         raise ValueError(
             f"unknown benchmark {name!r}; choose from "
             f"{', '.join(NAMES + ('all',))}")
-    return {name: _RUNNERS[name](reps)}
+    return {name: _one(name)}
 
 
 def main(argv=None) -> int:
@@ -116,8 +131,12 @@ def main(argv=None) -> int:
                         choices=NAMES + ("all",))
     parser.add_argument("--reps", type=int, default=40,
                         help="speed benchmark repetitions")
+    parser.add_argument("--baseline", default=None,
+                        help="capability baseline seed path "
+                             "(default: committed baseline.json)")
     args = parser.parse_args(argv)
-    print(json.dumps(run(args.name, reps=args.reps),
+    print(json.dumps(run(args.name, reps=args.reps,
+                         baseline_path=args.baseline),
                      indent=1, default=str))
     return 0
 
