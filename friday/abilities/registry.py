@@ -98,18 +98,18 @@ class AbilityRegistry:
             self.register(ability)
 
     def register(self, ability: Ability) -> None:
-        if ability.id in REJECTED:
+        if ability.id.lower() in REJECTED:
             raise ValueError(
                 f"{ability.id} is licence/owner-rejected: "
-                f"{REJECTED[ability.id]}")
+                f"{REJECTED[ability.id.lower()]}")
         self.abilities[ability.id] = ability
 
     def get(self, ability_id: str) -> Optional[Ability]:
         aliases = {"ocr": "rapidocr", "osv": "osv-scanner",
                    "indictrans": "indictrans2",
                    "documents": "markitdown", "data": "duckdb"}
-        return self.abilities.get(
-            aliases.get(ability_id, ability_id))
+        key = (ability_id or "").strip().lower()
+        return self.abilities.get(aliases.get(key, key))
 
     def enabled(self, ability: Ability) -> bool:
         if self.profile is None:
@@ -117,14 +117,14 @@ class AbilityRegistry:
         try:
             return bool(self.profile.is_enabled(ability.toggle))
         except Exception:
-            return True
+            return False  # toggle state unknown: fail closed
 
     def status(self, ability_id: str) -> dict:
         ability = self.get(ability_id)
         if ability is None:
-            if ability_id in REJECTED:
+            if (ability_id or "").lower() in REJECTED:
                 return {"id": ability_id, "state": "rejected",
-                        "detail": REJECTED[ability_id]}
+                        "detail": REJECTED[ability_id.lower()]}
             return {"id": ability_id, "state": "unknown",
                     "detail": "not in the capability registry"}
         ready = usable_now = False
@@ -189,10 +189,20 @@ class AbilityRegistry:
         """Lazy-load an adapter; honest error when absent/off."""
         ability = self.get(ability_id)
         if ability is None:
+            if (ability_id or "").lower() in REJECTED:
+                raise PermissionError(
+                    f"{ability_id} is licence/owner-rejected: "
+                    f"{REJECTED[ability_id.lower()]}")
             raise KeyError(f"unknown ability {ability_id!r}")
         status = self.status(ability_id)
         if status["state"] == "toggle_off":
             raise PermissionError(status["detail"])
+        if status["state"] == "interface" and \
+                not ability.builtin_fallback:
+            from friday.abilities.adapters import AbilityUnavailable
+            raise AbilityUnavailable(
+                f"{ability.name} is interface-only; weights are not "
+                f"downloaded. To enable: {ability.install_hint}")
         if status["state"] == "not_installed" and \
                 not ability.builtin_fallback:
             from friday.abilities.adapters import AbilityUnavailable

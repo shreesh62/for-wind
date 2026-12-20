@@ -56,7 +56,9 @@ class BackgroundCapability:
                 "note": self.note}
 
 
-def capability_report(on_windows: bool = False) -> List[dict]:
+def capability_report(on_windows: bool = True) -> List[dict]:
+    """Feasibility contract on Windows; pass on_windows=False
+    for the honest off-Windows view."""
     rows = [
         BackgroundCapability(
             "chrome_cdp_background_tab", "yes",
@@ -86,6 +88,13 @@ def capability_report(on_windows: bool = False) -> List[dict]:
             "orb shows idle vs background-busy vs waiting; panel "
             "hidden until opened"),
     ]
+    if not on_windows:
+        # Feasibility is a Windows claim; off Windows nothing here
+        # is actually available, and the report must not say "yes".
+        for row in rows:
+            if row.feasible == "yes":
+                row.feasible = "partial"
+                row.note += " (not on Windows here: contract only)"
     return [r.to_dict() for r in rows]
 
 
@@ -110,7 +119,9 @@ class BackgroundSession:
 
     def orb_state(self, foreground_state: str = "idle") -> str:
         """Idle vs background-busy is visible, never hidden work."""
-        if foreground_state not in ("idle", "offline"):
+        if foreground_state == "offline":
+            return "offline"   # offline outranks background-busy
+        if foreground_state != "idle":
             return foreground_state
         return "background_busy" if self.busy else foreground_state
 
@@ -129,4 +140,6 @@ class BackgroundSession:
         with self._lock:
             return {"busy": bool(self._active),
                     "tasks": dict(self._active),
-                    "capabilities": capability_report()}
+                    "capabilities": capability_report(
+                        on_windows=__import__("sys").platform
+                        == "win32")}

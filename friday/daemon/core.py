@@ -287,6 +287,53 @@ class JarvisDaemon:
                 .sleep_consolidate()
         except Exception as exc:
             done["consolidation"] = {"error": str(exc)}
+        # Stream E: cloud queue + prospective memory were manual-
+        # only (POST /queue/sync; due_prospective never called),
+        # so laptop-off tasks and prospective reminders never
+        # surfaced without a panel click. Maintenance now syncs
+        # (when configured), expires due queue rows, and turns
+        # due prospective items into scheduler notifications.
+        # Claiming/executing GUI tasks still goes through the
+        # governed panel submit path, not the daemon directly.
+        try:
+            queue = getattr(self.panel, "cloud_queue", None)
+            client = getattr(self.panel, "cloud_client", None)
+            cloud = {}
+            if queue is not None:
+                cloud["expired"] = queue.expire_due()
+            if client is not None:
+                cloud["sync"] = client.sync()
+                # Peek only: claiming here would strand tasks in
+                # 'executing' with no executor attached.
+                ready = [task for task in queue.list()
+                         if task.status in ("ready_gui",
+                                            "prepared",
+                                            "queued_cloud")] \
+                    if queue else []
+                cloud["ready_gui"] = len(ready)
+                if ready:
+                    self.panel.scheduler.add_notification(
+                        "Cloud tasks ready",
+                        f"{len(ready)} laptop-off task(s) synced; "
+                        "open JARVIS to run them through the "
+                        "governed operator path")
+            done["cloud"] = cloud or {"status": "not_configured"}
+        except Exception as exc:
+            done["cloud"] = {"error": str(exc)}
+        try:
+            due = self.panel.memory_brain.due_prospective()
+            seen = getattr(self, "_prospective_notified", None)
+            if seen is None:
+                seen = self._prospective_notified = set()
+            fresh = [i for i in due if i.get("id") not in seen]
+            for item in fresh:
+                seen.add(item.get("id"))
+                self.panel.scheduler.add_notification(
+                    "Prospective reminder", item.get("text", ""))
+            done["prospective_due"] = len(due)
+            done["prospective_notified"] = len(fresh)
+        except Exception as exc:
+            done["prospective_due"] = {"error": str(exc)}
         self.maintenance_state["last"] = {
             "deferred": False, "done": done, "ts": self.clock()}
 

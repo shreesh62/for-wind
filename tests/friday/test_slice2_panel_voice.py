@@ -200,9 +200,9 @@ def test_voice_barge_in_interrupts_speaking():
     pipe, played = _pipeline()
     pipe._speaking = True
     pipe._set(OrbState.ACTING)
-    for _ in range(3):  # consecutive speech = barge-in
+    for _ in range(6):  # sustained speech = barge-in (echo guard)
         pipe.feed_frame(b"stop please")
-    assert pipe.state == OrbState.LISTENING
+    assert pipe.state == OrbState.IDLE  # hard stop, fresh wake required
     assert pipe._speaking is False
 
 

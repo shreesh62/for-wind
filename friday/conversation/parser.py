@@ -542,8 +542,13 @@ _CAPTCHA = re.compile(
 def _arithmetic(clean: str):
     """Deterministic arithmetic over supplied numbers, or None."""
     low = clean.lower().strip(" ?")
-    m = re.search(r"([0-9][0-9,]*\.?[0-9]*)\s*(?:percent|%|pratishat)"
-                  r"\s*(?:of|ka|ki)?\s*([0-9][0-9,]*\.?[0-9]*)", low)
+    # Percent-of needs the word percent/pratishat or an explicit
+    # of/ka/ki: a bare "%" between numbers is modulo
+    # ("calculate 5 % 2" = 1, not "5% of 2" = 0.1; Stream D).
+    m = re.search(r"([0-9][0-9,]*\.?[0-9]*)\s*"
+                  r"(?:(?:percent|pratishat)\s*(?:of|ka|ki)?"
+                  r"|%\s*(?:of|ka|ki))"
+                  r"\s*([0-9][0-9,]*\.?[0-9]*)", low)
     if m and re.search(r"\b(what|calculate|kitna|percent|%)\b", low):
         pct = float(m.group(1).replace(",", ""))
         base = float(m.group(2).replace(",", ""))
@@ -560,7 +565,7 @@ def _arithmetic(clean: str):
                 "result": total-spent}
     expr = None
     m = re.match(r"^(?:what is|calculate|compute|kitna hota hai|"
-                 r"kitna hoga)\s+(.+)$", low)
+                 r"kitna hoga|kitna)\s+(.+)$", low)
     cand = m.group(1) if m else low
     cand = re.sub(r"\s*\b(kitna hua|kitna hoga|kitna hota hai|"
                   r"kitna|equals?|answer)\s*$", "", cand)
@@ -569,8 +574,8 @@ def _arithmetic(clean: str):
     cand = re.sub(r"\b(times|multiplied by|guna)\b", "*", cand)
     cand = re.sub(r"\b(divided by|bhaag)\b", "/", cand)
     cand = cand.replace(",", "").replace("₹", "").replace("rs", "")
-    if re.fullmatch(r"[0-9.+\-*/() ]+", cand) and \
-            re.search(r"[+\-*/]", cand) and \
+    if re.fullmatch(r"[0-9.+\-*/%() ]+", cand) and \
+            re.search(r"[+\-*/%]", cand) and \
             len(re.findall(r"[0-9]+", cand)) >= 2:
         expr = cand.strip()
     if expr:
@@ -590,6 +595,7 @@ def _arithmetic(clean: str):
                     if isinstance(op, _ast.Sub): return a - b
                     if isinstance(op, _ast.Mult): return a * b
                     if isinstance(op, _ast.Div): return a / b
+                    if isinstance(op, _ast.Mod): return a % b
                 if isinstance(node, _ast.UnaryOp) and \
                         isinstance(node.op, _ast.USub):
                     return -ev(node.operand)
@@ -809,7 +815,8 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         return p
     if re.search(r"\bstatus batao\b|kya chal raha hai", low) and \
             len(low.split()) <= 8 and not re.search(
-            r"\b(toggles?|permissions?|key|api)\b", low):
+            r"\b(toggles?|permissions?|key|api|git|system|disk|"
+            r"battery|ram)\b", low):
         p.intent, p.confidence = "status", 0.94
         return p
     if re.search(r"\b(super ?abilities|abilities|capability "
@@ -1045,6 +1052,16 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.slots["everything"] = bool(re.search(
             r"\b(everything|all|sab|सब|poori memory)\b",
             p.slots["query"].lower()))
+        return p
+    if re.fullmatch(
+            r"(show|list|dikhao)?\s*(my\s+)?"
+            r"(memories|memory list|memory)\s*(dikhao|list)?",
+            low) or re.search(
+            r"\b(list|show) (my )?memories\b", low):
+        # Stream E: _do_memory_list existed but no phrase reached
+        # it; "show my memories" fell through to operator_task.
+        p.intent, p.confidence = "memory_list", 0.94
+        p.slots["query"] = ""
         return p
     if re.search(r"\b(what do you remember|kya yaad hai|"
                  r"memory (list|dikhao)|show (my )?memory)\b",

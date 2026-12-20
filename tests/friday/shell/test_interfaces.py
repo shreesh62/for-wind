@@ -46,7 +46,8 @@ def test_memory_import_chatgpt_shape_dedupe_source_consent(tmp_path):
     assert import_items(memory, items, consent=False)["status"] == \
         "needs_consent"
     out = import_items(memory, items, consent=True)
-    assert out == {"status": "ok", "imported": 1, "duplicates": 0}
+    assert out == {"status": "ok", "imported": 1, "duplicates": 0,
+                   "skipped": 0}
     # re-import same export: deduped, not doubled
     fact_items = parse_generic(
         "- I live in Thane and want electrical engineering\n",

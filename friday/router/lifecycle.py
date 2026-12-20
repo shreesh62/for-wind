@@ -121,6 +121,16 @@ def classify_error(status: int, headers: Optional[Dict[str, str]] = None,
     if status == 410:
         return ErrorClass("retired", "blacklist_and_forced_migration",
                           sunset_at=sunset, successor=successor)
+    if status == 404 and ("data policy" in detail.lower()
+                          or "data_collection" in detail.lower()):
+        # OpenRouter free endpoints refuse data_collection=deny
+        # (verified live 2026-12-20: 404 "No endpoints found
+        # matching your data policy"). Privacy is NOT weakened
+        # to retry: quarantine this model and fall back (NVIDIA
+        # direct preferred in routing), with the reason surfaced.
+        return ErrorClass("privacy_policy_unavailable",
+                          "quarantine_and_fallback",
+                          sunset_at=sunset, successor=successor)
     if status == 404:
         return ErrorClass("not_served", "quarantine_and_probe",
                           sunset_at=sunset, successor=successor)

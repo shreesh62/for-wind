@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 KINDS = ("event", "fact", "preference")
 from friday.secrets_text import contains_secret as _contains_secret
+from friday.secrets_text import redact_obj as _redact_obj
 
 _SINGULAR = ("exam","favourite","favorite","colour","color","food",
   "name","helmet","bike","mood","blood group","sister","brother",
@@ -57,12 +58,38 @@ class ProfileMemory:
         self.dir = Path(profile_dir) / "memory"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.path = self.dir / "memory.db"
-        self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self.path),
-                                     check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.executescript(
+        self._lock = threading.RLock()
+        self.quarantined = None
+        self._conn = self._open()
+    def _open(self):
+        try:
+            conn = self._connect()
+            self._schema(conn)
+            return conn
+        except sqlite3.DatabaseError:
+            stamp = int(time.time())
+            bad = self.path.with_name(f"memory.corrupt-{stamp}.db")
+            try:
+                for suffix in ("", "-wal", "-shm"):
+                    src = Path(str(self.path) + suffix)
+                    if src.exists():
+                        src.replace(Path(str(bad) + suffix))
+                self.quarantined = str(bad)
+            except OSError:
+                self.quarantined = "unmovable"
+            conn = self._connect()
+            self._schema(conn)
+            return conn
+
+    def _connect(self):
+        conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    @staticmethod
+    def _schema(conn) -> None:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS events (
                 id TEXT PRIMARY KEY, ts REAL, kind TEXT, text TEXT,
@@ -75,7 +102,8 @@ class ProfileMemory:
             CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
                 kind, ref_id, text, tokenize='unicode61');
             """)
-        self._conn.commit()
+        conn.execute("SELECT count(*) FROM facts").fetchone()
+        conn.commit()
 
     # -- writes -----------------------------------------------------------
     def _index(self, kind: str, ref_id: str, text: str) -> None:
@@ -97,7 +125,7 @@ class ProfileMemory:
             self._conn.execute(
                 "INSERT INTO events VALUES(?,?,?,?,?,?,0)",
                 (ref, ts or time.time(), kind, text, source,
-                 json.dumps(meta or {})))
+                 json.dumps(_redact_obj(meta or {}))))
             self._index("event", ref, text)
             self._conn.commit()
         return ref
@@ -162,6 +190,9 @@ class ProfileMemory:
 
     # -- reads ------------------------------------------------------------
     def search(self, query: str, *, limit: int = 20) -> List[dict]:
+        limit = max(0, min(int(limit), 500))
+        if limit == 0:
+            return []
         q = normalise(query)
         if not q:
             return []
@@ -342,17 +373,30 @@ class ProfileMemory:
                 "events. Reply only with lines 'FACT: <fact>' or "
                 "'PREF: <key>=<value>'. Nothing else.\n"
                 + "\n".join(f"- {r['text']}" for r in rows))
-            for line in llm(prompt).splitlines():
+            reply = llm(prompt) or ""
+            parsed_lines = [ln for ln in reply.splitlines()
+                            if ln.strip().upper().startswith(
+                                ("FACT:", "PREF:"))]
+            if not parsed_lines:
+                # Empty/garbage model reply (e.g. reasoning tokens
+                # ate the whole budget): do not mark events
+                # consolidated, or the memories are silently lost.
+                return {"events": 0, "facts": 0, "preferences": 0,
+                        "status": "llm_empty_retry_later"}
+            for line in reply.splitlines():
                 line = line.strip()
-                if line.upper().startswith("FACT:"):
-                    if self.add_fact(line[5:].strip(),
-                                     source="consolidation"):
-                        facts += 1
-                elif line.upper().startswith("PREF:") and "=" in line:
-                    key, value = line[5:].split("=", 1)
-                    self.set_preference(key.strip(), value.strip(),
-                                        source="consolidation")
-                    prefs += 1
+                try:
+                    if line.upper().startswith("FACT:"):
+                        if self.add_fact(line[5:].strip(),
+                                         source="consolidation"):
+                            facts += 1
+                    elif line.upper().startswith("PREF:") and "=" in line:
+                        key, value = line[5:].split("=", 1)
+                        self.set_preference(key.strip(), value.strip(),
+                                            source="consolidation")
+                        prefs += 1
+                except ValueError:
+                    continue  # secret/oversized line: skip, never store
         else:
             for row in rows:
                 text = row["text"].strip()

@@ -56,7 +56,13 @@ class CompositeSurface:
         self._active = browser or desktop
 
     def _for(self, target: str):
-        if target.startswith(("http://", "https://")):
+        if not isinstance(target, str) or not target.strip():
+            raise RuntimeError("empty open target")
+        if target.lower().startswith(("http://", "https://")):
+            from friday.human.surfaces import ssrf_refusal
+            refusal = ssrf_refusal(target)
+            if refusal:
+                raise RuntimeError(refusal)
             if self.browser is None:
                 raise RuntimeError(
                     "browser surface unavailable: " + self.status())
@@ -156,6 +162,24 @@ def make_surface(settings: Optional[Dict[str, Any]] = None, *,
     # fallback port only when that fallback was explicitly chosen.
     endpoint = (str(settings.get("browser.cdp_endpoint") or "")
                 or env.get("JARVIS_CDP_ENDPOINT", ""))
+    # Stream E/C: an explicit endpoint must prove it belongs to
+    # the selected real profile (same check ChromeBridge does);
+    # otherwise it could be another/dedicated profile mislabelled
+    # as primary. Dedicated fallback keeps its labelled port.
+    if endpoint and selection is not None and \
+            not selection.is_dedicated_fallback:
+        from urllib.parse import urlparse
+        _auto = devtools_active_port(selection.user_data_dir)
+        _want = _auto["port"] if _auto else None
+        if _want is None or urlparse(endpoint).port != _want:
+            status["browser"] = "unavailable"
+            status["errors"].append(
+                "explicit CDP endpoint does not match the "
+                f"auto-connect endpoint of {selection.label}; "
+                "refusing to attach to an unverified Chrome "
+                "profile (allow remote debugging at "
+                "chrome://inspect/#remote-debugging)")
+            endpoint = ""
     autoconnect = None
     if not endpoint and selection is not None and \
             not selection.is_dedicated_fallback:
@@ -243,11 +267,16 @@ class RouterServiceAdapter:
         # PrivacyRouter slot names ("local"/"gemini"/...) are legacy;
         # availability here means "the paste-key router can route".
         providers = self.keyed_providers()
-        # Slot-name aliases so brain slots resolve to the router.
+        # Slot-name aliases only when that slot's provider is
+        # actually keyed: claiming "local" with only a cloud key
+        # would misroute personal work and lie in status views.
         aliases = []
-        if providers:
-            aliases = ["local", "gemini", "cloudflare", "nvidia",
-                       "openrouter", "sambanova"]
+        for slot in ("gemini", "cloudflare", "nvidia",
+                     "openrouter", "sambanova"):
+            if slot in providers:
+                aliases.append(slot)
+        if any(p.startswith("local-") for p in providers):
+            aliases.append("local")
         return providers + [a for a in aliases if a not in providers]
 
     @property
@@ -360,6 +389,12 @@ RERANKER = "qwen3-reranker"
 
 
 def local_tier_for_ram(ram_gb: float) -> dict:
+    try:
+        ram_gb = float(ram_gb)
+    except (TypeError, ValueError):
+        ram_gb = 0.0
+    if ram_gb != ram_gb or ram_gb < 0:  # NaN / negative: smallest
+        ram_gb = 0.0
     for min_ram, model, ctx, note in LOCAL_TIERS:
         if ram_gb >= min_ram:
             return {"min_ram_gb": min_ram, "model": model,
@@ -480,12 +515,17 @@ def make_cloud_client(panel: Any, *,
     if not secret_provider():
         return None
     from friday.cloudqueue import CloudQueueClient, RequestSigner
-    device_id = str(settings.get("cloud.device_id") or "jarvis-pc")
+    from urllib.parse import quote as _quote
+    device_id = _quote(
+        str(settings.get("cloud.device_id") or "jarvis-pc"),
+        safe="")
 
     def https_transport(method, path, body, headers):
+        # Send the exact signed body even for GET: the Worker
+        # verifies the signature over the body hash, so dropping
+        # it here would fail every pull in production.
         req = urllib.request.Request(
-            url + path, data=body if method != "GET" else None,
-            headers=headers, method=method)
+            url + path, data=body, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
                 return resp.status, json.loads(
@@ -547,6 +587,7 @@ class LifecyclePoller:
             result = {"provider": provider, "ok": False,
                       "detail": f"{type(exc).__name__}: {exc}"}
         self.results.append(result)
+        del self.results[:-50]  # bounded idle bookkeeping
         return {"status": "polled", "polled": [provider],
                 "result": result}
 

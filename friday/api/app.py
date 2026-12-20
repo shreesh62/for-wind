@@ -166,11 +166,35 @@ def create_jarvis_api(
                 return JSONResponse(
                     {"detail": "request body too large (1 MB limit)"},
                     status_code=413)
+            # A malformed JSON body must never execute a no-body
+            # state-changing endpoint (kill, voice/start,
+            # onboarding/complete, jobs/run-due, ...): FastAPI
+            # ignores the body there, so without this guard
+            # garbage bytes still performed the action (Stream A
+            # endpoint-matrix probe).
+            ctype = request.headers.get("content-type", "")
+            if body.strip() and "json" in ctype.lower():
+                import json as _json
+                try:
+                    _json.loads(body)
+                except ValueError:
+                    return JSONResponse(
+                        {"detail": "request body is not valid "
+                                   "JSON"},
+                        status_code=422)
             async def _receive():
                 return {"type": "http.request", "body": body,
                         "more_body": False}
             request._receive = _receive
         response = await call_next(request)
+        # CSP on every response (Stream D: root/API had none).
+        # The panel page sets its own wider policy first, so
+        # setdefault preserves it; API JSON needs no sources.
+        if not request.url.path.startswith(("/docs", "/redoc")):
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'none'; frame-ancestors 'none'; "
+                "base-uri 'none'")
         response.headers.setdefault("X-Content-Type-Options",
                                     "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")

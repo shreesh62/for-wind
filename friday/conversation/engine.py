@@ -43,6 +43,7 @@ class Pending:
     created: float = field(default_factory=time.time)
     action: Optional[Callable[[], dict]] = None
     summary: str = ""
+    on_cancel: Optional[Callable[[], Any]] = None
 
 
 class ConversationEngine:
@@ -322,20 +323,38 @@ class ConversationEngine:
         return None
 
     # -- pending dialogue ---------------------------------------------------
+    @staticmethod
+    def _run_on_cancel(pending) -> str:
+        """Decline cleanup (e.g. clear a speculative DM draft).
+        Failure is reported, never hidden, never fatal."""
+        callback = getattr(pending, "on_cancel", None)
+        if callback is None:
+            return ""
+        try:
+            note = callback()
+            return f" {note}" if note else ""
+        except Exception as exc:
+            return (f" Cleanup could not finish "
+                    f"({type(exc).__name__}); check the draft.")
+
     def _resolve_pending(self, session, pending, text, parsed):
         low = text.lower().strip()
         if parsed.intent in ("cancel", "confirm_no") and \
                 pending.kind == "confirm":
             with self._lock:
                 self._pending.pop(session, None)
-            return self._out(pending.parsed.intent,
-                             "Cancelled. Kuch nahi kiya.",
-                             status="cancelled")
+            return self._out(
+                pending.parsed.intent,
+                "Cancelled. Kuch nahi kiya."
+                + self._run_on_cancel(pending),
+                status="cancelled")
         if parsed.intent == "cancel":
             with self._lock:
                 self._pending.pop(session, None)
-            return self._out(pending.parsed.intent,
-                             "Cancelled.", status="cancelled")
+            return self._out(
+                pending.parsed.intent,
+                "Cancelled." + self._run_on_cancel(pending),
+                status="cancelled")
         if pending.kind == "confirm":
             if parsed.intent == "confirm_yes":
                 with self._lock:
@@ -367,7 +386,8 @@ class ConversationEngine:
                 with self._lock:
                     self._pending.pop(session, None)
                 note = (f"Previous confirm cancelled, kuch nahi "
-                        f"kiya: {pending.summary}\n")
+                        f"kiya: {pending.summary}"
+                        f"{self._run_on_cancel(pending)}\n")
                 if parsed.needs or parsed.ambiguous:
                     with self._lock:
                         self._pending[session] = Pending(
@@ -518,11 +538,12 @@ class ConversationEngine:
         pending.ambiguous = "" if not needs else pending.ambiguous
         return pending
 
-    def _confirm(self, session, parsed, summary, action):
+    def _confirm(self, session, parsed, summary, action,
+                 on_cancel=None):
         with self._lock:
             self._pending[session] = Pending(
                 "confirm", parsed, summary, action=action,
-                summary=summary)
+                summary=summary, on_cancel=on_cancel)
         return self._out(parsed.intent,
                          f"Confirm karo: {summary} Haan ya nahi?",
                          status="confirm", summary=summary)
@@ -949,12 +970,17 @@ class ConversationEngine:
                     toggle, parsed.slots["enabled"])
                 state = "on" if parsed.slots["enabled"] else "off"
             self.panel.save()
+            voice_loop = None
+            if toggle == "voice_listening" and hasattr(
+                    self.panel, "sync_voice_loop"):
+                voice_loop = self.panel.sync_voice_loop()
             return self._out(
                 "toggle_set",
                 f"{TOGGLES[toggle]}: {state}.",
                 toggle=toggle, enabled=self.panel.profile
                 .is_enabled(toggle),
-                level=int(self.panel.profile.level(toggle)))
+                level=int(self.panel.profile.level(toggle)),
+                voice_loop=voice_loop)
         if parsed.consequential:
             return self._confirm(
                 session, parsed,
@@ -984,10 +1010,14 @@ class ConversationEngine:
         def action():
             self.panel.profile.apply_preset(preset)
             self.panel.save()
+            voice_loop = (self.panel.sync_voice_loop()
+                          if hasattr(self.panel, "sync_voice_loop")
+                          else None)
             return self._out(
                 "preset_set",
                 f"Autonomy preset: {preset}. Payments still "
-                "exact-approve, always.", preset=preset)
+                "exact-approve, always.", preset=preset,
+                voice_loop=voice_loop)
         if parsed.consequential:
             return self._confirm(
                 session, parsed,
@@ -1025,6 +1055,12 @@ class ConversationEngine:
         self.panel.broker._profile = candidate
         self.panel.voice.profile = candidate
         self.panel.router_service.profile = candidate
+        # Stream E: subsystems holding the old Profile object kept
+        # stale toggles/slots after a conversational rename.
+        for _attr in ("privacy_router", "abilities"):
+            _obj = getattr(self.panel, _attr, None)
+            if _obj is not None and hasattr(_obj, "profile"):
+                _obj.profile = candidate
         self.panel.save()
         labels = {"timezone": "timezone", "user_name": "your name",
                   "assistant_name": "my name",
@@ -1424,9 +1460,37 @@ class ConversationEngine:
                         if self.panel.memory.delete(kind,
                                                     item["id"]):
                             deleted += 1
-                brain = self.panel.memory_brain.forget(
-                    domain="personal")
-                deleted += brain.get("deleted", 0)
+                # Stream E: "forget everything" must propagate
+                # beyond personal/profile memory -- every brain
+                # domain, imported source messages/candidates and
+                # people knowledge, each with its own tombstones,
+                # or the fact resurrects via import/people recall.
+                from friday.memory_brain.core import DOMAINS
+                for _domain in DOMAINS:
+                    brain = self.panel.memory_brain.forget(
+                        domain=_domain)
+                    deleted += brain.get("deleted", 0)
+                _imp = getattr(self.panel, "memory_import", None)
+                if _imp is not None:
+                    _out = _imp.forget()
+                    deleted += _out.get("deleted_messages", 0)
+                    deleted += _out.get("deleted_facts", 0)
+                _people = getattr(
+                    self.panel, "people_knowledge", None)
+                if _people is not None:
+                    _plist = _people.people()
+                    if isinstance(_plist, dict):
+                        _plist = _plist.get("people", [])
+                    for _person in _plist:
+                        _name = (_person.get("display_name")
+                                 or _person.get("name") or "")
+                        if _name:
+                            deleted += _people.forget(
+                                person=_name).get("deleted", 0)
+                    for _platform in ("whatsapp", "instagram",
+                                      "gmail"):
+                        deleted += _people.forget(
+                            platform=_platform).get("deleted", 0)
             else:
                 for hit in hits:
                     if self.panel.memory.delete(hit["kind"],
@@ -1528,8 +1592,29 @@ class ConversationEngine:
                 status="done" if ok else "unverified",
                 dm=plan.routine_key, pre_open_done=True)
 
+        def on_cancel():
+            # Decline clears the speculative draft, but only if
+            # it actually landed: a preserve_draft refusal means
+            # the composer holds the user's own draft.
+            if operator is None or thread is None:
+                return ""
+            thread.join(timeout=120)
+            pre = state.get("pre")
+            pre_ok = bool(getattr(pre, "ok", False)
+                          if not isinstance(pre, dict)
+                          else pre.get("ok"))
+            if not pre_ok:
+                return ""
+            result = operator.run(
+                plan.routine_key + ":clear", plan.toggle,
+                plan.clear_steps)
+            if getattr(result, "ok", False):
+                return "Speculative draft cleared; nothing sent."
+            return ("Draft could not be cleared automatically; "
+                    "it is still typed in the composer, unsent.")
+
         out = self._confirm(session, parsed, plan.confirm_prompt,
-                            action)
+                            action, on_cancel=on_cancel)
         out["dm"] = plan.routine_key
         out["pre_open"] = ("started" if thread is not None
                            else "operator_unavailable")
@@ -1648,6 +1733,20 @@ class ConversationEngine:
                    if info.get("battery_percent") is not None
                    else "") + ".")
             return self._out("terminal", answer, system=info)
+        # Stream E: conversation terminal must obey the coding
+        # toggle exactly as POST /api/panel/terminal does; it
+        # previously ran safe-classified commands with coding off.
+        _gate = getattr(self.panel, "gate", None)
+        if _gate is not None:
+            _decision = _gate.check("coding", f"terminal:{command[:80]}")
+            if not _decision.allowed and \
+                    not _decision.needs_approval:
+                return self._out(
+                    "terminal",
+                    f"Denied by your toggles: {_decision.reason}",
+                    status="denied")
+        else:
+            _decision = None
         cls = runner.classify(
             self._argv_or_none(command) or [command])
         def action(approved=False):
@@ -1660,7 +1759,10 @@ class ConversationEngine:
                 f"Exit {result.returncode}.",
                 status="done" if result.ok else result.classification,
                 result=result.to_dict())
-        if cls.level == "approval":
+        if cls.level == "approval" or (
+                _decision is not None
+                and not _decision.allowed
+                and _decision.needs_approval):
             return self._confirm(
                 session, parsed,
                 f"run terminal command exactly: `{command}` "

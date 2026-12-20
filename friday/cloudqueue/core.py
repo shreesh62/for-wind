@@ -301,8 +301,12 @@ class LocalQueue:
         return self.get(key)
 
     def fail(self, key: str, detail: str) -> QueueTask:
-        if self.get(key) is None:
+        task = self.get(key)
+        if task is None:
             raise QueueError("no such task")
+        if task.status in ("done", "expired", "failed"):
+            task.duplicate = True  # terminal state is immutable
+            return task
         self._set(key, status="failed", result=str(detail)[:8000])
         return self.get(key)
 

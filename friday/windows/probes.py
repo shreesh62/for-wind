@@ -116,6 +116,13 @@ class CapabilityRegistry:
             return Capability(name, False, rung,
                               f"optional binding {module} not installed",
                               binding)
+        exe = {"powershell_cim": "powershell.exe",
+               "winget": "winget"}.get(name)
+        if exe:
+            import shutil
+            if shutil.which(exe) is None:
+                return Capability(name, False, rung,
+                                  f"{exe} not found on PATH", binding)
         return Capability(name, True, rung, "present", binding)
 
     def probe(self, name: str, *, force: bool = False) -> Capability:
@@ -125,7 +132,15 @@ class CapabilityRegistry:
         if (not force and cached is not None
                 and time.time() - cached.probed_at < self.ttl):
             return cached
-        cap = self._probe_fn(name)
+        try:
+            cap = self._probe_fn(name)
+        except Exception as exc:
+            # A crashing probe is an unavailable surface, not a
+            # crashing planner.
+            rung, binding, _ = _SURFACES[name]
+            cap = Capability(name, False, rung,
+                             f"probe failed: {type(exc).__name__}",
+                             binding)
         self._cache[name] = cap
         return cap
 
@@ -145,7 +160,8 @@ class CapabilityRegistry:
 
     def best_rung(self, surfaces: List[str]) -> Optional[Capability]:
         """Cheapest available surface from a candidate list."""
-        avail = [self.probe(s) for s in surfaces if self.probe(s).available]
+        avail = [cap for cap in (self.probe(s) for s in surfaces)
+                 if cap.available]
         if not avail:
             return None
         return min(avail, key=lambda c: c.rung.value)

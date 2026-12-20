@@ -15,8 +15,13 @@ _LABEL = (r"(?:password|passwd|pwd|passcode|pin|otp|one[- ]time code|पास�
           r"auth[ _-]?token|bearer|private[ _-]?key|seed phrase|"
           r"recovery code|cvv|card number|bank password)")
 _SECRET_VALUE = re.compile(
-    _LABEL + r"\s*(?:is|hai|:|=|-)?\s*['\"]?([^\s'\"]{3,})",
+    _LABEL + r"\s*(?:is|hai|है|हैं|:|=|-)?\s*['\"]?([^\s'\"]{3,})",
     re.IGNORECASE)
+_BENIGN_VALUES = {
+    "field", "fields", "manager", "reset", "page", "screen",
+    "box", "input", "required", "policy", "forgot", "change",
+    "the", "a", "my", "your", "is", "hai", "है", "हैं", "correct",
+    "wrong", "empty", "saved", "set", "configured", "status"}
 # Bare credential shapes regardless of label.
 _BARE = [
     re.compile(r"\b(?:sk|nvapi|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_\-]{8,}\b"),
@@ -32,12 +37,11 @@ def contains_secret(text: Any) -> bool:
     """True when text carries an actual secret *value* (not just the
     word 'password' in a benign sentence like 'password field')."""
     s = str(text or "")
-    m = _SECRET_VALUE.search(s)
-    if m and m.group(1).lower() not in (
-            "field", "fields", "manager", "reset", "page", "screen",
-            "box", "input", "required", "policy", "forgot", "change",
-            "the", "a", "my", "your", "is", "hai"):
-        return True
+    # Every label occurrence: a benign first mention ("password
+    # manager, password is X") must not mask a later real value.
+    for m in _SECRET_VALUE.finditer(s):
+        if m.group(1).lower().strip(",.;") not in _BENIGN_VALUES:
+            return True
     return any(p.search(s) for p in _BARE)
 
 
@@ -50,7 +54,7 @@ def redact(text: Any) -> str:
     def _sub(m: re.Match) -> str:
         whole = m.group(0)
         val = m.group(1)
-        if val.lower() in ("field", "manager", "reset", "page"):
+        if val.lower().strip(",.;") in _BENIGN_VALUES:
             return whole
         return whole[:len(whole) - len(val)] + "[redacted]"
     s = _SECRET_VALUE.sub(_sub, s)
@@ -59,15 +63,28 @@ def redact(text: Any) -> str:
     return s
 
 
+_SECRET_KEYS = {
+    "password", "passwd", "pwd", "passcode", "pin", "otp", "cvv",
+    "secret", "token", "apikey", "api_key", "access_token",
+    "auth_token", "private_key", "seed_phrase", "recovery_code",
+    "bank_password", "card_number"}
+_SECRET_KEY_SUFFIXES = ("_password", "_secret", "_token", "_api_key",
+                        "_private_key", "_passcode")
+
+
+def _is_secret_key(key: Any) -> bool:
+    k = re.sub(r"[^a-z0-9_]", "_", str(key).strip().lower())
+    k = re.sub(r"_+", "_", k).strip("_")
+    return k in _SECRET_KEYS or k.endswith(_SECRET_KEY_SUFFIXES)
+
+
 def redact_obj(obj: Any) -> Any:
     if isinstance(obj, str):
         return redact(obj)
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
-            if _LABEL_ONLY.fullmatch(str(k).strip()) or re.search(
-                    r"(password|secret|token|api[_-]?key|otp|cvv)",
-                    str(k), re.IGNORECASE):
+            if _is_secret_key(k):
                 out[k] = "[redacted]"
             else:
                 out[k] = redact_obj(v)
@@ -82,8 +99,7 @@ def payload_has_secret(obj: Any) -> bool:
         return contains_secret(obj)
     if isinstance(obj, dict):
         return any(
-            re.search(r"(password|secret|token|api[_-]?key|otp|cvv)",
-                      str(k), re.IGNORECASE) and bool(v)
+            (_is_secret_key(k) and bool(v))
             or payload_has_secret(v) for k, v in obj.items())
     if isinstance(obj, (list, tuple)):
         return any(payload_has_secret(v) for v in obj)

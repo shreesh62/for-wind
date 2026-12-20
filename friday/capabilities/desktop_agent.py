@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-import pyautogui
+from friday._lazy_pyautogui import pyautogui  # lazy: headless-safe
 
 # Safety: don't let pyautogui move too fast
 pyautogui.PAUSE = 0.3

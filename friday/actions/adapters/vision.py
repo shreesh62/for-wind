@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 from typing import List, Optional
 
-import pyautogui
+from friday._lazy_pyautogui import pyautogui  # lazy: headless-safe
 
 from friday.actions.result import ActionEvidence, ActionResult
 from friday.actions.target import Target

@@ -462,8 +462,6 @@ class NvidiaProvider:
                     import asyncio
                     await asyncio.sleep(1.0 * attempt)
                     continue
-                    await asyncio.sleep(1.0 * attempt)
-                    continue
 
         raise RuntimeError(
             f"NVIDIA NIM API failed after {self._config.max_retries} attempts: {last_error}"

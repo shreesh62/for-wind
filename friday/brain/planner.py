@@ -50,8 +50,15 @@ _TOGGLE_HINTS = (
 
 def infer_toggle(goal: str) -> str:
     text = goal.lower()
+    # Negated actions are prohibitions, not the task surface:
+    # "compare deadlines, do not email anyone" is browser work,
+    # not email work. Strip negated clauses before hint matching.
+    text = re.sub(
+        r"\b(?:do not|don't|dont|never|no|not|without)\b[^.,;]*",
+        " ", text)
     for toggle, hints in _TOGGLE_HINTS:
-        if any(h in text for h in hints):
+        if any(re.search(r"(?<![a-z])" + re.escape(h.strip())
+                         + r"(?![a-z])", text) for h in hints):
             return toggle
     return "browser"
 
@@ -202,7 +209,12 @@ class GoalPlanner:
             "[{\"action\": \"open\", \"target\": \"https://...\", "
             "\"text\": \"\", \"expect\": \"text that proves it worked\"}]}"
             "\nKeep steps minimal, each with an expect where possible. "
-            "Never include passwords or secrets in steps.")
+            "Never include passwords or secrets in steps. "
+            "Never invent a URL or domain: if the exact official "
+            "site is not known from the goal, memory, or screen, "
+            "the first step must open a Google search for it. "
+            "Respect every prohibition in the goal (for example "
+            "'do not email' or 'do not pay') as a hard constraint.")
 
     @staticmethod
     def _parse(text: str) -> tuple:
@@ -220,9 +232,16 @@ class GoalPlanner:
             action = str(raw.get("action", "")).lower()
             if action not in ACTIONS:
                 continue    # invalid step never reaches the laptop
+            target = str(raw.get("target", ""))[:500]
+            text = str(raw.get("text", ""))[:2000]
+            if re.match(r"(?i)\s*(javascript|data|file|vbscript):",
+                        target):
+                continue    # dangerous scheme never reaches laptop
+            from friday.secrets_text import contains_secret
+            if contains_secret(text) or contains_secret(target):
+                continue    # model-invented secrets never typed
             steps.append(RoutineStep(
                 action=action,
-                target=str(raw.get("target", ""))[:500],
-                text=str(raw.get("text", ""))[:2000],
+                target=target, text=text,
                 expect=str(raw.get("expect", ""))[:200]))
         return steps, str(data.get("rationale", ""))[:500]

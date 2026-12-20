@@ -33,6 +33,11 @@ from typing import Any, Callable, Dict, List, Optional
 CONSEQUENTIAL_MARKERS = (
     "safety", "credential", "auth", "payment", "gateway", "autonomy",
     "profile/model", "kill", "secret", "keyring", "broker",
+    # The proof gate itself, its tests, and secret/config files:
+    # a patch that weakens the gate or the golden tests must never
+    # auto-promote on the strength of those same tests.
+    "repair/", "tests/", ".env", "secrets_text", "terminal/",
+    "sqlite_guard",
 )
 _IGNORE = shutil.ignore_patterns(
     ".git", "__pycache__", ".venv*", "node_modules", ".pytest_cache",
@@ -353,6 +358,8 @@ class RepairPipeline:
         return snap
 
     def rollback(self, snapshot_id: str) -> bool:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", snapshot_id or ""):
+            return False  # snapshot ids are ours, never a path
         snap = self.work / "snapshots" / snapshot_id
         manifest_file = snap / "manifest.json"
         if not manifest_file.is_file():
@@ -360,6 +367,10 @@ class RepairPipeline:
         manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
         ok = True
         for rel, info in manifest.items():
+            _p = PurePosixPath(str(rel).replace("\\", "/"))
+            if _p.is_absolute() or ".." in _p.parts:
+                ok = False
+                continue  # tampered manifest cannot escape source
             dst = self.source / rel
             try:
                 if info["existed"]:
@@ -503,7 +514,9 @@ class RepairPipeline:
                 "code kept. " + result.output[-500:], **base)
         if base["consequential"] and self.require_approval:
             approved = bool(self.approve and self.approve(
-                {"repair_id": repair_id, "files": sorted(proposal.files),
+                {"repair_id": repair_id,
+                 "patch_hash": proposal.patch_hash,
+                 "files": sorted(proposal.files),
                  "rationale": proposal.rationale, "tests": tests,
                  "diagnosis": diagnosis.to_dict()}))
             if not approved:

@@ -6,6 +6,8 @@ Local-first. JSON for simplicity, with path to SQLite and cloud.
 from __future__ import annotations
 
 import json
+import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -24,12 +26,21 @@ class JSONFileStore(MemoryStore):
 
     def __init__(self, file_path: str, max_entries: int = 5000) -> None:
         self._path = Path(file_path)
-        self._max_entries = max_entries
+        self._max_entries = max(0, int(max_entries))
         self._entries: List[MemoryEntry] = []
+        self._lock = threading.RLock()
+        self.quarantined = None
         self._load()
 
     def store(self, entry: MemoryEntry) -> str:
         """Store an entry. Auto-generates ID if empty."""
+        from friday.secrets_text import contains_secret, redact_obj
+        if contains_secret(entry.content):
+            raise ValueError(
+                "secret values are never stored in memory")
+        entry.metadata = redact_obj(entry.metadata or {})
+        if self._max_entries == 0:
+            return entry.entry_id or ""
         if not entry.entry_id:
             entry.entry_id = str(uuid.uuid4())[:8]
         if not entry.timestamp:
@@ -76,7 +87,8 @@ class JSONFileStore(MemoryStore):
             scored.append((score, entry))
 
         scored.sort(key=lambda x: x[0], reverse=True)
-        return [entry for _, entry in scored[:top_k]]
+        return [entry for _, entry in
+                scored[:max(0, int(top_k))]]
 
     def get_by_id(self, entry_id: str) -> Optional[MemoryEntry]:
         for entry in self._entries:
@@ -95,7 +107,7 @@ class JSONFileStore(MemoryStore):
     def list_recent(self, limit: int = 10) -> List[MemoryEntry]:
         valid = [(i, e) for i, e in enumerate(self._entries) if not e.expired]
         ordered = sorted(valid, key=lambda pair: (pair[1].timestamp, pair[0]), reverse=True)
-        return [e for _, e in ordered[:limit]]
+        return [e for _, e in ordered[:max(0, int(limit))]]
 
     def count(self) -> int:
         return len(self._entries)
@@ -125,7 +137,16 @@ class JSONFileStore(MemoryStore):
                     if isinstance(item, dict)
                 ]
         except Exception:
+            # Corrupt store is quarantined, never silently
+            # overwritten by the next save.
             self._entries = []
+            try:
+                bad = self._path.with_name(
+                    self._path.name + f".corrupt-{int(time.time())}")
+                self._path.replace(bad)
+                self.quarantined = str(bad)
+            except OSError:
+                self.quarantined = "unmovable"
 
     def _save(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -142,4 +163,7 @@ class JSONFileStore(MemoryStore):
             }
             for e in self._entries
         ]
-        self._path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp = self._path.with_suffix(self._path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False),
+                       encoding="utf-8")
+        os.replace(tmp, self._path)

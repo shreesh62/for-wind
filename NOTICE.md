@@ -102,3 +102,20 @@ MIT-or-Apache-2.0 mechanism shape). End-to-end duplex models
 this hardware/language: GPU-bound, English/Chinese-only. Candidate
 future components, not yet bundled: Smart Turn v3.2 (BSD-2),
 Nemotron 3.5 ASR (OpenMDW-1.1), Moonshine streaming (MIT).
+
+## Speed gate + Skydive-alternative mechanisms (2026-12-20, Stream G)
+
+Original reimplementations of mechanism shapes only; no code copied,
+no clone installed, no unsigned binary, no CAPTCHA/paid/Groq path:
+doctor/security-audit `--json` (DeskDive MIT-or-Apache-2.0 `doctor
+--json` + OpenClaw MIT `security audit` shape), snapshot-scoped
+element refs with STALE_REF/AMBIGUOUS_TARGET refusal (agent-desktop
+Apache-2.0 shape), scored grounding candidates with an ask-below-
+confidence floor (localdive Apache-2.0 shape), delivery/effect/
+escalation step-result fields (Cua Driver MIT shape; Cua Spaces/Bench
+FSL and AGPL perception parts rejected), selector-first routine
+replay with one self-heal (Stagehand MIT shape; Browserbase cloud
+cache/proxies/CAPTCHA solving rejected), zero-model DM macro with
+speculative pre-open (Opensky MIT / Jiwa MIT confirmed-steps shape;
+hands-free-by-default send rejected). Verdicts: research
+`prod-stream-f-github-audit.md`.

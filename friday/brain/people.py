@@ -59,7 +59,10 @@ class PeopleGraph:
     def __init__(self, profile_dir: Path) -> None:
         self.dir = Path(profile_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        from friday.sqlite_guard import quarantine_if_corrupt
+        self.quarantined = quarantine_if_corrupt(
+            self.dir / "people.db")
         self._conn = sqlite3.connect(
             str(self.dir / "people.db"), check_same_thread=False)
         self._conn.execute(
@@ -78,6 +81,9 @@ class PeopleGraph:
         if interaction.app not in APPS or not interaction.person \
                 or not interaction.summary:
             return None
+        from friday.secrets_text import contains_secret
+        if contains_secret(interaction.summary):
+            return None  # secret-bearing summaries never stored
         person_key = normalize_person(interaction.person)
         direction = normalize_direction(interaction.direction)
         ts = interaction.ts or time.time()
@@ -95,7 +101,7 @@ class PeopleGraph:
             ref = uuid.uuid4().hex[:12]
             self._conn.execute(
                 "INSERT INTO interactions VALUES (?,?,?,?,?,?,?)",
-                (ref, interaction.person.strip()[:120],
+                (ref, " ".join(interaction.person.split())[:120],
                  interaction.app, interaction.summary[:2000],
                  direction, ts, interaction.source))
             self._conn.commit()

@@ -207,6 +207,26 @@ class TerminalRunner:
                 return Classification(
                     APPROVAL, "workspace_program",
                     "running a workspace program executes code")
+            if _real.exists():
+                # A same-named binary outside the workspace/system
+                # dirs (e.g. /tmp/evil/git) is arbitrary code, not
+                # the allowlisted program: approval, never safe_read.
+                _sys_roots = ("/usr/bin", "/usr/local/bin", "/bin",
+                              "/sbin", "/usr/sbin")
+                _low = str(_real).replace("\\", "/").lower()
+                _win_sys = ("c:/windows/system32" in _low
+                            or "c:/program files" in _low
+                            or "c:/program files (x86)" in _low)
+                _claimed = str(_p0).replace("\\", "/")
+                if not _win_sys and not any(
+                        str(_real.parent) == r
+                        or str(_real).startswith(r + "/")
+                        or _claimed.startswith(r + "/")
+                        for r in _sys_roots):
+                    return Classification(
+                        APPROVAL, "external_program",
+                        "running a program by path outside system "
+                        "directories executes code")
         # Secret paths never ride along as arguments (incl. --file=).
         _prev = ""
         for arg in args:
@@ -329,9 +349,12 @@ class TerminalRunner:
                 return Classification(
                     REFUSED, "find",
                     "find action flags execute/delete/write: refused")
-            bad = self._path_args_ok("find", [
-                a for a in args if not a.startswith("-")
-                and a not in ("(", ")", "!")][:1])
+            _paths = []
+            for a in args:
+                if a.startswith("-") or a in ("(", ")", "!"):
+                    break
+                _paths.append(a)
+            bad = self._path_args_ok("find", _paths or ["."])
             if bad:
                 return bad
             return Classification(SAFE_READ, "file_read")
@@ -396,6 +419,21 @@ class TerminalRunner:
             if arg == "--":
                 continue
             if arg.startswith("-") and arg != "-":
+                if arg in ("-f", "--file", "--exclude-from",
+                           "--ignore-file", "--files-from") \
+                        and i < len(args):
+                    val = args[i]
+                    i += 1
+                    seen_pattern = True
+                    if not self._confined(val):
+                        return Classification(
+                            REFUSED, "path_escape",
+                            f"pattern file outside workspace: {val!r}")
+                    continue
+                if arg in ("-e", "--regexp") and i < len(args):
+                    i += 1  # pattern value, not a path
+                    seen_pattern = True
+                    continue
                 if "=" in arg:
                     val = arg.split("=", 1)[1]
                     if "/" in val or "\\" in val:
@@ -463,6 +501,10 @@ class TerminalRunner:
                                   "creating/deleting a tag")
         if sub == "stash" and not (rest and rest[0] in ("list", "show")):
             return Classification(APPROVAL, "git_write", "git stash")
+        if sub == "remote" and rest and rest[0] == "show" and not any(
+                a in ("-n", "--dry-run") for a in rest):
+            return Classification(APPROVAL, "git_network",
+                                  "git remote show contacts the remote")
         if sub == "remote" and rest and rest[0] in (
                 "update", "prune", "set-head", "set-branches"):
             return Classification(APPROVAL, "git_write",
@@ -569,6 +611,14 @@ class TerminalRunner:
         if "{" in script or "}" in script:
             return Classification(REFUSED, "powershell",
                                   "scriptblocks refused")
+        if re.search(r"[A-Za-z]:[\\/]|\\\\|\.\.[\\/]|"
+                     r"(?<![\w-])/(?:etc|home|root|var|usr)/|"
+                     r"\$(?:HOME|env:|USERPROFILE)|~[\\/]",
+                     script):
+            return Classification(
+                REFUSED, "powershell",
+                "absolute/home/variable paths refused: PowerShell "
+                "reads stay inside the workspace")
         if re.search(r"\benv:|Out-File|Out-Printer|Set-Content|"
                      r"Remove-Item|Invoke-|Start-Process|\.ssh|\.aws|"
                      r"\.env|credentials", script, re.IGNORECASE):

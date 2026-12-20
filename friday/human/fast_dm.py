@@ -54,8 +54,8 @@ APPS = {
 _PATTERNS = [
     re.compile(
         r"^(?:message|dm|text)\s+(?P<who>.+?)\s+on\s+"
-        r"(?P<app>instagram|whatsapp|gmail)\s+"
-        r"(?:saying|that|:)\s*(?P<msg>.+)$", re.IGNORECASE),
+        r"(?P<app>instagram|whatsapp|gmail)(?:\s+"
+        r"(?:saying|that)|\s*:)\s*(?P<msg>.+)$", re.IGNORECASE),
     re.compile(
         r"^send\s+(?P<msg>.+?)\s+to\s+(?P<who>.+?)\s+on\s+"
         r"(?P<app>instagram|whatsapp|gmail)$", re.IGNORECASE),
@@ -84,6 +84,17 @@ class DmPlan:
     def routine_key(self) -> str:
         """Stable across message text: muscle memory per app+person."""
         return f"dm:{self.app}:{self.recipient.strip().lower()}"
+
+    @property
+    def clear_steps(self) -> List[RoutineStep]:
+        """Decline cleanup: empty the speculative draft. Only run
+        when the pre-confirm draft actually landed (preserve_draft
+        refusal means the composer holds the user's own draft,
+        which must never be cleared)."""
+        cfg = APPS[self.app]
+        return [RoutineStep("type", cfg["composer_label"], text="",
+                            exact=True,
+                            only_if_value=self.message)]
 
     @property
     def confirm_prompt(self) -> str:
@@ -115,12 +126,19 @@ def build_dm_plan(app: str, recipient: str, message: str) -> DmPlan:
                     expect="Messages" if app == "instagram" else ""),
         # Type straight into search: a focus click produces no
         # observable change and would fail verification.
-        RoutineStep("type", cfg["search_label"], text=recipient),
+        RoutineStep("type", cfg["search_label"], text=recipient,
+                    exact=True),
         # Exact-recipient click: operator find() is exact-first;
         # ambiguity surfaces as repair/ask, never a guessed person.
-        RoutineStep("click", recipient),
+        # exact=True: 'jasleen.k' is not 'jasleen'. A substring
+        # neighbour must fail the draft (ask), never open the wrong
+        # person's thread.
+        RoutineStep("click", recipient, exact=True),
+        # preserve_draft: speculative draft must never overwrite
+        # an existing unsent composer draft (Stream C residual).
         RoutineStep("type", cfg["composer_label"], text=message,
-                    expect=message[:40]),
+                    expect=message[:40], exact=True,
+                    preserve_draft=True),
     ]
     send = [
         # Fresh observation + confirm gate + submit guard in the
@@ -129,7 +147,7 @@ def build_dm_plan(app: str, recipient: str, message: str) -> DmPlan:
         # Layout change (draft bubble -> sent bubble, composer
         # clears) is the evidence; expect=message would be
         # "already present" as the draft and prove nothing.
-        RoutineStep("click", cfg["send_label"]),
+        RoutineStep("click", cfg["send_label"], exact=True),
         RoutineStep("read", ""),
     ]
     return DmPlan(app=app, recipient=recipient, message=message,

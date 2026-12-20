@@ -120,8 +120,11 @@ def core_registry() -> SettingsRegistry:
     stays small on purpose -- broad toggles live in the profile itself."""
     reg = SettingsRegistry()
     reg.register_many([
-        SettingSpec("voice.speed", "float", 1.0,
+        SettingSpec("voice.speed", "float", 0.95,
                     "How fast the assistant speaks", minimum=0.5, maximum=2.0),
+        SettingSpec("voice.voice", "str", "",
+                    "Speaking voice id; empty = normal clear auto "
+                    "(af_heart English/Hinglish, hf_alpha Hindi)"),
         SettingSpec("voice.volume", "float", 1.0,
                     "Assistant voice volume", minimum=0.0, maximum=1.0),
         SettingSpec("ui.orb_always_visible", "bool", True,

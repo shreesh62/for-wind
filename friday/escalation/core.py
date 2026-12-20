@@ -696,7 +696,10 @@ class MemoryBridge:
     def __init__(self, profile_dir: Path) -> None:
         self.dir = Path(profile_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        from friday.sqlite_guard import quarantine_if_corrupt
+        self.quarantined = quarantine_if_corrupt(
+            self.dir / "escalation.db")
         self._conn = sqlite3.connect(str(self.dir / "escalation.db"),
                                      check_same_thread=False)
         self._conn.executescript("""

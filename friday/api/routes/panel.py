@@ -197,12 +197,70 @@ class PanelState:
                 "no surface attached (off-Windows or dry-run); "
                 "operator tasks queue honestly")
         self.surface = surface
+        # Stream E/C wiring: operator must share the panel lane
+        # router + background session (status/orb read those exact
+        # instances) and carry a FocusGuard with a real snapshot
+        # source on Windows (honest None elsewhere).
+        from friday.human.background import BackgroundSession
+        from friday.human.lanes import FocusGuard, FocusSnapshot
+        from friday.human.lanes import LaneRouter
+        self.background = BackgroundSession()
+        self.lanes = LaneRouter()
+        def _focus_snapshot():
+            import sys as _sys
+            if _sys.platform != "win32":
+                return None
+            try:
+                from friday.windows.win32 import Win32Adapter
+                hwnd = Win32Adapter().foreground_hwnd()
+            except Exception:
+                return None
+            cursor = (0, 0)
+            try:
+                import ctypes
+                class _Pt(ctypes.Structure):
+                    _fields_ = [("x", ctypes.c_long),
+                                ("y", ctypes.c_long)]
+                _pt = _Pt()
+                if ctypes.windll.user32.GetCursorPos(
+                        ctypes.byref(_pt)):
+                    cursor = (_pt.x, _pt.y)
+            except Exception:
+                pass
+            return FocusSnapshot(foreground_hwnd=int(hwnd or 0),
+                                 cursor=cursor)
+        self.focus_guard = FocusGuard(snapshot_fn=_focus_snapshot)
         self.operator = (
             HumanOperator(surface, self.gate, routines=self.routines,
                           kill=self.kill, pace_seconds=0.15,
+                          lane_router=self.lanes,
+                          background_session=self.background,
+                          focus_guard=self.focus_guard,
                           on_orb=lambda s: setattr(
                               self, "orb_state", OrbState(s)))
             if surface is not None else None)
+        # ChromeBridge + Task View manager instantiated in
+        # production (previously library-only): bridge carries the
+        # profile selection/settings, desktop manager gets the
+        # documented COM backend on Windows, honest None elsewhere.
+        try:
+            from friday.windows.chrome import ChromeBridge
+            self.chrome_bridge = ChromeBridge(
+                profile_dir=profile_dir,
+                settings=self.profile.settings or {})
+        except Exception:
+            self.chrome_bridge = None
+        try:
+            import sys as _sys
+            from friday.human.lanes import VirtualDesktopManager
+            _backend = None
+            if _sys.platform == "win32":
+                from friday.windows.real_backends import \
+                    VirtualDesktopComBackend
+                _backend = VirtualDesktopComBackend()
+            self.task_view = VirtualDesktopManager(backend=_backend)
+        except Exception:
+            self.task_view = None
         self._quarantine_corrupt_dbs(profile_dir)
         self.memory = ProfileMemory(profile_dir)
         self.quota = QuotaLedger(profile_dir)
@@ -245,8 +303,6 @@ class PanelState:
                          1 for a in self.approvals.values()
                          if a.status == "pending")},
             kill=self.kill)
-        from friday.human.background import BackgroundSession
-        self.background = BackgroundSession()
         # Slice 8: big-AI escalation + memory bridge, full memory
         # import + people knowledge, memory brain, background
         # lanes, hardening. GUI operator attaches on the PC; without
@@ -254,7 +310,6 @@ class PanelState:
         from friday.escalation import CliDelegationAdapter, Escalator
         from friday.escalation import MemoryBridge, OwnCapabilities
         from friday.hardening import HardeningController
-        from friday.human.lanes import LaneRouter
         from friday.memory_brain import MemoryBrain
         from friday.memory_import import MemoryImportStore
         from friday.memory_import import PeopleKnowledge
@@ -285,7 +340,6 @@ class PanelState:
             "whatsapp": bool(settings.get("memory.domain_whatsapp")),
             "gmail": bool(settings.get("memory.domain_gmail")),
         })
-        self.lanes = LaneRouter()
         self.hardening = HardeningController(profile_dir,
                                              kill=self.kill)
         # Windows operator instantiated (#4), cloud client from
@@ -312,13 +366,24 @@ class PanelState:
                 self.local_models = {"error": str(exc)}
         from friday.repair import RepairPipeline
         source_root = Path(__file__).resolve().parents[2]
+        # Gated approve path (Stream E #3): consequential patches
+        # promote only after an exact, once-only approvals-inbox
+        # decision bound to the patch hash. No standing rule.
+        self._repair_approved_hashes: set = set()
+        self._repair_pending: Dict[str, dict] = {}
+        _golden = [t for t in
+                   ("tests/friday/test_stream_e_wiring.py",)
+                   if (source_root / t).is_file()]
         self.repair = RepairPipeline(
             source_root, profile_dir / "repair-work",
+            golden_tests=_golden,
             kill_switch=self.kill,
-            approve=lambda proposal: False)
+            approve=lambda proposal: proposal.get("patch_hash")
+            in self._repair_approved_hashes)
         self.repair_audit = self.repair.audit
         self._wire_agents()
         self._wire_voice()
+        self.voice_autostart = self._maybe_autostart_voice()
         self.observer_state = {"running": False, "last": None}
         # Conversational layer + background daemon + terminal +
         # super-abilities: chat/voice can do nearly everything
@@ -510,6 +575,44 @@ class PanelState:
             turn_detector=comps.get("turn"))
         self.voice_loop = VoiceLoop(self.voice, kill=self.kill)
 
+    def _maybe_autostart_voice(self) -> dict:
+        """Production JARVIS must listen after restart without a
+        manual panel click when the user left voice listening on
+        and models are ready. Tests/dry-run never open the mic."""
+        import logging as _logging
+        log = _logging.getLogger("jarvis.voice")
+        if not self.production:
+            return {"status": "not_production"}
+        if not self.voice.enabled:
+            log.info("voice autostart skipped toggle_off")
+            return {"status": "toggle_off"}
+        if not (self.voice_components or {}).get("ready"):
+            log.info("voice autostart skipped models_missing")
+            return {"status": "models_missing"}
+        if self.kill.tripped:
+            log.info("voice autostart skipped kill_tripped")
+            return {"status": "kill_tripped"}
+        result = self.voice_loop.start()
+        log.info("voice autostart %s", result)
+        return result
+
+    def sync_voice_loop(self) -> dict:
+        """Voice toggle actually starts/stops the loop (Stream E
+        #12), from panel switches, presets and conversation.
+        Off always stops. On starts only in production with
+        models ready and kill clear; otherwise honest status,
+        never a mic opened in tests/dry-run."""
+        if not self.voice.enabled:
+            result = self.voice_loop.stop()
+            self.voice_autostart = {**result,
+                                    "status": "toggle_off"}
+            return self.voice_autostart
+        if not self.production:
+            self.voice_autostart = {"status": "not_production"}
+            return self.voice_autostart
+        self.voice_autostart = self._maybe_autostart_voice()
+        return self.voice_autostart
+
     def recall_context(self, query: str) -> str:
         """Core blocks + relevance-gated recall, injected (#8)."""
         parts = []
@@ -540,6 +643,12 @@ class PanelState:
             "agents": True, "repair": True,
             "kill_tripped": self.kill.tripped,
             "chrome_profile": self.chrome_profile_summary(),
+            "chrome_bridge": self.chrome_bridge is not None,
+            "task_view": (self.task_view.state.status()
+                          if getattr(self, "task_view", None)
+                          else None),
+            "background": self.background.status(),
+            "lanes": self.lanes.status_view(),
             "heartbeat": self.heartbeat.status(),
         }
 
@@ -696,18 +805,32 @@ class PanelState:
                            "in Settings -> Model providers, then "
                            "press Test (saved is not green)"))})
         chrome = self.chrome_profile_summary()
+        # Done means a real profile was actually discovered, not
+        # merely that the default mode is "primary": on a machine
+        # with no Chrome the checklist said Done (Stream A panel
+        # screenshot on the VM).
+        chrome_done = False
+        chrome_next = ("install Google Chrome and open it once, "
+                       "then pick your primary profile in "
+                       "Settings -> Chrome profile. Never "
+                       "Chromium.")
+        if chrome.get("mode") in ("primary", "selected"):
+            try:
+                view = self.chrome_profile_view()
+                chrome_done = bool(view.get("profiles")) and \
+                    bool(view.get("chrome_executable_found"))
+            except Exception:
+                chrome_done = False
+            if chrome_done:
+                chrome_next = (chrome.get("label", "") +
+                               "; allow remote debugging at "
+                               "chrome://inspect/"
+                               "#remote-debugging for "
+                               "auto-connect. Never Chromium.")
         items.append({
             "id": "chrome", "label": "Real Chrome profile",
-            "done": chrome.get("mode") in ("primary", "selected"),
-            "next": (chrome.get("label", "") +
-                     "; allow remote debugging at "
-                     "chrome://inspect/#remote-debugging for "
-                     "auto-connect. Never Chromium."
-                     if chrome.get("mode") in ("primary",
-                                               "selected")
-                     else "pick your primary profile in Settings "
-                          "-> Chrome profile, or say 'use my "
-                          "primary Chrome profile'")})
+            "done": chrome_done,
+            "next": chrome_next})
         voice_ready = bool(getattr(self, "voice_components", {})
                            .get("ready"))
         items.append({
@@ -1167,6 +1290,11 @@ class MemoryImportPreview(BaseModel):
     account_label: str = "default"
 
 
+class MemoryImportImport(MemoryImportPreview):
+    model_config = ConfigDict(extra="forbid")
+    consent: bool = False       # explicit; no consent, no write
+
+
 class CandidateReview(BaseModel):
     decision: str                    # approve | reject
 
@@ -1220,6 +1348,22 @@ class ProfileImport(BaseModel):
     overwrite: bool = False
 
 
+class VoiceSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    voice: str = Field(default="", max_length=60)
+    speed: float = Field(default=0.95, ge=0.5, le=2.0)
+    volume: float = Field(default=1.0, ge=0.0, le=1.0)
+
+
+class VoicePreview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    voice: str = Field(default="", max_length=60)
+    speed: float = Field(default=0.95, ge=0.5, le=2.0)
+    volume: float = Field(default=1.0, ge=0.0, le=1.0)
+    text: str = Field(default="Hi, I am Jarvis. This is my normal voice.",
+                      max_length=300)
+
+
 class VoiceDownload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     consent: bool = False
@@ -1239,6 +1383,10 @@ class EscalationRun(BaseModel):
 class RepairPropose(BaseModel):
     model_config = ConfigDict(extra="forbid")
     error_text: str = Field(min_length=1, max_length=8000)
+    # Optional patch: {relative path: full new content or null
+    # to delete}. Without files this is diagnosis-only.
+    files: Optional[Dict[str, Optional[str]]] = None
+    rationale: str = Field(default="", max_length=2000)
 
 
 class CloudSettings(BaseModel):
@@ -1296,8 +1444,17 @@ def _decide_approval(panel: PanelState, ctx, approval_id: str,
         raise HTTPException(
             409, "task goal changed since approval was created; "
                  "refusing to execute mutated goal")
+    if approval.action.startswith("repair:") and \
+            decision == "always":
+        # Self-repair promotion is exact + once-only, never a
+        # standing rule.
+        raise HTTPException(
+            422, "self-repair approval is once-only; "
+                 "no standing rule")
     if decision == "deny":
         approval.status = "denied"
+        if approval.action.startswith("repair:"):
+            panel._repair_pending.pop(approval_id, None)
     elif decision == "once":
         approval.status = "approved"
     elif decision == "always":
@@ -1315,6 +1472,28 @@ def _decide_approval(panel: PanelState, ctx, approval_id: str,
     if not any(a.status == "pending" for a in panel.approvals.values()):
         panel.orb_state = OrbState.IDLE
     terminal_result = None
+    repair_result = None
+    if decision == "once" and \
+            approval.action.startswith("repair:"):
+        pending = panel._repair_pending.pop(approval_id, None)
+        if pending is None:
+            raise HTTPException(
+                409, "repair proposal no longer held (restart?); "
+                     "propose it again")
+        if panel.kill.tripped:
+            raise HTTPException(409, "kill switch is tripped")
+        patch_hash = approval.action[len("repair:"):]
+        if pending["proposal"].patch_hash != patch_hash:
+            raise HTTPException(
+                409, "repair patch changed since approval was "
+                     "created; refusing")
+        panel._repair_approved_hashes.add(patch_hash)
+        try:
+            outcome = panel.repair.repair(
+                pending["error_text"], pending["proposal"])
+            repair_result = outcome.to_dict()
+        finally:
+            panel._repair_approved_hashes.discard(patch_hash)
     if decision in ("once", "always") and \
             approval.action.startswith("terminal:"):
         command = approval.action[len("terminal:"):]
@@ -1332,6 +1511,7 @@ def _decide_approval(panel: PanelState, ctx, approval_id: str,
     panel.persist_inbox()
     return {"approval": approval.to_dict(), "task": task_view,
             "terminal_result": terminal_result,
+            "repair_result": repair_result,
             "standing_rules": [r.to_dict()
                                for r in panel.profile.standing_rules]}
 
@@ -1392,7 +1572,10 @@ def build_router(ctx, auth) -> APIRouter:
             raise HTTPException(404, f"unknown toggle: {toggle}")
         panel.profile.set_enabled(toggle, update.enabled)
         panel.save()
-        return panel.profile_view()
+        view = panel.profile_view()
+        if toggle == "voice_listening":
+            view["voice_loop"] = panel.sync_voice_loop()
+        return view
 
     @router.post("/preset", dependencies=[Depends(auth)])
     async def set_preset(update: PresetUpdate) -> dict:
@@ -1401,7 +1584,9 @@ def build_router(ctx, auth) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(422, str(exc))
         panel.save()
-        return panel.profile_view()
+        view = panel.profile_view()
+        view["voice_loop"] = panel.sync_voice_loop()
+        return view
 
     @router.get("/chrome-profiles", dependencies=[Depends(auth)])
     async def chrome_profiles() -> dict:
@@ -2033,6 +2218,53 @@ def build_router(ctx, auth) -> APIRouter:
             req.content_text.encode(), req.filename,
             account_label=req.account_label)}
 
+    @router.post("/memory-import/import",
+                 dependencies=[Depends(auth)])
+    async def memory_import_import(req: MemoryImportImport) -> dict:
+        """Production import path (Stream E #1): consent-gated
+        import_bytes + people/told-whom ledger. Candidates are
+        created for review; nothing enters long-term memory
+        until a candidate is approved."""
+        if panel.kill.tripped:
+            raise HTTPException(409, "kill switch is tripped")
+        if not req.consent:
+            return {"status": "needs_consent", "imported": 0,
+                    "detail": "explicit consent=true required; "
+                              "nothing written"}
+        data = req.content_text.encode()
+        result = panel.memory_import.import_bytes(
+            data, req.filename, account_label=req.account_label,
+            consent=True)
+        people = {"imported": 0, "duplicates": 0,
+                  "tombstoned": 0, "excluded": 0}
+        if result.get("status") in ("ok", "partial"):
+            from friday.memory_import.parsers import parse_bytes
+            parsed = parse_bytes(data, req.filename)
+            for conv in parsed.conversations:
+                out = panel.people_knowledge.import_conversation(
+                    conv, parsed.source, consent=True)
+                for key in people:
+                    people[key] += int(out.get(key, 0) or 0)
+        return {"import": result, "people": people,
+                "candidates": [
+                    c for c in panel.memory_import.candidates()
+                    if c["status"] in ("candidate", "contested")]}
+
+    @router.get("/memory-import/candidates",
+                dependencies=[Depends(auth)])
+    async def memory_import_candidates(
+            status: str = "") -> dict:
+        return {"candidates": panel.memory_import.candidates(
+            status=status)}
+
+    @router.get("/people/told-whom", dependencies=[Depends(auth)])
+    async def people_told_whom(person: str = "", topic: str = "",
+                               limit: int = 50) -> dict:
+        limit = max(1, min(limit, 200))
+        return {"told_whom": panel.people_knowledge.told_whom(
+            person=person, topic=topic, limit=limit),
+            "people": panel.people_knowledge.people()}
+
     @router.post("/memory-import/candidates/{fact_id}/review",
                  dependencies=[Depends(auth)])
     async def candidate_review(fact_id: str,
@@ -2342,6 +2574,7 @@ def build_router(ctx, auth) -> APIRouter:
                     "stt_tier_wanted": built.get("stt_tier_wanted"),
                     "stt_threads": built.get("stt_threads"),
                     "ready": bool(built.get("ready"))},
+                "tts": built.get("tts_settings") or {},
                 "loop": panel.voice_loop.status()}
 
     @router.post("/voice/download", dependencies=[Depends(auth)])
@@ -2363,7 +2596,13 @@ def build_router(ctx, auth) -> APIRouter:
                 allow_unverified=req.allow_unverified)
             results.append({"id": spec.id, "status": out.status,
                             "detail": getattr(out, "detail", "")})
+        was_running = panel.voice_loop.status().get("running")
+        if was_running:
+            panel.voice_loop.stop()
         panel._wire_voice()
+        panel.voice_autostart = (panel.voice_loop.start()
+                                 if was_running else
+                                 panel._maybe_autostart_voice())
         return {"results": results,
                 "components": panel.voice_components["files"]}
 
@@ -2376,6 +2615,47 @@ def build_router(ctx, auth) -> APIRouter:
     @router.post("/voice/stop", dependencies=[Depends(auth)])
     async def voice_stop() -> dict:
         return panel.voice_loop.stop()
+
+    @router.post("/voice/settings", dependencies=[Depends(auth)])
+    async def voice_settings(req: VoiceSettings) -> dict:
+        from friday.voice.interfaces import VOICE_BY_ID
+        if req.voice and req.voice not in VOICE_BY_ID:
+            raise HTTPException(422, "unknown voice")
+        panel.profile.settings = dict(panel.profile.settings or {})
+        panel.profile.settings.update({
+            "voice.voice": req.voice, "voice.speed": req.speed,
+            "voice.volume": req.volume})
+        panel.save()
+        was_running = panel.voice_loop.status().get("running")
+        if was_running:
+            panel.voice_loop.stop()
+        panel._wire_voice()
+        if was_running:
+            panel.voice_loop.start()
+        return {"status": "saved",
+                "tts": panel.voice_components.get("tts_settings") or {}}
+
+    @router.post("/voice/preview", dependencies=[Depends(auth)])
+    async def voice_preview(req: VoicePreview) -> dict:
+        from friday.voice.interfaces import VOICE_BY_ID
+        if req.voice and req.voice not in VOICE_BY_ID:
+            raise HTTPException(422, "unknown voice")
+        tts = (panel.voice_components.get("components") or {}).get("tts")
+        if tts is None:
+            raise HTTPException(409, "voice models not downloaded yet")
+        old = (tts.voice, tts.speed, tts.volume)
+        try:
+            tts.voice, tts.speed, tts.volume = req.voice, req.speed, req.volume
+            audio = tts.synthesize(req.text)
+            resolved = tts.resolved(req.text)
+        finally:
+            tts.voice, tts.speed, tts.volume = old
+        if not audio:
+            raise HTTPException(422, "nothing to preview")
+        panel.voice.play(audio)  # interruptible speaker queue
+        return {"status": "playing", "voice": resolved["id"],
+                "lang": resolved["lang"], "bytes": len(audio),
+                "seconds": round(len(audio) / 32000.0, 2)}
 
     # -- escalation run / repair / cloud settings ----------------------
     @router.post("/escalation/run", dependencies=[Depends(auth)])
@@ -2412,10 +2692,54 @@ def build_router(ctx, auth) -> APIRouter:
         panel.repair_audit.record(
             "diagnosis", fingerprint=diagnosis.fingerprint,
             category=diagnosis.kind)
-        return {"diagnosis": diagnosis.to_dict(),
-                "detail": "diagnosis recorded; a patch proposal "
-                          "needs model output + approval before "
-                          "anything is applied"}
+        if not req.files:
+            return {"diagnosis": diagnosis.to_dict(),
+                    "detail": "diagnosis recorded; supply files "
+                              "{path: new content} to run the "
+                              "proof-gated repair pipeline"}
+        from friday.repair import PatchProposal
+        proposal = PatchProposal(
+            files=dict(req.files), rationale=req.rationale,
+            author="panel")
+        outcome = panel.repair.repair(req.error_text, proposal)
+        result = {"diagnosis": diagnosis.to_dict(),
+                  "outcome": outcome.to_dict()}
+        if outcome.status == "needs_approval":
+            # Exact, once-only inbox approval bound to this
+            # patch hash; deciding it re-runs the pipeline,
+            # which re-proves tests before promoting.
+            from friday.mechanisms import exact_approval_binding
+            action = f"repair:{proposal.patch_hash}"
+            detail = (f"promote self-repair patch "
+                      f"{proposal.patch_hash[:12]} touching "
+                      f"{sorted(proposal.files)}")
+            approval = Approval(
+                id=uuid.uuid4().hex[:12], toggle="coding",
+                action=action, detail=detail,
+                binding=exact_approval_binding(action, None,
+                                               detail))
+            panel.approvals[approval.id] = approval
+            panel._repair_pending[approval.id] = {
+                "error_text": req.error_text,
+                "proposal": proposal}
+            panel.persist_inbox()
+            result["approval_id"] = approval.id
+            result["detail"] = (
+                "tests pass; consequential patch needs your "
+                "exact approval in the inbox before promotion")
+        return result
+
+    @router.post("/repair/rollback/{snapshot_id}",
+                 dependencies=[Depends(auth)])
+    async def repair_rollback(snapshot_id: str) -> dict:
+        if panel.kill.tripped:
+            raise HTTPException(409, "kill switch is tripped")
+        ok = panel.repair.rollback(snapshot_id)
+        if not ok:
+            raise HTTPException(
+                404, "no such repair snapshot (or rollback "
+                     "incomplete; see repair audit)")
+        return {"rolled_back": snapshot_id, "ok": True}
 
     @router.post("/cloud/settings", dependencies=[Depends(auth)])
     async def cloud_settings(req: CloudSettings) -> dict:
@@ -2565,6 +2889,28 @@ def build_router(ctx, auth) -> APIRouter:
             raise HTTPException(404, f"unknown ability: {ability_id}")
         return status
 
+    @router.post("/abilities/{ability_id}/load",
+                 dependencies=[Depends(auth)])
+    async def ability_load(ability_id: str) -> dict:
+        """Production caller for AbilityRegistry.load() (Stream E
+        #7): lazy-loads the adapter, honest refusal when the
+        toggle is off / not installed / interface-only. Loading
+        never downloads anything."""
+        if panel.kill.tripped:
+            raise HTTPException(409, "kill switch is tripped")
+        try:
+            adapter = panel.abilities.load(ability_id)
+        except KeyError:
+            raise HTTPException(
+                404, f"unknown ability: {ability_id}")
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc))
+        except Exception as exc:  # AbilityUnavailable etc.
+            raise HTTPException(409, str(exc))
+        return {"id": ability_id, "loaded": True,
+                "adapter": type(adapter).__name__,
+                "status": panel.abilities.status(ability_id)}
+
     @router.get("/terminal/system", dependencies=[Depends(auth)])
     async def terminal_system() -> dict:
         return {"system": panel.terminal.system_info(),
@@ -2622,7 +2968,7 @@ def _windows_attempts(panel: PanelState, goal: str, decision) -> dict:
     task = decision.entry.task if decision else ""
     def official() -> str:
         if task in ("open_app", "open_file", "open_folder",
-                    "launch"):
+                    "launch", "open_app_file_folder"):
             import sys
             if sys.platform != "win32":
                 raise RuntimeError(
@@ -2632,11 +2978,11 @@ def _windows_attempts(panel: PanelState, goal: str, decision) -> dict:
             target = goal.split()[-1]
             shell_launch(target)
             return f"launched {target} via ShellExecute"
-        if task == "screenshot":
+        if task in ("screenshot", "screenshot_read"):
             if panel.surface is None:
                 raise RuntimeError(panel.surface_status)
             return f"screenshot saved: {panel.surface.screenshot()}"
-        if task in ("volume", "media"):
+        if task in ("volume", "media", "media_control"):
             from friday.windows.audio import AudioAdapter
             return str(AudioAdapter().status())
         raise RuntimeError(

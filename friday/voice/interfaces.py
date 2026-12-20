@@ -25,6 +25,7 @@ VoiceDependencyError with the exact fix. Nothing downloads here.
 from __future__ import annotations
 
 import math
+import re
 import os
 import shutil
 import struct
@@ -124,8 +125,14 @@ def choose_stt_tier(specs: Optional[dict] = None, *,
     if override in STT_TIER_BY_NAME:
         return dict(STT_TIER_BY_NAME[override], reason="override")
     specs = specs or detect_specs()
-    cpus = int(specs.get("cpus") or 4)
-    ram = float(specs.get("ram_gb") or 0)
+    try:
+        cpus = int(float(specs.get("cpus") or 4))
+    except (TypeError, ValueError):
+        cpus = 4
+    try:
+        ram = float(specs.get("ram_gb") or 0)
+    except (TypeError, ValueError):
+        ram = 0.0
     lang = (language or "").lower()
     if lang in ("hinglish", "hi", "hindi", "mr", "marathi") \
             and cpus >= 4 and (not ram or ram >= 8):
@@ -149,7 +156,10 @@ def stt_threads(specs: Optional[dict] = None) -> int:
     Ryzen 7520U (8 logical): 8 threads beat 4 by ~20% on every
     tier (base 2.85->2.37s EN, 4.04->3.07s Hinglish) for a short
     utterance burst; clamp 2..8 so JARVIS stays a buddy."""
-    cpus = int((specs or detect_specs()).get("cpus") or 4)
+    try:
+        cpus = int(float((specs or detect_specs()).get("cpus") or 4))
+    except (TypeError, ValueError):
+        cpus = 4
     return max(2, min(8, cpus))
 
 
@@ -190,6 +200,14 @@ def clean_transcript(text: str, audio: bytes) -> str:
     cleaned = " ".join((text or "").split()).strip()
     if not cleaned:
         return ""
+    # Decoder repetition loop (EN audio forced through hi gave one
+    # token ~60x): garbage the brain must never act on.
+    _toks = cleaned.lower().strip(" .!?।,").split()
+    if len(_toks) >= 8:
+        from collections import Counter
+        _top, _count = Counter(_toks).most_common(1)[0]
+        if _count >= 8 and _count / len(_toks) >= 0.6:
+            return ""
     if audio_stats(audio)["rms"] < LOW_ENERGY_RMS:
         norm = cleaned.lower().strip(" .!?।,")
         if norm in HALLUCINATIONS:
@@ -261,21 +279,32 @@ class LiveKitWakeDetector:
 
     def score(self, frame: bytes) -> float:
         # LiveKit 2.x predict() expects mono float32 samples; raw
-        # int16 PCM bytes arrive as shape () and raise
-        # "expected mono audio (one channel), got shape ()" on PC.
-        try:
-            import numpy as np
-            audio = (np.frombuffer(frame, dtype=np.int16)
-                     .astype(np.float32) / 32768.0)
-            result = self._load().predict(audio)
-        except Exception:
-            result = self._load().predict(frame)
+        # int16 PCM bytes arrive as shape () and raise on PC.
+        # Single call: the old bytes-retry masked the real error
+        # and doubled latency on every failing frame.
+        import numpy as np
+        frame = bytes(frame or b"")
+        if len(frame) % 2:
+            # Odd trailing byte: pad, never silently drop the
+            # frame (a 1-byte frame scored 0.0 without the model
+            # ever seeing it).
+            frame = frame + b"\x00"
+        if not frame:
+            if self._model is None:
+                self._load()  # surface missing-model error clearly
+            return 0.0
+        audio = (np.frombuffer(frame, dtype=np.int16)
+                 .astype(np.float32) / 32768.0)
+        result = self._load().predict(audio)
         if isinstance(result, dict):
             if self.model_name in result:
-                return float(result[self.model_name])
-            return max((float(v) for v in result.values()),
-                       default=0.0)
-        return float(result)  # legacy float API
+                value = float(result[self.model_name])
+            else:
+                value = max((float(v) for v in result.values()),
+                            default=0.0)
+        else:
+            value = float(result)  # legacy float API
+        return value if math.isfinite(value) else 0.0
 
     def detect(self, frame: bytes) -> bool:
         return self.score(frame) >= self.threshold
@@ -320,6 +349,8 @@ class SileroVAD:
         Frames may be any length: split into 512 windows, zero-pad
         the tail. Empty frame is silence (0.0), never a crash."""
         import numpy as np
+        frame = bytes(frame or b"")
+        frame = frame[:len(frame) - (len(frame) % 2)]
         audio = (np.frombuffer(frame, dtype=np.int16)
                  .astype(np.float32) / 32768.0)
         if audio.size == 0:
@@ -343,7 +374,7 @@ class SileroVAD:
             out, self._state = session.run(None, inputs)[:2]
             self._context = chunk[-self.CONTEXT:].copy()
             best = max(best, float(np.asarray(out).reshape(-1)[0]))
-        return best
+        return max(0.0, min(1.0, best)) if math.isfinite(best) else 0.0
 
     def is_speech(self, frame: bytes) -> bool:
         return self.probability(frame) >= self.threshold
@@ -364,7 +395,23 @@ class WhisperCppSTT:
     threads sized to physical cores. Silence is gated before the
     decoder ever runs (see is_silence)."""
 
-    LANG = {"en": "en", "hi": "hi", "hinglish": "hi", "mr": "mr"}
+    LANG = {"en": "en", "hi": "hi", "hinglish": "auto", "mr": "mr"}
+
+    @staticmethod
+    def stt_language(language: str = "en") -> str:
+        """Profile language -> whisper language code. Hinglish is
+        code-switching: forcing hi turned English commands into
+        Devanagari/repetition loops on the VM roundtrip, forcing
+        en mangles Hindi words. "auto" lets whisper pick per
+        utterance. Variants (hi-IN, Hindi, en-US) normalise."""
+        lang = (language or "en").strip().lower().replace("_", "-")
+        if lang in ("hinglish", "hi-en", "en-hi", "auto"):
+            return "auto"
+        if lang.startswith("hi") or lang == "hindi":
+            return "hi"
+        if lang.startswith("mr") or lang == "marathi":
+            return "mr"
+        return "en"
 
     def __init__(self, model_path: Optional[str] = None,
                  binary: str = "whisper-cli", *,
@@ -388,7 +435,7 @@ class WhisperCppSTT:
 
     def command(self, wav_path: str, language: str,
                 seconds: float = 0.0) -> list:
-        lang = self.LANG.get((language or "en").lower(), "en")
+        lang = self.stt_language(language)
         return [self.binary, "-m", str(self.model_path),
                 "-f", wav_path, "-l", lang,
                 "-t", str(self.threads),
@@ -418,8 +465,9 @@ class WhisperCppSTT:
                 out = self._runner(cmd)
                 return clean_transcript(str(out), audio)
             try:
-                proc = subprocess.run(cmd, capture_output=True,
-                                      text=True, timeout=120)
+                proc = subprocess.run(
+                    cmd, capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=120)
             except FileNotFoundError as exc:
                 raise VoiceDependencyError(
                     f"{self.binary} not found; download the "
@@ -461,27 +509,187 @@ class FasterWhisperSTT:
         import numpy as np
         samples = (np.frombuffer(audio, dtype=np.int16)
                    .astype(np.float32) / 32768.0)
-        lang = WhisperCppSTT.LANG.get((language or "en").lower(), "en")
+        lang = WhisperCppSTT.stt_language(language)
         segments, _info = self._load().transcribe(
-            samples, language=lang, vad_filter=True, beam_size=1,
+            samples, language=None if lang == "auto" else lang,
+            vad_filter=True, beam_size=1,
             temperature=0, no_speech_threshold=0.6)
         return clean_transcript(
             " ".join(s.text.strip() for s in segments), audio)
 
 
-class KokoroTTS:
-    """kokoro-onnx 0.6.1 file loader: Kokoro(model, voices)."""
+# -- TTS voices: atomic voice+language pairing ----------------------
+# PC bug (2026-12-20): Hinglish profile fell back to heavy bm_george
+# driven with lang="hi", and Kokoro 24kHz PCM was played at 16kHz,
+# pitching speech down slow/heavy/garbled. Defaults are now normal
+# clear voices, pairing is atomic, output resampled to 16kHz.
+VOICE_CATALOG = [
+    {"id": "af_heart", "label": "Heart - normal clear (default)",
+     "lang": "en-us", "family": "en"},
+    {"id": "af_bella", "label": "Bella - clear female",
+     "lang": "en-us", "family": "en"},
+    {"id": "am_michael", "label": "Michael - normal male",
+     "lang": "en-us", "family": "en"},
+    {"id": "bf_emma", "label": "Emma - British female",
+     "lang": "en-gb", "family": "en"},
+    {"id": "bm_george", "label": "George - heavy British male",
+     "lang": "en-gb", "family": "en"},
+    {"id": "hf_alpha", "label": "Alpha - Hindi clear (default)",
+     "lang": "hi", "family": "hi"},
+    {"id": "hf_beta", "label": "Beta - Hindi female",
+     "lang": "hi", "family": "hi"},
+    {"id": "hm_omega", "label": "Omega - Hindi male",
+     "lang": "hi", "family": "hi"},
+]
+VOICE_BY_ID = {v["id"]: v for v in VOICE_CATALOG}
+DEFAULT_VOICE = {"en": "af_heart", "hi": "hf_alpha"}
+_HINDI_LANGS = {"hi", "hindi", "mr", "marathi", "devanagari"}
+_DEVANAGARI = re.compile(r"[\u0900-\u097F]")
 
-    VOICES = {"en": "bm_george", "hi": "hm_omega"}
+
+def voice_family(language: str = "", text: str = "") -> str:
+    """hi only for Hindi/Marathi/Devanagari; Hinglish (roman) is en
+    so it gets af_heart/en-us, never a Hindi-lang mismatch."""
+    if text and _DEVANAGARI.search(text):
+        return "hi"
+    lang = (language or "").strip().lower().replace("_", "-")
+    if lang in _HINDI_LANGS or lang.startswith(("hi-", "mr-")):
+        return "hi"
+    return "en"
+
+
+def resolve_voice(language: str = "en", selected: str = "",
+                  text: str = "") -> dict:
+    """Atomic {id, lang, family}: a selected voice is honoured only
+    when its family matches the utterance; mismatched/unknown ids
+    fall back to the normal default, never cross-paired."""
+    fam = voice_family(language, text)
+    chosen = VOICE_BY_ID.get((selected or "").strip().lower())
+    if chosen is None or chosen["family"] != fam:
+        chosen = VOICE_BY_ID[DEFAULT_VOICE[fam]]
+    return dict(chosen)
+
+
+_ABBREV = [(r"\bpls\b", "please"), (r"\bplz\b", "please"),
+           (r"\bthx\b", "thanks"), (r"\bbtw\b", "by the way"),
+           (r"\bidk\b", "I do not know"), (r"\bapprox\.?\b", "approximately"),
+           (r"\bvs\.?\b", "versus"), (r"\be\.g\.?\b", "for example"),
+           (r"\bi\.e\.?\b", "that is"), (r"\bmr\.?\b", "mister"),
+           (r"\bdr\.?\b", "doctor"), (r"\bst\.?\b", "saint")]
+
+
+def clean_spoken_text(text: str, *, max_chars: int = 600) -> str:
+    """Speech-safe text: no markdown/URLs/code read aloud."""
+    t = str(text or "")
+    t = re.sub(r"```.*?```", " ", t, flags=re.S)
+    t = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", t)
+    t = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", t)
+    t = re.sub(r"https?://\S+|www\.\S+", "the link", t)
+    t = re.sub(r"`([^`]*)`", r"\1", t)
+    t = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", t)
+    t = re.sub(r"(?m)^\s*[-*+]\s+", "", t)
+    t = re.sub(r"[*_~]{1,3}([^*_~]+)[*_~]{1,3}", r"\1", t)
+    t = re.sub(r"[#>|\\]", " ", t)
+    t = t.replace("₹", " rupees ")
+    t = re.sub(r"\brs\.?\s*(?=\d)", "rupees ", t, flags=re.I)
+    t = re.sub(r"(\d)\s*%", r"\1 percent", t)
+    for pat, repl in _ABBREV:
+        t = re.sub(pat, repl, t, flags=re.I)
+    t = " ".join(t.split()).strip()
+    if len(t) > max_chars:  # cap at sentence boundary
+        cut = t[:max_chars]
+        end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+        t = cut[:end + 1] if end > 120 else cut.rsplit(" ", 1)[0] + "."
+    return t
+
+
+def normalize_pcm(samples, volume: float = 1.0):
+    """Float samples -> int16 PCM, peak-normalised, volume applied,
+    never clipping. Silence stays silence."""
+    import numpy as np
+    x = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if x.size == 0:
+        return b""
+    x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+    peak = float(np.max(np.abs(x))) or 0.0
+    if peak >= 0.02:
+        # Consistent peak for quiet-but-real speech; near-silence
+        # stays quiet so noise is not pumped. Never clips.
+        x = x * (0.89 / peak)
+    try:
+        vol = max(0.0, min(1.0, float(volume)))
+    except (TypeError, ValueError):
+        vol = 1.0
+    return (np.clip(x * vol, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
+
+
+def resample_pcm16(audio: bytes, src_rate: int, dst_rate: int = 16000) -> bytes:
+    """Anti-aliased resample int16 PCM. Kokoro emits 24kHz; the
+    loop, STT and speaker are 16kHz - playing 24k at 16k was the
+    heavy slow voice Shreesh heard. Linear interpolation aliased
+    >8kHz energy back into band (10kHz tone -> 6kHz at 62% RMS,
+    harsh sibilants); FFT resampling removes it while preserving
+    pitch and duration."""
+    if not audio or not src_rate or src_rate == dst_rate:
+        return audio
+    import numpy as np
+    audio = bytes(audio)
+    audio = audio[:len(audio) - (len(audio) % 2)]
+    if not audio:
+        return b""
+    x = np.frombuffer(audio, dtype=np.int16).astype(np.float64)
+    n = max(1, int(round(len(x) * dst_rate / src_rate)))
+    if len(x) < 8:
+        idx = np.linspace(0, len(x) - 1, n)
+        y = np.interp(idx, np.arange(len(x)), x)
+        return np.clip(y, -32768, 32767).astype(np.int16).tobytes()
+    spectrum = np.fft.rfft(x)
+    keep = min(len(spectrum), n // 2 + 1)
+    out = np.zeros(n // 2 + 1, dtype=complex)
+    out[:keep] = spectrum[:keep]
+    if n % 2 == 0 and keep == n // 2 + 1:
+        out[-1] = out[-1].real
+    y = np.fft.irfft(out, n=n) * (n / len(x))
+    return np.clip(y, -32768, 32767).astype(np.int16).tobytes()
+
+
+class KokoroTTS:
+    """kokoro-onnx 0.6.1 file loader: Kokoro(model, voices).
+    Normal clear defaults, atomic pairing, 16kHz output."""
+
+    VOICES = dict(DEFAULT_VOICE)
+    OUTPUT_RATE = 16000
 
     def __init__(self, language: str = "en",
                  model_path: Optional[str] = None,
                  voices_path: Optional[str] = None, *,
-                 engine=None) -> None:
-        self.language = language
+                 engine=None, voice: str = "",
+                 speed: float = 0.95, volume: float = 1.0) -> None:
+        self.language = language or "en"
         self.model_path = model_path
         self.voices_path = voices_path
         self._engine = engine
+        self.voice = voice or ""
+        try:
+            speed_f = float(speed) if speed else 0.95
+        except (TypeError, ValueError):
+            speed_f = 0.95
+        try:
+            volume_f = float(volume)
+        except (TypeError, ValueError):
+            volume_f = 1.0
+        self.speed = max(0.5, min(2.0, speed_f))
+        self.volume = max(0.0, min(1.0, volume_f))
+
+    def resolved(self, text: str = "") -> dict:
+        return resolve_voice(self.language, self.voice, text)
+
+    def settings_view(self) -> dict:
+        r = self.resolved()
+        return {"voice": r["id"], "lang": r["lang"],
+                "selected": self.voice, "speed": self.speed,
+                "volume": self.volume,
+                "catalog": [dict(v) for v in VOICE_CATALOG]}
 
     def _load(self):
         if self._engine is None:
@@ -496,22 +704,47 @@ class KokoroTTS:
         return self._engine
 
     def synthesize(self, text: str) -> bytes:
-        voice = self.VOICES.get(self.language, self.VOICES["en"])
-        samples, _rate = self._load().create(
-            text, voice=voice, lang="en-gb"
-            if self.language == "en" else "hi")
+        spoken = clean_spoken_text(text)
+        if not spoken:
+            return b""
+        r = self.resolved(spoken)
+        engine = self._load()
+        # Only omit speed when the engine truly lacks it; catching
+        # TypeError from create() masked phonemizer bugs and
+        # re-synthesized (double latency, wrong error).
+        import inspect
         try:
-            import numpy as np
-            pcm = (np.asarray(samples, dtype=np.float32) * 32767)
-            return pcm.astype(np.int16).tobytes()
-        except Exception:
-            return samples.tobytes()
+            params = inspect.signature(engine.create).parameters
+            accepts_speed = "speed" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in params.values())
+        except (TypeError, ValueError):
+            accepts_speed = True
+        if accepts_speed:
+            samples, rate = engine.create(
+                spoken, voice=r["id"], speed=self.speed, lang=r["lang"])
+        else:
+            samples, rate = engine.create(
+                spoken, voice=r["id"], lang=r["lang"])
+        pcm = normalize_pcm(samples, self.volume)
+        try:
+            rate_i = int(float(rate)) if rate else 24000
+        except (TypeError, ValueError):
+            rate_i = 24000
+        return resample_pcm16(pcm, rate_i, self.OUTPUT_RATE)
 
 
 def sentence_chunks(text: str) -> Iterable[str]:
     import re
-    parts = re.split(r"(?<=[.!?])\s+", text.strip())
-    return [p for p in parts if p]
+    # Protect abbreviations from splitting ("Mr. Sharma" was two
+    # TTS chunks); Devanagari danda ends Hindi sentences.
+    protected = re.sub(
+        r"\b(Mr|Mrs|Ms|Dr|St|vs|approx|e\.g|i\.e)\.\s+",
+        lambda m: m.group(0).replace(". ", ".\x00"), text.strip(),
+        flags=re.I)
+    parts = re.split(r"(?<=[.!?।])\s+", protected)
+    return [p.replace("\x00", " ").strip()
+            for p in parts if p.strip()]
 
 
 
@@ -568,6 +801,15 @@ def build_voice_components(profile, models_dir, *,
     from friday.voice.smart_turn import build_turn_detector
     turn = build_turn_detector(models_dir)
     status["smart_turn"] = "installed" if turn else "missing"
+    _settings = dict(getattr(profile, "settings", {}) or {})
+
+    def _setting_float(key, default):
+        try:
+            value = _settings.get(key, default)
+            return default if value is None else float(value)
+        except (TypeError, ValueError):
+            return default  # corrupt persisted setting must not
+            # crash autostart; fall back to the normal default
     binary = resolve_whisper_binary(models_dir)
     status["stt_binary"] = "installed" if binary else "missing"
     components = {
@@ -581,10 +823,14 @@ def build_voice_components(profile, models_dir, *,
                              threads=stt_threads(specs),
                              tier=active["tier"])
         if files["stt"].is_file() and binary else None,
-        "tts": KokoroTTS(getattr(profile, "language", "en"),
-                         str(files["tts_model"]),
-                         str(files["tts_voices"]))
-        if files["tts_model"].is_file() else None,
+        "tts": KokoroTTS(
+            getattr(profile, "language", "en"),
+            str(files["tts_model"]), str(files["tts_voices"]),
+            voice=str(_settings.get("voice.voice", "") or ""),
+            speed=_setting_float("voice.speed", 0.95) or 0.95,
+            volume=_setting_float("voice.volume", 1.0))
+        if files["tts_model"].is_file()
+        and files["tts_voices"].is_file() else None,
     }
     components["turn"] = turn
     return {"components": components, "files": status,
@@ -593,4 +839,13 @@ def build_voice_components(profile, models_dir, *,
             "stt_tier_wanted": chosen["tier"],
             "stt_tier_reason": chosen.get("reason", ""),
             "stt_threads": stt_threads(specs), "specs": specs,
+            "tts_settings": (components["tts"].settings_view()
+                             if components.get("tts") else
+                             {"voice": resolve_voice(
+                                 getattr(profile, "language", "en"),
+                                 str(_settings.get("voice.voice", "") or ""))["id"],
+                              "selected": str(_settings.get("voice.voice", "") or ""),
+                              "speed": _setting_float("voice.speed", 0.95) or 0.95,
+                              "volume": _setting_float("voice.volume", 1.0),
+                              "catalog": [dict(v) for v in VOICE_CATALOG]}),
             "ready": all(v for k, v in components.items() if k != "turn") and bool(binary)}

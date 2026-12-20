@@ -67,6 +67,9 @@ def log_mel(audio_int16: bytes):
     global _FILTERS
     if _FILTERS is None:
         _FILTERS = _mel_filters()
+    audio_int16 = bytes(audio_int16 or b"")
+    audio_int16 = audio_int16[:len(audio_int16)
+                              - (len(audio_int16) % 2)]
     samples = np.frombuffer(audio_int16, dtype=np.int16) \
         .astype(np.float32) / 32768.0
     samples = samples[-WINDOW:]
@@ -106,12 +109,24 @@ class SmartTurnDetector:
 
     def probability(self, audio_int16: bytes) -> float:
         import numpy as np
+        if not audio_int16 or len(audio_int16) < 2:
+            self.last_probability = 1.0
+            return 1.0  # nothing said: turn is complete
         session = self._load()
         features = log_mel(audio_int16)[None, :, :]
         logits = session.run(
             None, {session.get_inputs()[0].name: features})[0]
         value = float(np.asarray(logits).reshape(-1)[0])
-        self.last_probability = 1.0 / (1.0 + math.exp(-value))
+        if not math.isfinite(value):
+            self.last_probability = 1.0
+            return 1.0
+        # Stable sigmoid: exp(1000) overflowed for a strongly
+        # incomplete turn and __call__ then returned True.
+        if value >= 0:
+            self.last_probability = 1.0 / (1.0 + math.exp(-value))
+        else:
+            exp_v = math.exp(value)
+            self.last_probability = exp_v / (1.0 + exp_v)
         return self.last_probability
 
     def __call__(self, audio_int16: bytes) -> bool:

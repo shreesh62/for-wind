@@ -554,10 +554,10 @@ def register_scheduled_task(spec: Any, *,
     folder = service.GetFolder("\\")
     task = service.NewTask(0)
     task.RegistrationInfo.Description = spec.description or spec.name
-    trigger = task.Triggers.Create(9 if spec.trigger == "logon" else 1)
     if spec.trigger not in ("logon", "time"):
         raise SurfaceUnavailable(
             f"unsupported trigger {spec.trigger!r}")
+    trigger = task.Triggers.Create(9 if spec.trigger == "logon" else 1)
     if spec.start_time:
         trigger.StartBoundary = spec.start_time
     action = task.Actions.Create(0)  # TASK_ACTION_EXEC

@@ -27,7 +27,9 @@ except ImportError:
 try:
     import pyautogui
     PYAUTOGUI_AVAILABLE = True
-except ImportError:
+except (ImportError, KeyError, OSError):
+    # Headless Linux: pyautogui raises KeyError('DISPLAY').
+    pyautogui = None  # type: ignore[assignment]
     PYAUTOGUI_AVAILABLE = False
 
 

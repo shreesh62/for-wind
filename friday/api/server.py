@@ -418,7 +418,11 @@ def start_server(host: str = "127.0.0.1", port: int = 8801):
 
     print()
     print(f"[🌐] Starting at http://{host}:{port}")
-    print(f"[📖] Docs at http://{host}:{port}/docs")
+    if os.getenv("JARVIS_ENABLE_DOCS") == "1":
+        print(f"[📖] Docs at http://{host}:{port}/docs")
+    else:
+        print("[📖] API docs disabled (set JARVIS_ENABLE_DOCS=1 "
+              "to enable /docs)")
     print()
 
     uvicorn.run(app, host=host, port=port, log_level="info")

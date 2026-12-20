@@ -251,10 +251,19 @@ class ModelRouter:
         if candidates:
             decision.primary = candidates[0]
         if len(candidates) > 1:
+            # OpenRouter primary: its free endpoints currently
+            # refuse data_collection=deny with a 404, so the
+            # fallback is NVIDIA direct (same weights, privacy
+            # kept) ahead of any other provider. Never retry
+            # OpenRouter without the deny filter.
+            if candidates[0].provider == "openrouter":
+                decision.fallback = next(
+                    (c for c in candidates[1:]
+                     if c.provider == "nvidia"), None)
             # Single fallback, prefer a different provider and a
             # different model family so one upstream outage (e.g.
             # Super-VL image 503 on two providers) cannot take both.
-            decision.fallback = next(
+            decision.fallback = decision.fallback or next(
                 (c for c in candidates[1:]
                  if c.provider != candidates[0].provider
                  and _model_family(c.model)
@@ -407,6 +416,7 @@ class ModelRouter:
             attempts.append(decision.fallback)   # exactly one fallback
         last_detail = ""
         last_status = 0
+        primary_error_kind = ""
         # One shared deadline for semaphore wait + primary +
         # fallback: never 4x the role deadline. The primary may use
         # at most 60% of it when a fallback exists, so a slow or
@@ -438,16 +448,33 @@ class ModelRouter:
                     text = check.text
                     verified, corrected = check.verified, \
                         check.corrected
+                detail = ""
+                if index > 0 and primary_error_kind == \
+                        "privacy_policy_unavailable":
+                    # Never silent: privacy was kept, provider
+                    # changed. The deny filter stays on.
+                    detail = (
+                        "OpenRouter refused this request under "
+                        "data_collection=deny (privacy kept, not "
+                        f"weakened); answered via {candidate.provider} "
+                        "fallback instead.")
                 return ExecuteResult(
                     ok=True, text=text,
                     provider=candidate.provider,
                     model=candidate.model,
                     tool_calls=result.tool_calls,
                     used_fallback=index > 0, decision=decision,
+                    detail=detail,
                     verified=verified, corrected=corrected)
+            if index == 0:
+                primary_error_kind = result.error_kind
             last_detail = result.detail or result.error_kind
             last_status = result.status
         detail = f"primary and fallback failed: {last_detail}"
+        if primary_error_kind == "privacy_policy_unavailable":
+            detail += ("; OpenRouter data_collection=deny was "
+                       "kept (not weakened to retry) and the "
+                       "fallback also failed")
         if request.role is Role.VISION or \
                 "image" in request.modalities:
             detail += (

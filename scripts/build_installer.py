@@ -20,8 +20,13 @@ REQUIRED_PINS = {
                          "uiautomation==2.0.29", "comtypes==1.5",
                          "livekit-wakeword==2.1.2",
                          "kokoro-onnx==0.6.1"),
-    "desktop_tauri/src-tauri/Cargo.toml": ("2.13.1",),
-    "desktop_tauri/package.json": ("2.13.1",),
+    # shell/ is the Tauri shell packaging/installer.nsi actually
+    # packages (shell/src-tauri/target/release/Jarvis.exe);
+    # desktop_tauri/ is the legacy duplicate. Validating/building
+    # desktop_tauri while NSIS ships shell/ meant the dry run
+    # proved the wrong tree (Stream A setup audit).
+    "shell/src-tauri/Cargo.toml": ('tauri = { version = "2"',),
+    "shell/package.json": ('"@tauri-apps/cli": "^2.0.0"',),
 }
 
 
@@ -32,8 +37,9 @@ def dry_run() -> dict:
                        "detail": detail})
     for rel in ("main.py", "packaging/jarvis-daemon.spec",
                 "packaging/installer.nsi",
-                "desktop_tauri/src-tauri/tauri.conf.json",
-                "desktop_tauri/src-tauri/Cargo.toml",
+                "shell/src-tauri/tauri.conf.json",
+                "shell/src-tauri/Cargo.toml",
+                "shell/package.json",
                 "friday/ui/panel.html", "LICENSE", "NOTICE.md"):
         check(f"exists:{rel}", (ROOT / rel).is_file())
     for rel, pins in REQUIRED_PINS.items():
@@ -57,7 +63,7 @@ def dry_run() -> dict:
                              "decision required before release"],
                 "steps_real_build": [
                     "pyinstaller packaging/jarvis-daemon.spec",
-                    "npm --prefix desktop_tauri run tauri build",
+                    "npm --prefix shell run tauri build",
                     "makensis packaging/installer.nsi"]}
     out = ROOT / "packaging" / "build-manifest.json"
     out.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -74,7 +80,7 @@ def real_build() -> dict:
     if not manifest["ok"]:
         return manifest
     for cmd in (["pyinstaller", "packaging/jarvis-daemon.spec"],
-                ["npm", "--prefix", "desktop_tauri", "run",
+                ["npm", "--prefix", "shell", "run",
                  "tauri", "build"],
                 ["makensis", "packaging/installer.nsi"]):
         proc = subprocess.run(cmd, cwd=ROOT)

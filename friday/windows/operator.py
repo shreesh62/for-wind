@@ -54,7 +54,8 @@ class WindowsOperator:
             *, locked: bool = False, captcha: bool = False,
             payment: bool = False, elevated_target: bool = False,
             foreground_before: Optional[int] = None,
-            foreground_after: Optional[Callable[[], int]] = None
+            foreground_after: Optional[Callable[[], int]] = None,
+            background_only: bool = False
             ) -> WindowsTaskResult:
         if self.kill_switch.tripped:
             return WindowsTaskResult(
@@ -76,6 +77,9 @@ class WindowsOperator:
                 goal, False, route=route, evidence=route.reason,
                 human_lane=route.human_lane)
         # Foreground rung is announced and serialised, never silent.
+        if background_only and Rung.FOREGROUND in attempts:
+            attempts = {r: f for r, f in attempts.items()
+                        if r is not Rung.FOREGROUND}
         wrapped: Dict[Rung, Callable[[], str]] = {}
         for rung, fn in attempts.items():
             if rung is Rung.FOREGROUND:
@@ -86,7 +90,14 @@ class WindowsOperator:
                 wrapped[rung] = _fg
             else:
                 wrapped[rung] = fn
-        result: LadderResult = walk_ladder(wrapped)
+        result: LadderResult = walk_ladder(
+            wrapped, should_stop=lambda: self.kill_switch.tripped)
+        if self.kill_switch.tripped and not result.ok:
+            return WindowsTaskResult(
+                goal, False, route=route,
+                evidence="kill switch engaged mid-task; stopped",
+                attempts=result.attempts,
+                human_lane=result.human_lane)
         if result.rung is Rung.FOREGROUND:
             disturbed = False
         elif foreground_before is None or foreground_after is None:
@@ -100,7 +111,17 @@ class WindowsOperator:
                 human_lane=result.human_lane,
                 foreground_disturbed=False)
         else:
-            disturbed = foreground_after() != foreground_before
+            try:
+                disturbed = foreground_after() != foreground_before
+            except Exception:
+                return WindowsTaskResult(
+                    goal, False, route=route,
+                    evidence="background disturbance unverified: "
+                    "foreground snapshot failed after the task; "
+                    "result not trusted as background-safe",
+                    attempts=result.attempts,
+                    human_lane=result.human_lane,
+                    foreground_disturbed=False)
         return WindowsTaskResult(
             goal, result.ok and not disturbed, route=route,
             evidence=(result.evidence if not disturbed else

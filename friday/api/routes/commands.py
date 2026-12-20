@@ -9,6 +9,29 @@ from fastapi import APIRouter, Depends, Request
 from friday.api.schemas.commands import CommandRequest, CommandResponse
 
 
+def legacy_command_refusal(ctx, text: str):
+    """Stream E wiring fix: the legacy bridge lane must obey the
+    same kill/pause/secret governance as conversation/panel.
+    Previously /api/command and /api/ws called bridge.process
+    directly, so the kill switch did not stop everything and a
+    secret-bearing command reached the model/operator. Returns a
+    refusal string, or None when the command may proceed."""
+    panel = getattr(ctx, "panel", None)
+    kill = getattr(panel, "kill", None)
+    if kill is not None and getattr(kill, "tripped", False):
+        return ("kill switch is tripped; legacy command lane "
+                "refused (reset it in the panel/conversation)")
+    daemon = getattr(panel, "daemon", None)
+    if getattr(panel, "paused", False) or (
+            daemon is not None and getattr(daemon, "paused", False)):
+        return "JARVIS is paused; legacy command lane refused"
+    from friday.secrets_text import contains_secret
+    if contains_secret(text or ""):
+        return ("secret value in command text; refused and not "
+                "sent to a model/operator (use credential broker)")
+    return None
+
+
 def build_router(ctx, auth) -> APIRouter:
     """Build the commands router bound to app context + auth dependency."""
     router = APIRouter(prefix="/api", tags=["commands"])
@@ -22,6 +45,9 @@ def build_router(ctx, auth) -> APIRouter:
         """
         if not ctx.bridge:
             return CommandResponse(ok=False, error="Bridge not initialized")
+        refusal = legacy_command_refusal(ctx, request.text)
+        if refusal:
+            return CommandResponse(ok=False, error=refusal)
 
         start = time.perf_counter()
         try:

@@ -93,8 +93,23 @@ class UiaAdapter:
             timeout=self.timeout)
 
     def find(self, name: str, hwnd: int = 0) -> Optional[UiaElement]:
-        needle = name.lower()
-        for el in self.tree(hwnd):
-            if needle in el.name.lower():
-                return el
+        """Exact name first; a unique substring match second;
+        ambiguous substring matches refuse instead of returning
+        whichever element the tree happened to list first."""
+        needle = name.strip().lower()
+        elements = self.tree(hwnd)
+        exact = [el for el in elements
+                 if el.name.strip().lower() == needle]
+        if len(exact) == 1:
+            return exact[0]
+        if len(exact) > 1:
+            raise SurfaceUnavailable(
+                f"ambiguous: {len(exact)} elements named {name!r}")
+        subs = [el for el in elements if needle in el.name.lower()]
+        if len(subs) == 1:
+            return subs[0]
+        if len(subs) > 1:
+            raise SurfaceUnavailable(
+                f"ambiguous: {name!r} matches "
+                f"{[el.name for el in subs]}; refusing to guess")
         return None

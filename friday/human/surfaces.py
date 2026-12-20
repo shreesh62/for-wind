@@ -38,6 +38,72 @@ class Surface(Protocol):
     def screenshot(self) -> str: ...                # returns a ref/path
 
 
+def _is_loopback_host(host: str) -> bool:
+    """Loopback in every spelling a URL parser accepts: localhost.,
+    127.1, 0.0.0.0, ::1, and the integer form 2130706433. The
+    operator must not be aimed at JARVIS's own local API."""
+    import ipaddress
+    host = (host or "").strip().lower().rstrip(".")
+    if host in ("localhost",) or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback or \
+            ipaddress.ip_address(host).is_unspecified
+    except ValueError:
+        pass
+    if host.isdigit():                     # inet_aton integer form
+        try:
+            return ipaddress.ip_address(int(host)).is_loopback
+        except ValueError:
+            return False
+    parts = host.split(".")                # 127.1 short form
+    if len(parts) == 2 and parts[0] == "127" and parts[1].isdigit():
+        return True
+    return False
+
+
+def ssrf_refusal(target: str) -> Optional[str]:
+    """Operator-open SSRF guard (Stream D): the browser hand must
+    never be aimed at loopback (JARVIS's own API), link-local
+    cloud-metadata (169.254.0.0/16, fe80::/10), unspecified, or
+    metadata hostnames, in any spelling a URL parser accepts.
+    Returns a refusal reason or None. Non-URL targets (app
+    names) return None; scheme policy lives in the surfaces."""
+    from urllib.parse import urlparse
+    import ipaddress
+    if not isinstance(target, str):
+        return "empty open target"
+    parsed = urlparse(target.strip())
+    if parsed.scheme.lower() not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return "URL has no host"
+    if host in ("metadata.google.internal", "metadata") or \
+            host.endswith(".metadata.google.internal"):
+        return (f"refusing to open cloud-metadata host {host} "
+                "from the operator (SSRF guard)")
+    if _is_loopback_host(host):
+        return ("refusing to open localhost/loopback from the "
+                "operator (own API protection, SSRF guard)")
+    candidates = [host]
+    if host.isdigit():
+        try:
+            candidates.append(str(ipaddress.ip_address(int(host))))
+        except ValueError:
+            pass
+    for cand in candidates:
+        try:
+            ip = ipaddress.ip_address(cand)
+        except ValueError:
+            continue
+        if ip.is_link_local or ip.is_unspecified or ip.is_loopback:
+            return (f"refusing to open link-local/metadata "
+                    f"address {host} from the operator "
+                    "(SSRF guard)")
+    return None
+
+
 # ---------------------------------------------------------------- browser
 class BrowserSurface:
     """Real Chrome profile via Playwright/CDP, attached -- never a
@@ -141,19 +207,38 @@ class BrowserSurface:
             raise SurfaceUnavailable(
                 f"refusing to open {parsed.scheme or 'schemeless'}: "
                 "target; http/https only")
-        if not self._allow_localhost and \
-                (parsed.hostname or "").lower() in (
-                "localhost", "127.0.0.1", "::1"):
-            raise SurfaceUnavailable(
-                "refusing to open localhost from the operator "
-                "(own API protection)")
+        if not self._allow_localhost:
+            refusal = ssrf_refusal(target)
+            if refusal:
+                raise SurfaceUnavailable(refusal)
         self._require_page().goto(target, wait_until="domcontentloaded")
 
     def _locator(self, element: Element) -> Any:
         page = self._require_page()
         selector = element.attrs.get("selector")
         if selector:
-            return page.locator(selector).first
+            loc = page.locator(selector)
+            try:
+                count = loc.count()
+            except Exception:
+                count = 1
+            if count > 1 and element.label:
+                # Shared selector, distinct identity (account
+                # chooser buttons): narrow by exact visible
+                # text; only a unique narrowing may proceed.
+                try:
+                    narrowed = loc.filter(
+                        has_text=element.label)
+                    if narrowed.count() == 1:
+                        return narrowed.first
+                except Exception:
+                    pass
+            if count != 1:
+                # Duplicate ids happen; .first would click a guess.
+                raise SurfaceUnavailable(
+                    f"ambiguous/stale selector {selector!r}: "
+                    f"{count} matches at click time")
+            return loc.first
         if element.label:
             loc = page.get_by_text(element.label, exact=True)
             try:
@@ -190,6 +275,9 @@ class BrowserSurface:
         self._require_page().keyboard.press(key)
 
     def scroll(self, direction: str = "down", amount: int = 3) -> None:
+        if direction not in ("down", "up"):
+            raise SurfaceUnavailable(
+                f"scroll direction {direction!r} not understood")
         dy = 600 * amount * (1 if direction == "down" else -1)
         self._require_page().mouse.wheel(0, dy)
 
@@ -258,6 +346,9 @@ class DesktopSurface:
         return observation_from_uia(win.window_text(), rows)
 
     def open(self, target: str) -> None:
+        refusal = ssrf_refusal(target)
+        if refusal:
+            raise SurfaceUnavailable(refusal)
         if target.startswith(("http://", "https://", "ms-settings:")) \
                 or "\\" in target or target.endswith(
                     (".exe", ".lnk", ".pdf", ".docx", ".xlsx")):

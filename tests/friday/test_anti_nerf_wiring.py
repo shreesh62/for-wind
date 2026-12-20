@@ -76,8 +76,13 @@ def test_surface_factory_off_windows_honest():
 def test_surface_factory_composite_fake():
     from friday.wiring import CompositeSurface, make_surface
     browser, desktop = FakeSurface(), FakeSurface()
+    # Explicit dedicated fallback: its labelled CDP port needs no
+    # primary-profile proof (an unverified primary endpoint is
+    # refused; see test_stream_e_wiring).
     result = make_surface(
-        {"browser.cdp_endpoint": "http://127.0.0.1:9333"},
+        {"browser.cdp_endpoint": "http://127.0.0.1:9333",
+         "browser.chrome_profile_mode": "dedicated_fallback",
+         "browser.allow_dedicated_fallback": True},
         platform="win32",
         browser_factory=lambda endpoint: browser,
         desktop_factory=lambda: desktop)

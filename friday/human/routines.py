@@ -27,17 +27,30 @@ class RoutineStep:
     text: str = ""                 # typed text (never secrets)
     expect: str = ""               # text that must appear after the step
     layout_hash: str = ""          # layout seen before the step
+    exact: bool = False            # identity target: exact label only
+    preserve_draft: bool = False   # refuse to overwrite existing value
+    selector: str = ""             # resolved DOM selector (Stagehand
+                                   # shape); never secret/DM text
+    selector_healed: bool = False  # runtime: self-heal already used
+    only_if_value: str = ""      # runtime only, never persisted:
+    # type/clear only when the field still holds exactly this
+    # (DM decline cleanup must not erase a user-edited draft)
 
     def to_dict(self) -> dict:
         return {"action": self.action, "target": self.target,
                 "text": self.text, "expect": self.expect,
-                "layout_hash": self.layout_hash}
+                "layout_hash": self.layout_hash, "exact": self.exact,
+                "preserve_draft": self.preserve_draft,
+                "selector": self.selector}
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "RoutineStep":
         return cls(action=str(d["action"]), target=str(d.get("target", "")),
                    text=str(d.get("text", "")), expect=str(d.get("expect", "")),
-                   layout_hash=str(d.get("layout_hash", "")))
+                   layout_hash=str(d.get("layout_hash", "")),
+                   exact=bool(d.get("exact", False)),
+                   preserve_draft=bool(d.get("preserve_draft", False)),
+                   selector=str(d.get("selector", "")))
 
 
 @dataclass
@@ -106,11 +119,23 @@ class RoutineStore:
                 os.unlink(tmp)
             raise
 
+    @staticmethod
+    def _key(goal: str) -> str:
+        # record() stores the redacted goal; lookups must redact the
+        # same way or a secret-bearing goal could never be found,
+        # marked or invalidated again.
+        from friday.secrets_text import redact
+        return goal_key(redact(goal))
+
     def get(self, goal: str) -> Optional[Routine]:
-        routine = self._routines.get(goal_key(goal))
-        if routine is None or not routine.valid or not routine.steps:
-            return None
-        return routine
+        with self._lock:
+            routine = self._routines.get(self._key(goal))
+            if routine is None or not routine.valid \
+                    or not routine.steps:
+                return None
+            # Hand out a copy: replay mutates step layout hashes,
+            # and that must not rewrite the stored routine in place.
+            return Routine.from_dict(routine.to_dict())
 
     def record(self, goal: str, toggle: str,
                steps: List[RoutineStep]) -> Routine:
@@ -121,13 +146,33 @@ class RoutineStore:
             if contains_secret(text) or "password" in \
                     (step.target or "").lower():
                 text = ""  # secrets never persist in routines
+            if goal_key(goal).startswith("dm:") \
+                    and step.action == "type":
+                # A DM message is a slot, not muscle memory: the
+                # draft/send trajectory may be learned, the private
+                # message text never persists in routines.json.
+                text = ""
+            selector = getattr(step, "selector", "") or ""
+            if contains_secret(selector) or "password" in \
+                    (step.target or "").lower() or (
+                    goal_key(goal).startswith("dm:")
+                    and step.action == "type"):
+                selector = ""  # selector must never encode a secret
             clean.append(RoutineStep(
                 action=step.action, target=redact(step.target),
-                text=text, expect=redact(step.expect),
-                layout_hash=step.layout_hash))
+                text=text, expect="" if goal_key(goal).startswith(
+                    "dm:") and step.action == "type"
+                else redact(step.expect),
+                layout_hash=step.layout_hash, exact=step.exact,
+                preserve_draft=getattr(step, "preserve_draft", False),
+                selector=selector))
         with self._lock:
-            routine = Routine(goal_key=goal_key(redact(goal)),
-                              toggle=toggle, steps=clean, successes=1)
+            key = self._key(goal)
+            prior = self._routines.get(key)
+            routine = Routine(
+                goal_key=key, toggle=toggle, steps=clean,
+                successes=(prior.successes + 1 if prior else 1),
+                failures=0)
             self._routines[routine.goal_key] = routine
             self._save()
             return routine
@@ -137,7 +182,7 @@ class RoutineStore:
             return self._mark_locked(goal, success=success)
 
     def _mark_locked(self, goal: str, *, success: bool) -> None:
-        routine = self._routines.get(goal_key(goal))
+        routine = self._routines.get(self._key(goal))
         if routine is None:
             return
         if success:
@@ -152,10 +197,13 @@ class RoutineStore:
         self._save()
 
     def invalidate(self, goal: str) -> None:
-        routine = self._routines.get(goal_key(goal))
-        if routine is not None:
-            routine.valid = False
-            self._save()
+        with self._lock:
+            routine = self._routines.get(self._key(goal))
+            if routine is not None:
+                routine.valid = False
+                self._save()
 
     def list(self) -> List[Routine]:
-        return sorted(self._routines.values(), key=lambda r: r.goal_key)
+        with self._lock:
+            return sorted(self._routines.values(),
+                          key=lambda r: r.goal_key)

@@ -552,6 +552,51 @@ class SignInExecutor:
             return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
         return parsed.path or ""
 
+    def _validate_start_url(self, url: str, spec, handle,
+                            result: SignInResult,
+                            *, allow_sso: bool = True) -> bool:
+        """A caller-supplied start_url is checked BEFORE it is
+        opened in the real profile: navigating to a lookalike and
+        only then refusing still lands the user on the phishing
+        page. Known services / bound handles may only start on
+        their real origins (or a vetted SSO host); a generic site
+        may start anywhere https that is not a lookalike."""
+        if not url:
+            return True
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        loopback = host in ("localhost", "127.0.0.1", "::1") or \
+            host in self.extra_allowed
+        bad = (not host or _is_punycode(host)
+               or parsed.username or parsed.password
+               or parsed.scheme not in ("https", "http")
+               or (parsed.scheme == "http" and not loopback))
+        if not bad:
+            try:
+                port = parsed.port
+            except ValueError:
+                bad = True
+            else:
+                bad = port not in (None, 443) and not loopback
+        if not bad and self._url_allowed(url, spec, handle,
+                                         allow_sso=allow_sso):
+            return True
+        if not bad and spec is None and handle is None and \
+                not is_phishing_host(host, []):
+            return True   # generic https site, no credential bound yet
+        allowed = self._allowed_hosts(spec, handle)
+        result.status = "phishing" if is_phishing_host(
+            host, allowed) else "refused"
+        result.human_needed = True
+        result.whatsapp_flag = True
+        result.detail = (f"refusing to open {host or url!r} for "
+                         f"{result.service} sign-in: not a real "
+                         f"{result.service} origin "
+                         f"({', '.join(allowed) or 'none bound'}); "
+                         "nothing was opened, clicked or typed")
+        result.steps.append({"action": "refuse_origin", "host": host})
+        return False
+
     # -- main -------------------------------------------------------------
     def sign_in(self, service: str, *, username: str = "",
                 approved: bool = False, background: bool = False,
@@ -614,6 +659,9 @@ class SignInExecutor:
                 result.human_needed = True
                 result.whatsapp_flag = True
                 return result
+            if start_url and not self._validate_start_url(
+                    start_url, spec, handle, result):
+                return result
             self.surface.open(target)
             result.steps.append(
                 {"action": "open",
@@ -671,6 +719,20 @@ class SignInExecutor:
                         "account identity is not visible, so JARVIS "
                         "cannot verify it is the requested account; "
                         "not reporting success blind")
+                    return result
+                if expected and match is None and acted:
+                    # Acted, page looks signed in, but the account
+                    # identity is not visible: that is not verified
+                    # success (it could be another account entirely).
+                    result.status = "unknown"
+                    result.human_needed = True
+                    result.whatsapp_flag = True
+                    result.detail = (
+                        f"{result.service} looks signed in after "
+                        "acting, but the account identity is not "
+                        "visible, so JARVIS cannot verify it is "
+                        "the requested account; check Chrome "
+                        "before relying on this session")
                     return result
                 if acted:
                     if handle is not None:
@@ -960,6 +1022,10 @@ class SignInExecutor:
             handle = candidates[0] if len(candidates) == 1 else None
             expected = username or parsed_user or \
                 (handle.username if handle else "")
+            if start_url and not self._validate_start_url(
+                    start_url, spec, handle, result,
+                    allow_sso=False):
+                return result
             if start_url:
                 self.surface.open(start_url)
                 result.steps.append(

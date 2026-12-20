@@ -154,7 +154,7 @@ MANIFEST: List[ModelSpec] = [
             "download/model-files-v1.0/voices-v1.0.bin",
         licence="Apache-2.0", approx_bytes=27_000_000,
         source="github.com/thewh1teagle/kokoro-onnx",
-        note="bm_george/hm_omega voices"),
+        note="af_heart/hf_alpha normal voices + picker"),
     ModelSpec(
         id="smart_turn_v3_2", role="turn",
         filename="smart-turn-v3.2-cpu.onnx",

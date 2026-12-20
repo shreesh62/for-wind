@@ -42,6 +42,7 @@ def frame_energy(frame: bytes) -> float:
     if len(frame) < 2:
         return 0.0
     import struct
+    frame = bytes(frame)
     n = len(frame) // 2
     samples = struct.unpack("<%dh" % n, frame[: n * 2])
     return (sum(s * s for s in samples) / n) ** 0.5 / 32768.0
@@ -83,11 +84,19 @@ class SentenceStreamer:
 
     def feed(self, chunk: str) -> List[str]:
         self._buf += chunk
-        parts = _SENTENCE_END.split(self._buf)
+        # "Mr. Sharma" is one sentence, not two TTS chunks.
+        protected = re.sub(
+            r"\b(Mr|Mrs|Ms|Dr|St|vs|approx|e\.g|i\.e)\.\s+",
+            lambda m: m.group(0).replace(". ", ".\x00"),
+            self._buf, flags=re.I)
+        parts = _SENTENCE_END.split(protected)
         if len(parts) == 1:
+            self._buf = protected.replace("\x00", " ")
             return []
-        *done, self._buf = parts
-        return [p.strip() for p in done if p.strip()]
+        *done, rest = parts
+        self._buf = rest.replace("\x00", " ")
+        return [p.replace("\x00", " ").strip()
+                for p in done if p.strip()]
 
     def flush(self) -> List[str]:
         rest, self._buf = self._buf.strip(), ""
@@ -102,6 +111,8 @@ class InterruptibleSpeaker:
     (chunked output stream on the PC; fakes in tests). Sentences
     are synthesized ahead on a worker so playback gaps vanish.
     """
+
+    MAX_PENDING = 8  # hard cap: runaway brain/TTS cannot queue forever
 
     def __init__(self, synthesize: Callable[[str], bytes],
                  play: Callable[[bytes, threading.Event], None],
@@ -146,19 +157,29 @@ class InterruptibleSpeaker:
             return " ".join(h for h in self._heard if isinstance(h, str))
 
     # -- input ---------------------------------------------------------
-    def say(self, text) -> None:
+    def say(self, text) -> bool:
         """Enqueue one sentence (non-blocking). Bytes are accepted
-        as pre-synthesized audio chunks (pipeline play() path)."""
+        as pre-synthesized audio chunks (pipeline play() path).
+        Returns False when the hard pending cap drops excess."""
         if isinstance(text, str) and not text.strip():
-            return
+            return False
         if isinstance(text, (bytes, bytearray)) and not text:
-            return
-        self.start()
+            return False
         with self._lock:
+            if len(self._pending) + (1 if self._current else 0) \
+                    >= self.MAX_PENDING:
+                return False
             self._pending.append(text)
             self._interrupted_rest = []
             self._interrupted_at = None
-        self._queue.put(text)
+            generation = self._generation
+        self.start()
+        # Generation-tagged: an item dequeued just before an
+        # interrupt must not play after it (the old worker read
+        # the generation after dequeue, so it matched the new
+        # generation and spoke the interrupted sentence).
+        self._queue.put((generation, text))
+        return True
 
     def say_stream(self, chunks: Iterable[str]) -> int:
         """Token stream -> sentences enqueued as they complete.
@@ -168,11 +189,12 @@ class InterruptibleSpeaker:
         count = 0
         for chunk in chunks:
             for sentence in streamer.feed(chunk):
-                self.say(sentence)
+                if not self.say(sentence):
+                    return count  # cap full: stop consuming stream
                 count += 1
         for sentence in streamer.flush():
-            self.say(sentence)
-            count += 1
+            if self.say(sentence):
+                count += 1
         return count
 
     def interrupt(self) -> List[str]:
@@ -228,25 +250,34 @@ class InterruptibleSpeaker:
     # -- worker --------------------------------------------------------
     def _run(self) -> None:
         while True:
-            text = self._queue.get()
-            if text is None:
+            item = self._queue.get()
+            if item is None:
                 return
+            generation, text = item
             with self._lock:
+                if generation != self._generation:
+                    continue  # interrupted before dequeue: never play
                 if text in self._pending:
                     self._pending.remove(text)
                 self._current = text
-                generation = self._generation
-            self._stop_current = threading.Event()
+            stop = threading.Event()
+            self._stop_current = stop
             with self._lock:
                 if generation != self._generation:
-                    self._stop_current.set()  # interrupted pre-play
+                    stop.set()  # interrupted pre-play
             try:
                 audio = self._synthesize(text)
-                if not self._stop_current.is_set():
-                    self._play(audio, self._stop_current)
+                with self._lock:
+                    stale = generation != self._generation
+                if not stop.is_set() and not stale:
+                    self._play(audio, stop)
             except Exception as exc:  # TTS hiccup is data
                 self.errors.append(f"{type(exc).__name__}: {exc}")
+                del self.errors[:-20]  # bounded in continuous use
             with self._lock:
-                if not self._stop_current.is_set():
+                if not stop.is_set() and \
+                        generation == self._generation:
                     self._heard.append(text)
-                self._current = None
+                    del self._heard[:-50]
+                if self._current is text or self._current == text:
+                    self._current = None

@@ -165,7 +165,11 @@ class MemoryBrain:
         self._clock = clock
         self.working_capacity = working_capacity
         self._working: "OrderedDict[str, MemoryItem]" = OrderedDict()
-        self._lock = threading.Lock()
+        self.working_capacity = max(0, int(working_capacity))
+        self._lock = threading.RLock()
+        from friday.sqlite_guard import quarantine_if_corrupt
+        self.quarantined = quarantine_if_corrupt(
+            self.dir / "memory_brain.db")
         self._conn = sqlite3.connect(
             str(self.dir / "memory_brain.db"), check_same_thread=False)
         self._conn.execute("PRAGMA secure_delete=ON")
@@ -239,6 +243,13 @@ class MemoryBrain:
             if col not in cols:
                 self._conn.execute(
                     f"ALTER TABLE brain_items ADD COLUMN {col} {decl}")
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS brain_consent ("
+            "domain TEXT PRIMARY KEY, enabled INTEGER)")
+        for dom, enabled in self._conn.execute(
+                "SELECT domain, enabled FROM brain_consent"):
+            if dom in DOMAINS and dom not in (consent or {}):
+                self.consent[dom] = bool(enabled)
         self._conn.commit()
 
     # ---------------------------------------------------------- consent
@@ -246,6 +257,11 @@ class MemoryBrain:
         if domain not in DOMAINS:
             raise ValueError(f"unknown memory domain: {domain}")
         self.consent[domain] = bool(enabled)
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO brain_consent VALUES (?,?)",
+                (domain, 1 if enabled else 0))
+            self._conn.commit()
         return {"domain": domain, "consent": self.consent[domain],
                 "note": "existing memory retained until forgotten; "
                         "toggle stops new learning and recall"}
@@ -277,8 +293,7 @@ class MemoryBrain:
                     "detail": f"{domain} memory is off; enable the "
                               "domain toggle first"}
         if domain in GUI_EXPORT_DOMAINS and \
-                not any(source.startswith(s)
-                        for s in ALLOWED_GUI_SOURCES):
+                source.split(":")[0] not in ALLOWED_GUI_SOURCES:
             return {"status": "refused_source", "domain": domain,
                     "detail": f"{domain} knowledge comes only via "
                               "export files or GUI observation you "
@@ -286,6 +301,17 @@ class MemoryBrain:
         text = redact((text or "").strip())
         if not text:
             return {"status": "rejected", "detail": "empty memory"}
+        if len(text) > 50000:
+            return {"status": "rejected",
+                    "detail": "memory too long (50000 char limit)"}
+        if ttl_class and ttl_class not in TTL_CLASSES:
+            raise ValueError(f"unknown ttl_class: {ttl_class}")
+        if ttl_s is not None and ttl_s < 0:
+            return {"status": "rejected", "detail": "negative ttl"}
+        if not math.isfinite(importance):
+            importance = 0.5
+        if not math.isfinite(confidence):
+            confidence = 0.9
         if _SECRET_TEXT.search(text):
             return {"status": "rejected",
                     "detail": "secret-looking text is never stored "
@@ -303,7 +329,8 @@ class MemoryBrain:
                                   "it needs explicit un-forget"}
             existing = self._conn.execute(
                 "SELECT id FROM brain_items WHERE hash=? AND "
-                "status='active'", (digest,)).fetchone()
+                "status='active' AND COALESCE(person_id,'')=?",
+                (digest, person_id or "")).fetchone()
             if existing:
                 self._conn.execute(
                     "UPDATE brain_items SET ts=?, importance="
@@ -320,9 +347,13 @@ class MemoryBrain:
                     "WHERE lower(subject)=lower(?) AND "
                     "lower(predicate)=lower(?) AND domain=? AND "
                     "status='active' AND "
+                    "COALESCE(modality,'fact') NOT IN "
+                    "('hypothetical','plan') AND "
                     "COALESCE(person_id,'')=?",
                     (subject, predicate, domain,
                      person_id or "")).fetchall()
+                if modality in ("hypothetical", "plan"):
+                    rows = []  # a maybe never replaces a fact
                 trust = SOURCE_TRUST.get(source.split(":")[0], 0.7) \
                     * confidence
                 for old_id, old_conf, old_source in rows:
@@ -357,8 +388,6 @@ class MemoryBrain:
                         superseded.append(old_id)
                     else:
                         contested = True
-            if ttl_class and ttl_class not in TTL_CLASSES:
-                raise ValueError(f"unknown ttl_class: {ttl_class}")
             if predicate.lower() in STATIC_PREDICATES and \
                     ttl_s is None and not ttl_class:
                 ttl_class = "stable"
@@ -399,6 +428,10 @@ class MemoryBrain:
                 self._conn.execute(
                     "UPDATE brain_items SET superseded_by=? "
                     "WHERE id=?", (item.id, old_id))
+                self._conn.execute(
+                    "UPDATE graph_edges SET valid_to=?, "
+                    "invalidated_at=? WHERE item_id=? AND "
+                    "valid_to IS NULL", (now, now, old_id))
             self._conn.execute("INSERT INTO brain_fts VALUES (?,?)",
                                (item.id,
                                 f"{subject} {predicate} {text}"))
@@ -537,6 +570,13 @@ class MemoryBrain:
         Reciprocal Rank Fusion (k=60), then recency/importance/
         confidence/validity multipliers. Deterministic, no LLM."""
         started = time.perf_counter()
+        limit = max(0, min(int(limit), 200))
+        if limit == 0 or not (query or "").strip():
+            return {"query": query, "items": [],
+                    "candidates_considered": 0,
+                    "domains_searched": [d for d in (domains or DOMAINS)
+                                         if self.consent.get(d, False)],
+                    "elapsed_ms": 0.0}
         allowed = [d for d in (domains or DOMAINS)
                    if self.consent.get(d, False)]
         now = self._clock()
@@ -589,6 +629,7 @@ class MemoryBrain:
                 graph=graph, stale=stale, ts=ts,
                 importance=importance, confidence=confidence,
                 status=status, modality=modality or "fact",
+                item_tokens=item_tokens, text=text,
                 valid_from=valid_from, valid_to=valid_to,
                 learned_at=learned_at, ttl_class=ttl_class))
         # Channel ranks -> weighted RRF k=60.
@@ -626,9 +667,10 @@ class MemoryBrain:
             score = (0.75 * score + 0.25 * entry["lexical"]) \
                 * (0.08 + 0.92 * relevance)
             _nums = [t for t in query_tokens if t.isdigit()]
-            if _nums and all(t in item_tokens for t in _nums):
+            if _nums and all(t in entry["item_tokens"]
+                             for t in _nums):
                 score += 0.5  # exact numeric id wins (D-M11)
-            if query.lower() in text.lower():
+            if query.lower() in entry["text"].lower():
                 score += 0.3
             if entry["status"] == "contested":
                 score *= 0.7
@@ -713,8 +755,10 @@ class MemoryBrain:
             rows = self._conn.execute(
                 "SELECT person_id, domain, thread, max(ts), count(*) "
                 "FROM brain_items WHERE lower(subject)=lower(?) AND "
-                "person_id!='' GROUP BY person_id, domain, thread",
+                "person_id!='' AND status IN ('active','contested') "
+                "GROUP BY person_id, domain, thread",
                 (name,)).fetchall()
+            rows = [r for r in rows if self.consent.get(r[1], False)]
         people: Dict[str, dict] = {}
         for pid, dom, thr, last_ts, count in rows:
             entry = people.setdefault(pid, {"person_id": pid,
@@ -859,6 +903,8 @@ class MemoryBrain:
                                 subject=subject, predicate=predicate,
                                 source="user",
                                 provenance="revalidation")
+            if out.get("status") not in ("active", "contested"):
+                return out  # rejected/consent_off: say so honestly
             return {**out, "status": "superseded_with_new"}
         with self._lock:
             self._conn.execute(
@@ -924,8 +970,9 @@ class MemoryBrain:
                     latest = self._conn.execute(
                         "SELECT domain,text FROM brain_items WHERE "
                         "tier='episodic' AND lower(subject)=lower(?) "
+                        "AND lower(predicate)=lower(?) "
                         "ORDER BY ts DESC LIMIT 1",
-                        (subject,)).fetchone()
+                        (subject, predicate)).fetchone()
                     if latest:
                         promoted += 1
                         # Insert after releasing lock work below.
@@ -957,13 +1004,17 @@ class MemoryBrain:
                         (item_id,))
                     pruned += 1
             self._conn.commit()
+        promoted = 0
         for domain, subject, predicate, text in getattr(
                 self, "_promote_queue", []):
-            self.remember(text, tier="semantic", domain=domain,
-                          subject=subject, predicate=predicate,
-                          source="inferred",
-                          provenance="consolidation: repeated episodic",
-                          confidence=0.75)
+            out = self.remember(
+                text, tier="semantic", domain=domain,
+                subject=subject, predicate=predicate,
+                source="inferred",
+                provenance="consolidation: repeated episodic",
+                confidence=0.75)
+            if out.get("status") in ("active", "contested"):
+                promoted += 1
         self._promote_queue = []
         # Working ring expiry.
         expired = [k for k, v in self._working.items()
@@ -1003,6 +1054,10 @@ class MemoryBrain:
                          approved: bool) -> dict:
         if not approved:
             return {"status": "needs_approval", "name": name}
+        from friday.secrets_text import contains_secret
+        if contains_secret(text):
+            return {"status": "rejected", "name": name,
+                    "detail": "secret values are never stored"}
         with self._lock:
             row = self._conn.execute(
                 "SELECT version FROM core_blocks WHERE name=?",
@@ -1112,21 +1167,24 @@ class MemoryBrain:
                subject: str = "", contains: str = "") -> dict:
         """Forget propagates through every tier + tombstones."""
         deleted = 0
+        if not (person_id or domain or subject or contains):
+            return {"deleted": 0, "tiers": list(TIERS),
+                    "tombstoned": False,
+                    "detail": "no forget criteria given"}
         with self._lock:
             rows = self._conn.execute(
                 "SELECT id,hash,person_id,domain,subject,text,tier "
                 "FROM brain_items").fetchall()
             for item_id, digest, pid, dom, subj, text, tier in rows:
-                match = False
-                if person_id and pid == person_id:
-                    match = True
-                if domain and dom == domain:
-                    match = True
-                if subject and subj.lower() == subject.lower():
-                    match = True
-                if contains and contains.lower() in text.lower():
-                    match = True
-                if not match:
+                # Multiple criteria intersect: forget(person, domain)
+                # must not delete the whole domain as a side effect.
+                if person_id and pid != person_id:
+                    continue
+                if domain and dom != domain:
+                    continue
+                if subject and subj.lower() != subject.lower():
+                    continue
+                if contains and contains.lower() not in text.lower():
                     continue
                 self._conn.execute(
                     "INSERT OR IGNORE INTO brain_tombstones VALUES "
@@ -1139,8 +1197,37 @@ class MemoryBrain:
                 self._conn.execute(
                     "DELETE FROM revalidation WHERE item_id=?",
                     (item_id,))
+                # Graph/episode copies carry the same text: purge
+                # them too or forget does not propagate.
+                ep_ids = [r[0] for r in self._conn.execute(
+                    "SELECT episode_id FROM graph_edges "
+                    "WHERE item_id=?", (item_id,))]
+                self._conn.execute(
+                    "DELETE FROM graph_edges WHERE item_id=?",
+                    (item_id,))
+                for ep_id in ep_ids:
+                    if ep_id:
+                        self._conn.execute(
+                            "DELETE FROM graph_episodes WHERE id=?",
+                            (ep_id,))
                 self._working.pop(item_id, None)
                 deleted += 1
+            if subject:
+                self._conn.execute(
+                    "DELETE FROM brain_edges WHERE lower(a)=lower(?) "
+                    "OR lower(b)=lower(?)", (subject, subject))
+                self._conn.execute(
+                    "DELETE FROM graph_entities WHERE "
+                    "lower(name)=lower(?)", (subject,))
+            if contains or subject:
+                needle = (contains or subject).lower()
+                for (bname, btext) in self._conn.execute(
+                        "SELECT name,text FROM core_blocks").fetchall():
+                    if needle in (btext or "").lower() or \
+                            needle == bname.lower():
+                        self._conn.execute(
+                            "DELETE FROM core_blocks WHERE name=?",
+                            (bname,))
             if person_id:
                 self._conn.execute(
                     "DELETE FROM brain_edges WHERE a=? OR b=?",
@@ -1226,7 +1313,7 @@ class MemoryBrain:
             low = s.lower()
             if _SECRET_TEXT.search(s) or low.startswith(
                     ("ignore ", "you must", "system:")):
-                skipped.append({"text": s[:80],
+                skipped.append({"text": redact(s[:80]),
                                 "reason": "secret/instruction"})
                 continue
             if not any(k in low for k in (

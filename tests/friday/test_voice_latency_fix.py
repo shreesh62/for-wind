@@ -91,7 +91,9 @@ def test_build_components_prefers_fast_installed_tier(tmp_path):
 def test_whisper_command_tuning_and_language():
     stt = WhisperCppSTT("/m/ggml-small-q5_1.bin", threads=4)
     cmd = stt.command("/tmp/a.wav", "hinglish")
-    assert cmd[cmd.index("-l") + 1] == "hi"
+    # Hinglish = code-switching: auto, not forced hi (forced hi
+    # turned English commands into Devanagari/repetition loops)
+    assert cmd[cmd.index("-l") + 1] == "auto"
     for flag in ("-bs", "-bo", "-tp", "--no-speech-thold",
                  "--suppress-nst", "--no-timestamps"):
         assert flag in cmd
@@ -257,16 +259,16 @@ def test_turn_detector_veto_extends_once():
 
 
 def test_barge_in_needs_consecutive_speech():
-    pipe, _ = make_pipe([0.9, 0.1, 0.9, 0.9, 0.9])
+    pipe, _ = make_pipe([0.9, 0.1] + [0.9] * 6)  # 6 sustained = barge (echo guard)
     pipe._speaking = True
     pipe._set(OrbState.ACTING)
     pipe.feed_frame(FRAME)   # echo blip
     pipe.feed_frame(FRAME)
     assert pipe._speaking is True
-    for _ in range(3):
+    for _ in range(6):
         pipe.feed_frame(FRAME)
     assert pipe._speaking is False
-    assert pipe.state == OrbState.LISTENING
+    assert pipe.state == OrbState.IDLE  # hard stop, fresh wake required
 
 
 def test_silence_utterance_gated_in_pipeline():

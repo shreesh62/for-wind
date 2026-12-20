@@ -290,6 +290,13 @@
       <button id="voiceStart" class="ghost">Start listening</button>
       <button id="voiceStop" class="ghost">Stop listening</button>
     </div>
+    <div class="row">
+      <select id="voicePick" aria-label="Speaking voice"></select>
+      <label>Speed <input id="voiceSpeed" type="range" min="0.5" max="1.5" step="0.05" value="0.95"></label>
+      <label>Volume <input id="voiceVolume" type="range" min="0" max="1" step="0.05" value="1"></label>
+      <button id="voicePreview" class="ghost">Preview voice</button>
+      <button id="voiceSave" class="ghost">Save voice</button>
+    </div>
   </section>
 
   <section>
@@ -875,6 +882,15 @@ async function refreshOps() {
     const v = await api("/api/panel/voice");
     $("voiceOut").innerHTML = voiceSummary(
       (v.components || {}).files, v.loop);
+    const tts = v.tts || {};
+    if (tts.catalog && !$("voicePick").options.length) {
+      $("voicePick").innerHTML = '<option value="">Auto normal voice</option>'
+        + tts.catalog.map(c =>
+          `<option value="${esc(c.id)}">${esc(c.label)}</option>`).join("");
+      $("voicePick").value = tts.selected || "";
+      $("voiceSpeed").value = tts.speed ?? 0.95;
+      $("voiceVolume").value = tts.volume ?? 1;
+    }
     const profs = await api("/api/panel/profiles");
     $("profiles").textContent = "Active: " + profs.active + " | All: " + profs.profiles.join(", ");
   } catch (e) {}
@@ -931,6 +947,16 @@ $("voiceStart").onclick = () => runInto($("voiceOut"), "Start listening",
   () => api("/api/panel/voice/start", {method:"POST"}));
 $("voiceStop").onclick = () => runInto($("voiceOut"), "Stop listening",
   () => api("/api/panel/voice/stop", {method:"POST"}));
+const voiceReq = () => ({voice: $("voicePick").value,
+  speed: parseFloat($("voiceSpeed").value),
+  volume: parseFloat($("voiceVolume").value)});
+$("voicePreview").onclick = () => runInto($("voiceOut"), "Voice preview",
+  () => api("/api/panel/voice/preview",
+    {method:"POST", body: JSON.stringify(voiceReq())}));
+$("voiceSave").onclick = () => runInto($("voiceOut"), "Save voice",
+  async () => { const r = await api("/api/panel/voice/settings",
+    {method:"POST", body: JSON.stringify(voiceReq())});
+    return "Voice saved: " + (r.tts.voice || "auto"); });
 $("profileExport").onclick = async () => {
   const r = await api("/api/panel/profiles/export");
   $("profileImportText").value = r.content; };

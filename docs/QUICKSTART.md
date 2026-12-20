@@ -24,7 +24,8 @@
 5. Open `http://127.0.0.1:8801/panel`. If it asks for an API key,
    that is `REMOTE_API_KEY` from your `.env` (created by
    `python packaging\first_run.py` if you ran it). Paste it once;
-   it stays in this browser.
+   it is kept only for this browser session (sessionStorage,
+   never persisted), so a fresh browser session asks again.
 6. Finish the first-run wizard (your name, language, autonomy).
 7. Paste a **free** NVIDIA or OpenRouter key in
    **Settings -> Model providers**, then press **Test**.

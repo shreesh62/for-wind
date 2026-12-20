@@ -168,6 +168,8 @@ class SemanticMemory:
 
         Returns True if any fact was invalidated.
         """
+        if not (content_substring or "").strip():
+            return False  # "" matches everything: never mass-invalidate
         now = time.time()
         entries = self._store.list_recent(limit=3000)
         found = False

@@ -29,7 +29,9 @@ class CheckpointStore:
     def __init__(self, profile_dir: Path) -> None:
         self.path = Path(profile_dir) / "brain.db"
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        from friday.sqlite_guard import quarantine_if_corrupt
+        self.quarantined = quarantine_if_corrupt(self.path)
         self._conn = sqlite3.connect(str(self.path),
                                      check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -65,9 +67,15 @@ class CheckpointStore:
             "SELECT * FROM agent_tasks WHERE id=?", (ref,)).fetchone()
         if row is None:
             return None
+        try:
+            state = json.loads(row["state"] or "{}")
+            if not isinstance(state, dict):
+                state = {"_corrupt_state": str(state)[:200]}
+        except ValueError:
+            state = {"_corrupt_state": (row["state"] or "")[:200]}
         return {"id": row["id"], "goal": row["goal"],
                 "status": row["status"], "stage": row["stage"],
-                "state": json.loads(row["state"] or "{}"),
+                "state": state,
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"]}
 
@@ -154,9 +162,28 @@ class AgentRuntime:
                                                task_id=task["id"]))
         return results
 
+    async def retry_failed(self) -> List[dict]:
+        """Explicit opt-in retry of error tasks. resume_incomplete
+        deliberately only resumes 'running' (crash/sleep), never
+        auto-retries a task that already failed cleanly."""
+        rows = self.store._conn.execute(
+            "SELECT id FROM agent_tasks WHERE status='error'"
+            " ORDER BY created_at").fetchall()
+        results = []
+        for row in rows:
+            task = self.store.get(row["id"])
+            if task:
+                results.append(await self.run_goal(
+                    task["goal"], task_id=task["id"]))
+        return results
+
     async def research_parallel(
             self, queries: List[str],
             researcher: Callable[[str], Awaitable[Any]]) -> List[Any]:
         """Reading fans out; only GUI hands are serialised."""
-        return list(await asyncio.gather(
-            *(researcher(q) for q in queries)))
+        results = await asyncio.gather(
+            *(researcher(q) for q in queries),
+            return_exceptions=True)
+        return [{"error": f"{type(r).__name__}: {r}"}
+                if isinstance(r, BaseException) else r
+                for r in results]

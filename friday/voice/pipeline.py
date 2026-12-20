@@ -19,7 +19,12 @@ capture/playback are injected callables for unit tests.
 
 from __future__ import annotations
 
+import logging
+import math
+import time
 from enum import Enum
+
+log = logging.getLogger("jarvis.voice")
 from typing import Callable, List, Optional
 
 from friday.profile.model import Profile
@@ -33,7 +38,12 @@ MIN_SPEECH_FRAMES = 8       # ~256ms; shorter = cough/click
 MAX_FRAMES = 938            # ~30s hard cap per utterance
 NO_SPEECH_FRAMES = 156      # ~5s after wake with no speech -> idle
 PREROLL_FRAMES = 10         # ~320ms kept before speech onset
-BARGE_FRAMES = 3            # consecutive speech frames to interrupt
+BARGE_FRAMES = 6            # ~192ms sustained speech to interrupt
+BARGE_PROB = 0.7            # higher bar while speaking (echo guard)
+COOLDOWN_FRAMES = 47        # ~1.5s deaf after speaking (echo tail)
+MAX_SPOKEN_SENTENCES = 6    # speaker cap per reply
+MAX_SPOKEN_CHARS = 600      # total spoken chars per reply (hard)
+ECHO_WINDOW_S = 60.0        # echo-transcript guard expiry
 
 
 class OrbState(str, Enum):
@@ -80,12 +90,23 @@ class VoicePipeline:
         self._wait_frames = 0
         self._barge_frames = 0
         self._speaking = False
+        self._cooldown = 0
+        self.last_spoken = ""
+        self.speaker_busy = None  # callable -> bool, set by loop
+        self.on_interrupt = None  # callable -> None, set by loop
+        self._pending_listen = False  # barge -> listen after cooldown
+        self._turn_vetoed = False     # Smart Turn may extend once only
+        self._last_spoken_at = None   # monotonic; None = unset/direct
+        self._component_error_logged = set()
+        self.last_error = ""
         self.history: List[OrbState] = [self.state]
 
     # -- state ---------------------------------------------------------
     def _set(self, state: OrbState) -> None:
         self.state = state
         self.history.append(state)
+        if len(self.history) > 200:  # continuous use must not grow RAM
+            del self.history[:-200]
         if self.on_state:
             self.on_state(state)
 
@@ -99,6 +120,10 @@ class VoicePipeline:
             "state": self.state.value,
             "wake_phrase": self.profile.wake_phrase,
             "language": self.profile.language,
+            "cooldown_frames": self._cooldown,
+            "pending_listen": self._pending_listen,
+            "speaking": self._speaking,
+            "last_error": self.last_error,
             "components": {
                 "wake": type(self.wake).__name__ if self.wake else None,
                 "vad": type(self.vad).__name__ if self.vad else None,
@@ -107,13 +132,72 @@ class VoicePipeline:
             },
         }
 
+    def _note_spoken(self, text: str) -> None:
+        if text and text.strip():
+            self.last_spoken = text.strip()
+            self._last_spoken_at = time.monotonic()
+        self._cooldown = COOLDOWN_FRAMES
+
+    def reset_transient(self) -> None:
+        """Clear cooldown/pending/barge (toggle off, loop stop) so a
+        later re-enable cannot suddenly listen to stale state."""
+        self._cooldown = 0
+        self._pending_listen = False
+        self._barge_frames = 0
+        self._preroll = []
+        self._buffer = []
+        self._speech_frames = 0
+        self._silence_frames = 0
+        self._turn_vetoed = False
+        if self.state in (OrbState.LISTENING, OrbState.ERROR):
+            self._set(OrbState.IDLE)
+
+    def is_echo_transcript(self, text: str) -> bool:
+        """Own TTS heard by mic -> transcript overlaps last spoken.
+        Token containment >0.6 (or wake phrase + overlap) = echo."""
+        if self._last_spoken_at is not None and \
+                time.monotonic() - self._last_spoken_at > ECHO_WINDOW_S:
+            return False  # a repeat minutes later is a real command
+        import re as _re
+        # Unicode tokens: Devanagari Hindi echo must match too
+        # ([a-z0-9] stripped it, so Hindi TTS could retrigger).
+        norm = lambda t: set(_re.findall(r"[^\W_]+", (t or "").lower()))
+        heard, said = norm(text), norm(self.last_spoken)
+        if not heard or not said:
+            return False
+        overlap = len(heard & said) / max(1, len(heard))
+        return overlap >= 0.6 and len(heard & said) >= 3
+
     # -- input ---------------------------------------------------------
     def _prob(self, frame: bytes) -> float:
         if not self.vad:
             return 0.0
-        if hasattr(self.vad, "probability"):
-            return float(self.vad.probability(frame))
-        return 1.0 if self.vad.is_speech(frame) else 0.0
+        try:
+            if hasattr(self.vad, "probability"):
+                prob = float(self.vad.probability(frame))
+            else:
+                prob = 1.0 if self.vad.is_speech(frame) else 0.0
+        except Exception as exc:  # a VAD hiccup must not kill the loop
+            self._log_component_error("vad", exc)
+            return 0.0
+        if not math.isfinite(prob):
+            return 0.0
+        return max(0.0, min(1.0, prob))
+
+    def _log_component_error(self, name: str, exc: Exception) -> None:
+        self.last_error = f"{name}: {type(exc).__name__}: {exc}"
+        if name not in self._component_error_logged:
+            self._component_error_logged.add(name)
+            log.exception("voice %s failed", name)
+
+    def _speaker_busy(self) -> bool:
+        if not self.speaker_busy:
+            return False
+        try:
+            return bool(self.speaker_busy())
+        except Exception as exc:
+            self._log_component_error("speaker_busy", exc)
+            return False
 
     def _begin_listening(self, seed: Optional[List[bytes]] = None):
         self._buffer = list(seed or [])
@@ -122,32 +206,83 @@ class VoicePipeline:
         self._silence_frames = 0
         self._wait_frames = 0
         self._barge_frames = 0
+        self._turn_vetoed = False
         if self.vad and hasattr(self.vad, "reset"):
-            self.vad.reset()
+            try:
+                self.vad.reset()
+            except Exception as exc:
+                self._log_component_error("vad_reset", exc)
         self._set(OrbState.LISTENING)
 
     def feed_frame(self, frame: bytes) -> Optional[str]:
         """One audio frame in. Returns transcribed command when an
         utterance completes, else None. No-op when toggle is off."""
         if not self.enabled:
+            if self._pending_listen or self._cooldown or \
+                    self.state == OrbState.LISTENING:
+                self.reset_transient()
             return None
-        if self._speaking:
-            # Barge-in: consecutive speech frames interrupt TTS;
-            # a single echo/click frame must not.
-            if self._prob(frame) >= START_PROB:
+        busy = self._speaking or self._speaker_busy()
+        if busy:
+            self._cooldown = COOLDOWN_FRAMES
+            if self._pending_listen:
+                # Already hard-stopped; speaker still draining.
+                # Do not re-interrupt every 6 echo frames (spam /
+                # stuck-speaker loop) - wait for busy to clear,
+                # then cooldown, then pending listen.
+                return None
+            # Barge-in: sustained loud speech interrupts TTS;
+            # speaker echo of own voice must not.
+            if self._prob(frame) >= BARGE_PROB:
                 self._barge_frames += 1
                 self._preroll = (self._preroll + [frame])[-PREROLL_FRAMES:]
                 if self._barge_frames >= BARGE_FRAMES:
+                    # Hard stop first. Never capture while queued
+                    # TTS may still play: that records own voice and
+                    # retriggers the brain (PC loop 2026-12-20).
+                    # Discard echo preroll, cool down deaf, THEN
+                    # auto-listen for the interrupting command
+                    # (barge-listening preserved, safely sequenced).
                     self._speaking = False
-                    seed = self._preroll
-                    self._begin_listening(seed)
-                    self._speech_frames = BARGE_FRAMES
+                    self._barge_frames = 0
+                    self._preroll = []
+                    self._buffer = []
+                    self._cooldown = COOLDOWN_FRAMES
+                    log.info("voice barge-in hard stop")
+                    if self.on_interrupt is not None:
+                        try:
+                            self.on_interrupt()
+                        except Exception:
+                            log.exception("voice interrupt failed")
+                    self._pending_listen = True
+                    self._set(OrbState.IDLE)
             else:
                 self._barge_frames = 0
                 self._preroll = []
             return None
+        if self._cooldown > 0:
+            # Echo tail: deaf briefly after speaking, drop preroll
+            # so own voice cannot wake/listen/transcribe itself.
+            self._cooldown -= 1
+            self._preroll = []
+            if self._cooldown == 0 and self._pending_listen:
+                self._pending_listen = False
+                self._begin_listening()
+            return None
+        if self.state == OrbState.ERROR:
+            # Recoverable: one STT/TTS/brain failure must not deafen
+            # JARVIS until restart (feed_frame used to fall through
+            # forever in ERROR/THINKING).
+            log.info("voice recovering from error state")
+            self._set(OrbState.IDLE)
         if self.state == OrbState.IDLE:
-            if self.wake and self.wake.detect(frame):
+            try:
+                woke = bool(self.wake and self.wake.detect(frame))
+            except Exception as exc:
+                self._log_component_error("wake", exc)
+                woke = False
+            if woke:
+                log.info("voice wake detected phrase=%s", self.profile.wake_phrase)
                 self._begin_listening()
             return None
         if self.state == OrbState.LISTENING:
@@ -181,17 +316,24 @@ class VoicePipeline:
                     self._buffer = []
                     self._speech_frames = 0
                     self._silence_frames = 0
-                    self._wait_frames = 0
+                    # Keep _wait_frames: repeated coughs/noise must
+                    # not hold the mic open forever without a wake.
+                    self._turn_vetoed = False
                     return None
                 if self.turn_detector is not None:
                     try:
-                        if not self.turn_detector(
-                                b"".join(self._buffer)):
-                            # Mid-sentence pause: extend once.
-                            self._silence_frames = HANGOVER_FRAMES // 2
-                            return None
-                    except Exception:
-                        pass
+                        complete = self.turn_detector(
+                            b"".join(self._buffer))
+                    except Exception as exc:
+                        self._log_component_error("smart_turn", exc)
+                        complete = True
+                    if not complete and not self._turn_vetoed:
+                        # Mid-sentence pause: extend ONCE, recheck,
+                        # then finish regardless. (Repeated veto
+                        # wedged listening in silence to the 30s cap.)
+                        self._turn_vetoed = True
+                        self._silence_frames = HANGOVER_FRAMES // 2
+                        return None
                 return self._finish_utterance()
             return None
         return None
@@ -205,15 +347,27 @@ class VoicePipeline:
             self._set(OrbState.IDLE)
             return None
         self._set(OrbState.THINKING)
+        _t0 = time.monotonic()
         try:
             text = self.stt.transcribe(
                 audio, language=self.profile.language) if self.stt else ""
-        except Exception:
+        except Exception as exc:
+            self.last_error = f"stt: {type(exc).__name__}: {exc}"
+            log.exception("voice stt failed")
             self._set(OrbState.ERROR)
             return None
+        log.info("voice stt %.2fs audio=%.2fs chars=%d",
+                 time.monotonic() - _t0, len(audio) / 32000.0,
+                 len(text or ""))
         if not text:
+            log.info("voice transcript empty")
             self._set(OrbState.IDLE)
             return None
+        if self.is_echo_transcript(text):
+            log.info("voice echo transcript dropped %r", text)
+            self._set(OrbState.IDLE)
+            return None
+        log.info("voice transcript %r", text)
         if self.on_command_stream is not None:
             try:
                 stream = self.on_command_stream(text)
@@ -224,7 +378,13 @@ class VoicePipeline:
                     if self.state == OrbState.THINKING:
                         self._set(OrbState.IDLE)
                 return text
-        reply = self.on_command(text) if self.on_command else None
+        try:
+            reply = self.on_command(text) if self.on_command else None
+        except Exception as exc:  # brain failure must not kill loop
+            self.last_error = f"brain: {type(exc).__name__}: {exc}"
+            log.exception("voice on_command failed")
+            self._set(OrbState.ERROR)
+            return text
         if not reply or not self.speak(reply):
             # No reply, or TTS unavailable/interrupted: never wedge
             # in THINKING (PC pipeline proof ended stuck there).
@@ -237,15 +397,40 @@ class VoicePipeline:
         """Sentence-chunked TTS. Returns False if interrupted/off."""
         if not self.enabled or not self.tts:
             return False
+        chunks = [c for c in sentence_chunks(text) if c.strip()]
+        if not chunks:
+            return False
         self._speaking = True
         self._set(OrbState.ACTING)
+        _t0 = time.monotonic()
+        spoken = []
         try:
-            for chunk in sentence_chunks(text):
-                if not self._speaking:  # barged in between sentences
+            spoken_chars = 0
+            for chunk in chunks[:MAX_SPOKEN_SENTENCES]:
+                if not self._speaking or not self.enabled:
+                    self._speaking = False
+                    self._note_spoken(" ".join(spoken))
+                    if self.state == OrbState.ACTING:
+                        self._set(OrbState.IDLE)
                     return False
+                room = MAX_SPOKEN_CHARS - spoken_chars
+                if room <= 0:
+                    break
+                if len(chunk) > room:  # hard total cap, word-safe
+                    chunk = chunk[:room].rsplit(" ", 1)[0].strip()
+                    if not chunk:
+                        break
+                spoken.append(chunk)
+                spoken_chars += len(chunk)
+                self._note_spoken(" ".join(spoken))
                 self.play(self.tts.synthesize(chunk))
-        except Exception:
+            log.info("voice tts sentences=%d chars=%d %.2fs",
+                     len(spoken), spoken_chars, time.monotonic() - _t0)
+        except Exception as exc:
+            self.last_error = f"tts: {type(exc).__name__}: {exc}"
+            log.exception("voice tts failed")
             self._speaking = False
+            self._note_spoken(" ".join(spoken))
             self._set(OrbState.ERROR)
             return False
         self._speaking = False
@@ -263,21 +448,61 @@ class VoicePipeline:
         self._set(OrbState.ACTING)
         streamer = SentenceStreamer()
         spoke = False
+        _spoken_parts = []
+        def _say(sentence: str) -> bool:
+            nonlocal spoke
+            room = MAX_SPOKEN_CHARS - sum(
+                len(p) for p in _spoken_parts)
+            if len(_spoken_parts) >= MAX_SPOKEN_SENTENCES or room <= 0:
+                return False
+            if len(sentence) > room:
+                sentence = sentence[:room].rsplit(" ", 1)[0].strip()
+                if not sentence:
+                    return False
+            _spoken_parts.append(sentence)
+            # Note incrementally: echo of sentence 1 during a long
+            # stream must match, not only after the stream ends.
+            self._note_spoken(" ".join(_spoken_parts))
+            self.play(self.tts.synthesize(sentence))
+            spoke = True
+            return len(_spoken_parts) < MAX_SPOKEN_SENTENCES and \
+                sum(len(p) for p in _spoken_parts) < MAX_SPOKEN_CHARS
+
         try:
             for chunk in chunks:
-                if not self._speaking:
+                if not self._speaking or not self.enabled:
+                    self._speaking = False
+                    self._note_spoken(" ".join(_spoken_parts))
+                    if self.state == OrbState.ACTING:
+                        self._set(OrbState.IDLE)
                     return False
+                capped = False
                 for sentence in streamer.feed(chunk):
-                    if not self._speaking:
+                    if not self._speaking or not self.enabled:
+                        self._speaking = False
+                        self._note_spoken(" ".join(_spoken_parts))
+                        if self.state == OrbState.ACTING:
+                            self._set(OrbState.IDLE)
                         return False
-                    self.play(self.tts.synthesize(sentence))
-                    spoke = True
-            for tail in streamer.flush():
-                if tail and self._speaking:
-                    self.play(self.tts.synthesize(tail))
-                    spoke = True
-        except Exception:
+                    if not _say(sentence):
+                        capped = True
+                        break
+                if capped:
+                    # Stop consuming: a runaway brain stream must
+                    # not be drained forever after the spoken cap.
+                    log.info("voice tts stream capped sentences=%d",
+                             len(_spoken_parts))
+                    break
+            else:
+                for tail in streamer.flush():
+                    if tail and self._speaking and self.enabled:
+                        _say(tail)
+            self._note_spoken(" ".join(_spoken_parts))
+        except Exception as exc:
+            self.last_error = f"tts_stream: {type(exc).__name__}: {exc}"
+            log.exception("voice tts stream failed")
             self._speaking = False
+            self._note_spoken(" ".join(_spoken_parts))
             self._set(OrbState.ERROR)
             return False
         self._speaking = False

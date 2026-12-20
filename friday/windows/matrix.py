@@ -192,8 +192,15 @@ _HINTS = (
 def classify_goal(goal: str) -> Optional[MatrixEntry]:
     text = goal.lower()
     for task, hints in _HINTS:
-        if any(h in text for h in hints):
-            return BY_TASK[task]
+        for hint in hints:
+            hint = hint.strip()
+            if hint.replace("-", "").isalnum() and " " not in hint:
+                # Word-boundary: "openai" is not "open", "mailbox"
+                # is not a mail task.
+                if re.search(rf"\b{re.escape(hint)}\b", text):
+                    return BY_TASK[task]
+            elif hint in text:
+                return BY_TASK[task]
     return None
 
 
@@ -239,7 +246,9 @@ class WindowsPlanner:
             return None
         # Human lane first: prepared everything, pause for the human.
         lane = None
-        if payment:
+        if payment or needs_human_lane(goal) is not None:
+            # Payment wording in the goal itself is enough; callers
+            # must not have to remember a flag for the human lane.
             lane = HumanLane(HumanLaneReason.PAYMENT,
                              "Confirm the payment to continue",
                              prepared=f"routed: {entry.official_route}")
@@ -273,6 +282,14 @@ class WindowsPlanner:
                     entry, "denied", Rung.UI_TREE,
                     decision.reason, entry.evidence)
             notify = decision.notify
+            if entry.consequential and not decision.rule_id:
+                # Install/power: a FREE toggle is not exact
+                # approval. Only a standing rule (rule_id) or an
+                # explicit ask clears a consequential entry.
+                return RouteDecision(
+                    entry, "ask", Rung.OFFICIAL_API,
+                    "consequential action needs exact approval or "
+                    "a standing rule", entry.evidence)
         if entry.consequential and self.gate is None:
             return RouteDecision(
                 entry, "ask", Rung.OFFICIAL_API,
@@ -301,7 +318,9 @@ class LadderResult:
 
 
 def walk_ladder(attempts: Dict[Rung, Callable[[], str]],
-                *, human_lane: Optional[HumanLane] = None) -> LadderResult:
+                *, human_lane: Optional[HumanLane] = None,
+                should_stop: Optional[Callable[[], bool]] = None
+                ) -> LadderResult:
     """Try rungs cheapest-first; each returns evidence or raises.
 
     Escalate only on observed failure, never silently: every attempt
@@ -312,6 +331,11 @@ def walk_ladder(attempts: Dict[Rung, Callable[[], str]],
     for rung in sorted(attempts, key=lambda r: r.value):
         if rung is Rung.HUMAN_LANE:
             continue
+        if should_stop is not None and should_stop():
+            # Kill switch between rungs: stop means stop, the next
+            # (possibly foreground) rung must not run.
+            result.attempts.append(f"{rung.name}: stopped (kill)")
+            break
         try:
             evidence = attempts[rung]()
         except Exception as exc:

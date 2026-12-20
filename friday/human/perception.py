@@ -10,6 +10,7 @@ through blindly.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import re
 import time
 from dataclasses import dataclass, field
@@ -58,11 +59,108 @@ class Observation:
     screenshot_ref: str = ""       # path/id, never image bytes in memory
     taken_at: float = field(default_factory=time.time)
     source: str = "dom"            # dom|uia|ocr|vision|fake
+    snap_id: str = ""              # snapshot scope for element refs
+    _hash_cache: dict = field(default_factory=dict, repr=False,
+                              compare=False)
+
+    _counter = itertools.count(1)
+
+    def __post_init__(self):
+        # Snapshot-scoped refs (agent-desktop Apache-2.0 mechanism
+        # shape, original code): every ref becomes @<snap>:e<n>, so
+        # a ref from an older observation is grammatically stale
+        # and resolve_ref() refuses it instead of acting blind.
+        if not self.snap_id:
+            raw = (f"{self.surface}|{self.url}|{self.title}|"
+                   f"{self.taken_at:.6f}|{next(Observation._counter)}")
+            object.__setattr__(
+                self, "snap_id",
+                hashlib.sha256(raw.encode()).hexdigest()[:8])
+        scoped = []
+        for e in self.elements:
+            bare = e.ref.split(":", 1)[-1] if e.ref.startswith("@") \
+                else e.ref
+            ref = f"@{self.snap_id}:{bare}"
+            if ref != e.ref:
+                e = Element(ref=ref, role=e.role, name=e.name,
+                            text=e.text, value=e.value,
+                            enabled=e.enabled, bounds=e.bounds,
+                            attrs=e.attrs)
+            scoped.append(e)
+        object.__setattr__(self, "elements", tuple(scoped))
+
+    def resolve_ref(self, ref: str) -> "Element":
+        """Element for a snapshot-scoped ref, or hard refusal.
+
+        STALE_REF: ref minted by another observation. Bare refs and
+        unknown refs refuse too -- never guess which element a
+        stale handle meant (agent-desktop STALE_REF shape)."""
+        ref = str(ref or "")
+        if not ref.startswith(f"@{self.snap_id}:"):
+            raise LookupError(
+                f"STALE_REF: {ref!r} is not from snapshot "
+                f"@{self.snap_id}; re-observe before acting")
+        matches = [e for e in self.elements if e.ref == ref]
+        if len(matches) > 1:
+            raise LookupError(
+                f"AMBIGUOUS_TARGET: {ref!r} matches "
+                f"{len(matches)} elements; refusing to guess")
+        if not matches:
+            raise LookupError(
+                f"STALE_REF: {ref!r} not in snapshot "
+                f"@{self.snap_id}; re-observe before acting")
+        return matches[0]
+
+    def assert_fresh(self, element: "Element") -> "Element":
+        return self.resolve_ref(element.ref)
+
+    def candidates(self, query: str, *, role: str = "",
+                   limit: int = 5) -> list:
+        """Scored grounding candidates (localdive Apache-2.0
+        confidence-floor shape): exact 1.0, prefix 0.9, substring
+        0.75, else fuzzy ratio. Surfaced on ambiguity/low
+        confidence so the caller can ask, never auto-click."""
+        q = _norm(query)
+        if not q:
+            return []
+        scored, rest = [], []
+        for e in self.elements:
+            if not e.enabled or (role and e.role != role):
+                continue
+            label = _norm(e.label)
+            if not label:
+                continue
+            if label == q:
+                score = 1.0
+            elif label.startswith(q):
+                score = 0.9
+            elif q in label or q in _norm(e.text):
+                score = 0.75
+            else:
+                rest.append((e, label))  # fuzzy is the expensive pass
+                continue
+            scored.append({"ref": e.ref, "label": e.label,
+                           "role": e.role, "score": round(score, 3)})
+        # Only pay SequenceMatcher over the whole snapshot when
+        # cheap signals did not already fill the candidate list.
+        if len(scored) < limit:
+            for e, label in rest:
+                score = SequenceMatcher(None, q, label).ratio()
+                if score >= 0.4:
+                    scored.append({"ref": e.ref, "label": e.label,
+                                   "role": e.role,
+                                   "score": round(score, 3)})
+        scored.sort(key=lambda c: (-c["score"], c["label"]))
+        return scored[:max(1, limit)]
 
     @property
     def layout_hash(self) -> str:
         """Hash of everything that changes meaning (B-H1): URL,
-        labels, field values (hashed), bounds, enabled, selector."""
+        labels, field values (hashed), bounds, enabled, selector.
+        Cached: executor asks per step/retry, elements are frozen."""
+        cached = self._hash_cache.get("layout")
+        if cached:
+            return cached
         parts = [self.surface, _norm(self.title), self.url]
         for e in self.elements:
             val = hashlib.sha256(
@@ -73,18 +171,30 @@ class Observation:
             parts.append(
                 f"{e.role}:{_norm(e.label)}:{val}:{bounds}:"
                 f"{int(e.enabled)}:{e.attrs.get('selector','')}")
-        return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+        digest = hashlib.sha256(
+            "|".join(parts).encode()).hexdigest()[:16]
+        self._hash_cache["layout"] = digest
+        return digest
 
     @property
     def content_hash(self) -> str:
+        cached = self._hash_cache.get("content")
+        if cached:
+            return cached
         raw = self.layout_hash + "|" + _norm(self.text)[:4000]
-        return hashlib.sha256(raw.encode()).hexdigest()[:16]
+        digest = hashlib.sha256(raw.encode()).hexdigest()[:16]
+        self._hash_cache["content"] = digest
+        return digest
 
     def find(self, query: str, *, role: str = "",
-             fuzzy: bool = False) -> Optional[Element]:
+             fuzzy: bool = False,
+             exact_only: bool = False) -> Optional[Element]:
         """Resolve a human description ('Compose', 'Search mail') to an
         element in *this* observation. Exact first, substring second,
-        fuzzy only when asked (repair path)."""
+        fuzzy only when asked (repair path). ``exact_only`` is for
+        identity targets (a DM recipient, a Send button): a substring
+        neighbour such as 'jasleen.k' is a different person, never a
+        match for 'jasleen'."""
         q = _norm(query)
         if not q:
             return None
@@ -97,6 +207,8 @@ class Observation:
                 f"{query!r}; refusing to guess")
         if exact:
             return exact[0]
+        if exact_only:
+            return None
         subs = [e for e in pool
                 if q in _norm(e.label) or q in _norm(e.text)]
         if len(subs) > 1 and len({_norm(e.label) for e in subs}) > 1:
@@ -142,21 +254,33 @@ class ObservationDiff:
     disappeared: tuple = ()
     title_changed: bool = False
     url_changed: bool = False
+    value_changed: bool = False    # a field value changed in place
 
     @property
     def changed(self) -> bool:
         return bool(self.appeared or self.disappeared
-                    or self.title_changed or self.url_changed)
+                    or self.title_changed or self.url_changed
+                    or self.value_changed)
 
 
 def diff(before: Observation, after: Observation) -> ObservationDiff:
     b = {_norm(e.label) for e in before.elements if e.label}
     a = {_norm(e.label) for e in after.elements if e.label}
+
+    def values(obs: Observation) -> dict:
+        # Values are compared hashed: a password field's value must
+        # never need to sit in a diff/report to prove change.
+        return {_norm(e.label): hashlib.sha256(
+                    (e.value or "").encode()).hexdigest()[:8]
+                for e in obs.elements if e.label}
+    bv, av = values(before), values(after)
     return ObservationDiff(
         appeared=tuple(sorted(a - b)),
         disappeared=tuple(sorted(b - a)),
         title_changed=before.title != after.title,
         url_changed=before.url != after.url,
+        value_changed=any(bv.get(k) != av.get(k)
+                          for k in bv.keys() & av.keys()),
     )
 
 
@@ -187,7 +311,12 @@ DOM_SNAPSHOT_JS = r"""
       type: n.type || '',
       enabled: !n.disabled,
       bounds: [r.x, r.y, r.width, r.height],
-      selector: n.id ? '#' + CSS.escape(n.id) : '',
+      selector: n.id ? '#' + CSS.escape(n.id)
+        : (n.getAttribute('data-testid')
+           ? '[data-testid=' + JSON.stringify(
+               n.getAttribute('data-testid')) + ']'
+           : (n.name ? n.tagName.toLowerCase() + '[name='
+               + JSON.stringify(n.name) + ']' : '')),
     });
   }
   return {title: document.title, url: location.href, elements: els,

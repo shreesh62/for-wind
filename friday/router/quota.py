@@ -415,7 +415,10 @@ class Breaker:
             self.state = "open"
             self.opened_at = now
             return
-        if error_kind in ("not_served",):      # 404 quarantine
+        if error_kind in ("not_served",
+                          "privacy_policy_unavailable"):
+            # 404 quarantine (incl. OpenRouter data-policy 404:
+            # route around it for an hour, never strip the deny)
             self.disabled_reason = "not_served"
             self.disabled_until = now + 3600.0
             self.state = "open"

@@ -82,22 +82,25 @@ def import_items(memory, items: Iterable[ImportedItem], *,
     if not consent:
         return {"status": "needs_consent", "imported": 0,
                 "duplicates": 0}
-    imported = duplicates = 0
+    imported = duplicates = skipped = 0
     for item in items:
-        if item.kind == "event":
-            ref = memory.add_event(item.text, kind="imported",
-                                   source=item.source)
-            imported += 1 if ref else 0
-        elif item.kind == "preference" and "=" in item.text:
-            key, value = item.text.split("=", 1)
-            memory.set_preference(key.strip(), value.strip(),
-                                  source=item.source)
-            imported += 1
-        else:
-            ref = memory.add_fact(item.text, source=item.source)
-            if ref is None:
-                duplicates += 1
-            else:
-                imported += 1
+      try:
+          if item.kind == "event":
+              ref = memory.add_event(item.text, kind="imported",
+                                     source=item.source)
+              imported += 1 if ref else 0
+          elif item.kind == "preference" and "=" in item.text:
+              key, value = item.text.split("=", 1)
+              memory.set_preference(key.strip(), value.strip(),
+                                    source=item.source)
+              imported += 1
+          else:
+              ref = memory.add_fact(item.text, source=item.source)
+              if ref is None:
+                  duplicates += 1
+              else:
+                  imported += 1
+      except ValueError:
+        skipped += 1
     return {"status": "ok", "imported": imported,
-            "duplicates": duplicates}
+            "duplicates": duplicates, "skipped": skipped}

@@ -131,9 +131,12 @@ def test_connectivity() -> dict:
     nvidia_key = os.getenv("NVIDIA_API_KEY", "")
 
     results["nvidia_configured"] = bool(nvidia_key)
-    # A provider key in the panel keychain is the normal path;
-    # .env presence is not required to be "ready to start".
-    results["any_provider"] = True
+    # Honest: any_provider means a key is actually present in
+    # .env. The normal path is a panel keychain key, which this
+    # check cannot see, so "ready to start" below does not
+    # require it -- but it must never print "providers
+    # configured:" with an empty list (Stream A fresh sim).
+    results["any_provider"] = bool(nvidia_key)
     return results
 
 
@@ -219,7 +222,10 @@ def run_wizard(interactive: bool = True) -> bool:
     # 5. Ready
     print()
     print("=" * 55)
-    ready = ok and conn["any_provider"]
+    # Ready to start = dependencies present. A model key is
+    # pasted in the panel after start (keychain), so its absence
+    # here is a next step, not a setup failure.
+    ready = ok
     if ready:
         print("  Setup complete. Start JARVIS with:")
         print("    python start_jarvis.py")

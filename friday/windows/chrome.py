@@ -80,13 +80,43 @@ class ChromeBridge:
                 "silently substitute the dedicated profile for "
                 "unattended work")
         if self._connector is not None:
-            self.session = self._connector("real_profile")
+            session = self._connector("real_profile")
+            if session.mode != "real_profile" or \
+                    session.is_dedicated_fallback or \
+                    not session.connected:
+                # A connector handing back the dedicated fallback
+                # must never be relabelled as the real profile.
+                raise SurfaceUnavailable(
+                    "connector did not return a connected real-"
+                    f"profile session (mode={session.mode!r}); "
+                    "refusing to mislabel it")
+            self.session = session
             if not self.session.profile_label:
                 self.session.profile_label = selection.label
             return self.session
         import os
         from friday.human.surfaces import BrowserSurface
         endpoint = os.getenv("JARVIS_CDP_ENDPOINT", "")
+        if endpoint:
+            # An env endpoint is only the selected real profile if
+            # it is the DevToolsActivePort Chrome wrote into that
+            # profile's User Data dir. Anything else could be a
+            # different profile (or the dedicated fallback) wearing
+            # the primary profile's label.
+            from friday.actions.chrome_profiles import \
+                devtools_active_port
+            from urllib.parse import urlparse
+            auto = devtools_active_port(
+                self.user_data_dir or selection.user_data_dir)
+            want_port = auto["port"] if auto else None
+            got_port = urlparse(endpoint).port
+            if want_port is None or got_port != want_port:
+                raise SurfaceUnavailable(
+                    "JARVIS_CDP_ENDPOINT does not match the "
+                    f"auto-connect endpoint of {selection.label}; "
+                    "refusing to attach to an unverified Chrome "
+                    "profile. Allow remote debugging at "
+                    f"{AUTO_CONNECT_URL} in your real Chrome.")
         try:
             if endpoint:
                 surface = BrowserSurface.connect_cdp(
@@ -124,7 +154,14 @@ class ChromeBridge:
         logger.warning("Chrome session: %s (explicit fallback)",
                        DEDICATED_LABEL)
         if self._connector is not None:
-            self.session = self._connector("dedicated_profile")
+            session = self._connector("dedicated_profile")
+            if session.mode != "dedicated_profile" or \
+                    not session.connected:
+                raise SurfaceUnavailable(
+                    "connector did not return a connected "
+                    "dedicated-profile session "
+                    f"(mode={session.mode!r})")
+            self.session = session
             self.session.profile_label = DEDICATED_LABEL
             self.session.is_dedicated_fallback = True
             return self.session
@@ -161,6 +198,10 @@ class ChromeBridge:
         import time as _time
         last = None
         for _ in range(50):
+            if proc.poll() is not None:
+                raise SurfaceUnavailable(
+                    f"{DEDICATED_LABEL} Chrome exited immediately "
+                    f"(code {proc.returncode}); CDP never came up")
             try:
                 self.surface = BrowserSurface.connect_cdp(
                     "http://127.0.0.1:9333",
@@ -171,6 +212,7 @@ class ChromeBridge:
                 last = exc
                 _time.sleep(0.2)
         else:
+            proc.terminate()   # never orphan a half-launched Chrome
             raise SurfaceUnavailable(
                 f"{DEDICATED_LABEL} launched (pid {proc.pid}) but "
                 f"CDP never came up: {last}")

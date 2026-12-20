@@ -186,13 +186,18 @@ def dedicated_chrome_command(chrome_exe: str, profile_dir: Path, *,
                           "Chrome (JARVIS never launches Chromium)"}
     profile_dir = Path(profile_dir)
     lowered = str(profile_dir).lower().replace("\\", "/")
-    if "google/chrome/user data" in lowered or \
+    if profile_dir.name.lower() in (
+            "google-chrome", "chromium", "user data", "chrome") or \
+            "google/chrome/user data" in lowered or \
+            "/.config/chromium" in lowered or \
             lowered.endswith("/default") or "user data/default" in lowered:
         return {"status": "refused",
                 "detail": "refusing the default Chrome profile; "
                           "JARVIS uses its own dedicated profile "
                           "inside the JARVIS profile folder"}
-    if not (1024 <= int(debugging_port) <= 65535):
+    if isinstance(debugging_port, bool) or \
+            not isinstance(debugging_port, int) or \
+            not (1024 <= debugging_port <= 65535):
         return {"status": "refused", "detail": "bad debugging port"}
     if start_url.startswith("-") or not (
             start_url == "about:blank"
@@ -204,7 +209,7 @@ def dedicated_chrome_command(chrome_exe: str, profile_dir: Path, *,
     args = [
         chrome_exe,
         f"--user-data-dir={user_data}",
-        f"--remote-debugging-port={int(debugging_port)}",
+        f"--remote-debugging-port={debugging_port}",
         "--remote-debugging-address=127.0.0.1",
         "--no-first-run", "--no-default-browser-check",
         "--disable-features=Translate",
@@ -303,11 +308,36 @@ class LaneRouter:
         self._lock = threading.Lock()
         self.active_background: Dict[str, str] = {}
 
+    # Operator step actions (what panel/fast-path callers actually
+    # pass) mapped to lane kinds. click/type/key are background
+    # *candidates* only: the executor re-checks the surface and
+    # refuses them in background unless it is really Chrome/CDP,
+    # so a desktop click can never ride this mapping into
+    # SendInput. open stays foreground here (navigation of the
+    # user's visible tab is not assumed background-safe).
+    _OPERATOR_ACTIONS = {
+        "click": "cdp_input", "type": "cdp_input", "key": "cdp_input",
+        "read": "read_tree", "screenshot": "read_tree",
+        "scroll": "read_tree", "wait": "read_tree",
+        "open": "send_input",
+    }
+
+    def register_background(self, task_id: str,
+                            description: str = "") -> None:
+        with self._lock:
+            self.active_background[task_id] = description
+
+    def unregister_background(self, task_id: str) -> None:
+        with self._lock:
+            self.active_background.pop(task_id, None)
+
     def route(self, action_kind: str, *, app: str = "",
               presence: str = "busy",      # busy|idle|locked|fullscreen
               target_state: str = "normal",  # normal|elevated|minimised|
               #                                cloaked|discarded|no_pattern
               read_only: bool = False) -> LaneDecision:
+        action_kind = self._OPERATOR_ACTIONS.get(action_kind,
+                                                 action_kind)
         if presence == "locked":
             return LaneDecision(
                 "refused", "locked",

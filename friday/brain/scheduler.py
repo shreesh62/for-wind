@@ -124,7 +124,10 @@ class Scheduler:
         self.clock = clock
         self.missed_grace = missed_grace_seconds
         self.timezone_name = None  # set from profile by engine
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._run_lock = threading.Lock()
+        from friday.sqlite_guard import quarantine_if_corrupt
+        self.quarantined = quarantine_if_corrupt(self.path)
         self._conn = sqlite3.connect(str(self.path),
                                      check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -185,6 +188,10 @@ class Scheduler:
             job.watch_state = _fingerprint(job.watch_path)
             job.next_run = None
         # Dedupe identical active jobs (A-H4 duplicate schedule).
+        with self._lock:
+            return self._create_locked(job)
+
+    def _create_locked(self, job: Job) -> Job:
         for existing in self.list():
             if (existing.goal.strip().lower() ==
                     job.goal.strip().lower()
@@ -221,18 +228,29 @@ class Scheduler:
                     "missed_policy","watch_path"):
             if key in fields and fields[key] is not None:
                 setattr(job, key, fields[key])
+        if not (job.goal or "").strip():
+            raise ValueError("job goal must not be empty")
         if job.toggle not in TOGGLES:
             raise ValueError(f"unknown toggle: {job.toggle}")
         if job.kind not in JOB_KINDS:
             raise ValueError(f"unknown job kind: {job.kind}")
+        if job.missed_policy not in MISSED_POLICIES:
+            raise ValueError(f"unknown missed policy: {job.missed_policy}")
         now = self.clock()
-        if job.kind == "once":
+        if job.kind == "watch_file":
+            if not job.watch_path:
+                raise ValueError("watch_file job needs watch_path")
+            job.watch_state = _fingerprint(job.watch_path)
+            job.next_run = None
+        elif job.kind == "once":
             if job.run_at is None:
                 raise ValueError("once job needs run_at")
             job.next_run = job.run_at
         elif job.kind == "daily":
             job.next_run = _next_daily(job.daily_time, now, self.timezone_name)
         elif job.kind == "weekly":
+            if job.weekday is None or not job.daily_time:
+                raise ValueError("weekly job needs weekday + daily_time")
             job.next_run = _next_weekly(job.weekday, job.daily_time, now,
                              self.timezone_name)
         elif job.kind == "interval":
@@ -244,11 +262,13 @@ class Scheduler:
             self._conn.execute(
                 "UPDATE jobs SET goal=?,toggle=?,kind=?,run_at=?,"
                 "interval_seconds=?,daily_time=?,watch_path=?,"
-                "missed_policy=?,next_run=?,weekday=?,retry_count=0,"
+                "missed_policy=?,next_run=?,weekday=?,watch_state=?,"
+                "retry_count=0,"
                 "retry_after=NULL WHERE id=?",
                 (job.goal, job.toggle, job.kind, job.run_at,
                  job.interval_seconds, job.daily_time, job.watch_path,
-                 job.missed_policy, job.next_run, job.weekday, job.id))
+                 job.missed_policy, job.next_run, job.weekday,
+                 job.watch_state, job.id))
             self._conn.commit()
         return job
 
@@ -345,10 +365,20 @@ class Scheduler:
         approval-needed jobs are reported + notified, never forced.
         """
         now = self.clock() if now is None else now
+        if not self._run_lock.acquire(blocking=False):
+            return []  # another tick is running: never double-fire
+        try:
+            return self._run_due_locked(now)
+        finally:
+            self._run_lock.release()
+
+    def _run_due_locked(self, now: float) -> List[dict]:
         results: List[dict] = []
         for job in self.list():
             trigger = ""
             if job.kind == "watch_file":
+                if job.retry_after and job.retry_after > now:
+                    continue  # backoff applies to watchers too
                 current = _fingerprint(job.watch_path)
                 if current != job.watch_state:
                     trigger = "file changed"
@@ -390,9 +420,12 @@ class Scheduler:
                           else "denied")
                 first = self._backoff(job, now, status)
                 if first:
-                    self.add_notification(
-                        f"Scheduled task {status}: {job.goal}",
-                        decision.reason)
+                    try:
+                        self.add_notification(
+                            f"Scheduled task {status}: {job.goal}",
+                            decision.reason)
+                    except Exception:
+                        pass
                 job.last_run = now
                 job.last_status = status
                 self._save(job)
@@ -404,9 +437,12 @@ class Scheduler:
             job.last_status = "queued"
             self._save(job)
             if first:
-                self.add_notification(
-                    f"Scheduled task queued: {job.goal}",
-                    "no operator runtime attached yet")
+                try:
+                    self.add_notification(
+                        f"Scheduled task queued: {job.goal}",
+                        "no operator runtime attached yet")
+                except Exception:
+                    pass
             return {"job": job.id, "goal": job.goal, "status": "queued",
                     "detail": "no operator runtime attached yet; "
                     "job kept due, not dropped"}
@@ -422,8 +458,11 @@ class Scheduler:
             job.last_status = status
             self._save(job)
             if first:
-                self.add_notification(
-                    f"Scheduled task {status}: {job.goal}", detail)
+                try:
+                    self.add_notification(
+                        f"Scheduled task {status}: {job.goal}", detail)
+                except Exception:
+                    pass
             return {"job": job.id, "goal": job.goal, "status": status,
                     "detail": detail, "trigger": trigger}
         pending = getattr(job, "_pending_watch_state", None)
@@ -451,6 +490,7 @@ class Scheduler:
             job.next_run = _next_daily(job.daily_time, now, self.timezone_name)
         elif job.kind == "weekly":
             job.next_run = _next_weekly(job.weekday or 0,
-                                        job.daily_time, now)
+                                        job.daily_time, now,
+                                        self.timezone_name)
         job.retry_count, job.retry_after = 0, None
         self._save(job)

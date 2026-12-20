@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from friday.api.dependencies import verify_ws_token
+from friday.api.routes.commands import legacy_command_refusal
 
 
 def build_router(ctx) -> APIRouter:
@@ -36,13 +37,43 @@ def build_router(ctx) -> APIRouter:
 
         try:
             while True:
-                data = await websocket.receive_json()
+                try:
+                    data = await websocket.receive_json()
+                except ValueError:
+                    # Malformed JSON must not crash the handler
+                    # (Stream A probe: JSONDecodeError escaped and
+                    # dropped the socket with no close code).
+                    await websocket.send_json({
+                        "type": "error",
+                        "data": {"detail": "message must be a "
+                                           "JSON object"}})
+                    continue
+                if not isinstance(data, dict):
+                    await websocket.send_json({
+                        "type": "error",
+                        "data": {"detail": "message must be a "
+                                           "JSON object"}})
+                    continue
                 msg_type = data.get("type")
 
                 if msg_type == "command":
                     text = data.get("text", "")
+                    if not isinstance(text, str):
+                        await websocket.send_json({
+                            "type": "error",
+                            "data": {"detail": "command text "
+                                               "must be a string"}})
+                        continue
                     wake_word = data.get("wake_word")
-                    if ctx.bridge and text:
+                    refusal = legacy_command_refusal(ctx, text) \
+                        if text else None
+                    if refusal:
+                        await websocket.send_json({
+                            "type": "command_response",
+                            "data": {"ok": False, "text": refusal,
+                                     "error": refusal},
+                        })
+                    elif ctx.bridge and text:
                         result = ctx.bridge.process(text, wake_word=wake_word)
                         await websocket.send_json({
                             "type": "command_response",
