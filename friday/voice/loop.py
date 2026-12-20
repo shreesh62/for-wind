@@ -59,6 +59,12 @@ class VoiceLoop:
         if not self.pipeline.enabled:
             return {"status": "toggle_off",
                     "detail": "voice_listening toggle is off"}
+        comps = self.pipeline.status().get("components", {})
+        if self._stream_factory is None and not any(comps.values()):
+            return {"status": "models_missing",
+                    "detail": "voice models not downloaded yet; "
+                              "open Voice in the panel and download "
+                              "them (chat works without voice)"}
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="jarvis-voice-loop")

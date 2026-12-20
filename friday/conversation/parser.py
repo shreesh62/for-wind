@@ -549,6 +549,14 @@ def _arithmetic(clean: str):
         base = float(m.group(2).replace(",", ""))
         return {"expression": f"{pct:g}% of {base:g}",
                 "result": pct * base / 100.0}
+    # Budget remainder: "budget 30000 hai, 25700 kharcha, kitna bacha"
+    m = re.search(r"budget[^0-9]*([0-9][0-9,]*)[^0-9]+([0-9][0-9,]*)"
+                  r"[^0-9]*(?:kharcha|spent|spend|kharch)", low)
+    if m and re.search(r"\b(kitna bacha|kitna bachega|remaining|"
+                      r"left|bacha)\b", low):
+        total=float(m.group(1).replace(",","")); spent=float(m.group(2).replace(",",""))
+        return {"expression": f"{total:g} - {spent:g}",
+                "result": total-spent}
     expr = None
     m = re.match(r"^(?:what is|calculate|compute|kitna hota hai|"
                  r"kitna hoga)\s+(.+)$", low)

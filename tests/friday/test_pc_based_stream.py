@@ -267,16 +267,16 @@ def test_pointer_return_layout_undo_confirmed_steps():
 
 def test_cloudflare_scaffold_boundary():
     root = Path(__file__).resolve().parents[2]
-    worker = (root / "cloudflare-queue" / "worker.js").read_text()
+    worker = (root / "cloudflare-queue" / "worker.js").read_text(encoding="utf-8")
     assert "never holds passwords" in worker
     assert "HMAC" in worker
-    core = (root / "friday" / "cloudqueue" / "core.py").read_text()
+    core = (root / "friday" / "cloudqueue" / "core.py").read_text(encoding="utf-8")
     assert "secret values are never queued" in core
 
 
 def test_panel_contrast_and_setup_section():
     root = Path(__file__).resolve().parents[2]
-    html = (root / "friday" / "ui" / "panel.html").read_text()
+    html = (root / "friday" / "ui" / "panel.html").read_text(encoding="utf-8")
     assert "Setup checklist" in html
     assert "/api/panel/setup" in html
     assert ":focus-visible" in html
@@ -311,10 +311,10 @@ def test_start_jarvis_bad_port_message(capsys, monkeypatch):
 
 def test_first_run_no_plaintext_provider_key():
     root = Path(__file__).resolve().parents[2]
-    src = (root / "packaging" / "first_run.py").read_text()
+    src = (root / "packaging" / "first_run.py").read_text(encoding="utf-8")
     assert 'updates["NVIDIA_API_KEY"]' not in src
     assert "getpass" in src
-    quick = (root / "docs" / "QUICKSTART.md").read_text()
+    quick = (root / "docs" / "QUICKSTART.md").read_text(encoding="utf-8")
     assert "setup status" in quick
     assert "Saved is not green" in quick
 
@@ -357,3 +357,18 @@ def test_reasoning_tokens_cannot_eat_answer():
             else:
                 assert payload["chat_template_kwargs"] == {
                     "enable_thinking": False}
+
+def test_budget_remainder_hinglish_deterministic():
+    from friday.conversation.parser import parse
+    p = parse("budget 30000 hai, 25700 kharcha, kitna bacha")
+    assert p.slots.get("answer_intent") == "arithmetic"
+    assert p.slots["result"] == 4300
+
+def test_voice_start_honest_when_models_missing():
+    from friday.profile.model import Profile
+    from friday.voice.loop import VoiceLoop
+    from friday.voice.pipeline import VoicePipeline
+    prof = Profile(user_name="t")
+    prof.set_enabled("voice_listening", True)
+    out = VoiceLoop(VoicePipeline(prof)).start()
+    assert out["status"] == "models_missing"
