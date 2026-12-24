@@ -169,6 +169,9 @@ def test_still_ad_after_waits_forces_context_escape():
 
     def jump(*a, **kw):
         phases.append(kw.get("phase", 0))
+        # A verified context jump leaves the jumped track as
+        # the session state, not the placeholder behind it.
+        audio.media_state = jumped
         return jumped, "search context"
 
     surface._spotify_queue_jump = jump

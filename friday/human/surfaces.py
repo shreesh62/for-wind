@@ -7878,6 +7878,14 @@ class DesktopSurface:
                 # before-identity must be the settled one.
                 before = self._safe_now_playing(
                     audio, prefer_app="") or before
+            # Settled-claim anchor is captured pre-command:
+            # remembered/genuine state is overwritten by the
+            # command's own read-backs, so computing it after
+            # would anchor on the landing (or another
+            # session) instead of the track meant.
+            claim_anchor = self._claim_anchor(action, before) \
+                if action in ("next", "previous", "play") \
+                else None
             try:
                 if action in ("next", "previous"):
                     result = self._media_skip(
@@ -7958,6 +7966,10 @@ class DesktopSurface:
                     overlay_note.replace(
                         "unverified", "unconfirmed")
                     if action == "pause" else overlay_note)
+            if action in ("next", "previous", "play"):
+                result = self._settled_claim_gate(
+                    audio, action, before, result,
+                    anchor=claim_anchor)
             return result
         # now_playing: read-only, current session.
         try:
@@ -7966,6 +7978,328 @@ class DesktopSurface:
             if self._audio_injected:
                 raise
             raise
+
+    def _claim_anchor(self, action, before):
+        """Genuine track a next/resume claim is measured
+        from, captured before the command runs (see
+        _settled_claim_gate).  None when no genuine anchor
+        exists -- resuming non-track content the user was
+        hearing is not gated."""
+        if action == "play":
+            # Mirror resume target selection: a remembered
+            # paused genuine track is the target even when
+            # the generic pre-command read named another
+            # session -- gating on that other session would
+            # sample (and nudge) the wrong playback.
+            anchor = before if self._media_genuine_track(
+                before) else None
+            remembered = self._remembered_media()
+            if self._media_genuine_track(remembered) and \
+                    not remembered.playing and (
+                        anchor is None or
+                        (remembered.title,
+                         remembered.artist or "") !=
+                        (anchor.title, anchor.artist or "")):
+                anchor = remembered
+            return anchor
+        anchor = before if self._media_genuine_track(
+            before) else None
+        if anchor is None and before is not None and (
+                getattr(before, "title", "") or "").strip():
+            anchor = self._genuine_anchor_for(before)
+        if anchor is None:
+            remembered = self._remembered_media()
+            if self._media_genuine_track(remembered):
+                anchor = remembered
+        return anchor
+
+    def _settled_claim_gate(self, audio, action, before,
+                            result, anchor=None) -> str:
+        """Last gate before a next/resume claim leaves.
+
+        The skip/resume proof samples can be honestly genuine
+        and still not be the end state: an insertion break is
+        often inserted *after* the successor track first
+        reports (identity flip-flop while the break loads, or
+        a delayed break interrupting the new track), and the
+        foreground/overlay work after the proof takes seconds
+        of its own.  Claiming done then leaves a placeholder
+        advertisement (dash title, no artist, ad-length,
+        playing) as the visible end state -- PC smoke T03
+        claimed skips=1 over exactly that, and the real track
+        only surfaced after the break finished by itself.
+
+        So the claim is settled on fresh samples: spaced
+        genuine acceptable samples, or -- when an insertion /
+        non-track / same-song version is what is actually
+        playing -- a bounded escape (wait the break out
+        through the app's own controls for its known length,
+        else change context through the app UI, else skip
+        past it) until a real changed track is playing AND
+        advancing.  Exhaustion pauses the insertion and
+        errors honestly; it never returns the earlier proof
+        over a placeholder.  Resuming non-track content the
+        user was hearing (no genuine anchor) is not gated:
+        that playback is the requested end state."""
+        if anchor is None:
+            anchor = self._claim_anchor(action, before)
+        if anchor is None:
+            return result
+        prefer = str(getattr(anchor, "source_app", "")
+                     or "").lower()
+        # Changed-track judgement at the gate needs the
+        # pre-command genuine identity itself: a remembered /
+        # genuine anchor read after the skip may already have
+        # been updated to the landing, and same-song version
+        # escape upstream is not re-litigated here.  Only a
+        # post-escape landing is re-judged for change, and
+        # only against that trustworthy anchor.
+        anchor_trustworthy = bool(
+            action in ("next", "previous")
+            and self._media_genuine_track(before)
+            and anchor is before)
+        notes = []
+        escaped = False
+        ad_waits = 0
+        presses = 0
+        nudges = 0
+        context_tried = False
+        ad_counters_reset = False
+        deadline = self._clock() + 180.0
+        last = None
+
+        def acceptable(media):
+            if media is None or not (
+                    getattr(media, "title", "") or "").strip():
+                return False
+            if self._media_insertion_reason(
+                    media, previous=anchor):
+                return False
+            if escaped and anchor_trustworthy and \
+                    self._same_base_song(anchor, media):
+                return False
+            return self._media_genuine_track(media)
+
+        def fail(media, why):
+            self._pause_insertion_landing(
+                audio, prefer_app=prefer, previous=anchor,
+                notes=notes)
+            state = "no playback reported"
+            if media is not None and (
+                    getattr(media, "title", "") or "").strip():
+                state = (
+                    f"still {media.title} by {media.artist} "
+                    f"({'playing' if media.playing else 'paused'})")
+            raise SurfaceUnavailable(
+                f"{action} landed on insertion/non-track "
+                f"playback and no real track was verified "
+                f"after bounded escape ({why}); {state}; "
+                f"not claiming "
+                f"{'next track' if action != 'play' else 'resume'}"
+                f"; attempts: {'; '.join(notes)}")
+
+        def success(media):
+            # Escape history is diagnostics in the attempts
+            # bracket (stripped before downstream judging);
+            # the final segment itself is only the proven
+            # end state.
+            return (result + "; final playback playing: "
+                    f"{media.title} by {media.artist} "
+                    "(settled read-back after insertion "
+                    "escape)"
+                    + self._attempts_diagnostic(notes))
+
+        while self._clock() < deadline:
+            self._check_cancelled()
+            media = None
+            for _poll in range(8):
+                media = self._safe_now_playing(
+                    audio, prefer_app=prefer)
+                if media is not None and (
+                        media.title or "").strip():
+                    break
+                self._sleep(0.25)
+            if media is None or not (media.title or "").strip():
+                if not escaped:
+                    # Blank transient read-back contradicts
+                    # nothing; the structured proof stands.
+                    return result
+                fail(last, "playback disappeared during "
+                           "insertion escape")
+            last = media
+            if acceptable(media) and media.playing:
+                # Settled second sample: the insertion that
+                # replaces a transient genuine report lands
+                # inside this window, not after the claim.
+                first_pos = self._finite_number(
+                    getattr(media, "position_s", None))
+                # Spaced settled samples, not one: a delayed
+                # break can replace the successor a second
+                # or more after it first reports, and a
+                # single quick re-read claims over it.
+                again = media
+                settled = True
+                for _settle in range(2 if not escaped else 1):
+                    self._sleep(0.55)
+                    again = self._safe_now_playing(
+                        audio, prefer_app=prefer)
+                    if again is None or not (
+                            again.title or "").strip():
+                        if not escaped:
+                            return result
+                        settled = False
+                        break
+                    last = again
+                    if not acceptable(again) or \
+                            not again.playing:
+                        settled = False
+                        break
+                if not settled:
+                    continue
+                if not escaped:
+                    return result
+                # After an escape the end state is proven
+                # fresh: playing AND advancing (wrap / end /
+                # no-timeline two-sample shapes count), never
+                # the pre-insertion proof recycled.
+                pos = self._finite_number(
+                    getattr(again, "position_s", None))
+                if first_pos is None or pos is None:
+                    return success(again)
+                duration = self._finite_number(
+                    getattr(again, "duration_s", None))
+                if pos > first_pos + 0.15 or \
+                        pos < first_pos - 2 or (
+                            duration and pos >=
+                            float(duration) - 1.5):
+                    return success(again)
+                # Genuine but frozen after the escape: poll
+                # boundedly for movement (coarse timelines
+                # move in steps), nudge once, then error --
+                # a frozen flag is not advancing proof.
+                frozen_deadline = self._clock() + 4.0
+                moved = None
+                while self._clock() < frozen_deadline:
+                    self._sleep(0.4)
+                    current = self._safe_now_playing(
+                        audio, prefer_app=prefer)
+                    if current is None or not (
+                            current.title or "").strip():
+                        continue
+                    last = current
+                    if not acceptable(current) or \
+                            not current.playing:
+                        moved = current
+                        break
+                    now_pos = self._finite_number(
+                        getattr(current, "position_s", None))
+                    if now_pos is not None and (
+                            now_pos > first_pos + 0.15 or
+                            now_pos < first_pos - 2):
+                        moved = current
+                        break
+                if moved is not None and acceptable(moved) \
+                        and moved.playing:
+                    return success(moved)
+                if moved is not None:
+                    continue
+                if nudges < 1:
+                    nudges += 1
+                    notes.append(
+                        "genuine track frozen after escape; "
+                        "resume nudge")
+                    try:
+                        audio.media("play", prefer_app=prefer)
+                    except Exception as exc:
+                        notes.append(
+                            "resume nudge: "
+                            + _exc_note(exc))
+                    continue
+                fail(last, "genuine track position frozen "
+                           "after insertion escape")
+            if acceptable(media) and not media.playing:
+                if nudges < 2:
+                    nudges += 1
+                    escaped = True
+                    notes.append(
+                        f"genuine track paused at final "
+                        f"read-back ({media.title} by "
+                        f"{media.artist}); resuming it")
+                    try:
+                        audio.media("play", prefer_app=prefer)
+                    except Exception as exc:
+                        notes.append(
+                            "resume: " + _exc_note(exc))
+                    self._sleep(0.4)
+                    continue
+                fail(media, "genuine track stayed paused")
+            # Insertion / non-track / same-song version is
+            # the real end state: escape it, bounded.
+            escaped = True
+            reason = self._media_insertion_reason(
+                media, previous=anchor) or (
+                    "same-song version" if action in (
+                        "next", "previous") else "non-track")
+            notes.append(
+                f"final read-back landed on {reason} "
+                f"({media.title} by {media.artist}); "
+                "escaping before claiming done")
+            ad_reason = self._media_ad_reason(
+                media, previous=anchor)
+            if ad_reason and ad_waits < 3:
+                ad_waits += 1
+                if not ad_counters_reset:
+                    ad_counters_reset = True
+                    self._spotify_ad_episodes = 0
+                    self._spotify_ad_intervened = False
+                    self._spotify_ad_timed_out = False
+                    self._spotify_ad_note = ""
+                    self._spotify_deadline_extended = None
+                # Wait through its known length via the
+                # app's own controls; a frozen placeholder
+                # timeline is waited out, not re-pressed.
+                self._wait_out_ad(
+                    audio, "", media, self._clock() + 75.0,
+                    previous=anchor)
+                continue
+            if action == "next" and not context_tried and (
+                    not prefer or "spotify" in prefer):
+                context_tried = True
+                try:
+                    jumped, jump_note = \
+                        self._spotify_queue_jump(
+                            audio, action, anchor,
+                            self._clock() + 45.0, phase=1)
+                except TaskCancelled:
+                    raise
+                except Exception as exc:
+                    jumped, jump_note = None, _exc_note(exc)
+                notes.append(
+                    f"context escape: {jump_note}")
+                if jumped is not None:
+                    continue
+                # Context proved nothing: fall through to
+                # a bounded skip past the landing.
+            if presses < 3:
+                presses += 1
+                try:
+                    audio.media(
+                        action if action in (
+                            "next", "previous") else "next",
+                        prefer_app=prefer)
+                except Exception as exc:
+                    notes.append(
+                        "escape skip: " + _exc_note(exc))
+                self._sleep(0.5)
+                continue
+            if ad_reason and ad_waits < 4:
+                ad_waits += 1
+                self._wait_out_ad(
+                    audio, "", media, self._clock() + 75.0,
+                    previous=anchor)
+                continue
+            fail(media, reason)
+        fail(last, "settled-claim bound exhausted")
 
     @classmethod
     def _transport_identity_ok(cls, before, media, action,
@@ -8056,7 +8390,8 @@ class DesktopSurface:
         return f" [attempts: {summary}]" if summary else ""
 
     def _final_transport_proof(self, audio, action, media,
-                               prefer_app=""):
+                               prefer_app="",
+                               reject_insertion=False):
         """(proven, note, final_media): the last read-back
         decides pause/resume, not the attempt history.
 
@@ -8086,6 +8421,17 @@ class DesktopSurface:
                 f"final read-back still "
                 f"{'playing' if first.playing else 'paused'}: "
                 f"{self._pause_label(first)}"), first
+        if want_playing and reject_insertion and \
+                self._media_insertion_reason(
+                    first, previous=media):
+            # A placeholder/non-track insertion advancing
+            # under its own identity is not the resumed
+            # track, however clean its timeline shape is:
+            # same-identity samples never reached the
+            # identity-change insertion check below.
+            return False, (
+                "final read-back landed on insertion "
+                f"playback: {self._pause_label(first)}"), first
         first_pos = self._finite_number(
             getattr(first, "position_s", None))
         if first_pos is None:
@@ -8108,6 +8454,13 @@ class DesktopSurface:
                     f"final read-back still "
                     f"{'playing' if current.playing else 'paused'}"
                     f": {self._pause_label(current)}"), current
+            if want_playing and reject_insertion and \
+                    self._media_insertion_reason(
+                        current, previous=media):
+                return False, (
+                    "final read-back landed on insertion "
+                    f"playback: {self._pause_label(current)}"
+                ), current
             pos = self._finite_number(
                 getattr(current, "position_s", None))
             if pos is None:
@@ -8712,6 +9065,9 @@ class DesktopSurface:
                     return current
             return None
 
+        episode_escape_ref = [None]
+        finish_escape_tried = [False]
+
         def finish(current, how):
             note = self._verify_transport(
                 audio, action, target, prefer_app=prefer)
@@ -8728,8 +9084,30 @@ class DesktopSurface:
                 proven, final_note, final_media = \
                     self._final_transport_proof(
                         audio, action, current,
-                        prefer_app=prefer)
+                        prefer_app=prefer,
+                        reject_insertion=bool(
+                            action == "play" and target
+                            is not None and
+                            self._media_genuine_track(
+                                target)))
                 if not proven:
+                    # An insertion final is escaped, not
+                    # merely errored over: wait/skip past it
+                    # boundedly to a genuine track, then
+                    # finish on that.  Once only; exhaustion
+                    # inside the escape pauses the insertion
+                    # before this honest error.
+                    escape = episode_escape_ref[0]
+                    if escape is not None and not \
+                            finish_escape_tried[0] and \
+                            "insertion" in final_note:
+                        finish_escape_tried[0] = True
+                        escaped_media = escape()
+                        if escaped_media is not None:
+                            return finish(
+                                escaped_media,
+                                "escaped insertion landing "
+                                "to genuine track")
                     raise SurfaceUnavailable(
                         f"{action} could not be verified: "
                         f"{final_note}; attempts: "
@@ -8919,6 +9297,7 @@ class DesktopSurface:
                 previous=target, notes=notes)
             return None
 
+        episode_escape_ref[0] = episode_escape
         current = gsmtc_attempt("media session")
         if current is not None:
             return finish(current, "media session verified")
@@ -9051,6 +9430,17 @@ class DesktopSurface:
             return ""  # vision/transport layer judges mismatch
         if action == "pause":
             return "paused state verified in GSMTC read-back"
+        if self._media_genuine_track(before) and \
+                self._media_insertion_reason(
+                    media, previous=before):
+            # An insertion that replaced the genuine target
+            # between the ladder's verified sample and this
+            # read is not resume proof, whatever its
+            # position does against the paused sample: a
+            # placeholder at 14s "advanced past" a track
+            # paused at 10s and was claimed as the resume.
+            # "" sends the caller to final proof / escape.
+            return ""
         position = self._finite_number(
             getattr(media, "position_s", None))
         if position is None:
@@ -9088,6 +9478,12 @@ class DesktopSurface:
                 getattr(current, "position_s", None))
             if now_pos is None:
                 continue  # glitch sample, not advancing proof
+            if self._media_genuine_track(before) and \
+                    self._media_insertion_reason(
+                        current, previous=before):
+                # Identity change onto an insertion is not
+                # the queue advancing to a successor track.
+                return ""
             if (current.title, current.artist) != \
                     (first.title, first.artist):
                 return ("resume verified: track ended and "
@@ -9629,7 +10025,32 @@ class DesktopSurface:
                         position = self._finite_number(getattr(
                             media, "position_s", None))
                         if position is None:
-                            return "ok", media
+                            # No timeline on the first changed
+                            # sample is not instant proof: an
+                            # insertion identity often replaces
+                            # a transient genuine report a beat
+                            # later.  A second genuine changed
+                            # playing sample, spaced, is the
+                            # no-timeline proof.
+                            self._sleep(0.6)
+                            current = self._safe_now_playing(
+                                audio, prefer_app=prefer)
+                            if current is not None and \
+                                    current.playing and \
+                                    self._skip_identity_changed(
+                                        before, current):
+                                reject = \
+                                    self._skip_landing_reject_reason(
+                                        current, before)
+                                if reject:
+                                    return reject, current
+                                return "ok", current
+                            if current is not None and (
+                                    current.title or "").strip():
+                                last = current
+                            if self._clock() >= deadline:
+                                break
+                            continue
                         self._sleep(0.6)
                         current = self._safe_now_playing(
                             audio, prefer_app=prefer)
@@ -12121,7 +12542,10 @@ class DesktopSurface:
                 return (f"evidence: playback paused: "
                         f"{media.title} by {media.artist} "
                         "(media key, GSMTC verified)")
-            if action == "play" and media.playing:
+            if action == "play" and media.playing and not (
+                    self._media_genuine_track(before) and
+                    self._media_insertion_reason(
+                        media, previous=before)):
                 return (f"evidence: playback playing: "
                         f"{media.title} by {media.artist} "
                         "(media key, GSMTC verified)")
