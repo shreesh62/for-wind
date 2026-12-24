@@ -259,9 +259,11 @@ class _FakeDesktop:
 
     def close_and_reopen_file(self, path):
         self.actions.append(("close_reopen_file", path))
-        self.title = path.rsplit("\\", 1)[-1] + " - Notepad"
-        return ("evidence: closed tab and reopened "
-                + path.rsplit("\\", 1)[-1])
+        name = path.rsplit("\\", 1)[-1]
+        self.title = name + " - Notepad"
+        return (f"evidence: closed tab and reopened {name}; "
+                "exact tab selected, editor content exact "
+                "against disk, no blocking dialog")
 
     def write_file(self, path, content):
         self.actions.append(("write_file", path))

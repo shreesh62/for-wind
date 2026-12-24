@@ -109,15 +109,65 @@ def _gate_reason(decision) -> str:
     return reason or "gate decision unavailable"
 
 
+def _strip_attempt_diagnostics(text: str) -> str:
+    """Evidence minus its trailing attempt-history bracket.
+
+    A bounded ladder that eventually verifies the end state
+    reports the earlier rungs as diagnostics ("evidence:
+    playback paused: X (verified read-back) [attempts:
+    session pause sent still playing; retry
+    SurfaceUnavailable: playback playing ...]").  Those
+    earlier states are history, not the final read-back:
+    judging the whole string turned a verified pause/resume
+    -- and, at serialisation, a conclusively reopened file
+    -- into a claimed error.  Only the bracketed attempt
+    history is removed; failure wording in the main
+    evidence segment still fails, and a claim that exists
+    only inside the bracket proves nothing.  Every claim
+    layer (step verify, StepResult/TaskResult serialisation,
+    honest-ok) must judge this same main segment, or a
+    later layer overturns a final state an earlier layer
+    already proved (fix94: T10 reopen PASS claimed error
+    because _failure_evidence scanned the bracket)."""
+    out = str(text or "")
+    while True:
+        match = re.search(
+            r"\[\s*(?:earlier\s+)?attempts\s*:", out,
+            re.IGNORECASE)
+        if not match:
+            return out
+        depth = 0
+        end = -1
+        for index in range(match.start(), len(out)):
+            if out[index] == "[":
+                depth += 1
+            elif out[index] == "]":
+                depth -= 1
+                if depth == 0:
+                    end = index
+                    break
+        if end < 0:
+            return out[:match.start()].rstrip(" ;")
+        out = (out[:match.start()].rstrip(" ;")
+               + out[end + 1:])
+
+
 def _failure_evidence(value) -> bool:
     """Explicit-failure wording in evidence/detail beside an
     ok claim: "failed to send" / "timed out" / "partially
     done" is a failure report, never success.  Negated
     shapes ("no error", "error dialog dismissed",
-    "0 failed") are the success report, not a failure."""
+    "0 failed") are the success report, not a failure.
+    Attempt-history bracket wording is superseded history
+    beside a conclusive main segment, never the verdict."""
     if not isinstance(value, str) or not value.strip():
         return False
-    text = value[:4000].lower()
+    text = _strip_attempt_diagnostics(
+        value[:20000])[:4000].lower()
+    # Filename/path tokens are names, not verdicts:
+    # reopening error-log.txt / failed-notes.md conclusively
+    # must not read as failure wording (fix94 holdout).
+    text = re.sub(r"\S+\.[a-z0-9]{1,8}\b", " ", text)
     text = re.sub(
         r"\b(no|without|zero|0)\s+(?:\w+\s+){0,2}"
         r"(?:error|errors|failed|failures?)\b", " ", text)
@@ -3389,41 +3439,10 @@ class HumanOperator:
 
     @staticmethod
     def _strip_attempt_diagnostics(text: str) -> str:
-        """Evidence minus its trailing attempt-history bracket.
-
-        A bounded ladder that eventually verifies the end
-        state reports the earlier rungs as diagnostics
-        ("evidence: playback paused: X (verified read-back)
-        [attempts: session pause sent still playing; app
-        control still playing; retry SurfaceUnavailable:
-        playback playing ...]").  Those earlier states are
-        history, not the final read-back: judging the whole
-        string turned a verified pause/resume into a
-        non-idempotent error.  Only the bracketed attempt
-        history is removed; failure wording in the main
-        evidence segment still fails, and a claim that exists
-        only inside the bracket proves nothing."""
-        out = str(text or "")
-        while True:
-            match = _re.search(
-                r"\[\s*(?:earlier\s+)?attempts\s*:", out,
-                _re.IGNORECASE)
-            if not match:
-                return out
-            depth = 0
-            end = -1
-            for index in range(match.start(), len(out)):
-                if out[index] == "[":
-                    depth += 1
-                elif out[index] == "]":
-                    depth -= 1
-                    if depth == 0:
-                        end = index
-                        break
-            if end < 0:
-                return out[:match.start()].rstrip(" ;")
-            out = (out[:match.start()].rstrip(" ;")
-                   + out[end + 1:])
+        """Delegate to the module-level stripper so step
+        verification and result serialisation judge the
+        identical main segment (fix94)."""
+        return _strip_attempt_diagnostics(text)
 
     @staticmethod
     def _explicit_failure_text(text: str) -> bool:
@@ -3433,11 +3452,15 @@ class HumanOperator:
         neither is failure wording inside the trailing
         attempt-history bracket of a verified end state."""
         main = HumanOperator._strip_attempt_diagnostics(text)
+        # Filename tokens are names, not verdicts (see
+        # _failure_evidence): error-log.txt is not "error-".
+        main = _re.sub(r"\S+\.[a-z0-9]{1,8}\b", " ",
+                       main.lower())
         return bool(_re.search(
             r"(\b(error|failed|failure)\s*[:\-]"
             r"|\b(unverified|not sent|not done|"
             r"did not (?:send|complete|finish))\b)",
-            main.lower()))
+            main))
 
     @staticmethod
     def _verify_os_action(step: RoutineStep, before: Observation,
@@ -3707,6 +3730,47 @@ class HumanOperator:
                     f"exported {width}x{height} != spec "
                     f"{spec.get('width')}x{spec.get('height')}")
             return True, text
+        if step.action == "close_reopen_file":
+            # Conclusive final-state claim or honest error:
+            # the main segment (attempt history stripped)
+            # must name the exact file, its tab selected,
+            # editor content exact against disk, and no
+            # blocking dialog.  A bare "evidence: reopened",
+            # a bundle that exists only inside the attempts
+            # bracket, or failure wording in the main
+            # segment proves nothing -- the same bundle the
+            # surface's end-state rescue demands, judged
+            # identically at every claim layer (fix94).
+            text = output if isinstance(output, str) else ""
+            main = _strip_attempt_diagnostics(text)
+            low = main.lower()
+            filename = str(step.target or "").replace(
+                "\\", "/").rstrip("/").rsplit("/", 1)[-1]
+            missing = []
+            if not text.startswith("evidence:"):
+                missing.append("evidence read-back")
+            if not filename or filename.lower() not in low:
+                missing.append("exact file")
+            if "exact tab selected" not in low:
+                missing.append("exact tab selected")
+            if "editor content exact" not in low and \
+                    "editor content verified against disk" \
+                    not in low:
+                missing.append("editor content exact "
+                               "against disk")
+            if not any(marker in low for marker in (
+                    "no blocking dialog", "no dialog found",
+                    "dialog dismissed and verified gone")):
+                missing.append("no blocking dialog")
+            if HumanOperator._explicit_failure_text(text) \
+                    or _failure_evidence(text):
+                missing.append("clean main segment")
+            if missing:
+                return False, (
+                    "reopen end state not proven (missing "
+                    + ", ".join(missing) + "): "
+                    + _redact_cap(text, 2000))
+            return True, _redact_cap(text, 2000)
         # Surface read-back evidence ("evidence: Spotify window
         # 'Spotify' is open") is proof from the OS, not a claim:
         # the surface only returns it after polling the window

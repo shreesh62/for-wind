@@ -7218,9 +7218,6 @@ def _execute_task(panel: PanelState, ctx, task: PanelTask,
                     _result = task.evidence.get("result") or {}
                     if not isinstance(_result, dict):
                         _result = {}
-                    _plan = task.evidence.get("plan") or {}
-                    if not isinstance(_plan, dict):
-                        _plan = {}
                     outcome_status = outcome.get("status")
                     _claim_task_outcome(panel, task, (
                         "done" if outcome.get("verified") is True
@@ -7237,8 +7234,13 @@ def _execute_task(panel: PanelState, ctx, task: PanelTask,
                         else "error"), str(
                         outcome.get("detail")
                         or _result.get("detail")
-                        or _plan.get("rationale")
-                        or outcome.get("status")))
+                        # Never the plan rationale: it is not
+                        # an outcome, and as task.result it
+                        # read as "That did not work: close
+                        # and reopen saved file" beside a
+                        # conclusively reopened file (fix94).
+                        or "task ended without a verified "
+                           "outcome"))
             elif bridge is not None and hasattr(bridge, "process"):
                 result = bridge.process(
                     command=task.goal, wake_word=False,

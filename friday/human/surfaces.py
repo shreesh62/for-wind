@@ -7431,8 +7431,9 @@ class DesktopSurface:
             return False
 
         def norm(text):
-            return str(text).replace("\r\n", "\n") \
-                .replace("\r", "\n").rstrip("\n")
+            return str(text).lstrip("\ufeff").replace(
+                "\r\n", "\n").replace(
+                "\r", "\n").rstrip("\n")
 
         if win is None or not hasattr(win, "descendants") \
                 and not hasattr(win, "children"):
@@ -7680,43 +7681,22 @@ class DesktopSurface:
                         "; foreground not verified (another "
                         "window stayed in front)")
                 break
-        # Claimed only after the read below succeeds: the
-        # old default asserted verified disk content even
-        # when the read raised OSError and was swallowed.
-        content_note = "disk content check unverified"
-        try:
-            disk = target.read_text(encoding="utf-8",
-                                    errors="replace")
-            content_note = "disk content verified"
-            first = next((ln.strip() for ln in disk.splitlines()
-                          if ln.strip()), "")
-            if first and hasattr(win, "descendants"):
-                for ctrl in [row["ctrl"] for row in
-                             self._collect_controls(
-                                 win, cap=120,
-                                 deadline=_time.monotonic()
-                                 + 1.5)]:
-                    _name, role = self._ctrl_name_role(ctrl)
-                    if role.lower() not in ("document", "edit"):
-                        continue
-                    value = ""
-                    try:
-                        iface = ctrl.iface_value
-                        value = str(iface.CurrentValue or "") \
-                            if iface is not None else ""
-                    except Exception as exc:
-                        if isinstance(exc, TaskCancelled):
-                            raise
-                        _record_error(self, "last_open_error",
-                                      "_close_and_reopen_file_inner", exc)
-                        value = ""
-                    if first in value:
-                        content_note = ("editor content verified "
-                                        "against disk")
-                        break
-        except OSError as exc:
-            content_note = ("disk content check failed: "
-                            + _exc_note(exc))
+        # Conclusive bundle, same as the end-state rescue:
+        # exact tab selected (above), no blocking dialog
+        # (above), and editor content exact against disk.
+        # Anything less is an honest error, never a claimed
+        # reopen beside auxiliary notes (fix94) -- a
+        # same-named tab, an unsaved buffer differing from
+        # disk, or an unreadable editor value must not pass
+        # as this file reopened.
+        if not self._editor_content_exact(win, raw):
+            exc = SurfaceUnavailable(
+                f"reopened {filename} but editor content "
+                "not proven exact against disk; not "
+                "claiming the reopen")
+            exc.retryable = False
+            raise exc
+        content_note = "editor content exact against disk"
         visual_note = self._vision_verify_editor(filename, win)
         attribution = (
             "close verified (exact tab gone), reopen "
@@ -7724,8 +7704,8 @@ class DesktopSurface:
             + (f", window hwnd {before_hwnd}"
                if before_hwnd else "") + ")"
             if closed else
-            "file was not open before; opened exact tab "
-            "verified" if not was_open else
+            "file was not open before; opened and exact tab "
+            "selected" if not was_open else
             "tab close not verified; exact tab selected "
             "after reopen")
         # Main segment = proven final state only.  Auxiliary
@@ -7743,14 +7723,19 @@ class DesktopSurface:
             main_notes.append("brought to foreground")
         elif foreground_note:
             diag_notes.append(foreground_note.strip("; "))
-        if content_note in ("disk content verified",
-                            "editor content verified "
-                            "against disk"):
-            main_notes.append(content_note)
-        else:
-            diag_notes.append(content_note)
+        main_notes.append(content_note)
         if modal_note:
+            # Stale dialog dismissed and verified gone; only
+            # the final completeness scan was inconclusive.
+            # Beside exact selected content that is the
+            # no-modal bundle, stated honestly in main; the
+            # inconclusive wording rides as diagnostics.
+            main_notes.append(
+                "stale dialog dismissed and verified gone, "
+                "no dialog found")
             diag_notes.append(modal_note.strip("; "))
+        else:
+            main_notes.append("no blocking dialog")
         if visual_note and ("visually verified" in visual_note
                             or "non-blank" in visual_note):
             main_notes.append(visual_note.strip("; "))

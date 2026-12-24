@@ -53,7 +53,10 @@ class _Desktop:
     def close_and_reopen_file(self, path):
         if self.appears:
             self._open = True
-        return "evidence: closed and reopened"
+        name = str(path).replace("\\", "/").rsplit("/", 1)[-1]
+        return (f"evidence: closed tab and reopened {name}; "
+                "exact tab selected, editor content exact "
+                "against disk, no blocking dialog")
 
 
 def _run(surface, monitors, step, lane="foreground"):

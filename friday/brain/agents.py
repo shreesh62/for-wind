@@ -611,16 +611,35 @@ class AgentRuntime:
             status = result_status
         else:
             status = "unverified"
-        plan_obj = state.get("plan") \
-            if isinstance(state.get("plan"), dict) else {}
         # A read step's text is the answer the user asked for
         # (unread count, newest sender, subject): it must reach
         # the task result, not die in final_text while the
-        # answer says "On it"/"Done" (fix87).
-        detail = _bounded_text(
-            result.get("final_text") or result.get("detail")
-            or plan_obj.get("rationale")
-            or status, 1000) or status
+        # answer says "On it"/"Done" (fix87).  A verified run
+        # claims its step evidence; an unverified/failed run
+        # with no detail says so honestly.  The plan
+        # rationale is never the outcome: falling back to it
+        # turned a conclusively reopened file into "That did
+        # not work: close and reopen saved file" (fix94).
+        _step_evidence = ""
+        _steps = result.get("steps")
+        if isinstance(_steps, list):
+            for _step in reversed(_steps):
+                if isinstance(_step, dict) and isinstance(
+                        _step.get("evidence"), str) and \
+                        _step["evidence"].strip():
+                    _step_evidence = _step["evidence"]
+                    break
+        if state.get("verified") is True:
+            detail = _bounded_text(
+                result.get("final_text")
+                or result.get("detail")
+                or _step_evidence or "Done.", 1000) or "Done."
+        else:
+            detail = _bounded_text(
+                result.get("final_text")
+                or result.get("detail")
+                or (f"execution ended {status} without "
+                    "conclusive evidence"), 1000) or status
         self.store.checkpoint(ref, "curate", state, status=status)
         return {"id": ref, "goal": _redact(goal)[:4000], "status": status,
                 "detail": detail,

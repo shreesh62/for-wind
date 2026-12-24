@@ -86,7 +86,9 @@ class _Ctrl:
 class _Editor:
     """Tabbed editor fake: modal queue, modal blocks tab close."""
 
-    def __init__(self, tabs, chrome_rows=0, process="wordpad.exe"):
+    def __init__(self, tabs, chrome_rows=0, process="wordpad.exe",
+                 content="body"):
+        self.content = content
         self.tabs = list(tabs)
         self.active = tabs[-1] if tabs else ""
         self.chrome_rows = chrome_rows
@@ -160,7 +162,7 @@ class _Editor:
                 children=[_Ctrl("Close", "Button",
                                 on_click=_close)]))
         controls.append(_Ctrl("Document", "Document",
-                              value="body"))
+                              value=self.content))
         if self.modals:
             texts, buttons = self.modals[0]
             kids = [_Ctrl(text, "Text") for text in texts]
@@ -316,7 +318,8 @@ def test_modal_swallowing_close_click_reclosed_after_dismiss(
     note = tmp_path / "reopen-me.md"
     note.write_text("line one\nline two", encoding="utf-8", newline="")
     editor = _Editor(["Untitled", "user-diary.md",
-                      "reopen-me.md"])
+                      "reopen-me.md"],
+                     content="line one\nline two")
     editor.active = "reopen-me.md"
     # Selecting the tab raises the stale modal (session
     # restore), which swallows the first close click.

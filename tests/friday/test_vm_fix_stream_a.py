@@ -142,7 +142,10 @@ class _FileDesktop:
 
     def close_and_reopen_file(self, path):
         self.actions.append(("close_reopen_file", path))
-        return "evidence: closed tab and reopened shopping-list.txt"
+        name = path.replace("\\", "/").rsplit("/", 1)[-1]
+        return (f"evidence: closed tab and reopened {name}; "
+                "exact tab selected, editor content exact "
+                "against disk, no blocking dialog")
 
 
 def _operator(surface, tracker, cursor):

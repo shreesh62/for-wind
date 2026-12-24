@@ -483,7 +483,8 @@ def test_close_and_reopen_tab_with_stale_modal(tmp_path):
     surface = _editor_surface(editor, tmp_path, launched)
     out = surface.close_and_reopen_file(str(note))
     assert "closed tab and reopened note-abc.txt" in out
-    assert "editor content verified" in out
+    assert "editor content exact against disk" in out
+    assert "no blocking dialog" in out
     assert "dismissed 1 stale" in out
     assert modal.holder.get("gone") is True
     # Other tab untouched; exact file reopened once.

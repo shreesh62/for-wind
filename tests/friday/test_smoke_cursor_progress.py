@@ -99,7 +99,10 @@ class _FastDesktop:
 
     def close_and_reopen_file(self, path):
         self.actions.append(("close_reopen_file", path))
-        return "evidence: closed tab and reopened note.txt"
+        name = path.replace("\\", "/").rsplit("/", 1)[-1]
+        return (f"evidence: closed tab and reopened {name}; "
+                "exact tab selected, editor content exact "
+                "against disk, no blocking dialog")
 
 
 def _operator(surface, tracker, cursor):
@@ -462,6 +465,14 @@ def _editor_surface(editor, launched, sleeps=None):
         if name and name not in editor.tabs:
             editor.tabs.append(name)
             editor.active = name
+        if name:
+            # A real editor shows the opened file's content.
+            from pathlib import Path as _P
+            try:
+                editor.content = _P(path).read_text(
+                    encoding="utf-8")
+            except OSError:
+                pass
         return "opened"
 
     def window_lister():
