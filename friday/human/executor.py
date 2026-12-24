@@ -3425,7 +3425,8 @@ class HumanOperator:
                     return False, f"media read-back: {text}"
                 if target == "pause" and "playback playing" in low:
                     return False, f"media read-back: {text}"
-                if target in ("seek_back", "seek_forward") and \
+                if target in ("seek_back", "seek_forward",
+                              "seek_to") and \
                         "position" not in low:
                     return False, (
                         f"seek not verified: {text}")

@@ -490,8 +490,7 @@ class GoalPlanner:
                         f"deterministic routine: {desktop.routine}")
         return plan
 
-    @staticmethod
-    def _heuristic(goal: str, toggle: str,
+    def _heuristic(self, goal: str, toggle: str,
                    privacy: PrivacyClass) -> Optional[Plan]:
         """Deterministic grammar for everyday desktop/browser work.
 
@@ -512,7 +511,7 @@ class GoalPlanner:
                       flags=re.IGNORECASE)
         if not text:
             return None
-        planned = _plan_goal(text)
+        planned = _plan_goal(text, preferred_apps=self.preferred_apps)
         if planned is None:
             # Direct site visit (pre-existing heuristic). A negated
             # visit ("do not open example.com, tell me about it")
@@ -880,7 +879,7 @@ def _clean_clause(text: str) -> str:
                   flags=re.IGNORECASE)
     text = re.sub(r"\s+(?:please|for me)\s*$", "", text,
                   flags=re.IGNORECASE)
-    return text.strip(" .!?")
+    return text.strip(" .!?,;")
 
 
 def _basename(path: str) -> str:
@@ -936,13 +935,76 @@ def _wait(seconds: float) -> RoutineStep:
     return RoutineStep("wait", str(seconds))
 
 
-def _open_app_steps(name: str):
+def _open_app_steps(name: str, preferred_apps=None,
+                    argument: str = ""):
     from friday.human.fast_steps import canonical_app
+    # The profile's preferred file manager replaces the generic
+    # file-manager/Explorer name (the user's choice, never
+    # hardcoded): the clause grammar used to plan Explorer
+    # while the desktop matcher planned the preferred app, so
+    # compound file goals opened the wrong manager (fix87).
+    _generic_fm = " ".join(str(name or "").lower().split()) in (
+        "file manager", "my file manager", "explorer",
+        "file explorer", "windows explorer")
+    if _generic_fm and isinstance(preferred_apps, dict):
+        _pref = preferred_apps.get("file_manager") or \
+            preferred_apps.get("apps.file_manager") or ""
+        if isinstance(_pref, str) and _pref.strip():
+            resolved = canonical_app(_pref.strip())
+            if resolved is not None:
+                launch, expect, toggle = resolved
+                return toggle, [RoutineStep(
+                    "open", launch, text=argument, expect=expect)]
     resolved = canonical_app(name)
     if resolved is None:
         return None
     launch, expect, toggle = resolved
-    return toggle, [RoutineStep("open", launch, expect=expect)]
+    return toggle, [RoutineStep("open", launch, text=argument,
+                                expect=expect)]
+
+
+def _navigate_steps(vehicle, url: str, expect: str = ""):
+    """Steps that show ``url`` in the named browser vehicle.
+
+    A bare URL open goes to the OS default browser, which is
+    the wrong vehicle when the user named Brave/Chrome (and
+    the wrong Chrome profile when one was named).  With a
+    vehicle, navigation is GUI work in that browser: open it
+    (with its profile argument) if needed, then address-bar
+    navigate.  Without a vehicle the historic bare URL open
+    stands."""
+    if not vehicle:
+        return [RoutineStep("open", url, expect=expect)]
+    steps: List[RoutineStep] = []
+    if not vehicle.get("opened"):
+        steps.append(RoutineStep(
+            "open", vehicle["app"],
+            text=vehicle.get("profile_arg", ""),
+            expect=vehicle.get("expect", "")))
+        steps.append(_wait(0.8))
+        vehicle["opened"] = True
+    steps += [RoutineStep("key", "ctrl+l"), _wait(0.3),
+              RoutineStep("type", "", text=url),
+              RoutineStep("key", "enter", expect=expect),
+              _wait(0.8)]
+    return steps
+
+
+def _vehicle_url_steps(vehicle, planned):
+    """Rewrite a planned (toggle, steps) whose step is a bare
+    URL open into vehicle navigation, preserving the rest."""
+    if not vehicle or planned is None:
+        return planned
+    toggle, steps = planned[0], list(planned[1])
+    out: List[RoutineStep] = []
+    for step in steps:
+        if step.action == "open" and str(
+                step.target).startswith(("http://", "https://")):
+            out += _navigate_steps(vehicle, step.target,
+                                   step.expect)
+        else:
+            out.append(step)
+    return toggle, out
 
 
 def _site_steps(name: str, query: str = ""):
@@ -1175,15 +1237,30 @@ def _plan_play(text: str):
     return toggle, steps, "YouTube search-and-open routine"
 
 
-def _plan_open_list(text: str):
+def _plan_open_list(text: str, preferred_apps=None, vehicle=None):
     """Open one or several apps/sites/files in one command."""
     m = re.match(r"(?:open|launch|start)\s+(.+)$", text,
                  flags=re.IGNORECASE)
     if not m:
         return None
     rest = _clean_clause(m.group(1))
-    # "open chrome with my profile 1": profile selection lives in
-    # the surface/panel settings; launching Chrome is the action.
+    if rest.lower() in ("it", "that", "this", "them"):
+        # A pronoun is a referent, never an app named "it"
+        # (fix87: "find the file ... and open it" planned an
+        # app launch for "it").
+        return None
+    # "open chrome with my profile 1": the explicit profile
+    # travels as the validated launch argument; dropping it
+    # operated whatever profile was default (fix87).
+    _prof = re.search(
+        r"^(?:google\s+)?chrome\b[^,;]*?\bprofile\s+"
+        r"(\d{1,3})\s*$", rest, flags=re.IGNORECASE)
+    if _prof:
+        return ("browser", [RoutineStep(
+            "open", "chrome",
+            text=f"--profile-directory=Profile "
+                 f"{int(_prof.group(1))}",
+            expect="Chrome")], "open chrome profile routine")
     rest = re.sub(r"\s+with\s+(?:my\s+)?.*profile.*$", "", rest,
                   flags=re.IGNORECASE)
     # A path (possibly with spaces) is one target, not a list.
@@ -1219,18 +1296,25 @@ def _plan_open_list(text: str):
     toggles = []
     for item in items:
         item = _clean_clause(item)
-        # "instagram reels" / "instagram messages" are site areas.
-        area = re.match(r"(instagram)\s+(reels|messages|direct)$",
-                        item, flags=re.IGNORECASE)
+        # "instagram reels" / "my instagram messages" are site
+        # areas, with or without a possessive.
+        area = re.match(
+            r"(?:my\s+|the\s+)?(instagram)\s+"
+            r"(reels|messages|direct|inbox)$",
+            item, flags=re.IGNORECASE)
         if area:
             path = ("reels/" if area.group(2).lower() == "reels"
                     else "direct/inbox/")
-            steps.append(RoutineStep(
-                "open", "https://www.instagram.com/" + path,
-                expect="Instagram"))
+            steps += _navigate_steps(
+                vehicle,
+                "https://www.instagram.com/" + path, "Instagram")
             toggles.append("browser")
             continue
-        planned = _site_steps(item) or _open_app_steps(item)
+        planned = _site_steps(
+            re.sub(r"^(?:my|the)\s+", "", item,
+                   flags=re.IGNORECASE)) or _open_app_steps(
+            item, preferred_apps=preferred_apps)
+        planned = _vehicle_url_steps(vehicle, planned)
         if planned is None:
             return None
         toggles.append(planned[0])
@@ -1242,7 +1326,8 @@ def _plan_open_list(text: str):
     return toggle, steps, "open app/site list routine"
 
 
-def _plan_clause(text: str, context: str = ""):
+def _plan_clause(text: str, context: str = "", vehicle=None,
+                 preferred_apps=None, last_query: str = ""):
     """One clause of a goal. ``context`` is the app/site named by a
     previous clause ("open gmail, search for X")."""
     clause = _clean_clause(text)
@@ -1253,6 +1338,128 @@ def _plan_clause(text: str, context: str = ""):
     # drops them; a lone negated goal plans nothing here.
     if re.match(r"(?:do\s+not|don\'t|dont|never|mat)\b", low):
         return ("browser", [], "negated clause skipped")
+    # -- fullscreen (ordinary GUI, never escalation) ---------------
+    if re.match(r"(?:exit|leave|close)\s+(?:the\s+)?full\s?screen"
+                r"(?:\s+mode)?$", low):
+        return ("browser", [RoutineStep("key", "escape")],
+                "exit fullscreen routine")
+    if re.match(r"(?:make|put|set|switch|go|enter)?\s*"
+                r"(?:the\s+|this\s+|it\s+)?"
+                r"(?:video|photo|image|reel|player|window)?\s*"
+                r"(?:to\s+)?full\s?screen(?:\s+mode)?"
+                r"(?:\s+please)?$", low) and "full" in low:
+        # The player's own fullscreen shortcut; the click-label
+        # route needs controls that auto-hide.  Key evidence is
+        # the sent key plus layout change, judged by the
+        # operator like every other key step.
+        return ("browser", [RoutineStep("key", "f")],
+                "fullscreen routine")
+    # -- seek --------------------------------------------------------
+    _num_words = {"one": 1, "two": 2, "three": 3, "four": 4,
+                  "five": 5, "six": 6, "seven": 7, "eight": 8,
+                  "nine": 9, "ten": 10, "fifteen": 15,
+                  "thirty": 30, "sixty": 60, "half": 30}
+    m = re.match(
+        r"seek\s+(?:to\s+)?(?:(\d{1,3})\s*:\s*(\d{1,2})|"
+        r"(\d+|one|two|three|four|five|six|seven|eight|nine|"
+        r"ten|fifteen|thirty|sixty)\s*"
+        r"(minutes?|mins?|seconds?|secs?))$", low)
+    if m:
+        if m.group(1) is not None:
+            secs = int(m.group(1)) * 60 + int(m.group(2))
+        else:
+            _n = _num_words.get(m.group(3))
+            _n = int(m.group(3)) if _n is None else _n
+            secs = _n * 60 if m.group(4).startswith("min") else _n
+        if not 0 < secs <= 3600:
+            return None
+        return ("system_control",
+                [RoutineStep("media", "seek_to", text=str(secs),
+                             expect="position")],
+                "seek to position routine")
+    # -- compound brightness/volume levels ---------------------------
+    # "set my brightness to 40 percent and the volume to 30
+    # percent" / "set the volume back to 55 and brightness back
+    # to 65": every level named in the clause, in order, when
+    # the clause is only levels and connectors (fix87).
+    _levels = list(re.finditer(
+        r"(brightness|volume)\s+(?:back\s+)?(?:to\s+)?"
+        r"(\d{1,3})\s*(?:percent|%)", low))
+    if _levels:
+        _rest = re.sub(
+            r"(brightness|volume)\s+(?:back\s+)?(?:to\s+)?"
+            r"\d{1,3}\s*(?:percent|%)", " ", low)
+        _rest = re.sub(
+            r"\b(?:set|my|the|and|then|back|to|please|player)\b",
+            " ", _rest).strip(" ,;")
+        if not _rest and all(
+                int(m.group(2)) <= 100 for m in _levels):
+            return ("system_control", [
+                RoutineStep(m.group(1),
+                            f"{int(m.group(2)) / 100.0:.2f}")
+                for m in _levels],
+                "set brightness/volume routine")
+    # Player volume to about half / a level, same endpoint
+    # semantics the desktop matcher already uses for app volume.
+    m = re.match(
+        r"(?:set\s+)?(?:the\s+)?(?:player\s+)?volume\s+"
+        r"(?:back\s+)?to\s+(?:about\s+)?"
+        r"(half|a\s+quarter|three\s+quarters?)$", low)
+    if m:
+        _frac = {"half": "0.50", "a quarter": "0.25"}.get(
+            " ".join(m.group(1).split()), "0.75")
+        return ("system_control",
+                [RoutineStep("volume", _frac)],
+                "set volume fraction routine")
+    # -- read and report ----------------------------------------------
+    # "tell me how many unread chats I have" / "tell me the
+    # subject of the most recent result": the read step's text
+    # is the answer; the prohibitions around it are constraints
+    # the parser already recorded, never actions here.
+    if re.match(r"(?:just\s+)?(?:tell\s+me|report|read\s+out|"
+                r"check\s+and\s+tell\s+me)\b", low) and (
+            context or re.search(
+                r"\b(?:how many|who|what|subject|date|name|"
+                r"count|unread|recent|latest|next|newest|"
+                r"sender|title|status)\b", low)):
+        _toggle = {"gmail": "email",
+                   "whatsapp": "messaging"}.get(context, "browser")
+        return (_toggle, [RoutineStep("read")],
+                "read and report routine")
+    # -- open the first result/video ----------------------------------
+    m = re.match(
+        r"open\s+the\s+first\s+(result|video|link|item)"
+        r"(\s+in\s+a\s+new\s+tab)?$", low)
+    if m:
+        _label = f"first {m.group(1)}"
+        if m.group(2):
+            # Duplicate the search tab (address-bar alt+enter),
+            # open the result there, then the caller's switch-
+            # back clause returns to the original search tab.
+            return ("browser", [
+                RoutineStep("key", "ctrl+l"), _wait(0.3),
+                RoutineStep("key", "alt+enter"), _wait(0.8),
+                RoutineStep("click", _label), _wait(0.8)],
+                "open first result in new tab routine")
+        return ("browser",
+                [RoutineStep("click", _label), _wait(0.8)],
+                "open first result routine")
+    # -- find a named file, then open it ------------------------------
+    m = re.match(
+        r"find\s+(?:the\s+)?file\s+named\s+(.+)$", clause,
+        flags=re.IGNORECASE)
+    if m:
+        _name = _clean_clause(m.group(1)).strip("\"'")
+        if _name and "/" not in _name and "\\" not in _name:
+            return ("files",
+                    [RoutineStep("click", _name, expect=_name)],
+                    "find named file routine")
+        return None
+    if low in ("open it", "open that", "open this"):
+        # Referent of the previous find clause: Enter opens the
+        # selected file.  Never an app launch for the pronoun.
+        return ("files", [RoutineStep("key", "enter")],
+                "open selected file routine")
     # -- media transport -------------------------------------------
     media = None
     if re.match(r"(?:pause|stop)(?:\s+(?:the|this|any))?\s*"
@@ -1322,13 +1529,22 @@ def _plan_clause(text: str, context: str = ""):
         site_q = re.match(r"(youtube|gmail|github|reddit|maps)\s+"
                           r"for\s+(.+)$", query, flags=re.IGNORECASE)
         if site_q:
-            planned = _site_steps(site_q.group(1), site_q.group(2))
+            planned = _vehicle_url_steps(
+                vehicle, _site_steps(site_q.group(1),
+                                     site_q.group(2)))
             if planned:
                 return planned[0], planned[1], "site search routine"
         if context in _SITES:
-            planned = _site_steps(context, query)
+            planned = _vehicle_url_steps(
+                vehicle, _site_steps(context, query))
             if planned:
                 return planned[0], planned[1], "site search routine"
+        if vehicle:
+            return ("browser", _navigate_steps(
+                vehicle,
+                "https://www.google.com/search?q="
+                + quote_plus(query),
+                query.split()[0]), "vehicle web search routine")
         if browser and browser.lower() == "brave":
             return ("browser", [
                 RoutineStep("open", "brave", expect="Brave"),
@@ -1344,7 +1560,14 @@ def _plan_clause(text: str, context: str = ""):
     m = re.match(r"in\s+(brave|chrome)\s*,?\s*open\s+(.+)$", clause,
                  flags=re.IGNORECASE)
     if m:
-        planned = _plan_open_list("open " + m.group(2))
+        _veh = vehicle or {
+            "app": m.group(1).lower(), "opened": False,
+            "profile_arg": "",
+            "expect": "Brave" if m.group(1).lower() == "brave"
+            else "Chrome"}
+        planned = _plan_open_list(
+            "open " + m.group(2), preferred_apps=preferred_apps,
+            vehicle=_veh)
         if planned:
             return planned
     # -- go to a site area / folder ---------------------------------
@@ -1355,16 +1578,39 @@ def _plan_clause(text: str, context: str = ""):
         if context == "instagram" and area in (
                 "reels", "messages", "direct", "inbox"):
             path = "reels/" if area == "reels" else "direct/inbox/"
-            return ("browser", [RoutineStep(
-                "open", "https://www.instagram.com/" + path,
-                expect="Instagram")], "site area routine")
+            return ("browser", _navigate_steps(
+                vehicle, "https://www.instagram.com/" + path,
+                "Instagram"), "site area routine")
         if context == "gmail" and area in ("inbox", "sent",
                                            "drafts"):
-            return ("email", [RoutineStep(
-                "open",
+            return ("email", _navigate_steps(
+                vehicle,
                 f"https://mail.google.com/mail/u/0/#{area}",
-                expect="Inbox")], "site area routine")
-        planned = _plan_open_list("open " + m.group(1))
+                "Inbox"), "site area routine")
+        # "go to my Documents ProjectX folder": a known root
+        # plus a subfolder, opened in the preferred file
+        # manager with the folder as its argument.
+        _folder = re.match(
+            r"(?:my\s+|the\s+)?"
+            r"(documents|downloads|desktop|pictures|music|videos)"
+            r"(?:\s+([A-Za-z0-9][A-Za-z0-9 _.-]*?))?\s+folder$",
+            _clean_clause(m.group(1)), flags=re.IGNORECASE)
+        if _folder:
+            _root = _folder.group(1).capitalize()
+            _sub = (_folder.group(2) or "").strip()
+            _path = f"~/{_root}" + (f"/{_sub}" if _sub else "")
+            opened = _open_app_steps(
+                "file manager", preferred_apps=preferred_apps,
+                argument=_path)
+            if opened:
+                return (opened[0], list(opened[1]),
+                        "open folder in file manager routine")
+            return ("files", [RoutineStep(
+                "open", _path, expect=_sub or _root)],
+                "open folder routine")
+        planned = _plan_open_list(
+            "open " + m.group(1), preferred_apps=preferred_apps,
+            vehicle=vehicle)
         if planned:
             return planned
     # -- type/write into the focused app ----------------------------
@@ -1388,7 +1634,9 @@ def _plan_clause(text: str, context: str = ""):
                 "close tab routine")
     m = re.match(r"close\s+(.+)$", clause, flags=re.IGNORECASE)
     if m:
-        opened = _open_app_steps(_clean_clause(m.group(1)))
+        opened = _open_app_steps(
+            _clean_clause(m.group(1)),
+            preferred_apps=preferred_apps)
         if opened:
             return ("system_control",
                     list(opened[1]) + [_wait(0.5),
@@ -1431,13 +1679,14 @@ def _plan_clause(text: str, context: str = ""):
         return ("system_control",
                 [_wait(min(30.0, float(m.group(1))))], "wait routine")
     # -- open (apps, sites, paths, lists) ----------------------------
-    planned = _plan_play(clause) or _plan_open_list(clause)
+    planned = _plan_play(clause) or _plan_open_list(
+        clause, preferred_apps=preferred_apps, vehicle=vehicle)
     if planned:
         return planned
     return None
 
 
-def _plan_goal(text: str):
+def _plan_goal(text: str, preferred_apps=None):
     """Whole-goal deterministic plan, or None. Compound goals are
     planned clause by clause and only executed when every clause
     planned -- never half a goal dressed as the whole."""
@@ -1445,11 +1694,29 @@ def _plan_goal(text: str):
         planned = planner(text)
         if planned:
             return planned
+    # Leading browser context: "In Brave, open YouTube, ..." /
+    # "In Chrome, open Instagram ..." -- the named browser is
+    # the vehicle for every navigation that follows, not a
+    # clause of its own.  Splitting it as a clause ("In Brave")
+    # planned nothing and the whole goal fell to the model lane
+    # and errored pre-cursor (fix87).
+    vehicle = None
+    _veh = re.match(
+        r"in\s+(brave|chrome|google\s+chrome)\s*,\s*(.+)$",
+        text, flags=re.IGNORECASE)
+    if _veh:
+        _app = "brave" if "brave" in _veh.group(1).lower() \
+            else "chrome"
+        vehicle = {"app": _app, "opened": False,
+                   "profile_arg": "",
+                   "expect": "Brave" if _app == "brave"
+                   else "Chrome"}
+        text = _veh.group(2).strip()
     # "open <app> and search for X" keeps its app context.
     m = re.match(r"(?:open|launch)\s+([a-z][a-z ]*?)\s+and\s+"
                  r"(?:search|google)(?:\s+for)?\s+(.+)$", text,
                  flags=re.IGNORECASE)
-    if m:
+    if m and vehicle is None:
         app, query = m.group(1).strip(), _clean_clause(m.group(2))
         if app.lower() in _SITES:
             planned = _site_steps(app, query)
@@ -1457,7 +1724,7 @@ def _plan_goal(text: str):
                 return planned[0], planned[1], "site search routine"
         if app.lower() == "brave":
             return _plan_clause(f"in brave search for {query}")
-        opened = _open_app_steps(app)
+        opened = _open_app_steps(app, preferred_apps=preferred_apps)
         if opened:
             steps = list(opened[1]) + [
                 _wait(0.8), RoutineStep("key", "ctrl+f"),
@@ -1469,16 +1736,21 @@ def _plan_goal(text: str):
         r"\s*(?:;|,?\s+then\s+|\s+and\s+then\s+)\s*|"
         r"\s+and\s+(?=(?:open|launch|play|pause|resume|search|"
         r"write|type|save|close|scroll|set|go|switch|click|press|"
-        r"next|wait|volume|brightness)\b)|,\s+(?=(?:open|search|go|scroll|pause|"
-        r"play|set|close|write|type|do\s+not|never)\b)", text,
+        r"next|wait|volume|brightness|tell|find|seek|exit|make|"
+        r"just\s+tell)\b)|,\s+(?=(?:open|search|go|scroll|pause|"
+        r"play|set|close|write|type|do\s+not|never|tell|find|"
+        r"seek|exit|make)\b)", text,
         flags=re.IGNORECASE) if c and c.strip()]
     if not clauses or len(clauses) > 32:
         return None
     steps: List[RoutineStep] = []
     toggles: List[str] = []
     context = ""
+    last_query = ""
     for clause in clauses:
-        planned = _plan_clause(clause, context=context)
+        planned = _plan_clause(
+            clause, context=context, vehicle=vehicle,
+            preferred_apps=preferred_apps, last_query=last_query)
         if planned is None:
             return None
         toggle, clause_steps, _why = planned
@@ -1486,13 +1758,37 @@ def _plan_goal(text: str):
             toggles.append(toggle)
             steps += clause_steps
             steps.append(_wait(0.4))
-        opened = re.search(r"\b(?:open|launch)\s+([a-z][a-z ]*)$",
-                           _clean_clause(clause),
-                           flags=re.IGNORECASE)
-        if opened:
-            name = _clean_clause(opened.group(1)).lower()
-            if name in _SITES:
+        _clean = _clean_clause(clause)
+        _search = re.search(
+            r"\bsearch(?:\s+for)?\s+(.+)$", _clean,
+            flags=re.IGNORECASE)
+        if _search:
+            last_query = _search.group(1)
+        # Context: the app/site a clause opened governs the
+        # next clause ("open gmail, search for X"; "open
+        # instagram, go to reels"; "open whatsapp, tell me...").
+        _opened = re.search(
+            r"\b(?:open|launch)\s+(?:my\s+|the\s+)?"
+            r"([a-z][a-z ]*?)(?:\s+(?:reels|messages|direct|"
+            r"inbox))?$", _clean, flags=re.IGNORECASE)
+        if _opened:
+            name = _clean_clause(_opened.group(1)).lower()
+            name = re.sub(r"\s+with\s+.*$", "", name)
+            if name in _SITES or name in (
+                    "whatsapp", "instagram", "gmail", "youtube"):
                 context = name
+            if name in ("chrome", "google chrome", "brave"):
+                _app = "brave" if name == "brave" else "chrome"
+                _prof = re.search(
+                    r"\bprofile\s+(\d{1,3})\b", _clean,
+                    flags=re.IGNORECASE)
+                vehicle = {
+                    "app": _app, "opened": True,
+                    "profile_arg": (
+                        f"--profile-directory=Profile "
+                        f"{int(_prof.group(1))}" if _prof else ""),
+                    "expect": "Brave" if _app == "brave"
+                    else "Chrome"}
     if steps and steps[-1].action == "wait":
         steps.pop()
     if not steps or len(steps) > 64:

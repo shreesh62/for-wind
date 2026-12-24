@@ -4212,6 +4212,44 @@ class Check:
                 "required": self.required}
 
 
+def merge_final_task_answer(response, task, progress):
+    """Fold the terminal task/progress outcome into the command
+    response answer.  The POST answer for an async operator task
+    is "On it: <goal>" at submit time; when the task later
+    errors (or reads an answer back), that typed detail is the
+    real answer and must not stay masked behind "On it"
+    (fix87).  Only a placeholder/empty answer is replaced; a
+    substantive synchronous answer stands."""
+    merged = dict(response) if isinstance(response, dict) else {}
+    task = task if isinstance(task, dict) else {}
+    progress = progress if isinstance(progress, dict) else {}
+    status = str(task.get("status")
+                 or progress.get("state") or "").lower()
+    result = task.get("result")
+    result = result.strip() if isinstance(result, str) else ""
+    detail = progress.get("detail")
+    detail = detail.strip() if isinstance(detail, str) else ""
+    answer = merged.get("answer")
+    answer = answer.strip() if isinstance(answer, str) else ""
+    placeholder = (not answer or answer.startswith("On it:")
+                   or answer.startswith("Queued:"))
+    if status in ("error", "denied", "killed", "unverified",
+                  "failed"):
+        final = result or detail
+        if final and placeholder:
+            merged["answer"] = f"That did not work: {final}"
+            merged["status"] = status
+    elif status in ("done", "completed") and result \
+            and placeholder:
+        merged["answer"] = result
+        merged["status"] = status
+    if task:
+        merged["final_task"] = {
+            "id": task.get("id"), "status": status,
+            "result": result[:2000]}
+    return merged
+
+
 @dataclass
 class CmdResult:
     text: str
@@ -5520,6 +5558,18 @@ class Harness:
                                   "steps_done": t.get("steps_done"),
                                   "steps_total": t.get("steps_total")}
                                  if sensitive else t))
+                # The terminal panel task carries the typed
+                # error / read answer; merge it into the
+                # response so checks and logs judge the real
+                # final answer, not the submit-time "On it"
+                # placeholder (fix87).
+                _, tb = self.panel.request(
+                    f"/api/panel/tasks/{tid}", timeout=10)
+                _task = tb.get("task", {}) \
+                    if isinstance(tb, dict) else {}
+                if _task or t:
+                    res.response = merge_final_task_answer(
+                        res.response, _task, t)
             except Exception:
                 pass
         if settle_s:
@@ -5534,7 +5584,8 @@ class Harness:
                          v.encode()).hexdigest()[:12]}
                     if k in ("answer", "detail", "message", "reply")
                     and isinstance(v, str) else v)
-                for k, v in log_response.items()}
+                for k, v in log_response.items()
+                if k != "final_task"}
         self.log("command_done", msg=f"{task_id} http={res.http} "
                  f"states={res.final_states} blocked={res.blocked}",
                  task=task_id, http=res.http, response=log_response,

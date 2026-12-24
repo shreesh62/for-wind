@@ -2266,6 +2266,17 @@ class PanelState:
                        "status": "error", "routine": "",
                        "task": None}
         if desktop is not None:
+            # Desktop routines bypass conversation.handle: a
+            # pending confirm must still be superseded by this
+            # explicit command, never left alive to hijack the
+            # next conversational command (fix87).
+            _note = self.conversation.supersede_pending(
+                session, text)
+            if _note:
+                desktop = dict(desktop)
+                desktop["answer"] = _note + str(
+                    desktop.get("answer") or "")
+                desktop["pending_cancelled"] = True
             return desktop
         def model_answer(question: str, *, prev=None,
                          correction: str = "",
@@ -4986,10 +4997,18 @@ def build_router(ctx, auth) -> APIRouter:
                 # Bookkeeping never blocks the action, but a
                 # missing audit event is logged, not erased.
                 _log_swallowed("command event log", exc)
-            return _run_steps_sync(
+            _note = panel.conversation.supersede_pending(
+                "chat", text)
+            _result = _run_steps_sync(
                 text, _desktop.toggle, list(_desktop.steps),
                 _desktop.routine, _desktop.args, path="desktop",
                 progress_id=progress_id)
+            if _note:
+                _result = dict(_result)
+                _result["answer"] = _note + str(
+                    _result.get("answer") or "")
+                _result["pending_cancelled"] = True
+            return _result
         # Answer intents (negation, gibberish, identity, clarify)
         # must never fall through to the operator queue.
         _conversational = _parsed.intent != "operator_task" \
@@ -5031,12 +5050,17 @@ def build_router(ctx, auth) -> APIRouter:
             return {"path": "answer", "mode": "answer",
                     "intent": decision.intent, "answer": answer,
                     "routine": "", "args": {}, "task": None}
+        # Operator/fast submission bypasses conversation.handle:
+        # supersede any pending confirm explicitly (fix87).
+        _note = panel.conversation.supersede_pending("chat", text)
         fast = panel.fastpath.route(text)
         if fast.handled:
             from friday.human.fast_steps import handler_for, steps_for
             answer = handler_for(fast.routine)
             if answer:
-                return {"path": "answer", "answer": answer,
+                return {"path": "answer",
+                        "answer": _note + answer,
+                        "pending_cancelled": bool(_note),
                         "routine": fast.routine, "args": fast.args,
                         "task": None}
             mapped = steps_for(fast.routine, fast.args)
@@ -5045,19 +5069,27 @@ def build_router(ctx, auth) -> APIRouter:
                                     task_id=progress_id)
                 return {"path": "operator", "routine": fast.routine,
                         "args": fast.args, "task": task.to_dict(),
-                        "answer": _task_answer(task),
+                        "answer": _note + _task_answer(task),
+                        "pending_cancelled": bool(_note),
                         "progress_id": task.id,
                         "detail": "routine falls through to "
                                   "planner; no fake success"}
             toggle, steps = mapped
-            return _run_steps_sync(
+            _result = _run_steps_sync(
                 text, toggle, steps, fast.routine, fast.args,
                 progress_id=progress_id)
+            if _note:
+                _result = dict(_result)
+                _result["answer"] = _note + str(
+                    _result.get("answer") or "")
+                _result["pending_cancelled"] = True
+            return _result
         task = _submit_task(panel, ctx, text,
                             task_id=progress_id)
         return {"path": "operator", "mode": "act", "routine": "",
                 "args": {}, "task": task.to_dict(),
-                "answer": _task_answer(task),
+                "answer": _note + _task_answer(task),
+                "pending_cancelled": bool(_note),
                 "progress_id": task.id}
 
     @router.post("/tasks", dependencies=[Depends(auth)])
@@ -7015,6 +7047,12 @@ def _task_answer(task: PanelTask) -> str:
     operator path used to return no answer at all, which voice
     and the text harness read as an empty reply."""
     if task.status in ("queued", "running"):
+        # A queued task with a reason (surface unavailable,
+        # paused) must say so; "On it" masked the typed error
+        # detail in the harness answer (fix87).
+        _result = str(getattr(task, "result", "") or "").strip()
+        if task.status == "queued" and _result:
+            return f"Queued: {_result}"
         return f"On it: {task.goal}"
     if task.status == "waiting_approval":
         return f"That needs your approval first: {task.goal}"

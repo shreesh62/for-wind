@@ -7832,10 +7832,10 @@ class DesktopSurface:
             return self._spotify_search_play(audio, text)
         if action not in ("play", "pause", "next", "previous",
                           "now_playing", "seek_back",
-                          "seek_forward"):
+                          "seek_forward", "seek_to"):
             raise SurfaceUnavailable(
                 f"unknown media action {action!r}")
-        if action in ("seek_back", "seek_forward"):
+        if action in ("seek_back", "seek_forward", "seek_to"):
             # GSMTC relative seek with timeline read-back in
             # the audio backend; text carries the seconds.
             return audio.media(action, prefer_app="", text=text)
@@ -7989,6 +7989,12 @@ class DesktopSurface:
             return False
         if cls._media_ad_reason(media, previous=before):
             return False
+        if cls._media_non_track_reason(media) and not \
+                cls._media_non_track_reason(before):
+            # Queue advanced from a genuine track onto an
+            # episode/show item: not the resumed track and
+            # not its legitimate successor.
+            return False
         pos = cls._finite_number(
             getattr(before, "position_s", None))
         dur = cls._finite_number(
@@ -8125,9 +8131,113 @@ class DesktopSurface:
                     " on target session")
             return current
 
+        def episode_escape():
+            """Resume landed on an episode/show item instead
+            of the genuine target track (queue advanced past
+            end-of-track into show content, or the wrong
+            session started): skip past it, bounded, to a
+            genuine track playing+advancing, rather than
+            accepting the episode or leaving it playing
+            behind an error.  Only when the target itself is
+            a genuine track -- resuming a podcast the user
+            was hearing is never escaped."""
+            if action != "play" or target is None or \
+                    not self._media_genuine_track(target):
+                return None
+            current = self._safe_now_playing(
+                audio, prefer_app=prefer)
+            if current is None or \
+                    not self._media_non_track_reason(current) \
+                    or self._media_key(current) == \
+                    self._media_key(target):
+                return None
+            if before is not None and before.playing and \
+                    self._media_key(before) == \
+                    self._media_key(current):
+                # This episode was already playing before the
+                # command; resume did not land on it.
+                return None
+            notes.append(
+                f"resume landed on non-track "
+                f"({current.title} by {current.artist}); "
+                "escaping past it")
+            for _press in range(3):
+                self._check_cancelled()
+                try:
+                    audio.media("next", prefer_app=prefer)
+                except Exception as exc:
+                    notes.append(
+                        f"episode escape next: "
+                        f"{_exc_note(exc)}")
+                    break
+                for _poll in range(8):
+                    self._sleep(0.25)
+                    landed = self._safe_now_playing(
+                        audio, prefer_app=prefer)
+                    if landed is None or not (
+                            landed.title or "").strip():
+                        continue
+                    if self._media_non_track_reason(landed) \
+                            or self._media_ad_reason(
+                                landed, previous=target) \
+                            or self._media_insertion_like(
+                                landed):
+                        break  # another insertion: press again
+                    if not landed.playing:
+                        try:
+                            audio.media(
+                                "play", prefer_app=prefer)
+                        except Exception as exc:
+                            self._last_media_error = \
+                                _exc_note(exc)
+                        continue
+                    pos = self._finite_number(getattr(
+                        landed, "position_s", None))
+                    if pos is None:
+                        return landed
+                    self._sleep(0.45)
+                    again = self._safe_now_playing(
+                        audio, prefer_app=prefer)
+                    if again is not None and again.playing \
+                            and self._media_key(again) == \
+                            self._media_key(landed) and \
+                            self._media_genuine_track(again):
+                        now_pos = self._finite_number(
+                            getattr(again, "position_s", None))
+                        dur = self._finite_number(getattr(
+                            again, "duration_s", None))
+                        if now_pos is None or \
+                                now_pos > pos + 0.15 or \
+                                now_pos < pos - 2 or (
+                                dur and now_pos >=
+                                float(dur) - 1.5):
+                            return again
+                    break
+            # Escape exhausted: do not leave the wrong
+            # episode playing behind the honest error.
+            current = self._safe_now_playing(
+                audio, prefer_app=prefer)
+            if current is not None and current.playing and \
+                    self._media_non_track_reason(current):
+                try:
+                    audio.media("pause", prefer_app=prefer)
+                    notes.append(
+                        "paused the non-track landing after "
+                        "bounded escape")
+                except Exception as exc:
+                    notes.append(
+                        "pausing non-track landing failed: "
+                        + _exc_note(exc))
+            return None
+
         current = gsmtc_attempt("media session")
         if current is not None:
             return finish(current, "media session verified")
+        current = episode_escape()
+        if current is not None:
+            return finish(
+                current,
+                "escaped non-track landing to genuine track")
         # The app's own transport button, foreground.  Only
         # for the media app this surface can pin (Spotify /
         # unknown source); another app's button is never
@@ -8160,6 +8270,11 @@ class DesktopSurface:
                 return finish(
                     current,
                     "media session verified after foreground")
+        current = episode_escape()
+        if current is not None:
+            return finish(
+                current,
+                "escaped non-track landing to genuine track")
         if self._audio_injected and last_cause is not None \
                 and not notes:
             raise last_cause
@@ -10551,6 +10666,7 @@ class DesktopSurface:
         self._media_escape_state = None
         queue_jumps = 0
         queue_note = ""
+        non_track_landings = 0
 
         def evidence(media, how):
             # Last gate on every route into evidence: an
@@ -10708,6 +10824,25 @@ class DesktopSurface:
             pre = media
             return try_queue_jump()
 
+        def note_non_track(media):
+            """Count an episode/show landing.  One is skipped
+            past by pressing again; repeated landings mean
+            the queue/context itself is show content, so
+            pressing next only walks episodes -- engage the
+            bounded context escape instead.  Returns verified
+            jumped media or None."""
+            nonlocal non_track_landings, pre
+            non_track_landings += 1
+            pre = media or last
+            notes.append(
+                f"non-track landing {non_track_landings} "
+                f"({getattr(media, 'title', '')} by "
+                f"{getattr(media, 'artist', '')}); "
+                "skipping past it")
+            if non_track_landings >= 3:
+                return try_queue_jump(force=True)
+            return None
+
         while presses < max_presses and \
                 self._clock() < total_deadline:
             if method_index >= len(attempts):
@@ -10793,7 +10928,12 @@ class DesktopSurface:
                                 vmedia,
                                 "after advertisement")
                     if vstatus == "non_track":
-                        pre = vmedia or last
+                        jumped = note_non_track(vmedia)
+                        if jumped is not None:
+                            return evidence(
+                                jumped,
+                                "via queue/context jump "
+                                "past non-track landings")
                         method_index += 1
                         if method_index >= len(attempts):
                             method_index = 0
@@ -10867,8 +11007,14 @@ class DesktopSurface:
                     # Episode/show transition: skip past it via
                     # the next method (session next may simply
                     # re-land the episode); cycle only when
-                    # every method has had its press.
-                    pre = vmedia or last
+                    # every method has had its press.  Repeated
+                    # episode landings engage context escape.
+                    jumped = note_non_track(vmedia)
+                    if jumped is not None:
+                        return evidence(
+                            jumped,
+                            "via queue/context jump past "
+                            "non-track landings")
                     method_index += 1
                     if method_index >= len(attempts):
                         method_index = 0
@@ -11487,6 +11633,8 @@ class DesktopSurface:
             self._spotify_ad_intervened = False
             self._spotify_ad_timed_out = False
         initial_key = self._media_key(initial)
+        initial_playing = bool(
+            initial is not None and initial.playing)
         started_at = deadline - self._spotify_budget_s
         # Learn the window's foreground state before choosing
         # an order: no window at all means the URI strategy
@@ -11567,6 +11715,13 @@ class DesktopSurface:
         errors = []
         tried = set()  # candidates verified wrong (changed)
         unchanged = set()  # candidates that never started
+        # Non-track landings per candidate: the first may be
+        # background content the activation landed on (the
+        # candidate stays eligible); a second from the same
+        # candidate proves the row itself is the episode/
+        # show item, so it is excluded and another row is
+        # chosen instead of re-clicking it every strategy.
+        non_track_landings = {}
         budget_hit = False
         candidate_attempts = 0
         extensions = 0
@@ -11687,6 +11842,8 @@ class DesktopSurface:
                         f"{self._spotify_identity_note}")
                     break
                 before_key = self._media_key(current)
+                before_playing = bool(
+                    current is not None and current.playing)
                 try:
                     clicked = self._click_track_row(
                         query,
@@ -11819,7 +11976,15 @@ class DesktopSurface:
                 identity_reason = self._identity_reason(
                     current, query) if current is not None \
                     else ""
-                if changed and (non_track or
+                # A non-track (re)started by this activation:
+                # identity changed, or the same paused episode
+                # was restarted (identity unchanged, so a
+                # changed-only check read it as "nothing
+                # started" and escalated the episode row).
+                restarted = bool(
+                    current is not None and current.playing
+                    and not before_playing)
+                if (changed or restarted) and (non_track or
                                 identity_reason.startswith(
                                     "duration mismatch")):
                     # Background episode/podcast/show content
@@ -11837,14 +12002,44 @@ class DesktopSurface:
                     self._spotify_identity_note = \
                         non_track or identity_reason
                     if current is not None and \
-                            current.playing and \
-                            self._media_key(current) \
-                            != initial_key:
+                            current.playing and (
+                            self._media_key(current)
+                            != initial_key
+                            or not initial_playing):
+                        # Wrong content this search started
+                        # (including re-starting a paused
+                        # episode that was already loaded):
+                        # never leave it playing.
                         try:
                             audio.media(
                                 "pause", prefer_app="spotify")
                         except Exception as exc:
                             self._last_media_error = _exc_note(exc)
+                    landing_key = cand_key or str(
+                        self._media_key(current))
+                    non_track_landings[landing_key] = \
+                        non_track_landings.get(
+                            landing_key, 0) + 1
+                    if cand_key and \
+                            non_track_landings[landing_key] >= 2:
+                        # Same candidate landed non-track
+                        # twice: the row itself is the
+                        # episode/show item (combined title,
+                        # empty artist, long-form), not
+                        # background content.  Exclude it
+                        # everywhere and choose another exact
+                        # row/context on this surface, bounded
+                        # by the attempt loop; exhaustion is
+                        # the honest error below with the
+                        # wrong item paused.
+                        tried.add(cand_key)
+                        activation = "auto"
+                        errors.append(
+                            f"{name}: candidate landed "
+                            f"non-track twice "
+                            f"({self._spotify_identity_note}); "
+                            "excluded, choosing another row")
+                        continue
                     overlay_open = getattr(
                         self, "_spotify_quick_search_open",
                         False) or getattr(
@@ -11981,8 +12176,9 @@ class DesktopSurface:
             # playing behind an honest failure.  An ad is left
             # playing to finish: pausing it strands the next
             # pause/resume command on a paused advertisement.
-            if media.playing and \
-                    self._media_key(media) != initial_key and \
+            if media.playing and (
+                    self._media_key(media) != initial_key
+                    or not initial_playing) and \
                     not self._exact_media(media, query) and \
                     not self._media_ad_reason(media, query):
                 try:
@@ -12121,6 +12317,13 @@ class DesktopSurface:
             deadline=deadline)
         if media is not None:
             return media
+        # Opening landed on an episode/show item: its page
+        # Play would only resume that item.  Pause it and
+        # let the caller choose another row/context.
+        if self._pause_wrong_non_track(
+                audio, self._safe_now_playing(audio),
+                before_key):
+            return None
         try:
             if not self._click_main_play_button(
                     deadline=deadline, query=query):
@@ -12269,6 +12472,8 @@ class DesktopSurface:
                     if media is not None:
                         return media
                 if self._media_key(current) != before_key:
+                    self._pause_wrong_non_track(
+                        audio, current, before_key)
                     break  # verified wrong; next candidate
                 notes.append(
                     f"direct {mode}: started nothing")
@@ -12529,6 +12734,8 @@ class DesktopSurface:
                     cand_key = " ".join(
                         self._norm_words(cand_name))
                     if self._media_key(current) != before_key:
+                        self._pause_wrong_non_track(
+                            audio, current, before_key)
                         if cand_key:
                             excluded.add(cand_key)
                         continue  # verified wrong; next row
@@ -12577,6 +12784,24 @@ class DesktopSurface:
             return None
         return (media.title.strip().lower(),
                 (media.artist or "").strip().lower())
+
+    def _pause_wrong_non_track(self, audio, current,
+                               before_key) -> bool:
+        """Pause a non-track item an activation just started
+        (identity changed from ``before_key``), so recovery
+        choosing another row never leaves an episode/show
+        playing behind it.  An item that was already loaded
+        before the activation is left as found."""
+        if current is None or not current.playing or \
+                self._media_key(current) == before_key or \
+                not self._media_non_track_reason(current):
+            return False
+        try:
+            audio.media("pause", prefer_app="spotify")
+            return True
+        except Exception as exc:
+            self._last_media_error = _exc_note(exc)
+            return False
 
     # -- advertisement / promo playback ------------------------------
     # Free-tier players insert ads whose GSMTC identity is the
@@ -14919,7 +15144,55 @@ class DesktopSurface:
             score = 200 if req_artist else 150
             if is_play:
                 score += 60
-            return score + cls._role_bonus(role, is_play)
+            score += cls._role_bonus(role, is_play)
+            # The artist check is a prefix match, so a tail
+            # after the requested artist must be accounted
+            # for: an episode row names itself "<title> by
+            # <artist> <show>" (often with a long-form
+            # duration) and otherwise outranks the real
+            # split-field track row, gets clicked on every
+            # strategy, and lands as a combined-title /
+            # empty-artist episode.  A separator-introduced
+            # co-credit (", X" / "& X" / "feat X") is a real
+            # credit; plain unexplained words after the
+            # artist are a show/album tail, so the row is
+            # demoted below exact rank (still a fallback
+            # candidate GSMTC can prove, never the preferred
+            # exact row).  An episode/podcast kind label in
+            # the tail is not a track row at all.
+            cand_words = cls._norm_words(cand_artist)
+            while cand_words and (cand_words[-1].isdigit()
+                                  or cand_words[-1] in (
+                                      "track", "single",
+                                      "ep")):
+                cand_words.pop()
+            req_words = cls._norm_words(req_artist)
+            for words in (cand_words, req_words):
+                if words[:1] == ["the"] and len(words) > 1:
+                    del words[0]
+            extra = cand_words[len(req_words):] \
+                if cand_words[:len(req_words)] == req_words \
+                else []
+            if extra:
+                if extra[-1] in ("episode", "podcast") and \
+                        extra[-1] not in req_words:
+                    return 0
+                separated = extra[0] in (
+                    "feat", "ft", "featuring", "with", "and") \
+                    or "," in cand_artist \
+                    or "&" in cand_artist
+                if not separated:
+                    score = min(score, 120)
+            # A long-form advertised duration is episode
+            # shape until GSMTC proves split-field identity:
+            # demote below exact rank rather than reject, so
+            # a genuinely long track remains reachable when
+            # no plausible-length exact row exists.
+            advertised = cls._parse_duration_text(cand_text)
+            if advertised is not None and \
+                    advertised >= cls._LONG_FORM_S:
+                score = min(score, 120)
+            return score
         # Row / bare title: the exact title core must lead.
         # What follows may be the artist, album and duration
         # (a songs-list row), a version qualifier, or a card
@@ -15035,7 +15308,25 @@ class DesktopSurface:
             # longer title sharing the prefix; ranked below a
             # bare exact title, GSMTC title check decides.
             score -= min(20, 4 * len(rest))
-        return max(1, score + cls._role_bonus(role, is_play))
+        # Episode/podcast kind label as the last non-duration
+        # word of the row tail ("<title> <artist> <show>
+        # Episode 27:41") is a show row, not the track, even
+        # though title+artist lead it.  A long-form advertised
+        # duration demotes below exact rank (fallback only):
+        # pre-click it is indistinguishable from an episode
+        # row, and a plausible-length exact row must win.
+        tail = [w for w in cls._norm_words(cand_text)
+                if not w.isdigit()]
+        if tail and tail[-1] in ("episode", "podcast") and \
+                tail[-1] not in req_core and \
+                tail[-1] not in cls._norm_words(req_artist):
+            return 0
+        score = max(1, score + cls._role_bonus(role, is_play))
+        advertised = cls._parse_duration_text(cand_text)
+        if advertised is not None and \
+                advertised >= cls._LONG_FORM_S:
+            score = min(score, 120)
+        return score
 
     @staticmethod
     def _role_bonus(role, is_play):

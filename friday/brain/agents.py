@@ -602,8 +602,13 @@ class AgentRuntime:
             status = "unverified"
         plan_obj = state.get("plan") \
             if isinstance(state.get("plan"), dict) else {}
+        # A read step's text is the answer the user asked for
+        # (unread count, newest sender, subject): it must reach
+        # the task result, not die in final_text while the
+        # answer says "On it"/"Done" (fix87).
         detail = _bounded_text(
-            result.get("detail") or plan_obj.get("rationale")
+            result.get("final_text") or result.get("detail")
+            or plan_obj.get("rationale")
             or status, 1000) or status
         self.store.checkpoint(ref, "curate", state, status=status)
         return {"id": ref, "goal": _redact(goal)[:4000], "status": status,

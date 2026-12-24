@@ -40,6 +40,28 @@ _CONTROL = {"pause", "resume", "kill", "kill_reset", "status",
             "schedule_list", "memory_ask", "memory_list",
             "ability_list", "ability_status", "answer", "briefing",
             "chrome_profile_status"}
+# A pending confirm consumes ONLY a clear yes/no reply.  These
+# anchored shapes are clear replies in confirm context even
+# though the standalone parser reads some as tasks ("yes
+# please" queued as an operator goal, "no thanks" clarified);
+# anything carrying a new command ("yes, open gmail instead")
+# does not match and supersedes instead (fix87).
+_CLEAR_YES = re.compile(
+    r"(?:yes|yeah|yep|haan|ha|han|ok|okay|sure|bilkul|"
+    r"theek hai|thik hai|go ahead|kar do|kardo|confirm|"
+    r"approved?|haan karo|haan kar do|yes please|"
+    r"please do|do it|yes,? do it|haan,? bhej do)"
+    r"(?:\s+please)?[.!]?", re.IGNORECASE)
+_CLEAR_NO = re.compile(
+    r"(?:no|nahi|nahin|no thanks|no thank you|nahi thanks|"
+    r"mat karo|nahi,? mat karo|no,? don'?t|don'?t|"
+    r"rehne do|chhodo|deny|not now|abhi nahi)"
+    r"(?:\s+please)?[.!]?", re.IGNORECASE)
+# Answer-lane intents that are explicit new instructions, not
+# read-only interruptions: they supersede a pending confirm
+# instead of being answered beside it while it stays alive to
+# hijack the next command (fix87).
+_ACTION_ANSWER = {"negated_noop", "research", "draft"}
 
 
 @dataclass
@@ -565,6 +587,48 @@ class ConversationEngine:
                 if isinstance(_intent, str) else "",
                 "age_s": _age}
 
+    def supersede_pending(self, session: str, text: str) -> str:
+        """Cancel a pending confirm/clarify because a new
+        explicit command arrived through a path that bypasses
+        conversation.handle (panel operator/desktop submission).
+        Returns the user-visible cancellation note, or "" when
+        there is nothing to supersede or the new text is a
+        clear yes/no/cancel or a read-only interruption (those
+        belong to _resolve_pending / preservation).  Without
+        this, the pending confirm stayed alive while operator
+        tasks ran around it and then hijacked the next
+        conversational command (fix87)."""
+        if not isinstance(session, str) or not session:
+            session = "chat"
+        session = self._session_key(session)
+        with self._lock:
+            pending = self._pending.get(session)
+        if pending is None:
+            return ""
+        reply = " ".join(str(text or "").strip().split())
+        if _CLEAR_YES.fullmatch(reply) or \
+                _CLEAR_NO.fullmatch(reply):
+            return ""
+        parsed = self._parse(text)
+        if parsed.intent in ("confirm_yes", "confirm_no",
+                             "cancel"):
+            return ""
+        if parsed.intent in _CONTROL and \
+                parsed.slots.get("answer_intent") not in \
+                _ACTION_ANSWER:
+            return ""  # read-only interruption: preserve
+        with self._lock:
+            # Only cancel the exact pending we inspected; a
+            # newer pending created meanwhile is not ours.
+            if self._pending.get(session) is not pending:
+                return ""
+            self._pending.pop(session, None)
+        self._save_pending()
+        label = (pending.summary or pending.question or
+                 getattr(pending.parsed, "intent", ""))
+        return (f"Previous confirm cancelled, kuch nahi kiya: "
+                f"{label}{self._run_on_cancel(pending)}\n")
+
     def _multi_intent(self, text, session):
         low = text.lower()
         _whole = self._parse(text)
@@ -725,7 +789,17 @@ class ConversationEngine:
                 "Cancelled." + self._run_on_cancel(pending),
                 status="cancelled")
         if pending.kind == "confirm":
-            if parsed.intent == "confirm_yes":
+            _reply = " ".join(str(text or "").strip().split())
+            if _CLEAR_NO.fullmatch(_reply):
+                with self._lock:
+                    self._pending.pop(session, None)
+                return self._out(
+                    pending.parsed.intent,
+                    "Cancelled. Kuch nahi kiya."
+                    + self._run_on_cancel(pending),
+                    status="cancelled")
+            if parsed.intent == "confirm_yes" or \
+                    _CLEAR_YES.fullmatch(_reply):
                 with self._lock:
                     self._pending.pop(session, None)
                 if self._killed() and pending.parsed.intent not in (
@@ -747,9 +821,14 @@ class ConversationEngine:
                         status="unknown")
                 return _result
             # Read-only interruption answers, confirm stays pending
-            # (never silently dropped, A-Medium).
+            # (never silently dropped, A-Medium).  An explicit
+            # new instruction in answer clothing (negated_noop,
+            # research, draft) is not read-only: it supersedes
+            # below instead of leaving the confirm alive.
             if parsed.intent in _CONTROL and parsed.intent not in (
-                    "confirm_yes", "confirm_no", "cancel"):
+                    "confirm_yes", "confirm_no", "cancel") and \
+                    parsed.slots.get("answer_intent") not in \
+                    _ACTION_ANSWER:
                 result = self._dispatch(parsed, session=session,
                                         source="interruption",
                                         original=text)
@@ -760,8 +839,15 @@ class ConversationEngine:
                 result["pending_preserved"] = True
                 return result
             # A new substantive command replaces the pending
-            # confirm explicitly (never swallowed/re-printed, A7/C12).
-            if parsed.confidence >= 0.75 or parsed.needs:
+            # confirm explicitly (never swallowed/re-printed,
+            # A7/C12).  An action intent supersedes at any
+            # confidence: a low-confidence command is still a
+            # command the user just gave, and re-asking the old
+            # confirm silently dropped it (fix87).
+            if parsed.confidence >= 0.75 or parsed.needs or \
+                    parsed.intent not in _CONTROL or \
+                    parsed.slots.get("answer_intent") in \
+                    _ACTION_ANSWER:
                 with self._lock:
                     self._pending.pop(session, None)
                 note = (f"Previous confirm cancelled, kuch nahi "

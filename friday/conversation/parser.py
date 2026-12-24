@@ -2473,6 +2473,37 @@ def _scoped_negation(clean: str):
         r"(?:\s+(?:do it|it|that))?\s*$", low)
     if _retract and low[:_retract.start()].strip(" ,;"):
         return clean, [], True
+    # Coordinated negated verb list: "open Gmail and search X,
+    # tell me the subject, do not open, reply to, delete or mark
+    # anything" -- the commas inside the prohibition are verb
+    # list separators, not clause boundaries.  Splitting there
+    # left a bare "do not open" clause that read as a retraction
+    # of the whole command (fix87: Gmail/WhatsApp list tasks
+    # answered "nahi karunga" and never ran).  The whole list is
+    # one scope constraint on the positive main clause.
+    _verb_list = (
+        r"(?:open|reply|delete|mark|archive|edit|share|send|like|"
+        r"comment|accept|decline|remove|close|save|post|publish|"
+        r"call|message|email|pay|book|buy|submit|apply|forward|"
+        r"react|follow|unfollow|subscribe|download|upload|move|"
+        r"rename|copy|print|pin|star|snooze|block|report|mute|"
+        r"play|pause|like|rate|review)")
+    _coord = re.search(
+        r"[,;]\s*(?P<neg>(?:do not|don't|dont|never)\s+"
+        + _verb_list
+        + r"(?:\s*,\s*" + _verb_list + r"(?:\s+to)?)*"
+        + r"(?:\s*,?\s*(?:or|and)\s+" + _verb_list
+        + r"(?:\s+to)?)?"
+        + r"(?:\s+(?:anything|anyone|anybody|it|them|that|this))?"
+        + r"\s*)$", low)
+    if _coord:
+        _main = clean[:_coord.start()].strip(" ,;")
+        _main_low = _main.lower()
+        if len(re.findall(r"[a-z]+", _main_low)) >= 3 and \
+                not re.match(r"(?:do not|don't|dont|never|mat)\b",
+                             _main_low):
+            return (_main,
+                    [clean[_coord.start():].strip(" ,;")], False)
     _same = re.search(
         r"[,;]\s*(?:actually\s+)?(?:don'?t|do not|never)\s+"
         r"(open|send|book|buy|pay|delete|submit|call|message|"
@@ -2492,7 +2523,13 @@ def _scoped_negation(clean: str):
             _tail = _same.group("tail")
             _obj = [w for w in re.findall(r"[a-z]+", _tail)
                     if w not in _NEG_STOP]
-            if _obj and not any(w in _main for w in _obj):
+            # Word-boundary object identity: substring matching
+            # read "chat" as the same object as "chats" and
+            # "any" as part of "many", so a read-only list task
+            # ("tell me how many unread chats, do not open any
+            # chat") retracted itself (fix87).
+            _main_words = set(re.findall(r"[a-z]+", _main))
+            if _obj and not any(w in _main_words for w in _obj):
                 pass  # scoped: fall through to clause logic
             else:
                 return clean, [], True
@@ -2509,7 +2546,9 @@ def _scoped_negation(clean: str):
             _tail = _same_hi.group("tail")
             _obj = [w for w in re.findall(r"[a-z]+", _tail)
                     if w not in _NEG_STOP]
-            if not (_obj and not any(w in _main for w in _obj)):
+            _main_words = set(re.findall(r"[a-z]+", _main))
+            if not (_obj and not any(
+                    w in _main_words for w in _obj)):
                 return clean, [], True
     # Space-separated scoped constraint: "youtube pe lofi
     # search karo play mat karo" -- the negated verb differs
@@ -18920,7 +18959,12 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.consequential = False
         return p
     _prof_open = re.search(
-        r"\bchrome\s+profile\s+([0-9]+)\b", low)
+        r"\bchrome\s+profile\s+([0-9]+)\b", low) or re.search(
+        # Compound phrasing: "open Chrome with my Profile 1,
+        # search for ..." names the same explicit profile; the
+        # adjacent-only pattern dropped it and the task ran
+        # ungated in whatever profile was default (fix87).
+        r"\bchrome\b[^,;]{0,30}?\bprofile\s+([0-9]+)\b", low)
     if _prof_open and re.search(
             r"\b(kholo|khol\s+do|open|launch|start|chalao)\b",
             low):
@@ -21867,8 +21911,27 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             p.needs = ["goal"]
             p.ambiguous = "Big AI se kya karwana hai?"
         return p
-    if re.search(r"\b(generate|banao|make|create)\b.*\b(video|"
-                 r"image|photo|tasveer)\b", low):
+    # Generation is creating a NEW artefact ("make an image of
+    # ...", "generate a video of ...").  Manipulating the media
+    # already on screen ("make the video fullscreen", "make
+    # this photo bigger") is ordinary local GUI work and must
+    # never escalate to a big AI (fix87: fullscreen asked for a
+    # sanctioned-CLI handoff and its pending confirm then
+    # hijacked later commands).  Definite referent or a
+    # presentation-state word means manipulation, not creation.
+    _manipulation = bool(re.search(
+        r"\b(?:make|create|generate|banao)\s+(?:the|this|that|"
+        r"ye|yeh|wo|woh)\s+(?:video|image|photo|tasveer|reel|"
+        r"song|music)\b", low)) or (
+        bool(re.search(
+            r"\b(?:full\s?screen|bigger|smaller|louder|quieter|"
+            r"brighter|darker)\b", low))
+        and not re.search(
+            r"\b(?:a|an|new)\s+(?:\w+\s+){0,2}?"
+            r"(?:video|image|photo|tasveer)\b", low))
+    if not _manipulation and re.search(
+            r"\b(generate|banao|make|create)\b.*\b(video|"
+            r"image|photo|tasveer)\b", low):
         p.intent, p.confidence = "escalation", 0.85
         p.slots["goal"] = clean
         p.slots["kind"] = "video_gen" if "video" in low \

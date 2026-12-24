@@ -869,7 +869,7 @@ class PycawAudioBackend:
                     f"{media.title} by {media.artist} "
                     f"({media.source_app})")
         if action not in ("play", "pause", "next", "previous",
-                          "seek_back", "seek_forward"):
+                          "seek_back", "seek_forward", "seek_to"):
             shown = action[:40] if isinstance(action, str) \
                 else type(action).__name__
             raise ValueError(f"unknown media action {shown!r}")
@@ -907,7 +907,7 @@ class PycawAudioBackend:
                    else ""))
             err.retryable = False
             raise err
-        if action in ("seek_back", "seek_forward"):
+        if action in ("seek_back", "seek_forward", "seek_to"):
             return self._media_seek(session, action, text, before)
 
         def landed(media):
@@ -1066,13 +1066,16 @@ class PycawAudioBackend:
             raise ValueError("seek needs 1..3600 seconds")
         pos = _finite_number(getattr(before, "position_s", None)) \
             if before is not None else None
-        if pos is None or pos < 0:
+        if action != "seek_to" and (pos is None or pos < 0):
             raise SurfaceUnavailable(
                 "media session reports no timeline position; "
                 "cannot seek relative to an unknown position")
         dur = _finite_number(getattr(before, "duration_s", None))
-        target = pos - secs if action == "seek_back" \
-            else pos + secs
+        # seek_to is absolute ("seek to one minute"): the target
+        # is the named position, verified by the same timeline
+        # read-back as a relative seek (fix87).
+        target = secs if action == "seek_to" else \
+            pos - secs if action == "seek_back" else pos + secs
         target = max(0.0, target)
         if dur is not None and dur > 0:
             target = min(target, dur)
