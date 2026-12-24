@@ -246,8 +246,8 @@ def _pointer_near(a, b, tol=5) -> bool:
 
 
 def wait_pointer_parked(sample_fn=None, sleep_fn=None,
-                        timeout_s: float = 2.5,
-                        stable_samples: int = 3,
+                        timeout_s: float = 4.0,
+                        stable_samples: int = 9,
                         interval_s: float = 0.12):
     """(position, parked, samples): re-baseline the real
     pointer immediately before a command is injected.
@@ -256,7 +256,8 @@ def wait_pointer_parked(sample_fn=None, sleep_fn=None,
     a pointer that moved during it (user hand, another agent,
     an app warp) is an external pre-command move, not a move
     JARVIS made while acting.  Sampling until the pointer is
-    parked (stable across consecutive samples) and using that
+    parked (stable ~1s across consecutive samples; a brief
+    mid-glide pause is not parked) and using that
     as the submit baseline means only movement inside the
     JARVIS command window is ever attributed to the command.
     A pointer still gliding at the bound is reported

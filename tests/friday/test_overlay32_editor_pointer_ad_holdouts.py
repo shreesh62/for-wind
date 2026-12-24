@@ -138,7 +138,8 @@ def test_only_jarvis_owned_occluders_may_minimize():
 def test_wait_pointer_parked_rebaselines_after_external_glide():
     samples = iter([[100, 100], [300, 260], [520, 430],
                     [640, 520], [641, 520], [640, 521],
-                    [640, 520]])
+                    [640, 520], [641, 521], [640, 520],
+                    [640, 521], [641, 520], [640, 520]])
     pos, parked, seen = harness.wait_pointer_parked(
         sample_fn=lambda: next(samples),
         sleep_fn=lambda _s: None, timeout_s=5)
@@ -454,3 +455,14 @@ def test_next_real_track_no_ad_neighbour():
     ])
     out = _surface(audio).media_control("next")
     assert "Rain Interlude" in out
+
+
+def test_wait_pointer_parked_brief_pause_not_parked():
+    # 0.24s pause mid-glide then moves again: not parked there.
+    samples = iter([[208, 705]] * 3 + [[260, 881]] * 12)
+    pos, parked, seen = harness.wait_pointer_parked(
+        sample_fn=lambda: next(samples),
+        sleep_fn=lambda _s: None, timeout_s=5)
+    assert parked is True
+    assert harness._pointer_near(pos, [260, 881], 2)
+    assert len(seen) > 3
