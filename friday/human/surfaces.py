@@ -8021,6 +8021,156 @@ class DesktopSurface:
                     and dur - pos <= 20 + elapsed)
 
     @staticmethod
+    def _attempts_diagnostic(notes) -> str:
+        """Earlier ladder rungs as history, not as a second
+        verdict beside the verified end state.
+
+        The raw notes quote states that no longer hold
+        ("still playing", "playback paused", an exception
+        naming the opposite state); left verbatim beside
+        "evidence: playback paused: X (verified)" they were
+        re-read downstream as the final state and turned a
+        verified pause/resume into a non-idempotent error.
+        Past-tense them and drop failure-report wording,
+        keeping what was tried and why it did not land."""
+        summary = "; ".join(str(n) for n in notes or [])[:1600]
+        replacements = {
+            "playback playing": "playback was playing then",
+            "playback paused": "playback was paused then",
+            "still playing": "remained playing then",
+            "still paused": "remained paused then",
+            "unverified": "unconfirmed",
+            "error:": "cause:",
+            "failed": "did not land",
+            "failure": "non-landing",
+        }
+        # Single pass, longest first: replacement text must
+        # never be rescanned for the phrase it replaced.
+        pattern = re.compile(
+            "|".join(re.escape(old) for old in sorted(
+                replacements, key=len, reverse=True)),
+            re.IGNORECASE)
+        summary = pattern.sub(
+            lambda match: replacements[
+                match.group(0).lower()], summary)
+        return f" [attempts: {summary}]" if summary else ""
+
+    def _final_transport_proof(self, audio, action, media,
+                               prefer_app=""):
+        """(proven, note, final_media): the last read-back
+        decides pause/resume, not the attempt history.
+
+        Proven means the requested flag AND its timeline
+        shape: paused with the position frozen across
+        samples, or playing with the position advancing
+        (wrap/restart, queue successor, or at end-of-track
+        all count).  No reported timeline leaves the flag
+        proof standing (proven, note says so).  A wrong
+        flag, a frozen playing position, or a paused flag
+        whose position keeps advancing is not proven --
+        the caller errors honestly instead of claiming the
+        end state, however many earlier rungs were tried.
+        ``media`` may be the just-verified sample; fresh
+        samples are read here so the proof is final."""
+        want_playing = action == "play"
+        first = self._safe_now_playing(
+            audio, prefer_app=prefer_app)
+        if first is None or not (
+                getattr(first, "title", "") or "").strip():
+            # No titled final sample: the caller's own
+            # verified sample / backend proof stands; this
+            # check neither confirms nor contradicts it.
+            return True, "", media
+        if bool(first.playing) != want_playing:
+            return False, (
+                f"final read-back still "
+                f"{'playing' if first.playing else 'paused'}: "
+                f"{self._pause_label(first)}"), first
+        first_pos = self._finite_number(
+            getattr(first, "position_s", None))
+        if first_pos is None:
+            return True, (
+                f"{'playing' if want_playing else 'paused'} "
+                "state verified in final read-back "
+                "(no timeline reported)"), first
+        last = first
+        for _attempt in range(10):
+            self._sleep(0.35)
+            current = self._safe_now_playing(
+                audio, prefer_app=prefer_app)
+            if current is None or not (
+                    getattr(current, "title", "")
+                    or "").strip():
+                continue
+            last = current
+            if bool(current.playing) != want_playing:
+                return False, (
+                    f"final read-back still "
+                    f"{'playing' if current.playing else 'paused'}"
+                    f": {self._pause_label(current)}"), current
+            pos = self._finite_number(
+                getattr(current, "position_s", None))
+            if pos is None:
+                continue
+            same = self._media_key(current) == \
+                self._media_key(first)
+            if not want_playing:
+                if same and pos > first_pos + 0.5:
+                    return False, (
+                        "final read-back paused flag but "
+                        f"position advancing ({first_pos:.0f}s "
+                        f"-> {pos:.0f}s): "
+                        f"{self._pause_label(current)}"), current
+                if same:
+                    return True, (
+                        "paused and position frozen in final "
+                        f"read-back ({pos:.0f}s)"), current
+                # Identity changed to another paused item:
+                # pause-any is still satisfied, judged on
+                # the new item's own frozen sample next.
+                first, first_pos = current, pos
+                continue
+            if not same:
+                if self._media_insertion_reason(
+                        current, previous=first):
+                    return False, (
+                        "final read-back landed on insertion "
+                        f"playback: {self._pause_label(current)}"
+                    ), current
+                return True, (
+                    "playing and queue advanced in final "
+                    f"read-back to {self._pause_label(current)}"
+                ), current
+            if pos > first_pos + 0.15:
+                return True, (
+                    "playing and advancing in final read-back "
+                    f"({first_pos:.0f}s -> {pos:.0f}s)"), current
+            if pos < first_pos - 2:
+                return True, (
+                    "playing, position wrapped/restarted in "
+                    f"final read-back ({first_pos:.0f}s -> "
+                    f"{pos:.0f}s)"), current
+            duration = self._finite_number(
+                getattr(current, "duration_s", None))
+            if duration and pos >= float(duration) - 1.5:
+                return True, (
+                    "playing at end of track in final "
+                    f"read-back ({pos:.0f}s/"
+                    f"{float(duration):.0f}s)"), current
+        if want_playing:
+            return False, (
+                "final read-back playing flag but position "
+                f"frozen at {first_pos:.0f}s across bounded "
+                f"samples: {self._pause_label(last)}"), last
+        # Paused samples never produced a comparable second
+        # position (identity kept changing / timeline
+        # glitches) and never showed advancement: the flag
+        # proof stands, unconfirmed by timeline.
+        return True, (
+            "paused state verified in final read-back "
+            "(timeline unconfirmed)"), last
+
+    @staticmethod
     def _pause_label(media) -> str:
         if media is None:
             return "no media session playing"
@@ -8108,6 +8258,27 @@ class DesktopSurface:
         app_clicked_unknown = False
 
         def finish(media, how):
+            # Final read-back decides: paused + frozen is
+            # success however earlier rungs read; a final
+            # playing / advancing sample is an honest error,
+            # never evidence beside attempt diagnostics.
+            # Proven-no-session endings have no final sample
+            # to judge and keep their own proof.
+            final_note = ""
+            if media is not None and "no media session" \
+                    not in how and "session ended" not in how:
+                proven, final_note, final_media = \
+                    self._final_transport_proof(
+                        audio, "pause", media, prefer_app="")
+                if not proven:
+                    raise SurfaceUnavailable(
+                        "pause could not be verified: "
+                        f"{final_note}; attempts: "
+                        f"{'; '.join(notes)}")
+                if final_media is not None and (
+                        getattr(final_media, "title", "")
+                        or "").strip():
+                    media = final_media
             label = self._pause_label(media)
             foreground = ""
             if media is not None and (
@@ -8128,22 +8299,16 @@ class DesktopSurface:
                         "not complete (structured playback "
                         "proof stands)")
             result = (f"evidence: playback paused: {label} "
-                      f"({how})")
+                      f"({how}"
+                      + (f"; {final_note}" if final_note
+                         else "") + ")")
             extra = [item for item in paused_labels
                      if item != label]
             if extra:
                 result += "; also paused: " + ", ".join(extra)
             if foreground:
                 result += foreground
-            if notes:
-                # Attempt history without wording that reads
-                # as a failure report beside the proof.
-                summary = "; ".join(notes)[:500]
-                summary = summary.replace(
-                    "unverified", "unconfirmed").replace(
-                    "error:", "cause:").replace(
-                    "failed", "did not land")
-                result += f" [attempts: {summary}]"
+            result += self._attempts_diagnostic(notes)
             return result
 
         for _round in range(5):
@@ -8550,6 +8715,31 @@ class DesktopSurface:
         def finish(current, how):
             note = self._verify_transport(
                 audio, action, target, prefer_app=prefer)
+            if not (note.startswith("resume verified")
+                    or note.startswith(
+                        "playing state verified")):
+                # Final read-back decides, with a longer
+                # bounded advancing window than the first
+                # check: playing + advancing (or wrap /
+                # successor / end / no timeline) is success
+                # however earlier rungs read; frozen playing
+                # or a wrong-flag final sample is an honest
+                # error, never evidence beside diagnostics.
+                proven, final_note, final_media = \
+                    self._final_transport_proof(
+                        audio, action, current,
+                        prefer_app=prefer)
+                if not proven:
+                    raise SurfaceUnavailable(
+                        f"{action} could not be verified: "
+                        f"{final_note}; attempts: "
+                        f"{'; '.join(notes)}")
+                if final_note:
+                    note = final_note
+                if final_media is not None and (
+                        getattr(final_media, "title", "")
+                        or "").strip():
+                    current = final_media
             self._vision_after_transport(
                 audio, action, prefer_app=prefer)
             foreground = self._foreground_media_final(
@@ -8561,8 +8751,7 @@ class DesktopSurface:
             if note or foreground:
                 result += (f" ({note}{foreground})"
                            if note else foreground)
-            if notes:
-                result += f" [attempts: {'; '.join(notes)}]"
+            result += self._attempts_diagnostic(notes)
             return result
 
         # Already in the requested state on the target track.
@@ -9810,7 +9999,12 @@ class DesktopSurface:
                      or "").lower()
         tried = 0
         state = self._escape_state()
-        for ctrl, title, artist, confidence, double in rows:
+        rows = list(rows or [])
+        row_index = 0
+        while row_index < len(rows):
+            ctrl, title, artist, confidence, double = \
+                rows[row_index]
+            row_index += 1
             if tried >= 3 or self._clock() > deadline:
                 break
             row_key = (" ".join(self._norm_words(title)),
@@ -9938,6 +10132,53 @@ class DesktopSurface:
                         f"{how} jump resumed on different "
                         f"track {media.title} by "
                         f"{media.artist}")
+            # A failed row may have opened a detail page:
+            # the remaining rows are then stale controls
+            # from the previous surface, and clicking them
+            # dies on the detail page instead of escaping.
+            # Rescan and replace them with the live
+            # surface's different-track rows (bounded by
+            # the same tried cap); an incomplete scan with
+            # no detail shape keeps the remaining rows.
+            if tried < 3 and self._clock() <= deadline:
+                try:
+                    _win, fresh_elements = \
+                        self._spotify_elements(
+                            deadline=deadline, cap=2000)
+                except TaskCancelled:
+                    raise
+                except Exception as exc:
+                    _record_error(
+                        self, "last_media_surface_error",
+                        "_activate_queue_rows", exc)
+                    fresh_elements = []
+                detail = self._non_track_detail_shape(
+                    fresh_elements,
+                    f"{title} by {artist}" if artist
+                    else title)
+                fresh_rows = self._queue_track_rows(
+                    fresh_elements, before) \
+                    if fresh_elements else []
+                remaining_keys = {
+                    (" ".join(self._norm_words(r[1])),
+                     " ".join(self._norm_words(r[2])))
+                    for r in rows[row_index:]}
+                fresh_keys = {
+                    (" ".join(self._norm_words(r[1])),
+                     " ".join(self._norm_words(r[2])))
+                    for r in fresh_rows}
+                if detail or (fresh_rows and
+                              not remaining_keys
+                              <= fresh_keys):
+                    rows = rows[:row_index] + [
+                        r for r in fresh_rows
+                        if (" ".join(
+                            self._norm_words(r[1])),
+                            " ".join(
+                                self._norm_words(r[2])))
+                        not in state["rows"]]
+                    if detail and not fresh_rows:
+                        break
         return None, f"{how} rows tried={tried} none verified"
 
     def _play_button_followup(self, audio, before, action,
@@ -9956,6 +10197,13 @@ class DesktopSurface:
                 raise
             _record_error(self, "last_media_surface_error",
                           "_play_button_followup", exc)
+            return None
+        if self._non_track_detail_shape(
+                elements,
+                f"{title} by {artist}" if artist else title):
+            # Episode/show detail page: its Play resumes
+            # the non-track item, never the different
+            # track this escape is trying to reach.
             return None
         want = {"play", "resume"}
         if title:
@@ -10324,14 +10572,36 @@ class DesktopSurface:
         state["queries"].add(artist.lower())
         if self._clock() > deadline:
             return None, "search-context: deadline"
-        try:
-            self._spotify_navigate_search_box(
-                artist, deadline=deadline)
-        except Exception as exc:
-            return None, f"search-context navigate failed: {_exc_note(exc)}"
+        # Focused typing with read-back first; "search text
+        # did not land" / empty placeholder with no results
+        # shape moves to alternate navigation (search URI,
+        # then quick-search overlay) with the same anchor
+        # instead of consuming it on one failed route.
+        nav_notes = []
+
+        def search_landed(elements):
+            if self._queue_track_rows(elements, before):
+                return True
+            norm_artist = " ".join(
+                self._norm_words(artist))
+            return any(
+                " ".join(self._norm_words(
+                    self._element_name(ctrl)))
+                .startswith(norm_artist)
+                for ctrl in elements or []
+                if self._element_name(ctrl))
+
+        method = self._navigate_search_alternates(
+            artist, deadline, nav_notes,
+            ("search_box", "search_uri", "ctrl_k"),
+            success=search_landed)
         self._sleep(0.9)
         media, note = self._context_rows_jump(
             audio, before, deadline, "search-artist")
+        note = "; ".join(
+            nav_notes + [note] if nav_notes else [note])
+        if media is None and method == "ctrl_k":
+            self._ensure_quick_search_closed()
         if media is not None:
             return media, note
         # Search surface may show only the artist card:
@@ -10526,11 +10796,39 @@ class DesktopSurface:
             return None, f"quick-context: open failed {_exc_note(exc)}"
         self._spotify_quick_search_open = True
         self._sleep(0.5)
+        # Focus the overlay box and replace any leftover
+        # query, with typed read-back: typing at whatever
+        # page sits behind the overlay (an episode detail
+        # page, focus elsewhere) is how the anchor query
+        # silently never landed and the bands/highlight
+        # belonged to an earlier search.
+        box = self._wait_for_spotify_search_box(
+            timeout_polls=6, deadline=deadline)
         try:
-            self.type_text(None, query)
-        except Exception as exc:
+            typed_state = self._focus_and_type_search(
+                box, query, deadline)
+        except TaskCancelled:
             self._ensure_quick_search_closed()
-            return None, f"quick-context: type failed {_exc_note(exc)}"
+            raise
+        except Exception as exc:
+            # Typing proved wrong: alternate navigation
+            # (page search box, then search URI) with the
+            # same anchor instead of dying on this route.
+            self._ensure_quick_search_closed()
+            notes = [
+                f"quick-context type did not land: "
+                f"{_exc_note(exc)}"]
+            method = self._navigate_search_alternates(
+                query, deadline, notes,
+                ("search_box", "search_uri"),
+                success=lambda els: bool(
+                    self._queue_track_rows(els, before)))
+            if method:
+                media, note = self._context_rows_jump(
+                    audio, before, deadline,
+                    "search-artist")
+                return media, "; ".join(notes + [note])
+            return None, "; ".join(notes)
         self._sleep(0.9)
         try:
             _window, elements = self._spotify_elements(
@@ -10560,20 +10858,88 @@ class DesktopSurface:
             break
         if chosen is None:
             self._ensure_quick_search_closed()
+            if typed_state != "match":
+                # No different band and the typed query was
+                # never read back: the typing may not have
+                # landed at all.  Alternate navigation with
+                # the same anchor before giving up on it.
+                notes = [
+                    f"quick-context {query!r}: no different "
+                    f"track band in {len(bands)} bands, "
+                    "typed query unconfirmed"]
+                method = self._navigate_search_alternates(
+                    query, deadline, notes,
+                    ("search_box", "search_uri"),
+                    success=lambda els: bool(
+                        self._queue_track_rows(els, before)))
+                if method:
+                    media, note = self._context_rows_jump(
+                        audio, before, deadline,
+                        "search-artist")
+                    return media, "; ".join(notes + [note])
+                return None, "; ".join(notes)
             return None, (
                 f"quick-context {query!r}: no different "
                 f"track band in {len(bands)} bands")
         index, title, artist = chosen
         # Highlight starts on the first result; Down moves
-        # it.  Re-scan selection when readable: if a
-        # selected element names a different row, refuse
-        # rather than play whatever is highlighted.
+        # it.  Re-scan selection when readable.  A mismatch
+        # is corrected, not died on: navigate Up/Down from
+        # the band selection actually sits on, bounded,
+        # and if the highlight ends on a different
+        # genuinely-different track band, play that band
+        # (the goal is a different track, not this row).
+        # Only a highlight stuck on a same-base / non-track
+        # band refuses -- never play whatever is highlighted
+        # blind.
+        def selected_band(elements_):
+            bands_ = self._overlay_bands(elements_)
+            for pos, band in enumerate(bands_):
+                if any(self._element_selected(it[0])
+                       for it in band["items"]):
+                    return pos, band, [
+                        it[1] for it in band["items"]
+                        if self._element_selected(it[0])]
+            names_ = [
+                self._element_name(ctrl)
+                for ctrl in elements_ or []
+                if self._element_selected(ctrl)
+                and self._element_name(ctrl)]
+            for pos, band in enumerate(bands_):
+                band_title, _a, _k = \
+                    self._quick_band_identity(band)
+                if any(
+                        " ".join(self._norm_words(band_title))
+                        in " ".join(self._norm_words(name))
+                        for name in names_):
+                    return pos, band, names_
+            return None, None, names_
+
         try:
             for _step in range(index):
                 if self._clock() > deadline:
                     break
                 self.press_key("Down")
                 self._sleep(0.12)
+            for _correction in range(3):
+                _window, elements = self._spotify_elements(
+                    deadline=deadline, cap=2600)
+                pos, band, selected_names = \
+                    selected_band(elements)
+                if pos is None or pos == index:
+                    break
+                delta = index - pos
+                key = "Down" if delta > 0 else "Up"
+                for _step in range(min(abs(delta), 14)):
+                    if self._clock() > deadline:
+                        break
+                    self.press_key(key)
+                    self._sleep(0.12)
+            else:
+                _window, elements = self._spotify_elements(
+                    deadline=deadline, cap=2600)
+                pos, band, selected_names = \
+                    selected_band(elements)
         except TaskCancelled:
             self._ensure_quick_search_closed()
             raise
@@ -10581,21 +10947,31 @@ class DesktopSurface:
             self._ensure_quick_search_closed()
             return None, (
                 f"quick-context: highlight failed {_exc_note(exc)}")
-        try:
-            _window, elements = self._spotify_elements(
-                deadline=deadline, cap=2600)
-            selected_names = [
-                self._element_name(ctrl)
-                for ctrl in elements or []
-                if self._element_selected(ctrl)
-                and self._element_name(ctrl)]
-        except Exception as exc:
-            if isinstance(exc, TaskCancelled):
-                raise
-            _record_error(self, "last_media_surface_error",
-                          "_spotify_quick_search_context_jump", exc)
-            selected_names = []
-        if selected_names and not any(
+        if pos is not None and pos != index and \
+                band is not None:
+            band_title, band_artist, band_kind = \
+                self._quick_band_identity(band)
+            if band_title and band_kind in ("", "track") \
+                    and not (band_kind == ""
+                             and not band_artist) \
+                    and self._base_title_key(
+                        band_title, band_artist) != \
+                    self._base_title_key(
+                        before.title, before.artist):
+                # Highlight is verifiably on another
+                # different track: adopt it.
+                title, artist, index = \
+                    band_title, band_artist, pos
+                state["rows"].add((
+                    " ".join(self._norm_words(title)),
+                    " ".join(self._norm_words(artist))))
+            else:
+                self._ensure_quick_search_closed()
+                return None, (
+                    "quick-context: highlight not on chosen "
+                    f"row {title!r} after correction "
+                    f"(selected {selected_names[:2]!r})")
+        elif selected_names and pos is None and not any(
                 self._base_title_key(name) ==
                 self._base_title_key(title, artist)
                 or " ".join(self._norm_words(title)) in
@@ -11238,9 +11614,16 @@ class DesktopSurface:
                 f"{before.artist}"
                 f"{', remembered identity' if remembered else ''})"
                 f"{self._short_item_note(media)}"
-                f"{'; ' + queue_note if queue_note else ''}"
                 f"{overlay_note}"
-                f"{foreground}; {self.last_vision_evidence})")
+                f"{foreground})"
+                # Escape/vision history is diagnostics beside
+                # the verified landing, not a second verdict:
+                # earlier phases quote failures and opposite
+                # states that no longer hold.
+                + self._attempts_diagnostic(
+                    [n for n in (queue_note,
+                                 self.last_vision_evidence)
+                     if n]))
 
         def try_queue_jump(force=False):
             """Bounded queue/context escape once versions are
@@ -12023,12 +12406,11 @@ class DesktopSurface:
             notes = [n for n in (
                 getattr(self, "_spotify_identity_note", ""),
                 self.last_vision_evidence) if n]
-            if notes and result.startswith("evidence:"):
-                return ("evidence: " + "; ".join(notes)
-                        + " | "
-                        + result[len("evidence:"):].strip())
-            return result + " (" + "; ".join(notes) + ")" \
-                if notes else result
+            # Identity/vision history (an earlier non-track
+            # landing, a refused gate) is diagnostics beside
+            # the verified exact playback, never a prefix
+            # that re-reads as the final state.
+            return result + self._attempts_diagnostic(notes)
         finally:
             # Tell the guard where our clicks actually landed
             # so it restores our landing, yet still respects a
@@ -12839,11 +13221,18 @@ class DesktopSurface:
         if media is not None:
             return media
         # Opening landed on an episode/show item: its page
-        # Play would only resume that item.  Pause it and
-        # let the caller choose another row/context.
+        # Play would only resume that item, playing or
+        # paused.  Pause it if it started and let the
+        # caller re-enter search / choose another row.
+        landed = self._safe_now_playing(audio)
+        if landed is not None and \
+                self._media_key(landed) != before_key and \
+                self._media_non_track_reason(landed, query):
+            self._pause_wrong_non_track(
+                audio, landed, before_key)
+            return None
         if self._pause_wrong_non_track(
-                audio, self._safe_now_playing(audio),
-                before_key):
+                audio, landed, before_key):
             return None
         try:
             if not self._click_main_play_button(
@@ -12871,8 +13260,10 @@ class DesktopSurface:
         presence scan.  Re-entering that layer three rounds
         cannot fix it.  The presence scan already proved
         exact title+artist rows; activate those controls
-        directly (invoke -> double-click -> open+Enter),
-        verified by the same settled playback poll.  Exact
+        directly (Play-control invoke, else row double-click
+        -> invoke -> open+Enter: invoking a plain row merely
+        opens its detail page), verified by the same settled
+        playback poll.  Exact
         candidates only, verified-wrong excluded, overlay
         hints mean no blind page activation."""
         if self._overlay_hints_present(elements):
@@ -12898,7 +13289,9 @@ class DesktopSurface:
         ranked.sort(key=lambda c: c[:2], reverse=True)
         for _score, _neg, ctrl, is_play, name, _key in \
                 ranked[:3]:
-            for mode in ("invoke", "double", "open"):
+            modes = ("invoke",) if is_play else \
+                ("double", "invoke", "open")
+            for mode in modes:
                 self._check_cancelled()
                 if self._clock() >= deadline:
                     return None
@@ -12998,6 +13391,29 @@ class DesktopSurface:
                     break  # verified wrong; next candidate
                 notes.append(
                     f"direct {mode}: started nothing")
+                # Started nothing may mean the activation
+                # merely opened a detail page: the controls
+                # in this scan are then stale, and further
+                # modes/candidates from it activate the
+                # detail page, not the search results.  Bail
+                # to the caller, which re-enters search.
+                try:
+                    _win, fresh = self._spotify_elements(
+                        deadline=deadline, cap=2600)
+                except Exception as exc:
+                    if isinstance(exc, TaskCancelled):
+                        raise
+                    fresh = []
+                detail = self._non_track_detail_shape(
+                    fresh, query, current)
+                if detail or (fresh and not
+                               self._exact_rows_present(
+                                   fresh, query, excluded)):
+                    notes.append(
+                        "direct activation left the search "
+                        f"surface ({detail or 'exact rows gone'}"
+                        "); re-entering search")
+                    return None
             # next distinct exact candidate
         return None
 
@@ -13018,8 +13434,16 @@ class DesktopSurface:
         may eat the grace budget before activation starts
         (the deadline is topped up so activation+poll
         always get their bounded slice).  Activation ladder
-        per round: invoke -> coordinate double-click ->
-        open exact row + page main Play.  Exact title+artist
+        per round: auto (exact Play control / double-click /
+        overlay Shift+Enter) -> invoke -> open exact row +
+        page main Play; invoking a plain row first merely
+        opens its detail page.  A surface that is a
+        non-track detail page, or an activation that opened
+        one and started nothing, re-enters search by
+        alternate routes (focused search box with typed
+        read-back, quick-search overlay, search URI),
+        bounded, instead of activating the detail page.
+        Exact title+artist
         candidates only (score >= 140; bare title, wrong
         version and advertisement rows refused), candidates
         verified wrong stay excluded, playback verified by
@@ -13040,14 +13464,69 @@ class DesktopSurface:
         self._spotify_deadline_extended = deadline
         excluded = set(exclude)
         notes = []
-        for round_no in range(3):
+        researches = [0]
+        overlay_research = [False]
+
+        def reenter_search(reason):
+            """Bounded re-entry from a detail / non-search
+            surface; landed method or "".  Each re-entry
+            rotates the route order so a route that did not
+            land is not simply repeated."""
+            if researches[0] >= 2:
+                notes.append(
+                    "re-search bound reached "
+                    f"({reason})")
+                return ""
+            nonlocal deadline
+            deadline = min(
+                max(deadline, self._clock() + 20.0),
+                started + 65.0)
+            self._spotify_deadline_extended = deadline
+            methods = ("search_box", "ctrl_k",
+                       "search_uri")
+            rotate = researches[0] % len(methods)
+            methods = methods[rotate:] + methods[:rotate]
+            researches[0] += 1
+            notes.append(
+                f"re-entering search ({reason})")
+            method = self._navigate_search_alternates(
+                query, deadline, notes, methods,
+                success=lambda els: self._exact_rows_present(
+                    els, query, excluded))
+            overlay_research[0] = method == "ctrl_k"
+            return method
+
+        def surface_left_search(current=None):
+            """Detail shape / exact rows gone on a fresh
+            scan: activation opened a page instead of
+            playing, so the search surface is gone."""
+            try:
+                _win, fresh = self._spotify_elements(
+                    deadline=deadline, cap=2600)
+            except Exception as exc:
+                if isinstance(exc, TaskCancelled):
+                    raise
+                return ""
+            detail = self._non_track_detail_shape(
+                fresh, query,
+                current or self._safe_now_playing(audio))
+            if detail:
+                return detail
+            if fresh and not self._exact_rows_present(
+                    fresh, query, excluded):
+                return "exact rows gone after activation"
+            return ""
+
+        for round_no in range(6):
             self._check_cancelled()
             # Activation+poll always get a bounded slice,
             # however much foreground/promo/slow scans ate;
             # total recovery stays capped.
             if deadline - self._clock() < 10.0:
-                deadline = min(self._clock() + 10.0,
-                               started + 45.0)
+                deadline = min(
+                    self._clock() + 10.0,
+                    started + (65.0 if researches[0]
+                               else 45.0))
                 self._spotify_deadline_extended = deadline
             try:
                 self._ensure_spotify_foreground(
@@ -13105,7 +13584,17 @@ class DesktopSurface:
                     raise
                 notes.append(
                     f"round {round_no} promo: {_exc_note(exc)}")
-            if self._overlay_hints_present(elements):
+            if self._overlay_hints_present(elements) and \
+                    overlay_research[0] and \
+                    self._exact_rows_present(
+                        elements, query, excluded):
+                # This overlay is the re-entered search
+                # surface itself, exact rows highlighted:
+                # activate it (Shift+Enter) instead of
+                # closing it back onto the detail page.
+                self._spotify_quick_search_open = True
+                overlay_research[0] = False
+            elif self._overlay_hints_present(elements):
                 self._spotify_quick_search_open = True
                 if not self._ensure_quick_search_closed(
                         budget_s=6.0):
@@ -13138,15 +13627,29 @@ class DesktopSurface:
                 notes.append(
                     f"round {round_no}: no exact rows on "
                     "live widened scan")
-                break  # live absence is proof; stop
+                # Live absence on a search surface is proof;
+                # absence on a non-track detail page is not
+                # -- the search was never re-entered, its
+                # box sits at the empty placeholder, and
+                # stopping here strands recovery on the
+                # episode page.  Re-enter search boundedly.
+                current = self._safe_now_playing(audio)
+                detail = self._non_track_detail_shape(
+                    elements, query, current)
+                if detail and reenter_search(detail):
+                    continue
+                break
             if deadline - self._clock() < 8.0:
-                deadline = min(self._clock() + 8.0,
-                               started + 45.0)
+                deadline = min(
+                    self._clock() + 8.0,
+                    started + (65.0 if researches[0]
+                               else 45.0))
                 self._spotify_deadline_extended = deadline
             attempted = set()
             round_blocked = False
             direct_tried = False
-            for activation in ("invoke", "auto", "open"):
+            research_needed = ""
+            for activation in ("auto", "invoke", "open"):
                 for _try in range(3):
                     self._check_cancelled()
                     if self._clock() >= deadline:
@@ -13196,6 +13699,16 @@ class DesktopSurface:
                         notes.append(
                             f"round {round_no} {activation} "
                             f"raised: {_exc_note(exc)}")
+                        left = surface_left_search()
+                        if left:
+                            # Raising on a detail page:
+                            # direct activation from the
+                            # stale search scan would drive
+                            # the detail page.  Re-enter
+                            # search instead.
+                            research_needed = left
+                            round_blocked = True
+                            break
                         # The click-scan layer raising in
                         # every mode cannot be fixed by
                         # re-entering it: activate the exact
@@ -13263,8 +13776,21 @@ class DesktopSurface:
                     notes.append(
                         f"round {round_no} {activation}: "
                         "activation started nothing")
+                    left = surface_left_search(current)
+                    if left:
+                        # Activation only opened a detail
+                        # page: escalating modes here drives
+                        # that page (its Play resumes the
+                        # episode).  The candidate is not
+                        # verified wrong; re-enter search
+                        # and retry it there.
+                        research_needed = left
+                        round_blocked = True
                     break  # escalate mode, same candidate
-                if self._clock() >= started + 45.0:
+                if research_needed:
+                    reenter_search(research_needed)
+                    break
+                if self._clock() >= started + 65.0:
                     break
             if not round_blocked:
                 break
@@ -16933,6 +17459,16 @@ class DesktopSurface:
                 elements, query, seen))
             ranked.sort(key=lambda c: c[:2], reverse=True)
             fresh = [c for c in ranked if c[5] not in excluded]
+            if not (fresh and fresh[0][0] >= 140) and \
+                    self._non_track_detail_shape(
+                        elements, query):
+                # Non-track detail page with no exact row:
+                # the best remaining candidate is the
+                # episode/show item itself (demoted, never
+                # exact).  Activating it only re-opens /
+                # resumes the episode; say no candidate so
+                # the caller re-enters search.
+                return None
             if promo_ctrl is not None:
                 if self._dismiss_spotify_promo(
                         deadline, elements=elements):
@@ -17117,6 +17653,13 @@ class DesktopSurface:
         self._dismiss_spotify_promo(deadline)
         window, elements = self._spotify_elements(
             deadline=deadline)
+        if query and self._non_track_detail_shape(
+                elements, query):
+            # Episode/show detail page: its Play resumes
+            # the non-track item, however exactly its
+            # combined title names the requested track.
+            # Recovery re-enters search instead.
+            return False
         if query:
             title_named = False
             try:
@@ -17330,16 +17873,38 @@ class DesktopSurface:
                 "could not be brought to the foreground; not "
                 "typing the search into the foreground app")
 
+    def _typed_query_state(self, box, text: str) -> str:
+        """match / wrong / empty: what the search box itself
+        proves about the typed text.  Empty is not proof the
+        text landed (a detail page's placeholder box reads
+        empty after keystrokes went elsewhere) and not proof
+        it did not (some trees never expose the value) --
+        callers combine it with results-surface evidence and
+        alternate navigation instead of guessing."""
+        if box is None:
+            return "empty"
+        want = " ".join(self._norm_words(text))
+        value = self._search_box_value(box).strip()
+        if not value:
+            return "empty"
+        got = " ".join(self._norm_words(
+            value.replace("+", " ")))
+        return "match" if got == want or want in got \
+            else "wrong"
+
     def _verify_typed_query(self, box, text: str,
-                            deadline=None) -> None:
+                            deadline=None) -> str:
         """Read the search box back after typing.  A readable
         value that is not the typed text proves the keystrokes
         landed elsewhere (or a modal ate them): fail this
         strategy fast instead of scanning stale results.  An
         unreadable/empty value proves nothing either way and
-        candidate verification decides."""
+        candidate verification decides; the state is recorded
+        so recovery can choose alternate navigation when the
+        results surface also shows nothing landed."""
         if box is None:
-            return
+            self._last_search_typed_state = "empty"
+            return "empty"
         want = " ".join(self._norm_words(text))
         last_value = ""
         for attempt in range(5):
@@ -17349,13 +17914,214 @@ class DesktopSurface:
                 got = " ".join(self._norm_words(
                     value.replace("+", " ")))
                 if got == want or want in got:
-                    return
+                    self._last_search_typed_state = "match"
+                    return "match"
             if attempt < 4:
                 self._sleep(0.12)
         if last_value:
+            self._last_search_typed_state = "wrong"
             raise SurfaceUnavailable(
                 "search text did not land in the Spotify "
                 f"search box (box shows {last_value!r})")
+        self._last_search_typed_state = "empty"
+        return "empty"
+
+    def _focus_and_type_search(self, box, text: str,
+                               deadline=None) -> str:
+        """Focus the search box, replace its contents, type,
+        and read the value back; one bounded refocus retry
+        when the read-back proves the typing landed wrong.
+        An empty read-back is not retyped blind (trees that
+        never expose the value would just take the query
+        twice): it is returned for the caller to judge
+        against the results surface / alternate navigation.
+        Foreground must already be verified by the caller:
+        keys never go to a known-background window."""
+        state = "empty"
+        click_refused = []
+        for attempt in range(2):
+            if box is not None:
+                if attempt == 0:
+                    click_refused.append(
+                        self._click_control(
+                            box,
+                            owner_hwnd=self._spotify_hwnd)
+                        is False)
+                try:
+                    set_focus = getattr(
+                        box, "set_focus", None)
+                    if callable(set_focus):
+                        set_focus()
+                except Exception as exc:
+                    if isinstance(exc, TaskCancelled):
+                        raise
+                    _record_error(
+                        self, "last_media_surface_error",
+                        "_focus_and_type_search", exc)
+                if attempt:
+                    # Second route into the box: coordinate
+                    # click after set_focus, in case the
+                    # first click landed on a covering
+                    # detail-page element.
+                    click_refused.append(
+                        self._click_control(
+                            box,
+                            owner_hwnd=self._spotify_hwnd)
+                        is False)
+            if self._ensure_spotify_foreground(
+                    deadline=deadline, force=True) \
+                    == "background":
+                raise SurfaceUnavailable(
+                    "Spotify window went behind another "
+                    "window before the search could be typed")
+            self.press_key("ctrl+a")
+            self.type_text(None, text)
+            try:
+                state = self._verify_typed_query(
+                    box, text, deadline) or "empty"
+            except SurfaceUnavailable:
+                if attempt:
+                    raise
+                state = "wrong"
+            if state in ("match", "empty"):
+                return state
+            # Wrong value proven: refocus and retype once.
+        if box is not None and click_refused and \
+                all(click_refused):
+            raise SurfaceUnavailable(
+                "Spotify search box would not take focus")
+        return state
+
+    @classmethod
+    def _non_track_detail_shape(cls, elements, query="",
+                                current=None) -> str:
+        """Why this surface is a non-track detail page
+        (episode/podcast/show), or "".
+
+        Activation that merely opens a detail page leaves
+        exactly this shape: a kind label ("Podcast
+        Episode"), the combined "<title> by <artist>"
+        heading, the show name, and a search box back at
+        its empty placeholder.  Judging it generally --
+        kind labels and combined-title headings, never a
+        named show -- is how recovery knows to re-enter
+        search instead of activating rows on the detail
+        page or pressing its Play (which would resume the
+        episode)."""
+        names = []
+        for ctrl in elements or []:
+            name = " ".join(str(
+                cls._element_name(ctrl) or "").split())
+            if name:
+                names.append(
+                    (name, cls._element_role(ctrl).lower()))
+        for name, _role in names:
+            words = " ".join(cls._norm_words(name))
+            if words in ("podcast episode", "episode",
+                         "podcast", "podcast show") or \
+                    words.startswith("podcast episode "):
+                return f"detail page kind label {name!r}"
+        if query:
+            want = " ".join(cls._norm_words(query))
+            for name, role in names:
+                if role in ("heading", "header") and \
+                        " ".join(cls._norm_words(name)) == want:
+                    return (
+                        "combined-title detail heading "
+                        f"{name!r}")
+        if current is not None and \
+                cls._media_non_track_reason(current, query):
+            title = " ".join(cls._norm_words(
+                getattr(current, "title", "") or ""))
+            album = " ".join(cls._norm_words(
+                getattr(current, "album", "") or ""))
+            for name, _role in names:
+                words = " ".join(cls._norm_words(name))
+                if title and words == title or \
+                        album and words == album:
+                    return (
+                        "non-track item page for "
+                        f"{current.title!r}")
+        return ""
+
+    def _navigate_search_alternates(
+            self, text, deadline, notes, methods,
+            success=None):
+        """Enter search for ``text`` by alternate routes
+        until one demonstrably lands; method name or "".
+
+        A route lands only on evidence: the typed query
+        read back from the box, or the caller's success
+        shape on the results surface (exact rows, artist
+        card, different-track rows).  "Search text did not
+        land", an empty placeholder box with no results,
+        and a stuck overlay each move to the next route
+        (page search box -> quick-search overlay -> search
+        URI, in the caller's order) instead of consuming
+        the one anchor/query the escape had.  Bounded by
+        the method list and the deadline."""
+        navigators = {
+            "search_box": self._spotify_navigate_search_box,
+            "ctrl_k": self._spotify_navigate_ctrl_k,
+            "search_uri": self._spotify_navigate_search_uri,
+        }
+        for method in methods:
+            self._check_cancelled()
+            if deadline is not None and \
+                    self._clock() > deadline:
+                notes.append(
+                    f"re-search {method}: deadline")
+                break
+            self._last_search_typed_state = ""
+            try:
+                navigators[method](text, deadline=deadline)
+            except TaskCancelled:
+                raise
+            except Exception as exc:
+                notes.append(
+                    f"re-search {method} did not land: "
+                    f"{_exc_note(exc)}")
+                continue
+            self._sleep(0.4)
+            landed = getattr(
+                self, "_last_search_typed_state", "") \
+                == "match"
+            elements = []
+            try:
+                _window, elements = self._spotify_elements(
+                    deadline=deadline, cap=2600)
+            except TaskCancelled:
+                raise
+            except Exception as exc:
+                _record_error(
+                    self, "last_media_surface_error",
+                    "_navigate_search_alternates", exc)
+            if not landed and elements:
+                box = self._find_search_box(elements)
+                landed = self._typed_query_state(
+                    box, text) == "match"
+            if not landed and success is not None:
+                try:
+                    landed = bool(success(elements))
+                except TaskCancelled:
+                    raise
+                except Exception as exc:
+                    _record_error(
+                        self, "last_media_surface_error",
+                        "_navigate_search_alternates", exc)
+            if landed:
+                notes.append(
+                    f"re-search landed via {method}")
+                return method
+            notes.append(
+                f"re-search {method}: typed state "
+                f"{getattr(self, '_last_search_typed_state', '') or 'unknown'}"
+                " and no results shape; trying alternate")
+            if method == "ctrl_k":
+                # Do not leave a query-less overlay covering
+                # the next route's surface.
+                self._ensure_quick_search_closed()
+        return ""
 
     def _overlay_safe_click_point(self, elements):
         """A point inside the media window but outside the
@@ -17668,29 +18434,13 @@ class DesktopSurface:
         if box is None:
             raise SurfaceUnavailable(
                 "no Spotify search box in the accessibility tree")
-        if not self._click_control(
-                box, owner_hwnd=self._spotify_hwnd):
-            raise SurfaceUnavailable(
-                "Spotify search box would not take focus")
-        try:
-            set_focus = getattr(box, "set_focus", None)
-            if callable(set_focus):
-                set_focus()
-        except Exception as exc:
-            if isinstance(exc, TaskCancelled):
-                raise
-            _record_error(self, "last_media_surface_error",
-                          "_spotify_navigate_search_box", exc)
-        if self._ensure_spotify_foreground(
-                deadline=deadline, force=True) == "background":
-            raise SurfaceUnavailable(
-                "Spotify window went behind another window "
-                "before the search could be typed")
-        self.press_key("ctrl+a")
+        # Focus verified by typed read-back, with one
+        # refocus/retype when the first typing did not land
+        # (detail-page placeholder box, focus elsewhere).
         # Typed text keeps real spaces; no URI encoding can
         # turn them into literal '+' in the search box.
-        self.type_text(None, text or query)
-        self._verify_typed_query(box, text or query, deadline)
+        self._focus_and_type_search(
+            box, text or query, deadline)
         self.press_key("Enter")
 
     def _spotify_navigate_search_flat(self, query: str,
@@ -17725,14 +18475,12 @@ class DesktopSurface:
         # fixed sleep; typing into a not-yet-open box is lost.
         box = self._wait_for_spotify_search_box(
             timeout_polls=6, deadline=deadline)
-        if self._ensure_spotify_foreground(
-                deadline=deadline, force=True) == "background":
-            raise SurfaceUnavailable(
-                "Spotify window went behind another window "
-                "before quick search could be typed")
-        self.press_key("ctrl+a")
-        self.type_text(None, query)
-        self._verify_typed_query(box, query, deadline)
+        # Focus the overlay box and replace any leftover
+        # query before typing, read back, refocus/retype
+        # once when it did not land: typing at a detail
+        # page behind a not-yet-focused overlay is how the
+        # query silently never arrives.
+        self._focus_and_type_search(box, query, deadline)
         self._sleep(0.25)
 
     def _spotify_navigate_search_uri(self, query: str,

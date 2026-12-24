@@ -3388,15 +3388,56 @@ class HumanOperator:
             and getattr(obs, "text_truncated", False) is False
 
     @staticmethod
+    def _strip_attempt_diagnostics(text: str) -> str:
+        """Evidence minus its trailing attempt-history bracket.
+
+        A bounded ladder that eventually verifies the end
+        state reports the earlier rungs as diagnostics
+        ("evidence: playback paused: X (verified read-back)
+        [attempts: session pause sent still playing; app
+        control still playing; retry SurfaceUnavailable:
+        playback playing ...]").  Those earlier states are
+        history, not the final read-back: judging the whole
+        string turned a verified pause/resume into a
+        non-idempotent error.  Only the bracketed attempt
+        history is removed; failure wording in the main
+        evidence segment still fails, and a claim that exists
+        only inside the bracket proves nothing."""
+        out = str(text or "")
+        while True:
+            match = _re.search(
+                r"\[\s*(?:earlier\s+)?attempts\s*:", out,
+                _re.IGNORECASE)
+            if not match:
+                return out
+            depth = 0
+            end = -1
+            for index in range(match.start(), len(out)):
+                if out[index] == "[":
+                    depth += 1
+                elif out[index] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        end = index
+                        break
+            if end < 0:
+                return out[:match.start()].rstrip(" ;")
+            out = (out[:match.start()].rstrip(" ;")
+                   + out[end + 1:])
+
+    @staticmethod
     def _explicit_failure_text(text: str) -> bool:
         """Explicit failure wording beside an evidence claim:
         "evidence: playing; error: failed" is a failure report,
-        never proof. "error=unknown" diagnostics are not."""
+        never proof. "error=unknown" diagnostics are not, and
+        neither is failure wording inside the trailing
+        attempt-history bracket of a verified end state."""
+        main = HumanOperator._strip_attempt_diagnostics(text)
         return bool(_re.search(
             r"(\b(error|failed|failure)\s*[:\-]"
             r"|\b(unverified|not sent|not done|"
             r"did not (?:send|complete|finish))\b)",
-            text.lower()))
+            main.lower()))
 
     @staticmethod
     def _verify_os_action(step: RoutineStep, before: Observation,
@@ -3407,7 +3448,15 @@ class HumanOperator:
         match what was asked for."""
         text = _redact_cap(output, 2000) \
             if isinstance(output, str) else ""
-        low = text.lower()
+        # Judge the final read-back segment only: earlier
+        # ladder rungs in the [attempts: ...] bracket report
+        # states that no longer hold (still playing before
+        # the pause landed, still paused before the resume
+        # landed) and must not override the verified end
+        # state beside them.  The full text, diagnostics
+        # included, is what a passing verdict returns.
+        main = HumanOperator._strip_attempt_diagnostics(text)
+        low = main.lower()
         if _re.search(
                 r"\b(muted|unmuted|playing|paused|sent|done|"
                 r"verified|confirmed)\s*=\s*"
@@ -3434,6 +3483,29 @@ class HumanOperator:
                     return False, f"media read-back: {text}"
                 if target == "pause" and "playback playing" in low:
                     return False, f"media read-back: {text}"
+                # Timeline proof in the final segment is not
+                # loosened by stripping attempt history: a
+                # playing flag whose position did not advance
+                # is not resume/next proof, and a paused flag
+                # whose position kept advancing is not pause
+                # proof.  (Frozen beside paused, advancing
+                # beside playing, are the confirming shapes.)
+                if target in ("play", "next", "previous",
+                              "spotify_search_play") and \
+                        _re.search(
+                            r"(position (?:did not|does not|"
+                            r"has not) advance|position frozen|"
+                            r"frozen (?:position|timeline)|"
+                            r"playing flag verified; position)",
+                            low):
+                    return False, (
+                        f"media read-back frozen: {text}")
+                if target == "pause" and _re.search(
+                        r"(position (?:kept |still |is )?"
+                        r"advancing|position advanced while "
+                        r"paused|advancing while paused)", low):
+                    return False, (
+                        f"media read-back not frozen: {text}")
                 if target in ("seek_back", "seek_forward",
                               "seek_to") and \
                         "position" not in low:
@@ -3466,7 +3538,7 @@ class HumanOperator:
                             + r"\s+by\s+"
                             + _re.escape(m.group("artist").strip())
                             + r"\s*(?:\(|;|$)")
-                        if not _re.search(pattern, text,
+                        if not _re.search(pattern, main,
                                           _re.IGNORECASE):
                             return False, (
                                 "exact title+artist not in "
@@ -3545,7 +3617,7 @@ class HumanOperator:
         labelled = _re.findall(
             r"(?:level|volume|brightness)\s*[:=]?\s*"
             r"(\d+(?:\.\d+)?)\s*%?", low)
-        all_numbers = _re.findall(r"\d+(?:\.\d+)?", text)
+        all_numbers = _re.findall(r"\d+(?:\.\d+)?", main)
         # An unrelated number elsewhere in a long read-back
         # (a track number, a year) is not the level.
         numbers = [float(n) for n in labelled] or (
