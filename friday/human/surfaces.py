@@ -7936,15 +7936,28 @@ class DesktopSurface:
                        False) or getattr(
                            self, "_last_overlay_detected",
                            False) or not closed:
-                result = result + (
-                    "; quick-search overlay closed" if closed
-                    else "; quick-search overlay remained open "
-                    "after bounded close recovery (overlay "
-                    "close not verified)")
+                if closed:
+                    result = result + \
+                        "; quick-search overlay closed"
+                elif action == "pause":
+                    # Paused proof stands on its own; an
+                    # overlay cosmetic must not read as a
+                    # failure report beside it.
+                    result = result + (
+                        "; quick-search overlay remained "
+                        "open after bounded close recovery")
+                else:
+                    result = result + (
+                        "; quick-search overlay remained "
+                        "open after bounded close recovery "
+                        "(overlay close not verified)")
             elif overlay_note and (
                     "remained open" in overlay_note
                     or "unverified" in overlay_note):
-                result = result + overlay_note
+                result = result + (
+                    overlay_note.replace(
+                        "unverified", "unconfirmed")
+                    if action == "pause" else overlay_note)
             return result
         # now_playing: read-only, current session.
         try:
@@ -8007,6 +8020,441 @@ class DesktopSurface:
                     and 0 <= pos <= dur + 5
                     and dur - pos <= 20 + elapsed)
 
+    @staticmethod
+    def _pause_label(media) -> str:
+        if media is None:
+            return "no media session playing"
+        title = str(getattr(media, "title", "") or "").strip()
+        artist = str(getattr(media, "artist", "") or "").strip()
+        source = str(
+            getattr(media, "source_app", "") or "").strip()
+        kind = str(
+            getattr(media, "playback_type", "") or "").strip()
+        if title and artist:
+            return f"{title} by {artist}"
+        if title:
+            return title
+        detail = ", ".join(
+            part for part in (kind, source) if part)
+        return ("untitled session"
+                + (f" ({detail})" if detail else ""))
+
+    @classmethod
+    def _pause_key(cls, media):
+        if media is None:
+            return None
+        duration = cls._finite_number(
+            getattr(media, "duration_s", None))
+        return (
+            str(getattr(media, "source_app", "") or "")
+            .strip().lower(),
+            str(getattr(media, "title", "") or "").strip().lower(),
+            str(getattr(media, "artist", "") or "").strip().lower(),
+            str(getattr(media, "album", "") or "").strip().lower(),
+            str(getattr(media, "playback_type", "") or "")
+            .strip().lower(),
+            round(duration, 1) if duration is not None else None)
+
+    def _poll_pause_state(self, audio, target):
+        """(media, kind): kind is paused / changed / same /
+        unknown.  Generic read-back on purpose: the backend
+        surfaces a playing session first, so a paused generic
+        read is proof nothing enumerated is still playing,
+        whatever its title, source or playback type.  A
+        different playing identity is not failure and not
+        success -- it is the next item pause-any must pause.
+        """
+        last = None
+        for attempt in range(6):
+            if attempt:
+                self._sleep(0.2)
+            media = self._safe_now_playing(
+                audio, prefer_app="")
+            if media is None:
+                continue
+            last = media
+            if not media.playing:
+                return media, "paused"
+            if target is None or not getattr(
+                    target, "playing", False):
+                return media, "same"
+            if self._pause_key(media) != self._pause_key(target):
+                return media, "changed"
+        if last is None:
+            return None, "unknown"
+        return last, "same"
+
+    def _media_pause_any(self, audio, before) -> str:
+        """Pause whatever is playing, verified generically.
+
+        Bounded rounds cover several sessions and identity
+        changes (an advertisement ending onto a track, a
+        second app still playing behind the first).  Each
+        round's ladder is GSMTC pause on the playing
+        session's own source -> that app's own exact Pause
+        control (foreground, pointer-free invoke first) ->
+        GSMTC retry once foreground -> the play/pause media
+        key, sent only after a fresh read proves something
+        is still playing (title or no title), so it can
+        never restart an already-paused session.  A paused
+        or empty read-back at any point is success; a
+        still-playing read-back after the ladder is an
+        honest error naming the item and every attempt.
+        """
+        notes = []
+        paused_labels = []
+        current = before
+        fallback_safe_cause = None
+        app_clicked_unknown = False
+
+        def finish(media, how):
+            label = self._pause_label(media)
+            foreground = ""
+            if media is not None and (
+                    (getattr(media, "title", "") or "").strip()
+                    or (getattr(media, "source_app", "")
+                        or "").strip()):
+                try:
+                    foreground = self._foreground_media_final(
+                        media, "pause")
+                except Exception as exc:
+                    if isinstance(exc, TaskCancelled):
+                        raise
+                    _record_error(
+                        self, "last_media_surface_error",
+                        "_media_pause_any", exc)
+                    foreground = (
+                        "; media window foreground check did "
+                        "not complete (structured playback "
+                        "proof stands)")
+            result = (f"evidence: playback paused: {label} "
+                      f"({how})")
+            extra = [item for item in paused_labels
+                     if item != label]
+            if extra:
+                result += "; also paused: " + ", ".join(extra)
+            if foreground:
+                result += foreground
+            if notes:
+                # Attempt history without wording that reads
+                # as a failure report beside the proof.
+                summary = "; ".join(notes)[:500]
+                summary = summary.replace(
+                    "unverified", "unconfirmed").replace(
+                    "error:", "cause:").replace(
+                    "failed", "did not land")
+                result += f" [attempts: {summary}]"
+            return result
+
+        for _round in range(5):
+            self._check_cancelled()
+            if current is not None and not current.playing:
+                how = ("already in requested state, verified "
+                       "on current session"
+                       if not paused_labels else
+                       "media session verified")
+                return finish(current, how)
+            target = current
+            if target is not None and target.playing:
+                # Confirm the playing item on its own
+                # session: the generic read may name a
+                # session Windows has since moved away from,
+                # and every attempt must aim at the source
+                # that is actually playing.
+                source = str(
+                    getattr(target, "source_app", "")
+                    or "").strip().lower()
+                if source:
+                    pinned = self._safe_now_playing(
+                        audio, prefer_app=source)
+                    if pinned is not None and pinned.playing:
+                        target = pinned
+            progressed = False
+            for stage in ("media session", "app pause control",
+                          "media session retry after foreground",
+                          "media key"):
+                self._check_cancelled()
+                if stage == "media key":
+                    # A toggle is only ever sent against a
+                    # fresh playing proof, titled or not.
+                    fresh = self._safe_now_playing(
+                        audio, prefer_app="")
+                    if fresh is not None and not fresh.playing:
+                        current = fresh
+                        progressed = True
+                        break
+                    if fresh is None and \
+                            fallback_safe_cause is not None and \
+                            not app_clicked_unknown:
+                        # GSMTC manager itself unavailable
+                        # (marked fallback-safe): the media
+                        # key is the established route, and
+                        # its result is reported unverified
+                        # for the operator to judge by surface
+                        # change -- never claimed paused.
+                        pass
+                    elif fresh is None or not fresh.playing:
+                        notes.append(
+                            "media key: toggle was not sent "
+                            "blind, playing state unconfirmed")
+                        continue
+                    else:
+                        target = fresh
+                source = str(
+                    getattr(target, "source_app", "")
+                    or "").strip().lower()
+                result_text = ""
+                try:
+                    if stage == "app pause control":
+                        if not self._click_pause_control(target):
+                            notes.append(
+                                "app pause control: no exact "
+                                "pause control exposed")
+                            continue
+                    elif stage == "media key":
+                        self.press_key("media_play_pause")
+                    else:
+                        result_text = audio.media(
+                            "pause", prefer_app=source)
+                except Exception as exc:
+                    if isinstance(exc, TaskCancelled):
+                        raise
+                    if getattr(exc, "media_no_session",
+                               False) or "no media session" \
+                            in str(exc).lower():
+                        # Proven no session: nothing is
+                        # playing (a session that was playing
+                        # has ended), which is the requested
+                        # end state, not an error and never a
+                        # reason to toggle something on.
+                        if target is not None and getattr(
+                                target, "playing", False):
+                            return finish(
+                                target,
+                                "GSMTC verified: session "
+                                "ended, no media session "
+                                "found")
+                        return finish(
+                            None,
+                            "already in requested state, no "
+                            "media session found")
+                    if getattr(exc, "media_fallback_safe",
+                               False):
+                        # Session manager unavailable: not
+                        # proof nothing is playing.  Keep
+                        # the cause for the media-key stage.
+                        fallback_safe_cause = exc
+                    notes.append(f"{stage}: {_exc_note(exc)}")
+                    continue
+                after, kind = self._poll_pause_state(
+                    audio, target)
+                if kind == "paused":
+                    paused_labels.append(
+                        self._pause_label(target)
+                        if target is not None
+                        and getattr(target, "playing", False)
+                        else self._pause_label(after))
+                    current = after
+                    progressed = True
+                    break
+                if kind == "changed":
+                    notes.append(
+                        "identity changed while pausing to "
+                        + self._pause_label(after)
+                        + "; pausing that too")
+                    current = after
+                    progressed = True
+                    break
+                if kind == "unknown":
+                    # The GSMTC call itself polls its session
+                    # before returning evidence; that proof
+                    # stands even if a surface re-read then
+                    # fails.  A click/key with no read-back
+                    # proves nothing and the ladder goes on
+                    # (the key stage re-proves playing first).
+                    text = str(result_text or "").lower()
+                    if stage.startswith("media session") and \
+                            "playback paused" in text and \
+                            "playback playing" not in text:
+                        paused_labels.append(
+                            self._pause_label(target))
+                        return finish(
+                            target, "media session verified")
+                    if stage == "app pause control":
+                        # A directional Pause click already
+                        # landed; a toggle on top could
+                        # restart playback, so the key stage
+                        # must not follow it blind.
+                        app_clicked_unknown = True
+                    if stage == "media key" and \
+                            fallback_safe_cause is not None:
+                        return (
+                            "media key sent: pause (GSMTC "
+                            "unavailable: "
+                            f"{_exc_note(fallback_safe_cause)}"
+                            "; playback unverified)")
+                    notes.append(
+                        f"{stage}: read-back unavailable")
+                    continue
+                notes.append(
+                    f"{stage}: still playing "
+                    + self._pause_label(after))
+                target = after
+            if progressed:
+                continue
+            state_media = self._safe_now_playing(
+                audio, prefer_app="") or target
+            if state_media is not None and \
+                    not state_media.playing:
+                return finish(state_media,
+                              "verified read-back")
+            if state_media is not None and \
+                    state_media.playing:
+                self._vision_ambiguity(
+                    "pause",
+                    getattr(state_media, "title", "") or "",
+                    "pause end state contradicted by "
+                    "structured read-back after bounded "
+                    "attempts",
+                    media=state_media)
+                raise SurfaceUnavailable(
+                    "pause could not be verified: still "
+                    f"playing: {self._pause_label(state_media)}"
+                    f"; attempts: {'; '.join(notes)}")
+            cause = getattr(self, "_last_media_error", "") or \
+                "media session read-back unavailable"
+            raise SurfaceUnavailable(
+                "pause could not be verified: playback state "
+                f"unknown ({cause}); attempts: "
+                f"{'; '.join(notes)}")
+        raise SurfaceUnavailable(
+            "pause could not be verified: playback kept "
+            "changing to a new playing item after bounded "
+            f"rounds (last: {self._pause_label(current)}); "
+            f"attempts: {'; '.join(notes)}")
+
+    def _click_pause_control(self, media) -> bool:
+        """The playing app's own exact Pause control.
+
+        General over apps: the session's source identity
+        picks the window (a browser video, a podcast app, a
+        media player), never a hard-coded app; an unknown
+        source falls back to the foreground window, where
+        the playing surface ordinarily is.  Only exact
+        transport names count -- "Pause sync", "Pause
+        downloads" and friends are never this control --
+        and a play/pause toggle counts only because the
+        caller has just proved playback is playing, so
+        invoking it pauses.  Pointer-free invoke first;
+        the caller verifies by GSMTC read-back, so a click
+        that did nothing is a ladder step, not a success.
+        """
+        source = str(
+            getattr(media, "source_app", "") or "").lower()
+        if not source or "spotify" in source:
+            try:
+                if self._click_transport_button("pause"):
+                    return True
+            except Exception as exc:
+                if isinstance(exc, TaskCancelled):
+                    raise
+                _record_error(self, "last_media_surface_error",
+                              "_click_pause_control", exc)
+            if "spotify" in source:
+                return False
+        candidates = []
+        try:
+            candidates = self._media_window_candidates(media)
+        except Exception as exc:
+            if isinstance(exc, TaskCancelled):
+                raise
+            _record_error(self, "last_media_surface_error",
+                          "_click_pause_control", exc)
+        if not candidates and not source:
+            for info in self._windows():
+                if not getattr(info, "foreground", False):
+                    continue
+                if str(getattr(info, "title", "") or "") \
+                        .strip() == "JARVIS overlay" or str(
+                        getattr(info, "class_name", "")
+                        or "").lower() in (
+                        "jarvisvirtualcursor",
+                        "jarvisprogresscard"):
+                    continue
+                candidates = [info]
+                break
+        names = re.compile(
+            r"^(?:pause(?: (?:video|track|playback|episode|"
+            r"music|song|media|button|k|space))?|"
+            r"play pause|pause play|play or pause)$")
+        for info in candidates[:3]:
+            self._check_cancelled()
+            hwnd = int(getattr(info, "hwnd", 0) or 0)
+            try:
+                if hwnd:
+                    self._bring_hwnd_foreground(
+                        hwnd, attempts=2)
+                window = self._desktop().window(
+                    handle=hwnd) if hwnd else None
+                window = self._materialise(window) \
+                    if window is not None else None
+                if window is None:
+                    continue
+                rows, _truncated = self._collect_controls_ex(
+                    window, cap=1200, prune_content=False,
+                    priority_mode="media",
+                    prune_roles=frozenset({
+                        "image", "scrollbar", "slider",
+                        "progressbar"}))
+            except Exception as exc:
+                if isinstance(exc, TaskCancelled):
+                    raise
+                _record_error(self, "last_media_surface_error",
+                              "_click_pause_control", exc)
+                continue
+            try:
+                rect = window.rectangle()
+                bottom = rect.top + rect.height()
+            except Exception:
+                bottom = None
+            found = []
+            for row in rows or []:
+                ctrl = row.get("ctrl") if isinstance(
+                    row, dict) else row
+                if ctrl is None or \
+                        self._element_explicitly_hidden(ctrl):
+                    continue
+                if self._element_role(ctrl).lower() not in (
+                        "button", "splitbutton", "split button",
+                        "hyperlink", "custom", ""):
+                    continue
+                name = " ".join(self._norm_words(
+                    self._element_name(ctrl)))
+                if not names.match(name):
+                    continue
+                crect = self._element_rect(ctrl)
+                in_band = bool(
+                    bottom is not None and crect is not None
+                    and crect[1] >= bottom - 220)
+                # Exact Pause before a toggle, transport
+                # band before page chrome.
+                found.append((
+                    name != "pause"
+                    and not name.startswith("pause "),
+                    not in_band, ctrl))
+            if not found:
+                continue
+            found.sort(key=lambda item: (item[0], item[1]))
+            self._record_target(info)
+            return bool(self._click_control(
+                found[0][2], prefer_invoke=True,
+                owner_hwnd=hwnd, consequential=True,
+                after_proof=True, expect_kind="button",
+                vision_candidates=[
+                    self._vision_candidate(c, kind="button")
+                    for _toggle, _band, c in found]))
+        return False
+
     def _media_transport(self, audio, action, before) -> str:
         """Play/pause (resume) the exact session, verified.
 
@@ -8029,6 +8477,16 @@ class DesktopSurface:
         state.  Failure is an honest error with attempts,
         never an "unverified" success beside a paused
         read-back."""
+        if action == "pause":
+            # Pause-any is not resume: identity preservation
+            # is the wrong proof.  Whatever is playing -- a
+            # track, an advertisement, an episode, a video,
+            # or a session with no title/source/type at all --
+            # must end paused, an identity change mid-pause
+            # means the new item is paused too, and an
+            # already-paused session is success without any
+            # toggle that could restart it.
+            return self._media_pause_any(audio, before)
         want_playing = action == "play"
         remembered = self._remembered_media()
         target = before

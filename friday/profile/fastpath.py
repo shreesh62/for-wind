@@ -243,7 +243,10 @@ _BUILTIN: List[tuple] = [
     (r"^what(?:'s| is) (?:the )?date(?: today)?$", "tell_date"),
     (r"^(?:take a )?screenshot$", "screenshot"),
     (r"^(?P<action>pause|play|resume|next|previous|skip)"
-     r"(?: the)? (?:music|song|track|playback)$", "media_control"),
+     r"(?: the| this| any| all)? (?:music|song|track|playback|"
+     r"video|episode|podcast|audio|media)"
+     r"(?: or (?:music|video|audio|media))?"
+     r"(?: that(?:'s| is) playing)?$", "media_control"),
     (r"^(?P<action>mute|unmute)(?: the)?(?: volume| sound| audio)?$",
      "volume"),
     (r"^volume (?P<action>up|down)$", "volume"),

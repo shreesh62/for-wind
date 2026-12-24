@@ -1645,10 +1645,11 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
                 "open selected file routine")
     # -- media transport -------------------------------------------
     media = None
-    if re.match(r"(?:pause|stop)(?:\s+(?:the|this|any))?\s*"
-                r"(?:music|song|track|video|playback|reel|spotify)"
-                r"(?:\s+or\s+(?:music|video))?"
-                r"(?:\s+that\s+is\s+playing)?$",
+    if re.match(r"(?:pause|stop)(?:\s+(?:the|this|any|all))?\s*"
+                r"(?:music|song|track|video|playback|reel|spotify|"
+                r"episode|podcast|ad|advertisement|audio|media)"
+                r"(?:\s+or\s+(?:music|video|audio|media))?"
+                r"(?:\s+that(?:'s|\s+is)\s+playing)?$",
                 low):
         media = "pause"
     elif re.match(r"(?:resume|continue|play)(?:\s+(?:the|this))?\s*"

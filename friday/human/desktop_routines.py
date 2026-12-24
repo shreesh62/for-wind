@@ -639,8 +639,11 @@ def _match_spotify_play(raw: str, low: str) -> Optional[DesktopPlan]:
 
 # ------------------------------------------------------------- media
 _MEDIA_PATTERNS = (
-    (r"^(?:pause|stop)(?:\s+(?:the\s+)?(?:music|song|track|"
-     r"playback|playing|spotify|audio))?$", "pause"),
+    (r"^(?:pause|stop)(?:\s+(?:the|this|any|all))?"
+     r"(?:\s+(?:music|song|track|video|playback|playing|"
+     r"spotify|audio|episode|podcast|ad|advertisement|reel|"
+     r"media)(?:\s+or\s+(?:music|video|audio|media))?"
+     r"(?:\s+that(?:'s|\s+is)\s+playing)?)?$", "pause"),
     (r"^(?:play|resume|unpause|continue)(?:\s+the)?\s+"
      r"(?:music|song|track|playback|playing|spotify|audio)$", "play"),
     (r"^(?:next|skip)(?:\s+the)?\s+(?:song|track|one)?$", "next"),

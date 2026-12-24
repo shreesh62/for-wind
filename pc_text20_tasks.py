@@ -3428,6 +3428,222 @@ def redaction_plan(wins, expect_title="",
     return plan
 
 
+def _rect_intersect(a, b):
+    x0, y0 = max(a[0], b[0]), max(a[1], b[1])
+    x1, y1 = min(a[2], b[2]), min(a[3], b[3])
+    return (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else None
+
+
+def target_crop_plan(wins, expect_title="",
+                     expect_title_re: str = "",
+                     screen_rect=None, expect_exe="",
+                     target_hwnd=None) -> dict:
+    """Privacy plan for a target-window crop only.
+
+    The full-desktop plan withholds whenever any exposed
+    neighbour cannot be classified or redacted, even when
+    that neighbour is nowhere near the declared target --
+    sensitive neighbours beside a foreground target cost
+    the whole visual evidence.  A crop reframed to the
+    exact target window establishes privacy differently:
+    the target's identity is verified, its rect is the
+    whole frame, windows below it cannot appear inside an
+    opaque target, and every window above it that overlaps
+    the crop is either shown-safe, JARVIS's own overlay,
+    or blacked out over exactly its overlap (the target's
+    own tab/title band included).  Neighbours outside the
+    crop, below the target, minimised or cloaked are not
+    in the frame and cannot withhold it.
+
+    Fail-closed where the crop itself is concerned: no
+    verified declared target, a transparent/minimised/
+    cloaked/unreadable target, an unusable target or
+    screen rect, or a window above the target whose body
+    needs redaction but whose rect cannot be located
+    (including a malformed/enumeration-error record above
+    the target, whose body could cover the crop) withholds
+    the crop.  The caller retakes bounded times (bringing
+    the target forward / raising it) before giving up, and
+    re-verifies a fresh enumeration before saving, so a
+    sensitive window moving over the crop mid-capture
+    withholds that capture instead of leaking.
+    """
+    plan = {"withhold": True, "rects": [],
+            "redacted_windows": 0, "whole_windows": 0,
+            "band_windows": 0, "occluded_windows": 0,
+            "windows_seen": 0, "reasons": [], "targets": [],
+            "target_visible_fraction": None,
+            "target_rect": None, "target_exe": "",
+            "target_foreground": False, "own_rects": [],
+            "crop_only": True,
+            "declared": bool(
+                _expect_declared(expect_title, expect_title_re)
+                or _expect_exes(expect_exe))}
+    if not plan["declared"] or not isinstance(
+            wins, (list, tuple)) or not wins:
+        plan["reasons"] = ["no declared target crop"]
+        return plan
+    screen = _valid_rect(screen_rect) \
+        if screen_rect is not None else None
+    if screen is None:
+        plan["reasons"] = ["screen rect unusable for crop"]
+        return plan
+    plan["windows_seen"] = len(wins)
+    target = None
+    target_index = None
+    if target_hwnd is not None:
+        for idx, cand in enumerate(wins):
+            if isinstance(cand, dict) and \
+                    cand.get("hwnd") == target_hwnd:
+                target, target_index = cand, idx
+                break
+    if target is None:
+        target = choose_declared_target(
+            wins, expect_title, expect_title_re, expect_exe)
+        if target is not None:
+            for idx, cand in enumerate(wins):
+                if cand is target:
+                    target_index = idx
+                    break
+    if target is None or target_index is None:
+        plan["reasons"] = ["declared target not found"]
+        return plan
+    if target.get("minimized") or target.get("cloaked") or \
+            target.get("transparent") or \
+            target.get("enumeration_error") or \
+            target.get("title_unknown"):
+        plan["reasons"] = ["declared target not showable"]
+        return plan
+    if not target_identity_verified(
+            target, expect_title, expect_title_re, expect_exe):
+        plan["reasons"] = ["declared target identity "
+                           "unverified"]
+        return plan
+    trect = _valid_rect(target.get("rect"))
+    trect = _clip_rect(trect, screen) \
+        if trect is not None else None
+    if trect is None or trect[2] - trect[0] < 80 or \
+            trect[3] - trect[1] < 60:
+        plan["reasons"] = ["declared target rect unusable"]
+        return plan
+    decision = window_redaction(
+        target, expect_title, expect_title_re, screen_rect,
+        expect_exe=expect_exe)
+    if decision["action"] not in ("show", "band"):
+        plan["reasons"] = ["declared target body not "
+                           "showable"]
+        return plan
+    rects, reasons = [], set()
+    occluders, protected = [], []
+    screen_area = _rect_area(screen)
+    if decision["action"] == "band":
+        for piece in decision["rects"]:
+            piece = _rect_intersect(piece, trect)
+            if piece is not None:
+                rects.append(piece)
+        if rects:
+            plan["band_windows"] += 1
+            plan["redacted_windows"] += 1
+            reasons.add(decision["reason"] or
+                        "target tab strip")
+    for win in wins[:target_index]:
+        # Only windows above the target can appear in its
+        # crop.  Everything below an opaque target is
+        # covered by the target itself inside the frame.
+        if not isinstance(win, dict):
+            plan["reasons"] = ["malformed window above "
+                               "target crop"]
+            return plan
+        if win.get("enumeration_error"):
+            plan["reasons"] = ["window enumeration "
+                               "incomplete above target crop"]
+            return plan
+        if win.get("minimized") or win.get("cloaked"):
+            continue
+        rect = _valid_rect(win.get("rect"))
+        overlap = _rect_intersect(rect, trect) \
+            if rect is not None else None
+        if rect is not None and overlap is None:
+            continue  # beside the crop: not in the frame
+        category = _window_category(win)
+        if category == "own" and overlap is not None and \
+                _rect_area(overlap) <= 0.25 * screen_area:
+            protected.append(overlap)
+            plan["own_rects"].append(overlap)
+            continue
+        if win.get("title_unknown"):
+            if overlap is None:
+                plan["reasons"] = [
+                    "unreadable window above target crop "
+                    "rect unusable"]
+                return plan
+            rects.append(overlap)
+            occluders.append(overlap)
+            plan["whole_windows"] += 1
+            plan["redacted_windows"] += 1
+            reasons.add("unreadable window over target crop")
+            continue
+        win_decision = window_redaction(
+            win, expect_title, expect_title_re, screen_rect,
+            expect_exe=expect_exe)
+        if win_decision["action"] == "show":
+            if overlap is not None and category not in (
+                    "shell", "own"):
+                # Shown-safe, but it covers target content:
+                # the visible fraction must say so.
+                occluders.append(overlap)
+            continue
+        if win_decision["action"] == "withhold" or \
+                overlap is None:
+            plan["reasons"] = [
+                "sensitive window above target crop rect "
+                "unusable"]
+            return plan
+        pieces = []
+        for piece in win_decision["rects"]:
+            piece = _rect_intersect(piece, trect)
+            if piece is not None:
+                pieces.append(piece)
+        if not pieces and win_decision["action"] == "whole":
+            pieces = [overlap]
+        # Own overlay pixels inside the overlap are
+        # evidence, not leak: redact around them.
+        exposed = []
+        for piece in pieces:
+            exposed.extend(_exposed_rects(piece, protected))
+        if exposed:
+            rects.extend(exposed)
+            plan["redacted_windows"] += 1
+            plan["whole_windows"
+                 if win_decision["action"] == "whole"
+                 else "band_windows"] += 1
+            if win_decision["reason"]:
+                reasons.add(win_decision["reason"])
+        occluders.append(overlap)
+    area = _rect_area(trect)
+    visible = sum(
+        _rect_area(r) for r in _exposed_rects(
+            trect, list(rects) + occluders))
+    fraction = round(visible / area, 4) if area else 0.0
+    plan.update({
+        "withhold": False, "rects": rects,
+        "reasons": sorted(reasons),
+        "targets": [{
+            "exe": window_app_exe(target)
+                   or str(target.get("exe") or ""),
+            "hwnd": target.get("hwnd"), "rect": trect,
+            "foreground": bool(target.get("foreground")),
+            "visible_fraction": fraction,
+            "exposed_area": visible}],
+        "target_visible_fraction": fraction,
+        "target_rect": trect,
+        "target_exe": window_app_exe(target)
+                      or str(target.get("exe") or ""),
+        "target_foreground": bool(target.get("foreground")),
+        "target_hwnd": target.get("hwnd")})
+    return plan
+
+
 def rects_cover(before_rects, after_rects) -> bool:
     """True when every after-rect is covered by the union of
     the before-rects.  Used to re-verify a capture against a
@@ -3773,8 +3989,15 @@ def virtual_screen_rect() -> Optional[tuple]:
 
 
 def screenshot(path: Path, redact_rects: tuple = (),
-               verify=None, screen_rect=None) -> Optional[str]:
+               verify=None, screen_rect=None,
+               crop_rect=None) -> Optional[str]:
     """Full-desktop PNG via PIL if present. Returns sha256 or None.
+
+    ``crop_rect`` (window coordinates) reframes the saved
+    image to that rect only: redaction is drawn first, the
+    crop is taken in memory, and the full frame never
+    reaches disk, so neighbours outside the crop cannot
+    leak through the saved evidence at all.
 
     Fail closed: any invalid redaction rect, an unreadable or
     inconsistent screen mapping (DPI scale included), a rect that
@@ -3804,6 +4027,10 @@ def screenshot(path: Path, redact_rects: tuple = (),
     rects = [_valid_rect(r) for r in redact_rects]
     if any(r is None for r in rects):
         return withhold()
+    crop = _valid_rect(crop_rect) \
+        if crop_rect is not None else None
+    if crop_rect is not None and crop is None:
+        return withhold()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -3812,11 +4039,12 @@ def screenshot(path: Path, redact_rects: tuple = (),
             pass
         from PIL import ImageDraw, ImageGrab
         img = ImageGrab.grab(all_screens=True)
-        if rects:
+        if rects or crop is not None:
             screen = _valid_rect(screen_rect) \
                 if screen_rect is not None \
                 else virtual_screen_rect()
-            if screen is None and os.name == "nt":
+            if screen is None and (os.name == "nt"
+                                   or crop is not None):
                 return withhold()
             if screen is not None:
                 # Window rects and the captured image can be in
@@ -3846,6 +4074,20 @@ def screenshot(path: Path, redact_rects: tuple = (),
                     return withhold()
                 draw.rectangle([cx0, cy0, cx1 - 1, cy1 - 1],
                                fill=(0, 0, 0))
+            if crop is not None:
+                # Inward rounding: the saved frame is inside
+                # the declared rect, never a pixel of
+                # neighbour beyond its edge.
+                cx0 = math.ceil((crop[0] - ox) * sx)
+                cy0 = math.ceil((crop[1] - oy) * sy)
+                cx1 = math.floor((crop[2] - ox) * sx)
+                cy1 = math.floor((crop[3] - oy) * sy)
+                cx0, cy0 = max(0, cx0), max(0, cy0)
+                cx1 = min(img.width, cx1)
+                cy1 = min(img.height, cy1)
+                if cx1 - cx0 < 40 or cy1 - cy0 < 30:
+                    return withhold()
+                img = img.crop((cx0, cy0, cx1, cy1))
         if verify is not None:
             try:
                 verified = bool(verify())
@@ -4823,6 +5065,33 @@ class Harness:
                 wins, expect_title, expect_title_re,
                 screen_rect=screen, expect_exe=expect_exe,
                 target_hwnd=target_hwnd)
+            crop_only = False
+            full_frame_withheld = bool(plan["withhold"])
+            if declared and plan["withhold"]:
+                # Reframe before withholding: sensitive or
+                # unclassifiable neighbours beside/below the
+                # declared target are not in a target-window
+                # crop, and overlaps above it redact exactly.
+                # Only a crop whose own privacy cannot be
+                # established (unverified/transparent target,
+                # unlocatable sensitive window above it)
+                # still withholds, retaken bounded times by
+                # this same attempt loop.
+                crop_plan = target_crop_plan(
+                    wins, expect_title, expect_title_re,
+                    screen_rect=screen, expect_exe=expect_exe,
+                    target_hwnd=target_hwnd)
+                if not crop_plan["withhold"]:
+                    plan = crop_plan
+                    crop_only = True
+                    if target_hwnd is None:
+                        target_hwnd = plan.get("target_hwnd")
+                    target_win = next(
+                        (w for w in wins
+                         if isinstance(w, dict)
+                         and w.get("hwnd") == target_hwnd),
+                        target_win)
+                    identity_ok = True
             counts = {
                 "redacted_windows": plan["redacted_windows"],
                 "whole_windows": plan["whole_windows"],
@@ -4848,6 +5117,9 @@ class Harness:
                 "privacy_retakes": privacy_retakes,
                 "final_state": bool(final_state),
                 "settled": settled,
+                "crop_only": crop_only,
+                "full_frame_withheld": bool(
+                    full_frame_withheld and crop_only),
                 **bring}
             last_counts = counts
             if plan["withhold"]:
@@ -4917,27 +5189,59 @@ class Harness:
                 continue
             verify_state = {"privacy_failed": False}
 
-            def verify(plan=plan) -> bool:
-                after = redaction_plan(
-                    windows(self._exe_cache, privacy=True),
-                    expect_title, expect_title_re,
-                    screen_rect=virtual_screen_rect(),
-                    expect_exe=expect_exe,
-                    target_hwnd=target_hwnd)
-                ok = not after["withhold"] and \
-                    rects_cover_except(
-                        plan["rects"], after["rects"],
-                        except_rects=(
-                            list(plan.get("own_rects") or [])
-                            + list(after.get("own_rects")
-                                   or [])))
+            def verify(plan=plan, crop_only=crop_only,
+                       target_hwnd=target_hwnd) -> bool:
+                fresh = windows(self._exe_cache, privacy=True)
+                fresh_screen = virtual_screen_rect()
+                if crop_only:
+                    # Re-verify the crop, not the desktop:
+                    # a sensitive neighbour appearing beside
+                    # or below the target is outside the
+                    # saved frame; one moving over the crop,
+                    # or the target itself moving/retitling,
+                    # withholds this capture for a retake.
+                    after = target_crop_plan(
+                        fresh, expect_title, expect_title_re,
+                        screen_rect=fresh_screen,
+                        expect_exe=expect_exe,
+                        target_hwnd=target_hwnd)
+                    ok = not after["withhold"] and \
+                        after.get("target_rect") == \
+                        plan.get("target_rect") and \
+                        rects_cover_except(
+                            plan["rects"], after["rects"],
+                            except_rects=(
+                                list(plan.get("own_rects")
+                                     or [])
+                                + list(after.get("own_rects")
+                                       or [])))
+                else:
+                    after = redaction_plan(
+                        fresh, expect_title, expect_title_re,
+                        screen_rect=fresh_screen,
+                        expect_exe=expect_exe,
+                        target_hwnd=target_hwnd)
+                    ok = not after["withhold"] and \
+                        rects_cover_except(
+                            plan["rects"], after["rects"],
+                            except_rects=(
+                                list(plan.get("own_rects")
+                                     or [])
+                                + list(after.get("own_rects")
+                                       or [])))
                 verify_state["privacy_failed"] = not ok
                 return ok
 
             try:
-                digest = screenshot(
-                    p, redact_rects=tuple(plan["rects"]),
-                    verify=verify, screen_rect=screen)
+                if crop_only:
+                    digest = screenshot(
+                        p, redact_rects=tuple(plan["rects"]),
+                        verify=verify, screen_rect=screen,
+                        crop_rect=plan.get("target_rect"))
+                else:
+                    digest = screenshot(
+                        p, redact_rects=tuple(plan["rects"]),
+                        verify=verify, screen_rect=screen)
             finally:
                 if held_topmost_hwnd is not None:
                     clear_window_topmost(held_topmost_hwnd)
@@ -4946,16 +5250,27 @@ class Harness:
                        "captured_at": round(time.time(), 3),
                        **counts, **validate_screenshot(p)}
                 if declared and plan.get("target_rect"):
-                    rec.update(target_crop_stats(
-                        p, plan["target_rect"], screen))
-                    crop_path = save_target_crop(
-                        p, plan["target_rect"], screen,
-                        self.shots / f"{name}-target.png")
-                    if crop_path is not None:
-                        rec["target_crop_path"] = \
-                            str(crop_path)
-                        rec["target_crop_sha256"] = \
-                            file_sha256(crop_path)
+                    if crop_only:
+                        # The saved frame already is the
+                        # target crop; stats judge it whole.
+                        dims = png_dimensions(p) or (0, 0)
+                        rec.update(target_crop_stats(
+                            p, (0, 0, dims[0], dims[1]),
+                            (0, 0, dims[0], dims[1])))
+                        crop_path = p
+                        rec["target_crop_path"] = str(p)
+                        rec["target_crop_sha256"] = digest
+                    else:
+                        rec.update(target_crop_stats(
+                            p, plan["target_rect"], screen))
+                        crop_path = save_target_crop(
+                            p, plan["target_rect"], screen,
+                            self.shots / f"{name}-target.png")
+                        if crop_path is not None:
+                            rec["target_crop_path"] = \
+                                str(crop_path)
+                            rec["target_crop_sha256"] = \
+                                file_sha256(crop_path)
                     fraction = plan.get(
                         "target_visible_fraction")
                     rec["target_content_visible"] = bool(

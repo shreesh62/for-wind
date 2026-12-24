@@ -863,6 +863,7 @@ class PycawAudioBackend:
                 err.media_fallback_safe = (
                     self.last_media_error
                     == "no media session found")
+                err.media_no_session = err.media_fallback_safe
                 raise err
             return (f"evidence: playback "
                     f"{'playing' if media.playing else 'paused'}: "
@@ -883,6 +884,7 @@ class PycawAudioBackend:
             err.media_fallback_safe = (
                 self.last_media_error
                 == "no media session found")
+            err.media_no_session = err.media_fallback_safe
             raise err
         before = None
         before_error = ""
@@ -909,6 +911,16 @@ class PycawAudioBackend:
             raise err
         if action in ("seek_back", "seek_forward", "seek_to"):
             return self._media_seek(session, action, text, before)
+        if action == "pause" and before is not None and \
+                not before.playing:
+            # Already paused -- advertisement, episode,
+            # video or untitled session alike -- is the
+            # requested end state.  Sending TryPause (or a
+            # toggle) at it risks restarting playback on
+            # players that treat it as play/pause.
+            return (f"evidence: playback paused: "
+                    f"{before.title} by {before.artist} "
+                    "(already in requested state)")
 
         def landed(media):
             """The session landed something new after a skip:
@@ -1000,7 +1012,11 @@ class PycawAudioBackend:
                 session, "try_toggle_play_pause_async", None)
             media = self.media
             want_playing = action == "play"
-            if callable(toggle) and media.title and \
+            # No title requirement: an untitled video/ad
+            # session whose read-back just proved the
+            # opposite state on this exact session is as
+            # safe to toggle as a titled track.
+            if callable(toggle) and \
                     (media.playing is True) != want_playing:
                 try:
                     _run_async(toggle, timeout=4.0)
