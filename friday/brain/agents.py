@@ -462,7 +462,8 @@ class AgentRuntime:
         return True
 
     async def run_goal(self, goal: str,
-                       task_id: Optional[str] = None) -> dict:
+                       task_id: Optional[str] = None,
+                       on_waiting=None) -> dict:
         # A caller-supplied id (the panel task/progress id) is the
         # one identity for this work everywhere; create its
         # checkpoint row under that id instead of minting a
@@ -540,6 +541,11 @@ class AgentRuntime:
                 # must strand it rather than duplicate the work.
                 state["_execute_started"] = True
                 self.store.checkpoint(ref, "plan", state)
+                if self._gui_lock.locked and callable(on_waiting):
+                    try:
+                        on_waiting()
+                    except Exception:
+                        pass
                 async with self._gui_lock:   # GUI serialised, always
                     state["result"] = await self.executor(state["plan"])
                 if not isinstance(state["result"], dict):
@@ -562,6 +568,11 @@ class AgentRuntime:
                 state.pop("result", None)
                 state["_execute_started"] = True
                 self.store.checkpoint(ref, "plan", state)
+                if self._gui_lock.locked and callable(on_waiting):
+                    try:
+                        on_waiting()
+                    except Exception:
+                        pass
                 async with self._gui_lock:
                     state["result"] = await self.executor(
                         state["plan"])

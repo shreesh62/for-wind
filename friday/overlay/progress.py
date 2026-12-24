@@ -836,16 +836,26 @@ class ProgressTracker:
             if not task or task.terminal:
                 return
             clean_detail = safe_text(detail)
-            target_state = state if state in ACTIVE_STATES \
-                and state not in (
-                    "queued", "waiting_approval",
-                    "cancelling") else task.state
+            # "queued" is a real parked state (behind another
+            # task, no surface, paused): callers naming it must
+            # see it, not a stale planning/running card.  It
+            # never overrides a human/pause/cancel park.
+            if state == "queued" and task.state in (
+                    "queued", "planning", "running",
+                    "verifying", "retrying", "repairing"):
+                target_state = "queued"
+            else:
+                target_state = state if state in ACTIVE_STATES \
+                    and state not in (
+                        "queued", "waiting_approval",
+                        "cancelling", "paused") else task.state
             if task.detail == clean_detail and \
                     task.state == target_state:
                 return  # repeated identical note: no churn
             task.detail = clean_detail
             if target_state != task.state:
                 self._set_state(task, target_state)
+                self._refresh_queue_positions_locked()
             self._emit_locked("note", task,
                               {"detail": task.detail,
                                "state": task.state})

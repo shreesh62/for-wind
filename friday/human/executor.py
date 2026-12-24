@@ -1579,6 +1579,7 @@ class HumanOperator:
                 return
             tracker = getattr(self, "progress", None)
             task_id = getattr(self._ctx, "task_id", "")
+            _queued_noted = False
             while True:
                 if self.kill.tripped:
                     yield False
@@ -1608,6 +1609,14 @@ class HumanOperator:
                     continue
                 if self._surface_lock.acquire(timeout=0.1):
                     break
+                if not _queued_noted:
+                    # Concurrent work is visible work: the
+                    # second task's card says queued behind
+                    # the first, not planning forever.
+                    _queued_noted = True
+                    self._emit(
+                        "note", "Queued behind another task",
+                        state="queued")
             try:
                 yield True
             finally:

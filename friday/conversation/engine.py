@@ -432,6 +432,13 @@ class ConversationEngine:
                 self._expired_notes.pop(
                     next(iter(self._expired_notes)), None)
         parsed = self._parse(text)
+        # Task-scoped pause/resume/cancel acts on the live
+        # progress task immediately: it is not a pending-confirm
+        # answer and must not queue behind the task it controls.
+        if parsed.slots.get("task_scope") is True:
+            return self._remember(session, text, self._dispatch(
+                parsed, session=session, source=source,
+                original=text))
         # Medical emergency lane answers immediately, regardless of
         # pending confirm, kill switch, or model presence (C3).
         if parsed.slots.get("answer_intent") == "medical_emergency":
@@ -635,6 +642,51 @@ class ConversationEngine:
         if _whole.intent == "schedule_create" and \
                 _whole.slots.get("when"):
             return None
+        # Remind + remember with no other main clause, either
+        # order: split at the clause boundary and dispatch
+        # BOTH.  The generic decomposition below required a
+        # substantive main clause, so "remind me in 75 seconds
+        # to drink water, and remember that my code word is X"
+        # parsed whole as memory_remember and the reminder job
+        # was silently never created.
+        _segments = [s.strip(" ,;") for s in re.split(
+            r",?\s+(?:and|aur)\s+(?=(?:remind me|remember|"
+            r"yaad rakho|yaad dila)\b)|,\s+(?=(?:remind me|"
+            r"remember|yaad rakho|yaad dila)\b)",
+            text, flags=re.IGNORECASE) if s and s.strip(" ,;")]
+        if len(_segments) >= 2:
+            _parsed_segments = [self._parse(s)
+                                for s in _segments]
+            _kinds = [p.intent for p in _parsed_segments]
+            if all(k in ("schedule_create", "memory_remember")
+                   for k in _kinds) and len(set(_kinds)) >= 1 \
+                    and any(k == "schedule_create"
+                            for k in _kinds) \
+                    and any(k == "memory_remember"
+                            for k in _kinds):
+                outs, statuses = [], []
+                for clause, part in zip(_segments,
+                                        _parsed_segments):
+                    if part.needs or part.ambiguous:
+                        with self._lock:
+                            self._pending[session] = Pending(
+                                "clarify", part,
+                                part.ambiguous,
+                                created=self.clock())
+                        outs.append(part.ambiguous)
+                        statuses.append("clarify")
+                    else:
+                        out = self._dispatch(
+                            part, session=session,
+                            source="multi", original=clause)
+                        outs.append(out["answer"])
+                        statuses.append(out.get("status", "done"))
+                _status = "clarify" if "clarify" in statuses \
+                    else next((s for s in statuses
+                               if s != "done"), "done")
+                return self._out(
+                    "answer", "\n".join(outs),
+                    status=_status, multi=True)
         # Generic decomposition: embedded remind/remember clauses
         # plus a substantive main clause (plan+remind+remember, C6).
         _remind = re.search(
@@ -1168,7 +1220,99 @@ class ConversationEngine:
         return getattr(self.panel, "paused", False) is not False
 
     # -- control ---------------------------------------------------------------
+    def _task_control_target(self, action: str):
+        """Most recent live progress task a task-scoped
+        pause/resume/cancel refers to, or None.  Control
+        commands' own progress cards are never the target."""
+        tracker = getattr(self.panel, "progress", None)
+        snapshot = getattr(tracker, "snapshot", None)
+        if not callable(snapshot):
+            return None
+        try:
+            tasks = snapshot().get("tasks", [])
+        except Exception:
+            return None
+        terminal = ("done", "error", "denied", "killed",
+                    "interrupted", "unverified", "completed",
+                    "cancelled", "canceled")
+        candidates = []
+        for task in tasks if isinstance(tasks, list) else []:
+            if not isinstance(task, dict):
+                continue
+            if str(task.get("state")) in terminal:
+                continue
+            if task.get("kind") not in (
+                    "operator", "terminal", "scheduler",
+                    "file", "dm", "signin"):
+                continue
+            goal = str(task.get("goal") or "")
+            try:
+                goal_parsed = self._parse(goal)
+            except Exception:
+                goal_parsed = None
+            if goal_parsed is not None and (
+                    goal_parsed.slots.get("task_scope") is True
+                    or goal_parsed.intent in (
+                        "pause", "resume", "cancel", "kill")):
+                continue
+            candidates.append(task)
+        if not candidates:
+            return None
+        if action == "resume":
+            paused = [t for t in candidates
+                      if t.get("state") == "paused"
+                      or t.get("pause_requested") is True]
+            candidates = paused or candidates
+        elif action == "pause":
+            running = [t for t in candidates if t.get("state")
+                       in ("running", "planning", "verifying",
+                           "retrying", "repairing")]
+            candidates = running or candidates
+        return max(candidates, key=lambda t: (
+            t.get("created_at")
+            if isinstance(t.get("created_at"), (int, float))
+            and not isinstance(t.get("created_at"), bool)
+            else 0))
+
+    def _do_task_control(self, parsed, action: str):
+        tracker = getattr(self.panel, "progress", None)
+        target = self._task_control_target(action)
+        if target is None:
+            return self._out(
+                parsed.intent,
+                f"No running task to {action}. "
+                "Koi task chal nahi raha.",
+                status="idle", task_scope=True)
+        task_id = str(target.get("id") or "")
+        method = {"pause": "request_pause",
+                  "resume": "request_resume",
+                  "cancel": "request_cancel"}[action]
+        fn = getattr(tracker, method, None)
+        ok = callable(fn) and fn(task_id) is True
+        goal = str(target.get("goal") or "")[:160]
+        if not ok:
+            return self._out(
+                parsed.intent,
+                f"Task {action} confirm nahi hua: {goal}",
+                status="unknown", task_scope=True,
+                progress_id=task_id)
+        verb = {"pause": "Pausing", "resume": "Resuming",
+                "cancel": "Cancelling"}[action]
+        return self._out(
+            parsed.intent, f"{verb} task: {goal}",
+            status="done", task_scope=True,
+            progress_id=task_id)
+
+    def _do_cancel(self, parsed, *, session, original):
+        if parsed.slots.get("task_scope") is True:
+            return self._do_task_control(parsed, "cancel")
+        return self._out(
+            "cancel", "Nothing pending to cancel.",
+            status="idle")
+
     def _do_pause(self, parsed, *, session, original):
+        if parsed.slots.get("task_scope") is True:
+            return self._do_task_control(parsed, "pause")
         daemon = getattr(self.panel, "daemon", None)
         if daemon is not None:
             _status = daemon.pause(source="conversation")
@@ -1186,6 +1330,8 @@ class ConversationEngine:
                          paused=True)
 
     def _do_resume(self, parsed, *, session, original):
+        if parsed.slots.get("task_scope") is True:
+            return self._do_task_control(parsed, "resume")
         if self._killed():
             return self._out(
                 "resume", "Kill switch is tripped; resume alone "

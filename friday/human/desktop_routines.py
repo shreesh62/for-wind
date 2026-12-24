@@ -1542,22 +1542,29 @@ def _match_compound(raw: str, low: str,
                              preserve_draft=True)],
                 {"app": app, "typed_chars": len(text)})
         return None
-    # open calculator and calculate/type 2+2
+    # open calculator and calculate/work out verbal or
+    # symbolic arithmetic ("17.5 percent of 8640 plus the
+    # square root of 529", "2+2")
     if app == "calculator":
         calc = re.match(
-            r"^(?:calculate|compute|type|what is)\s+(?P<e>[\d\s.+\-*/()x×÷]+)$",
-            rest_low)
+            r"^(?:work\s+out|calculate|compute|type|what is|solve)"
+            r"\s+(?P<e>.+)$", rest_low)
         if calc:
-            expr = calc.group("e").replace("x", "*").replace(
-                "×", "*").replace("÷", "/").strip()
-            expect = _eval_expr(expr)
-            steps = [_open_step(app),
-                     RoutineStep("type", "", text=expr),
-                     RoutineStep("key", "Enter",
-                                 expect=expect or "")]
-            return DesktopPlan(
-                "open_app_calculate", "system_control", steps,
-                {"app": app, "expression": expr})
+            from friday.human.arithmetic import verbal_arithmetic
+            converted = verbal_arithmetic(
+                calc.group("e").replace("×", "*").replace("÷", "/"))
+            if converted is not None:
+                expr, expect = converted
+                steps = [_open_step(app),
+                         RoutineStep("wait", "0.8"),
+                         RoutineStep("key", "escape"),
+                         RoutineStep("type", "", text=expr),
+                         RoutineStep("key", "Enter",
+                                     expect=expect),
+                         RoutineStep("wait", "0.4")]
+                return DesktopPlan(
+                    "open_app_calculate", "system_control", steps,
+                    {"app": app, "expression": expr})
         return None
     # open explorer and go to downloads / open downloads in explorer
     if app == "explorer":

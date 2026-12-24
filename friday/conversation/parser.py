@@ -1549,7 +1549,7 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
             r"(?:minutes?|mins?|hours?|ghante|ghanta)\s+"
             r"(?:baad|bad|mein|me|later)\b", low) or re.search(
             r"\b(?:in|after)\s+(?:0|zero)\s+"
-            r"(?:minutes?|mins?|hours?)\b", low):
+            r"(?:seconds?|secs?|minutes?|mins?|hours?)\b", low):
         return {"kind": "ambiguous",
                 "question": "Negative/zero time nahi chalega. "
                             "Kitne minute baad karun?"}
@@ -1821,7 +1821,8 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
     # baad" is 1.5h, never the trailing "5 ghante" (5h).
     m = re.search(
         r"\b(?:in|after)\s+([0-9]+(?:\.[0-9]+)?|[a-z\-]+)\s*"
-        r"(minutes?|mins?|hours?|hrs?|days?)\b", low) or re.search(
+        r"(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)\b",
+        low) or re.search(
         r"(?<![0-9.])([0-9]+(?:\.[0-9]+)?|[a-z\-]+)\s*"
         r"(minutes?|mins?|मिनट|hours?|ghante|ghanta|घंटे|din|दिन)"
         r"\s+(?:baad|bad|mein|me|बाद|में)\b", low) or re.search(
@@ -1840,6 +1841,7 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
                     ("day", "din", "दिन", "divas", "दिवस")) \
                 else 3600 if unit.startswith(
                     ("hour", "hr", "ghant", "घंट", "tas", "तास")) \
+                else 1 if unit.startswith(("second", "sec")) \
                 else 60
             return {"kind": "once", "run_at": now + n * mult}
     if re.search(r"\b(aadhe ghante|aadha ghanta|half an hour|"
@@ -2203,7 +2205,7 @@ def _goal_from_schedule(text: str) -> str:
                   r"(?:hafte|week)\b", "", goal,
                   flags=re.IGNORECASE)
     goal = re.sub(
-        r"\b(in|after)\s+[0-9]+\s*(minutes?|mins?|hours?|days?)\b",
+        r"\b(in|after)\s+[0-9]+\s*(seconds?|secs?|minutes?|mins?|hours?|days?)\b",
         "", goal, flags=re.IGNORECASE)
     goal = re.sub(
         r"\b[0-9]+(?:\.[0-9]+)?\s*"
@@ -20058,6 +20060,43 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             or "सब बंद करो" in low or "sab band karo" in low \
             or low in ("kill",):
         p.intent, p.confidence = "kill", 0.98
+        return p
+    # Task-scoped control: "Ruko, current task pause karo" /
+    # "resume that task" / "cancel the running task" act on the
+    # live progress task, never the global scheduled-work pause
+    # and never a queued operator goal behind the GUI lock.
+    _task_pause = re.fullmatch(
+        r"(?:ruko[, ]+|ruk jao[, ]+)?(?:pause\s+(?:the\s+)?"
+        r"(?:current|that|this|running)?\s*task|"
+        r"(?:the\s+)?(?:current|that|this|running)\s+task\s+"
+        r"(?:pause|rok)(?:\s+karo|\s+kar do)?|"
+        r"task\s+(?:pause|rok)(?:\s+karo|\s+kar do)?)"
+        r"(?:\s+please)?", low)
+    if _task_pause:
+        p.intent, p.confidence = "pause", 0.97
+        p.slots["task_scope"] = True
+        return p
+    _task_resume = re.fullmatch(
+        r"(?:resume|continue|unpause)\s+(?:the\s+)?"
+        r"(?:current|that|this|paused|running)?\s*task"
+        r"(?:\s+please)?|(?:the\s+)?(?:current|that|this|paused)"
+        r"\s+task\s+(?:resume|continue|chalu)"
+        r"(?:\s+karo|\s+kar do)?|task\s+(?:resume|continue)"
+        r"(?:\s+karo|\s+kar do)?", low)
+    if _task_resume:
+        p.intent, p.confidence = "resume", 0.97
+        p.slots["task_scope"] = True
+        return p
+    _task_cancel = re.fullmatch(
+        r"(?:cancel|stop|kill)\s+(?:the\s+)?"
+        r"(?:current|that|this|running)?\s*task"
+        r"(?:\s+please)?|(?:the\s+)?(?:current|that|this|running)"
+        r"\s+task\s+(?:cancel|stop|band)"
+        r"(?:\s+karo|\s+kar do)?|task\s+(?:cancel|stop)"
+        r"(?:\s+karo|\s+kar do)?", low)
+    if _task_cancel:
+        p.intent, p.confidence = "cancel", 0.97
+        p.slots["task_scope"] = True
         return p
     if re.fullmatch(
             r"(pause|pause jarvis|ruk jao|rukja|thoda ruko|"

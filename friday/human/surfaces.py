@@ -8131,76 +8131,95 @@ class DesktopSurface:
                     " on target session")
             return current
 
+        insertion_escape_exhausted = [False]
+
         def episode_escape():
-            """Resume landed on an episode/show item instead
-            of the genuine target track (queue advanced past
-            end-of-track into show content, or the wrong
-            session started): skip past it, bounded, to a
-            genuine track playing+advancing, rather than
-            accepting the episode or leaving it playing
-            behind an error.  Only when the target itself is
-            a genuine track -- resuming a podcast the user
-            was hearing is never escaped."""
+            """Resume landed on an insertion instead of the
+            genuine target track: an episode/show item, a
+            placeholder or other advertisement, or a short
+            fragment (queue advanced past end-of-track, or
+            the wrong session started).  Escape boundedly to
+            a genuine track playing+advancing: advertisements
+            are waited out through the app's own controls
+            (offered skip, else play through their length --
+            pressing next into an unskippable placeholder
+            does nothing), episodes/fragments are skipped
+            past.  Exhaustion pauses the insertion rather
+            than leaving it playing behind the honest error.
+            Only when the target itself is a genuine track --
+            resuming a podcast the user was hearing is never
+            escaped."""
             if action != "play" or target is None or \
                     not self._media_genuine_track(target):
                 return None
             current = self._safe_now_playing(
                 audio, prefer_app=prefer)
-            if current is None or \
-                    not self._media_non_track_reason(current) \
-                    or self._media_key(current) == \
+            if current is None or not \
+                    self._media_insertion_reason(
+                        current, previous=target) or \
+                    self._media_key(current) == \
                     self._media_key(target):
                 return None
             if before is not None and before.playing and \
                     self._media_key(before) == \
                     self._media_key(current):
-                # This episode was already playing before the
-                # command; resume did not land on it.
+                # This insertion was already playing before
+                # the command; resume did not land on it.
+                return None
+            if insertion_escape_exhausted[0]:
+                # Already escaped boundedly once in this
+                # command: do not resume/wait the same
+                # insertion again behind the ladder; just
+                # keep it paused for the honest error.
+                self._pause_insertion_landing(
+                    audio, prefer_app=prefer,
+                    previous=target, notes=notes)
                 return None
             notes.append(
-                f"resume landed on non-track "
-                f"({current.title} by {current.artist}); "
+                f"resume landed on insertion "
+                f"({current.title} by {current.artist}: "
+                f"{self._media_insertion_reason(current, previous=target)}); "
                 "escaping past it")
-            for _press in range(3):
+            self._spotify_ad_episodes = 0
+            self._spotify_ad_intervened = False
+            self._spotify_ad_timed_out = False
+            self._spotify_ad_note = ""
+            self._spotify_deadline_extended = None
+            presses = 0
+            ad_waits = 0
+            genuine_stalls = 0
+            deadline = self._clock() + 110.0
+            while self._clock() < deadline:
                 self._check_cancelled()
-                try:
-                    audio.media("next", prefer_app=prefer)
-                except Exception as exc:
-                    notes.append(
-                        f"episode escape next: "
-                        f"{_exc_note(exc)}")
-                    break
-                for _poll in range(8):
+                current = self._safe_now_playing(
+                    audio, prefer_app=prefer)
+                if current is None or not (
+                        current.title or "").strip():
                     self._sleep(0.25)
-                    landed = self._safe_now_playing(
-                        audio, prefer_app=prefer)
-                    if landed is None or not (
-                            landed.title or "").strip():
-                        continue
-                    if self._media_non_track_reason(landed) \
-                            or self._media_ad_reason(
-                                landed, previous=target) \
-                            or self._media_insertion_like(
-                                landed):
-                        break  # another insertion: press again
-                    if not landed.playing:
+                    continue
+                if self._media_genuine_track(current):
+                    genuine_stalls += 1
+                    if genuine_stalls > 10:
+                        break
+                    if not current.playing:
                         try:
                             audio.media(
                                 "play", prefer_app=prefer)
                         except Exception as exc:
                             self._last_media_error = \
                                 _exc_note(exc)
+                        self._sleep(0.3)
                         continue
                     pos = self._finite_number(getattr(
-                        landed, "position_s", None))
+                        current, "position_s", None))
                     if pos is None:
-                        return landed
+                        return current
                     self._sleep(0.45)
                     again = self._safe_now_playing(
                         audio, prefer_app=prefer)
                     if again is not None and again.playing \
                             and self._media_key(again) == \
-                            self._media_key(landed) and \
+                            self._media_key(current) and \
                             self._media_genuine_track(again):
                         now_pos = self._finite_number(
                             getattr(again, "position_s", None))
@@ -8212,22 +8231,45 @@ class DesktopSurface:
                                 dur and now_pos >=
                                 float(dur) - 1.5):
                             return again
+                    # Genuine but frozen: not proof; keep
+                    # bounded polling until the deadline.
+                    self._sleep(0.25)
+                    continue
+                genuine_stalls = 0
+                if self._media_ad_reason(
+                        current, previous=target):
+                    if ad_waits >= 4:
+                        break
+                    ad_waits += 1
+                    self._wait_out_ad(
+                        audio, "", current,
+                        self._clock() + 75.0,
+                        previous=target)
+                    continue
+                # Episode/fragment: skip past it, bounded.
+                if presses >= 3:
                     break
-            # Escape exhausted: do not leave the wrong
-            # episode playing behind the honest error.
-            current = self._safe_now_playing(
-                audio, prefer_app=prefer)
-            if current is not None and current.playing and \
-                    self._media_non_track_reason(current):
+                presses += 1
                 try:
-                    audio.media("pause", prefer_app=prefer)
-                    notes.append(
-                        "paused the non-track landing after "
-                        "bounded escape")
+                    audio.media("next", prefer_app=prefer)
                 except Exception as exc:
                     notes.append(
-                        "pausing non-track landing failed: "
-                        + _exc_note(exc))
+                        f"insertion escape next: "
+                        f"{_exc_note(exc)}")
+                    break
+                for _poll in range(8):
+                    self._sleep(0.25)
+                    landed = self._safe_now_playing(
+                        audio, prefer_app=prefer)
+                    if landed is not None and (
+                            landed.title or "").strip() and \
+                            self._media_key(landed) != \
+                            self._media_key(current):
+                        break
+            insertion_escape_exhausted[0] = True
+            self._pause_insertion_landing(
+                audio, prefer_app=prefer,
+                previous=target, notes=notes)
             return None
 
         current = gsmtc_attempt("media session")
@@ -8293,6 +8335,11 @@ class DesktopSurface:
             current = verified(polls=1)
             if current is not None:
                 return finish(current, "verified read-back")
+            if action == "play" and target is not None \
+                    and self._media_genuine_track(target):
+                self._pause_insertion_landing(
+                    audio, prefer_app=prefer,
+                    previous=target, notes=notes)
             state_media = self._safe_now_playing(
                 audio, prefer_app=prefer) or target
             self._vision_ambiguity(
@@ -8319,6 +8366,11 @@ class DesktopSurface:
         # titled read-back exists to contradict it; keep that
         # contract (operator demands a surface change), but
         # never beside a titled wrong-state read-back.
+        if action == "play" and target is not None \
+                and self._media_genuine_track(target):
+            self._pause_insertion_landing(
+                audio, prefer_app=prefer,
+                previous=target, notes=notes)
         state_media = self._safe_now_playing(
             audio, prefer_app=prefer)
         if state_media is not None and (
@@ -10889,8 +10941,7 @@ class DesktopSurface:
                         self._vision_after_skip(action, vmedia, before=before):
                     return evidence(vmedia, f"via {label}")
                 notes.append(f"{label}: {vstatus}")
-                if vstatus == "ad" and (
-                        not source or "spotify" in source):
+                if vstatus == "ad":
                     # Advertisement pod: bounded skip/wait
                     # per ad through the app's own controls,
                     # then verify a real changed track
@@ -11158,6 +11209,15 @@ class DesktopSurface:
             notes.append(
                 f"skipped past {version_skips} same "
                 "title+artist version(s)")
+        # Bounded escape exhausted on an insertion landing:
+        # pause it so the honest error does not leave an
+        # advertisement/episode playing.  A genuine (even
+        # same-song version) landing is left as found.
+        if self._pause_insertion_landing(
+                audio, prefer_app=source, previous=before,
+                notes=notes):
+            last = self._safe_now_playing(
+                audio, prefer_app=source) or last
         state = "no playback reported"
         if last is not None and (last.title or "").strip():
             state = (f"still {last.title} by {last.artist} "
@@ -11281,6 +11341,9 @@ class DesktopSurface:
                         f"{media.title} by {media.artist} "
                         "(media key, after advertisement, "
                         "GSMTC verified)")
+            self._pause_insertion_landing(
+                audio, prefer_app=prefer_app,
+                previous=before)
             raise SurfaceUnavailable(
                 f"media key sent but {action} landed on "
                 f"advertisement/non-track playback "
@@ -12876,7 +12939,18 @@ class DesktopSurface:
             # itself while the app UI shows the advertiser.
             # Short, artist-less or app-branded placeholder
             # playback is never a next track; a symbol-titled
-            # long track by a real artist still is.
+            # track by a real artist carrying its album
+            # metadata (a short interlude, a long symbol
+            # title) still is.
+            meta_words = cls._norm_words(
+                getattr(media, "album", "") or "") + \
+                cls._norm_words(
+                    getattr(media, "subtitle", "") or "") + \
+                cls._norm_words(
+                    getattr(media, "album_artist", "") or "")
+            if artist_words and not artist_is_app \
+                    and meta_words:
+                return ""
             if short or not artist_words or artist_is_app:
                 return ("placeholder advertisement identity "
                         "(no track title words)")
@@ -13469,9 +13543,16 @@ class DesktopSurface:
         refuse), then wait out its remaining length.  The
         routine deadline is extended by the ad's remaining
         length plus grace, capped per episode and cumulatively,
-        so the wait is honest and bounded, never open-ended."""
+        so the wait is honest and bounded, never open-ended.
+        Transport and read-back aim at the session the
+        insertion is actually on (its source), never a
+        hard-coded app; the app-UI promo/skip scans run only
+        for the surface this class can pin."""
         self._spotify_ad_intervened = True
         started = self._clock()
+        prefer = str(getattr(media, "source_app", "")
+                     or "").strip().lower() or "spotify"
+        ui_surface = "spotify" in prefer
         handled_key = None
         skip_tried_key = None
         resume_tried_key = None
@@ -13479,6 +13560,7 @@ class DesktopSurface:
         frozen_since = None
         seen_position = None
         seen_duration = None
+        episode_ends_at = None
         while True:
             self._check_cancelled()
             reason = self._media_ad_reason(
@@ -13509,12 +13591,24 @@ class DesktopSurface:
                      and _pos < seen_position - 2.0)
                     or (_dur is not None
                         and seen_duration is not None
-                        and abs(_dur - seen_duration) > 1.0)):
+                        and abs(_dur - seen_duration) > 1.0)
+                    or (media.playing
+                        and episode_ends_at is not None
+                        and self._clock()
+                        > episode_ends_at + 2.0)):
+                # The last clause is the frozen-timeline
+                # pod: identical placeholder identity whose
+                # known length has fully elapsed while still
+                # playing is the next insertion (or a stuck
+                # identity); either way it counts against
+                # the episode bound and earns one offered
+                # skip, instead of waiting forever.
                 handled_key = None
                 skip_tried_key = None
                 resume_tried_key = None
                 last_position = None
                 frozen_since = None
+                episode_ends_at = None
             if _pos is not None:
                 seen_position = _pos
             if _dur is not None:
@@ -13545,8 +13639,10 @@ class DesktopSurface:
                     remaining = float(duration)
                 else:
                     remaining = 35.0
-                allowance = min(remaining + 12.0, 75.0,
-                                self._AD_MAX_WAIT_S)
+                episode_ends_at = self._clock() + remaining \
+                    if duration is not None else None
+                allowance = min(remaining + 12.0,
+                                self._AD_MAX_WAIT_S + 12.0)
                 extended = self._clock() + allowance
                 if self._spotify_deadline_extended is None or \
                         extended > self._spotify_deadline_extended:
@@ -13556,12 +13652,14 @@ class DesktopSurface:
                     f"{media.artist}) intervened; resumed/waited "
                     "through it via the app's own controls")
                 # Upsell modal over the ad: dismiss, never buy.
-                try:
-                    self._dismiss_spotify_promo(deadline)
-                except Exception as exc:
-                    if getattr(exc, "cancelled", False):
-                        raise
-                fresh = self._safe_now_playing(audio)
+                if ui_surface:
+                    try:
+                        self._dismiss_spotify_promo(deadline)
+                    except Exception as exc:
+                        if getattr(exc, "cancelled", False):
+                            raise
+                fresh = self._safe_now_playing(
+                    audio, prefer_app=prefer)
                 if fresh is not None and fresh.title and \
                         self._media_key(fresh) != key:
                     media = fresh
@@ -13576,21 +13674,24 @@ class DesktopSurface:
                 # bounds the wait instead of spinning.
                 resume_tried_key = key
                 try:
-                    audio.media("play", prefer_app="spotify")
+                    audio.media("play", prefer_app=prefer)
                 except Exception as exc:
                     self._last_media_error = _exc_note(exc)
                 self._sleep(0.4)
-                media = self._safe_now_playing(audio)
+                media = self._safe_now_playing(
+                    audio, prefer_app=prefer)
                 continue
             if skip_tried_key != key:
                 skip_tried_key = key
                 skipped = False
-                try:
-                    skipped = self._click_ad_skip_if_offered(
-                        deadline)
-                except Exception as exc:
-                    if getattr(exc, "cancelled", False):
-                        raise
+                if ui_surface:
+                    try:
+                        skipped = \
+                            self._click_ad_skip_if_offered(
+                                deadline)
+                    except Exception as exc:
+                        if getattr(exc, "cancelled", False):
+                            raise
                 if not skipped:
                     # One GSMTC next: a standard transport
                     # control the session itself may honour or
@@ -13598,11 +13699,12 @@ class DesktopSurface:
                     # no retry, no seek-to-end workaround.
                     try:
                         audio.media("next",
-                                    prefer_app="spotify")
+                                    prefer_app=prefer)
                     except Exception as exc:
                         self._last_media_error = _exc_note(exc)
                 self._sleep(0.6)
-                media = self._safe_now_playing(audio)
+                media = self._safe_now_playing(
+                    audio, prefer_app=prefer)
                 continue
             # Waiting for the ad to finish on its own.
             if self._clock() - started > self._AD_MAX_WAIT_S or \
@@ -13621,7 +13723,21 @@ class DesktopSurface:
                         abs(position - last_position) < 0.05:
                     if frozen_since is None:
                         frozen_since = self._clock()
-                    elif self._clock() - frozen_since > 8.0:
+                    elif self._clock() - frozen_since > 8.0 \
+                            and not (
+                                media.playing
+                                and episode_ends_at
+                                is not None
+                                and self._clock()
+                                <= episode_ends_at + 2.0):
+                        # A placeholder insertion's GSMTC
+                        # timeline often never moves while it
+                        # plays: frozen position inside its
+                        # known length is waited through, not
+                        # timed out at 8s and recounted (with
+                        # another next pressed into the ad)
+                        # every few seconds.  Paused, or past
+                        # its length, frozen still bounds out.
                         self._spotify_ad_timed_out = True
                         self._spotify_ad_note = (
                             "advertisement position frozen "
@@ -13644,7 +13760,8 @@ class DesktopSurface:
                         "the app would not resume it")
                     return None
             self._sleep(0.5)
-            media = self._safe_now_playing(audio)
+            media = self._safe_now_playing(
+                audio, prefer_app=prefer)
 
     def _poll_spotify_playback(self, audio, query, polls=7,
                                before_key=None, deadline=None):
@@ -14214,6 +14331,62 @@ class DesktopSurface:
         return bool(media is not None and
                     (getattr(media, "title", "") or "").strip()
                     and not cls._media_insertion_like(media))
+
+    @classmethod
+    def _media_insertion_reason(cls, media, previous=None):
+        """Why this landing is an insertion to escape past
+        (advertisement incl. placeholder identity, episode /
+        show transition, short fragment), or "" for a
+        genuine track.  One predicate for the next/resume
+        escape trigger and for pausing the landing when the
+        bounded escape is exhausted: the resume escape used
+        to trigger only on the non-track shape, so a
+        placeholder advertisement successor was neither
+        escaped nor paused, just left playing behind the
+        error."""
+        if media is None or not (
+                getattr(media, "title", "") or "").strip():
+            return ""
+        ad = cls._media_ad_reason(media, previous=previous)
+        if ad:
+            return ad
+        non_track = cls._media_non_track_reason(media)
+        if non_track and not (
+                previous is not None
+                and cls._media_non_track_reason(previous)):
+            return non_track
+        if cls._media_insertion_like(media):
+            return "short insertion fragment"
+        return ""
+
+    def _pause_insertion_landing(self, audio, prefer_app="",
+                                 previous=None, notes=None):
+        """Pause an insertion landing left playing after a
+        bounded escape, so an honest error never leaves an
+        advertisement/episode playing behind it.  A genuine
+        track is never paused here.  Returns True when a
+        pause was sent to a playing insertion."""
+        current = self._safe_now_playing(
+            audio, prefer_app=prefer_app)
+        if current is None or not current.playing:
+            return False
+        reason = self._media_insertion_reason(
+            current, previous=previous)
+        if not reason:
+            return False
+        try:
+            audio.media("pause", prefer_app=prefer_app)
+        except Exception as exc:
+            if notes is not None:
+                notes.append(
+                    "pausing insertion landing failed: "
+                    + _exc_note(exc))
+            return False
+        if notes is not None:
+            notes.append(
+                f"paused the insertion landing ({reason}) "
+                "after bounded escape")
+        return True
 
     def _genuine_anchor_for(self, before,
                             max_age_s: float = 900.0):

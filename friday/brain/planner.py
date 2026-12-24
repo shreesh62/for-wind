@@ -1069,6 +1069,11 @@ def _extract_lines(content: str) -> Optional[str]:
         return m.group(1).strip() + "\n" + m.group(2).strip()
     content = re.sub(r"^exactly\s*:\s*", "", content,
                      flags=re.IGNORECASE)
+    # "write <token> in it" -- the pronoun names the editor,
+    # it is not dictated content.
+    content = re.sub(
+        r"\s+(?:in|into)\s+(?:it|the\s+file|notepad|there)$",
+        "", content, flags=re.IGNORECASE)
     return content or None
 
 
@@ -1142,13 +1147,14 @@ def _plan_write_save(text: str):
                     "create file with dictated text")
     # Open editor and write [content] [, then] save as path.
     m = re.match(
-        r"(?:open|launch)\s+(notepad|word|microsoft\s+word)\s+and\s+"
-        r"(?:write|type)\s+(.+)$", text, flags=re.IGNORECASE)
+        r"(?:open|launch)\s+(notepad|word|microsoft\s+word)"
+        r"\s*(?:,|and)\s+(?:write|type)\s+(.+)$", text,
+        flags=re.IGNORECASE)
     if m:
         editor, rest = m.group(1), m.group(2)
         path = ""
         save = re.search(
-            r",?\s*(?:then\s+)?save\s+(?:the\s+file\s+|it\s+)?"
+            r",?\s*(?:and\s+)?(?:then\s+)?save\s+(?:the\s+file\s+|it\s+)?"
             r"as\s+(.+)$", rest, flags=re.IGNORECASE)
         if save:
             path = _extract_path(save.group(1)) or \
@@ -1326,6 +1332,179 @@ def _plan_open_list(text: str, preferred_apps=None, vehicle=None):
     return toggle, steps, "open app/site list routine"
 
 
+def _calculator_steps(expr: str, expected: str):
+    return [RoutineStep("open", "calc", expect="Calculator"),
+            _wait(0.8),
+            # Clear any stale entry/result first: the display
+            # after Enter is this calculation, not a leftover.
+            RoutineStep("key", "escape"),
+            RoutineStep("type", "", text=expr),
+            RoutineStep("key", "enter", expect=expected),
+            _wait(0.4)]
+
+
+def _plan_calculator(text: str):
+    """Open Calculator and work out verbal/symbolic arithmetic
+    in the GUI, with the expected result as step evidence."""
+    from friday.human.arithmetic import verbal_arithmetic
+    m = re.match(
+        r"(?:open|launch)\s+(?:the\s+)?calculator\s*(?:,|and)\s+"
+        r"(?:then\s+)?(?:work\s+out|calculate|compute|type|"
+        r"what\s+is|solve)\s+(.+)$", text, flags=re.IGNORECASE) \
+        or re.match(
+        r"(?:work\s+out|calculate|compute|solve)\s+(.+?)"
+        r"(?:\s+in\s+(?:the\s+)?calculator)?$", text,
+        flags=re.IGNORECASE)
+    if not m:
+        return None
+    converted = verbal_arithmetic(m.group(1))
+    if converted is None:
+        return None
+    expr, expected = converted
+    return ("system_control", _calculator_steps(expr, expected),
+            "calculator arithmetic routine")
+
+
+def _terminal_content(raw: str) -> str:
+    """Dictated file content: 'the words X and the number Y',
+    quoted text, or plain text."""
+    raw = _clean_clause(raw)
+    m = re.match(
+        r"(?:the\s+)?words?\s+(.+?)\s+and\s+(?:the\s+)?"
+        r"number\s+(.+)$", raw, flags=re.IGNORECASE)
+    if m:
+        return f"{m.group(1).strip()} {m.group(2).strip()}"
+    m = re.match(r"(?:the\s+)?(?:words?|number|text)\s+(.+)$",
+                 raw, flags=re.IGNORECASE)
+    if m:
+        raw = m.group(1).strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+        raw = raw[1:-1]
+    return raw.strip()
+
+
+def _plan_terminal(text: str):
+    """Open a terminal and run a Python command that writes
+    dictated content to a named file, then read it back in the
+    same terminal so success is visible, not claimed.
+
+    Only the generated write/read commands are planned here;
+    arbitrary dictated shell is not assembled from prose."""
+    m = re.match(
+        r"(?:open|launch)\s+(?:a\s+|the\s+)?"
+        r"(terminal|windows\s+terminal|powershell|"
+        r"command\s+prompt|cmd)\s*(?:,|and)\s+(?:then\s+)?"
+        r"run\s+(?:a\s+)?python\s+command\s+"
+        r"(?:that\s+|to\s+)?writes?\s+(.+?)\s+"
+        r"(?:into|to|in)\s+(?:the\s+file\s+)?(.+)$",
+        text, flags=re.IGNORECASE)
+    if not m:
+        return None
+    shell = "cmd" if m.group(1).lower() in (
+        "command prompt", "cmd") else "powershell"
+    content = _terminal_content(m.group(2))
+    path = _extract_path(m.group(3)) or \
+        m.group(3).strip(" \'\".")
+    if not content or not path or len(content) > 500 \
+            or len(path) > 500 or "\n" in content \
+            or "\n" in path or not _is_text_path(path):
+        return None
+    import json as _json
+    if shell == "powershell":
+        # Single-quoted PowerShell argument; inner strings are
+        # JSON-escaped Python literals, single quotes folded to
+        # a unicode escape so they cannot break out.
+        def q(value):
+            return _json.dumps(value).replace("'", "\\u0027")
+        write = ("python -c 'import pathlib; "
+                 f"p=pathlib.Path({q(path)}); "
+                 "p.parent.mkdir(parents=True, exist_ok=True); "
+                 f"p.write_text({q(content)}, "
+                 "encoding=\"utf-8\")'")
+        read = ("python -c 'import pathlib; "
+                f"print(pathlib.Path({q(path)}).read_text("
+                "encoding=\"utf-8\"))'")
+        opened = _open_app_steps("powershell")
+    else:
+        def q(value):
+            return "'" + value.replace("\\", "\\\\").replace(
+                "'", "\\'") + "'"
+        write = ('python -c "import pathlib; '
+                 f"p=pathlib.Path({q(path)}); "
+                 "p.parent.mkdir(parents=True, exist_ok=True); "
+                 f"p.write_text({q(content)}, "
+                 "encoding='utf-8')\"")
+        read = ('python -c "import pathlib; '
+                f"print(pathlib.Path({q(path)}).read_text("
+                "encoding='utf-8'))\"")
+        opened = _open_app_steps("cmd")
+    if opened is None:
+        return None
+    steps = list(opened[1]) + [
+        _wait(1.0),
+        RoutineStep("type", "", text=write),
+        RoutineStep("key", "enter"),
+        _wait(1.0),
+        RoutineStep("type", "", text=read),
+        RoutineStep("key", "enter", expect=content[:60]),
+        _wait(0.6)]
+    return ("coding", steps,
+            "terminal python write-file routine")
+
+
+_ORDINALS = ("first", "second", "third", "fourth", "fifth",
+             "sixth", "seventh", "eighth", "ninth", "tenth")
+
+
+def _plan_first_results(clause: str):
+    """Open the first N search results in separate tabs, one by
+    one, waiting between tabs.  Each result opens from a fresh
+    duplicate of the search tab, so the search tab itself stays
+    put as the return point for the next result."""
+    m = re.match(
+        r"open\s+the\s+first\s+"
+        r"(\d+|two|three|four|five|six|seven|eight|nine|ten)"
+        r"\s+(results?|links?|items?)\s+in\s+"
+        r"(?:separate|new|different)\s+tabs?"
+        r"(?:\s+one\s+by\s+one)?"
+        r"(?:,?\s+waiting\s+"
+        r"(\d+(?:\.\d+)?|one|two|three|four|five|ten|fifteen|"
+        r"thirty)\s+seconds?\s+between\s+each\s+tab)?$",
+        clause, flags=re.IGNORECASE)
+    if not m:
+        return None
+    words = {"two": 2, "three": 3, "four": 4, "five": 5,
+             "six": 6, "seven": 7, "eight": 8, "nine": 9,
+             "ten": 10, "one": 1, "fifteen": 15, "thirty": 30}
+    count = words.get(m.group(1).lower())
+    if count is None:
+        count = int(m.group(1))
+    if not 2 <= count <= len(_ORDINALS):
+        return None
+    wait_s = 1.0
+    if m.group(3):
+        wait_s = float(words.get(m.group(3).lower())
+                       or m.group(3))
+    wait_s = max(0.0, min(30.0, wait_s))
+    noun = m.group(2).lower().rstrip("s")
+    steps: List[RoutineStep] = []
+    for i in range(count):
+        steps += [RoutineStep("key", "ctrl+l"), _wait(0.3),
+                  RoutineStep("key", "alt+enter"), _wait(0.8),
+                  RoutineStep("click",
+                              f"{_ORDINALS[i]} {noun}"),
+                  _wait(0.8)]
+        if i < count - 1:
+            if wait_s:
+                steps.append(_wait(wait_s))
+            # Back to the search tab (the duplicate was
+            # inserted right after it).
+            steps += [RoutineStep("key", "ctrl+shift+tab"),
+                      _wait(0.4)]
+    return ("browser", steps,
+            "open first results in tabs routine")
+
+
 def _plan_clause(text: str, context: str = "", vehicle=None,
                  preferred_apps=None, last_query: str = ""):
     """One clause of a goal. ``context`` is the app/site named by a
@@ -1426,6 +1605,10 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
                    "whatsapp": "messaging"}.get(context, "browser")
         return (_toggle, [RoutineStep("read")],
                 "read and report routine")
+    # -- open the first N results in separate tabs ------------------
+    planned = _plan_first_results(clause)
+    if planned:
+        return planned
     # -- open the first result/video ----------------------------------
     m = re.match(
         r"open\s+the\s+first\s+(result|video|link|item)"
@@ -1651,6 +1834,18 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
         return ("browser", [RoutineStep("scroll", "up")],
                 "scroll routine")
     if low in ("new tab", "open a new tab", "open new tab"):
+        # A named browser vehicle opens first: Ctrl+T typed
+        # into whatever app happened to be foreground is not a
+        # new browser tab (concurrent-task failure).
+        if vehicle and not vehicle.get("opened"):
+            vehicle["opened"] = True
+            return ("browser", [
+                RoutineStep("open", vehicle["app"],
+                            text=vehicle.get("profile_arg", ""),
+                            expect=vehicle.get("expect", "")),
+                _wait(0.8),
+                RoutineStep("key", "ctrl+t"), _wait(0.4)],
+                "new tab routine")
         return ("browser", [RoutineStep("key", "ctrl+t")],
                 "new tab routine")
     if low in ("switch back", "switch back to the previous tab",
@@ -1690,7 +1885,8 @@ def _plan_goal(text: str, preferred_apps=None):
     """Whole-goal deterministic plan, or None. Compound goals are
     planned clause by clause and only executed when every clause
     planned -- never half a goal dressed as the whole."""
-    for planner in (_plan_write_save, _plan_play):
+    for planner in (_plan_calculator, _plan_terminal,
+                    _plan_write_save, _plan_play):
         planned = planner(text)
         if planned:
             return planned

@@ -7199,9 +7199,15 @@ def _execute_task(panel: PanelState, ctx, task: PanelTask,
                     panel._exec_ctx.preapproved = preapproved
                     token = _CURRENT_TASK_ID.set(task.id)
                     try:
+                        def _note_queued(_tid=task.id):
+                            panel.progress.note(
+                                _tid,
+                                "Queued behind another task",
+                                state="queued")
                         outcome = asyncio.run(
                             panel.agents.run_goal(
-                                task.goal, task_id=task.id))
+                                task.goal, task_id=task.id,
+                                on_waiting=_note_queued))
                     finally:
                         _CURRENT_TASK_ID.reset(token)
                         panel._exec_ctx.task_id = ""

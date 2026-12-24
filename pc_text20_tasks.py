@@ -2230,6 +2230,54 @@ def job_fired_check(name: str, baseline_body, created_body,
                  required=required)
 
 
+def memory_fact_delta_check(name: str, before_body, after_body,
+                            token: str, required: bool = True):
+    """A NEW fact-kind memory entry carrying ``token``.
+
+    The run token appears in earlier tasks' command-event
+    memories, so token-in-blob baseline attribution read the
+    remember step as unattributable even when it worked.
+    Only fact entries count, and only ones absent (by id, or
+    by exact text when ids are missing) in the baseline."""
+    def facts(body):
+        out = []
+        results = body.get("results") if isinstance(
+            body, dict) else None
+        for entry in results or []:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("kind") or "") != "fact":
+                continue
+            if token not in json.dumps(entry, default=str):
+                continue
+            out.append(entry)
+        return out
+    before = facts(before_body)
+    before_ids = {str(e.get("id")) for e in before
+                  if e.get("id") is not None}
+    before_texts = {str(e.get("text") or "") for e in before}
+    for entry in facts(after_body):
+        if entry.get("id") is not None and \
+                str(entry.get("id")) not in before_ids:
+            return Check(name, True,
+                         f"new fact id={entry.get('id')} "
+                         f"text={str(entry.get('text'))[:200]!r}",
+                         required=required)
+        if entry.get("id") is None and \
+                str(entry.get("text") or "") not in before_texts:
+            return Check(name, True,
+                         "new fact text "
+                         f"{str(entry.get('text'))[:200]!r}",
+                         required=required)
+    if before:
+        return Check(name, None,
+                     "token fact already in baseline; "
+                     "unattributable", required=required)
+    return Check(name, False,
+                 "no new fact-kind memory entry with token",
+                 required=required)
+
+
 def ocr_hi_delta_check(name: str, before_ocr, after_ocr,
                        required: bool = True):
     """T21 'hi' bubble as a delta: a pre-existing 'hi' in the
@@ -6844,7 +6892,10 @@ def t14(h: Harness, txt: list[str]):
         "calculator_open", r, "",
         exe="calculatorapp.exe,calculator.exe,calc.exe", timeout=10,
         required=False))  # supporting; OCR result delta is core
-    shot = h.shot("T14-calculator-result")  # 17.5% of 8640 + sqrt(529)
+    shot = h.shot("T14-calculator-result",
+                  expect_exe="calculatorapp.exe,calculator.exe,calc.exe",
+                  bring_target_forward=True,
+                  final_state=True)  # 17.5% of 8640 + sqrt(529)
     ocr = None
     if shot:
         win = find_window("", "calculatorapp.exe,calculator.exe,calc.exe")
@@ -6905,14 +6956,11 @@ def t15(h: Harness, txt: list[str]):
     if s is None:
         checks.append(Check("memory_contains_code_word", None,
                             f"memory API error: {mem1}"))
-    elif h.token in json.dumps(mem0):
-        checks.append(Check("memory_contains_code_word", None,
-                            "code word already in memory baseline; "
-                            "unattributable"))
     else:
-        checks.append(Check("memory_contains_code_word",
-                            h.token in json.dumps(mem1),
-                            f"http={s} body={json.dumps(mem1)[:400]}"))
+        # Fact-kind delta only: the token legitimately sits
+        # in earlier command-event memories.
+        checks.append(memory_fact_delta_check(
+            "memory_contains_code_word", mem0, mem1, h.token))
     h.log("waiting_for_reminder", msg="75s reminder window")
     time.sleep(80)
     s, jobs2 = _panel("/api/panel/jobs")
@@ -7007,8 +7055,9 @@ def t18(h: Harness, txt: list[str]):
         t.start()
     # Poll for two NEW active tasks (baseline ids excluded: a
     # pre-existing active task must not count toward concurrency).
-    max_concurrent, deadline = 0, time.time() + 15
-    while time.time() < deadline:
+    max_concurrent, deadline = 0, time.time() + 90
+    while time.time() < deadline and any(
+            t.is_alive() for t in threads):
         snap = h.progress_snapshot()
         active_new = [t for t in snap.get("tasks", [])
                       if str(t.get("state")) not in TERMINAL
@@ -7170,6 +7219,20 @@ def t20(h: Harness, txt: list[str]):
                         not re.search(r"opened zzzqx|now open",
                                       r.answer, re.I),
                         f"answer={r.answer[:200]!r}"))
+    # Attributable recovery: foreground a neutral window
+    # first (as in T01) so "open Calculator" is a real
+    # foreground transition, not a stale already-open window
+    # that reads unattributable however correctly it worked.
+    neutral = choose_neutral_window(
+        windows(h._exe_cache),
+        "calculatorapp.exe,calculator.exe,calc.exe")
+    if neutral is not None and not neutral.get("foreground"):
+        ok, method = bring_window_forward(neutral.get("hwnd"))
+        h.log("t20_neutral_baseline",
+              msg=f"neutral foreground ok={ok} via {method}",
+              exe=window_app_exe(neutral)
+              or neutral.get("exe"))
+        time.sleep(0.4)
     r = h.submit("T20", txt[3], timeout=180)   # recovery: normal task
     ress.append(r); checks += common_checks(r, expect_card=False)
     checks.append(wait_delta_window_check(
@@ -7182,7 +7245,9 @@ def t20(h: Harness, txt: list[str]):
     except Exception as e:
         checks.append(Check("panel_healthy_after_errors", False,
                             type(e).__name__))
-    h.shot("T20-error-recovery")
+    h.shot("T20-error-recovery",
+           expect_exe="calculatorapp.exe,calculator.exe,calc.exe",
+           bring_target_forward=True, final_state=True)
     return checks, ress
 
 
