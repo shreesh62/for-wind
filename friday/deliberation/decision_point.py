@@ -15,15 +15,127 @@ Design invariants:
 
 from __future__ import annotations
 
+import math
+
+def _is_finite(value) -> bool:
+    """math.isfinite without OverflowError on huge ints."""
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
 from dataclasses import dataclass
 from typing import Any, Dict, Tuple
 
-from friday.events.event import FrozenDict
 
 
-def _clamp01(value: float) -> float:
-    """Clamp a float into [0.0, 1.0]."""
-    return max(0.0, min(1.0, float(value)))
+def _clamp01(value: float, fallback: float = 0.0) -> float:
+    """Clamp into [0, 1]; bool/str/non-finite -> fallback."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return fallback
+    try:
+        number = float(value)
+    except OverflowError:  # huge int is corrupt, not a crash
+        return fallback
+    if not _is_finite(number) or number < 0:
+        return fallback
+    return min(1.0, number)
+
+
+def _clean_text(value: Any, limit: int = 512) -> str:
+    if not isinstance(value, str):
+        return ""
+    try:
+        from friday.secrets_text import redact
+        return redact(value)[:limit]
+    except Exception:  # noqa: BLE001
+        return "<withheld>"
+
+
+def _clean_options(value: Any) -> Tuple[str, ...]:
+    if isinstance(value, str):
+        return (_clean_text(value),) if value else ()
+    if not isinstance(value, (list, tuple)):
+        return ()
+    # Keep one past the 128 cap as a sentinel: construction stays
+    # permissive (pinned), but downstream gates see >128 and ask
+    # instead of resolving among a silently truncated survivor set.
+    cleaned = []
+    for v in value[:129]:
+        if isinstance(v, str) and v:
+            text = _clean_text(v)
+            if text and text not in cleaned:
+                cleaned.append(text)
+    return tuple(cleaned)
+
+
+def _clean_value(value: Any, depth: int = 0) -> Any:
+    """Bounded JSON-safe projection; secrets redacted, never raw nested."""
+    if depth > 4:
+        return "<truncated>"
+    if isinstance(value, str):
+        try:
+            from friday.secrets_text import redact
+            return redact(value[:256 + 1024])[:256]  # redact before truncating
+        except Exception:  # noqa: BLE001 - withhold on redactor failure
+            return "<withheld>"
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, (int, float)):
+        return value if _is_finite(value) \
+            and abs(value) <= 10 ** 18 else None
+    if isinstance(value, dict):
+        out = {}
+        for k, v in list(value.items())[:16]:
+            if isinstance(k, str):
+                clean_key = _clean_text(k, 128)
+                if clean_key not in out:
+                    out[clean_key] = ("[redacted]" if _is_secret_key(k)
+                                      else _clean_value(v, depth + 1))
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_clean_value(v, depth + 1) for v in list(value)[:8]]
+    return "<unsupported>"
+
+
+_SECRET_KEY_PARTS = ("password", "passwd", "secret", "token", "api_key",
+                     "apikey", "private_key", "credential", "authorization",
+                     "cookie", "session_id", "otp", "cvv", "pin", "auth",
+                     "bearer", "passphrase", "pwd")
+
+
+def _is_secret_key(key: Any) -> bool:
+    if not isinstance(key, str):
+        return True
+    # Normalise camelCase / separators so authToken,
+    # my_password_value and clientSecretValue cannot slip a
+    # plain secret past the credential-key redaction.
+    import re as _re
+    spaced = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key.strip())
+    norm = _re.sub(r"[^a-z0-9]+", "_", spaced.lower()).strip("_")
+    compact = norm.replace("_", "")
+    strong = ("password", "passwd", "secret", "token", "apikey",
+              "privatekey", "credential", "authorization", "cookie",
+              "sessionid", "otp", "cvv", "passphrase", "bearer",
+              "signingkey", "encryptionkey", "accesskey", "sshkey")
+    if any(part in compact for part in strong):
+        return True
+    return any(part == norm or norm.endswith("_" + part)
+               or norm.startswith(part + "_") for part in _SECRET_KEY_PARTS)
+
+
+def _clean_metadata(value: Any) -> dict:
+    if not isinstance(value, dict):
+        return {}
+    cleaned = {}
+    for key, item in list(value.items())[:128]:
+        if not isinstance(key, str):
+            continue
+        clean_key = _clean_text(key, 128)
+        if clean_key not in cleaned:  # collision: first wins, no overwrite
+            cleaned[clean_key] = "[redacted]" if _is_secret_key(key) \
+                else _clean_value(item)
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -75,22 +187,31 @@ class DecisionPoint:
         candidates: Any = (),
         metadata: Any = None,
     ) -> None:
+        # Overlong identity/options are rejected, never truncated
+        # into an alias of a different decision or choice.
+        if isinstance(decision_id, str) and len(decision_id) > 512:
+            raise ValueError("DecisionPoint decision_id overlong")
+        _raw_options = options if isinstance(options, (list, tuple)) else (
+            (options,) if isinstance(options, str) else ())
+        if any(isinstance(o, str) and len(o) > 512
+               for o in _raw_options[:128]):
+            raise ValueError("DecisionPoint option overlong")
         # Use object.__setattr__ because the dataclass is frozen.
-        object.__setattr__(self, "decision_id", str(decision_id))
-        object.__setattr__(self, "goal_context", str(goal_context))
-        object.__setattr__(self, "environment", str(environment))
-        object.__setattr__(self, "options", tuple(str(o) for o in (options or ())))
-        object.__setattr__(self, "risk", _clamp01(risk))
-        object.__setattr__(self, "reversible", bool(reversible))
-        object.__setattr__(self, "category", str(category))
-        object.__setattr__(self, "candidates", tuple(candidates or ()))
-        # Ensure metadata is a dict (mutable allowed since frozen-ness prevents reassignment).
-        if metadata is None:
-            object.__setattr__(self, "metadata", {})
-        elif isinstance(metadata, dict):
-            object.__setattr__(self, "metadata", dict(metadata))
-        else:
-            object.__setattr__(self, "metadata", dict(metadata))
+        # Unknown risk is maximal (1), never 0; "false" is not reversible.
+        object.__setattr__(self, "decision_id", _clean_text(decision_id))
+        object.__setattr__(self, "goal_context", _clean_text(goal_context))
+        object.__setattr__(self, "environment", _clean_text(environment, 256))
+        object.__setattr__(self, "options", _clean_options(options))
+        object.__setattr__(self, "risk", _clamp01(risk, fallback=1.0))
+        object.__setattr__(self, "reversible", reversible is True)
+        object.__setattr__(self, "category", _clean_text(category, 256))
+        # Candidates ride in reprs: store only the cleaned
+        # projection, never the raw caller objects/dicts.
+        object.__setattr__(
+            self, "candidates",
+            tuple(self._clean_candidate(c) for c in candidates[:129])
+            if isinstance(candidates, (list, tuple)) else ())
+        object.__setattr__(self, "metadata", _clean_metadata(metadata))
         # Fail-fast validation (Requirement 1.4).
         if not self.decision_id:
             raise ValueError("DecisionPoint requires a non-empty decision_id")
@@ -99,32 +220,48 @@ class DecisionPoint:
 
     def to_dict(self) -> Dict[str, Any]:
         """Return a JSON-safe projection of this DecisionPoint."""
+        # Re-sanitise: frozen fields can be mutated via
+        # object.__setattr__; never emit NaN risk, a truthy
+        # "false", or secret options.
+        candidates = self.candidates if isinstance(
+            self.candidates, (list, tuple)) else ()
         return {
-            "decision_id": self.decision_id,
-            "goal_context": self.goal_context,
-            "environment": self.environment,
-            "options": list(self.options),
-            "risk": self.risk,
-            "reversible": self.reversible,
-            "category": self.category,
-            "candidates": [
-                c.to_dict() if hasattr(c, "to_dict") else c
-                for c in self.candidates
-            ],
-            "metadata": dict(self.metadata),
+            "decision_id": _clean_text(self.decision_id),
+            "goal_context": _clean_text(self.goal_context),
+            "environment": _clean_text(self.environment, 256),
+            "options": list(_clean_options(self.options)),
+            "risk": _clamp01(self.risk, fallback=1.0),
+            "reversible": self.reversible is True,
+            "category": _clean_text(self.category, 256),
+            "candidates": [self._clean_candidate(c)
+                           for c in candidates[:129]],
+            "metadata": _clean_metadata(self.metadata),
         }
+
+    @staticmethod
+    def _clean_candidate(candidate: Any) -> Any:
+        if hasattr(candidate, "to_dict"):
+            try:
+                candidate = candidate.to_dict()
+            except Exception:  # noqa: BLE001 - never leak via exception
+                return "<candidate withheld>"
+        return _clean_value(candidate)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "DecisionPoint":
         """Reconstruct a DecisionPoint from a JSON-safe dict (best-effort)."""
+        if not isinstance(data, dict):
+            raise ValueError("DecisionPoint.from_dict requires a dict")
         return cls(
             decision_id=data.get("decision_id", ""),
             goal_context=data.get("goal_context", ""),
             environment=data.get("environment", ""),
-            options=tuple(data.get("options", ())),
-            risk=float(data.get("risk", 0.0)),
-            reversible=bool(data.get("reversible", True)),
+            options=data.get("options", ()),
+            # Missing risk/reversible in stored data is unknown:
+            # maximal risk, not reversible (never fabricated safe).
+            risk=data.get("risk", 1.0),
+            reversible=data.get("reversible") is True,
             category=data.get("category", ""),
-            candidates=tuple(data.get("candidates", ())),
+            candidates=data.get("candidates", ()),
             metadata=data.get("metadata"),
         )

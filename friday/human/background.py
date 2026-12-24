@@ -34,6 +34,7 @@ Windows bindings bind on the PC like slice 5 adapters.
 """
 from __future__ import annotations
 
+import re
 import threading
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -52,13 +53,21 @@ class BackgroundCapability:
     note: str
 
     def to_dict(self) -> dict:
-        return {"surface": self.surface, "feasible": self.feasible,
-                "note": self.note}
+        from friday.human.perception import redacted_cap
+        # Mutated/corrupt rows never serialise a fabricated
+        # "yes" or an unbounded secret-bearing note/surface.
+        feasible = self.feasible if self.feasible in (
+            "yes", "partial", "no") else "no"
+        surface = redacted_cap(self.surface, 128)
+        note = redacted_cap(self.note, 1000)
+        return {"surface": surface, "feasible": feasible,
+                "note": note}
 
 
 def capability_report(on_windows: bool = True) -> List[dict]:
     """Feasibility contract on Windows; pass on_windows=False
     for the honest off-Windows view."""
+    on_windows = on_windows is True
     rows = [
         BackgroundCapability(
             "chrome_cdp_background_tab", "yes",
@@ -104,13 +113,32 @@ class BackgroundSession:
     _active: Dict[str, str] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def begin(self, task_id: str, description: str = "") -> None:
-        with self._lock:
-            self._active[task_id] = description
+    def begin(self, task_id: str, description: str = "") -> bool:
+        """Start tracking; False if invalid/duplicate/full.
 
-    def end(self, task_id: str) -> None:
+        A duplicate begin must not overwrite the running
+        task's identity (its end() would then clear the
+        wrong task and hide background work)."""
+        if not isinstance(task_id, str) or not task_id.strip() \
+                or len(task_id.strip()) > 200:
+            return False
+        task_id = task_id.strip()
+        if not isinstance(description, str):
+            description = ""
+        from friday.human.perception import redacted_cap
+        description = redacted_cap(description, 500)
         with self._lock:
-            self._active.pop(task_id, None)
+            if task_id in self._active or len(self._active) >= 256:
+                return False
+            self._active[task_id] = description
+            return True
+
+    def end(self, task_id: str) -> bool:
+        if not isinstance(task_id, str):
+            return False
+        with self._lock:
+            return self._active.pop(
+                task_id.strip(), None) is not None
 
     @property
     def busy(self) -> bool:
@@ -121,25 +149,54 @@ class BackgroundSession:
         """Idle vs background-busy is visible, never hidden work."""
         if foreground_state == "offline":
             return "offline"   # offline outranks background-busy
-        if foreground_state != "idle":
+        if foreground_state in ("busy", "waiting", "error",
+                                "foreground_busy", "paused",
+                                "thinking", "acting"):
             return foreground_state
-        return "background_busy" if self.busy else foreground_state
+        if foreground_state == "idle":
+            return "background_busy" if self.busy else "idle"
+        # Unknown foreground state is unknown, never idle, and
+        # must not mask background work either.
+        return "background_busy" if self.busy else "unknown"
 
     def check_action(self, action_kind: str) -> Optional[str]:
         """None = allowed in background; string = refusal reason."""
+        if not isinstance(action_kind, str):
+            return "unknown action kind: refused in background lane"
+        # Normalise spelling variants so "Send-Input" /
+        # "send input" classify as the foreground action
+        # they are, not as merely unknown.
+        if len(action_kind.strip()) > 128:
+            # Truncating first can turn "cdp_dom___...send_input"
+            # into the background-safe prefix: unknown, refused.
+            return ("unknown action kind: refused in "
+                    "background lane")
+        action_kind = re.sub(
+            r"(?<=[a-z0-9])(?=[A-Z])", "_",
+            action_kind.strip())
+        action_kind = re.sub(
+            r"[^a-z0-9]+", "_",
+            action_kind.lower()).strip("_")
         if action_kind in FOREGROUND_ONLY:
             return (f"{action_kind} needs the foreground and would "
                     "steal focus/cursor; escalate to the announced "
                     "foreground lane or ask the user")
         if action_kind in BACKGROUND_SAFE:
             return None
-        return (f"unknown action kind {action_kind!r}: refused in "
-                "background lane until classified")
+        return (f"unknown action kind {action_kind[:64]!r}: refused "
+                "in background lane until classified")
 
     def status(self) -> dict:
+        from friday.human.perception import redacted_cap
         with self._lock:
-            return {"busy": bool(self._active),
-                    "tasks": dict(self._active),
+            _active = self._active if isinstance(
+                self._active, dict) else {}
+            tasks = {
+                redacted_cap(k, 200): redacted_cap(v, 500)
+                for k, v in list(_active.items())[:256]
+                if isinstance(k, str)}
+            return {"busy": bool(_active),
+                    "tasks": tasks,
                     "capabilities": capability_report(
                         on_windows=__import__("sys").platform
                         == "win32")}

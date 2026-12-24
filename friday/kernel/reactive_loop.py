@@ -71,6 +71,28 @@ def attach_reactive_loop(
     are attached only when supplied (like ``failure_memory``); default ``None`` means
     they are not attached, so hermetic runs never write memory files unbidden.
     """
+    # Idempotent per kernel: attaching twice would subscribe
+    # every consumer twice (double recovery/reflection/
+    # learning side effects per event).
+    existing = getattr(kernel, "_reactive_loop_attached", None)
+    if isinstance(existing, ReactiveLoop):
+        return existing
+    if existing is not None:
+        # A previous attach failed part-way: some consumers
+        # are already subscribed, retrying would double them.
+        raise RuntimeError(
+            "reactive loop attach previously failed part-way; "
+            "refusing to re-attach and duplicate subscriptions")
+    # The same component object in two roles would subscribe
+    # twice (double recovery/reflection side effects per event).
+    _supplied = [c for c in (
+        failure_memory, capability_memory, preference_memory,
+        recovery_engine, competence_model, reflection_engine,
+        learning_engine, failure_log) if c is not None]
+    if len({id(c) for c in _supplied}) != len(_supplied):
+        raise ValueError(
+            "same component supplied for multiple reactive-loop "
+            "roles; refusing duplicate subscriptions")
     from friday.recovery.engine import RecoveryEngine
     from friday.competence.model import CompetenceModel
     from friday.cognition.reflection import ReflectionEngine
@@ -81,13 +103,24 @@ def attach_reactive_loop(
     competence = competence_model if competence_model is not None else CompetenceModel()
     reflection = reflection_engine if reflection_engine is not None else ReflectionEngine()
     learning = learning_engine if learning_engine is not None else LearningEngine()
+    try:
+        kernel._reactive_loop_attached = "attaching"
+    except Exception:  # noqa: BLE001
+        pass
 
     # Order matters: failure memory subscribes FIRST so it records the failure
     # before recovery (attached next) publishes the nested `recovery.proposed` that
     # annotates that record. Failure memory is opt-in (it persists to disk): attach
     # only when a caller supplies one, so hermetic tests never write files unbidden.
+    def _attach(component, label):
+        result = component.attach(kernel)
+        # Only True/None (void attach) count; "false"/0/1 are
+        # failure or unknown, never a wired loop.
+        if result is not True and result is not None:
+            raise RuntimeError(f"{label} attach reported failure")
+
     if failure_memory is not None:
-        failure_memory.attach(kernel)
+        _attach(failure_memory, "failure_memory")
 
     # Capability/Preference memory tiers (M21 slice 2) are opt-in the same way:
     # both persist to disk, so attach only when a caller supplies one (default
@@ -97,25 +130,25 @@ def attach_reactive_loop(
     # not affect correctness. PreferenceMemory subscribes to nothing today but stores
     # the kernel handle on attach.
     if capability_memory is not None:
-        capability_memory.attach(kernel)
+        _attach(capability_memory, "capability_memory")
     if preference_memory is not None:
-        preference_memory.attach(kernel)
+        _attach(preference_memory, "preference_memory")
 
-    recovery.attach(kernel)
-    competence.attach(kernel)
-    reflection.attach(kernel)
+    _attach(recovery, "recovery")
+    _attach(competence, "competence")
+    _attach(reflection, "reflection")
     # The LearningEngine consumes `reflection.completed` (emitted by ReflectionEngine)
     # and produces `learning.validated`, so attach it AFTER reflection for a sensible
     # logical order (the bus routes by event type regardless). It isolates its own
     # exceptions in every handler and never raises into the tick loop.
-    learning.attach(kernel)
+    _attach(learning, "learning")
 
     flog: Optional[Any] = None
-    if enable_logging:
+    if enable_logging is True:
         flog = failure_log if failure_log is not None else FailureLogSubscriber()
-        flog.attach(kernel)
+        _attach(flog, "failure_log")
 
-    return ReactiveLoop(
+    loop = ReactiveLoop(
         recovery=recovery,
         competence=competence,
         reflection=reflection,
@@ -125,3 +158,8 @@ def attach_reactive_loop(
         capability_memory=capability_memory,
         preference_memory=preference_memory,
     )
+    try:
+        kernel._reactive_loop_attached = loop
+    except Exception:  # noqa: BLE001 - exotic kernel object
+        pass
+    return loop

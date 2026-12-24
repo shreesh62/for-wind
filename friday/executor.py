@@ -16,13 +16,38 @@ data-flowing, environment-agnostic.
 
 from __future__ import annotations
 
-import asyncio
-import concurrent.futures
 import inspect
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from friday.verification.evidence_law import ExecutionEvidence
+
 from friday.tools.registry import ToolCapability
+
+import logging as _logging
+import time as _time
+
+_log = _logging.getLogger("jarvis.legacy_fallback")
+
+# Legacy model-per-step lanes (DesktopAgent/WebAgent) are a
+# latency+evidence cliff if they fire silently. Every firing is
+# recorded here + logged, so a slow/weak run is diagnosable
+# instead of mysterious. Bounded; never contains goal text.
+LEGACY_FALLBACK_EVENTS: list = []
+
+
+def record_legacy_fallback(lane: str, reason: str = "") -> dict:
+    from friday.planner._constraints import redacted_bounded
+    event = {"lane": redacted_bounded(lane, 60)
+             if isinstance(lane, str) else type(lane).__name__,
+             "reason": redacted_bounded(reason, 120)
+             if isinstance(reason, str) else type(reason).__name__,
+             "at": _time.time()}
+    LEGACY_FALLBACK_EVENTS.append(event)
+    del LEGACY_FALLBACK_EVENTS[:-100]
+    _log.warning("legacy fallback fired: %s (%s)", event["lane"],
+                 event["reason"])
+    return event
 
 
 @dataclass
@@ -48,15 +73,42 @@ class ExecutionContext:
         if self.evidence is None:
             from friday.verification.evidence_law import ExecutionEvidence
             self.evidence = ExecutionEvidence()
+        self.goal = self.goal[:4000] if isinstance(self.goal, str) else ""
+        for attr, cap in (("gathered_info", 200),
+                          ("created_files", 200), ("step_log", 500),
+                          ("navigated_urls", 200), ("withheld", 200)):
+            value = getattr(self, attr)
+            setattr(self, attr,
+                    [v[:20000] for v in value if isinstance(v, str)][:cap]
+                    if isinstance(value, (list, tuple)) else [])
+        self.generated_content = self.generated_content[:200000] \
+            if isinstance(self.generated_content, str) else ""
+        self.last_result = self.last_result[:4000] \
+            if isinstance(self.last_result, str) else ""
+        # Unknown blocked state is not a clean surface.
+        self.blocked = self.blocked is not False
+        if not isinstance(self.gate_decisions, (list, tuple)):
+            self.gate_decisions = []
+        else:
+            self.gate_decisions = list(self.gate_decisions)[:500]
 
     def add_info(self, info: str) -> None:
-        if info and info.strip():
-            self.gathered_info.append(info.strip())
+        if isinstance(info, str) and info.strip():
+            if not isinstance(self.gathered_info, list):
+                self.gathered_info = []
+            # Bounded context: unbounded gathered text is a
+            # memory/prompt blow-up, not more evidence.
+            if len(self.gathered_info) < 200:
+                self.gathered_info.append(info.strip()[:20000])
 
     @property
     def combined_info(self) -> str:
         """All gathered information combined."""
-        return "\n\n".join(self.gathered_info)
+        info = self.gathered_info if isinstance(
+            self.gathered_info, (list, tuple)) else []
+        return "\n\n".join(
+            v[:20000] for v in info[:200]
+            if isinstance(v, str))[:200000]
 
 
 @dataclass
@@ -78,6 +130,26 @@ class ExecutionResult:
         if self.evidence is None:
             from friday.verification.evidence_law import ExecutionEvidence
             self.evidence = ExecutionEvidence()
+        self.goal = self.goal[:4000] if isinstance(self.goal, str) else ""
+        # Success beside a blocked/unknown wall contradicts itself.
+        self.success = self.success is True and self.blocked is False
+        self.summary = self.summary[:200000] \
+            if isinstance(self.summary, str) else ""
+        for attr in ("steps_executed", "steps_skipped"):
+            value = getattr(self, attr)
+            setattr(self, attr, min(value, 10 ** 6)
+                    if isinstance(value, int)
+                    and not isinstance(value, bool) and value >= 0
+                    else 0)
+        self.created_files = [f[:1000] for f in self.created_files
+                              if isinstance(f, str)][:200] \
+            if isinstance(self.created_files, (list, tuple)) else []
+        self.final_content = self.final_content[:200000] \
+            if isinstance(self.final_content, str) else ""
+        self.step_log = [line[:1000] for line in self.step_log
+                         if isinstance(line, str)][:500] \
+            if isinstance(self.step_log, (list, tuple)) else []
+        self.blocked = self.blocked is not False
 
 
 class GoalExecutor:
@@ -104,11 +176,15 @@ class GoalExecutor:
         state_cache=None,
         permission_gate=None,
         registry=None,
+        settings=None,
+        settings_provider=None,
     ) -> None:
         import os
         self._model_router = model_router
         self._browser = browser_controller
         self._dry_run = os.environ.get("FRIDAY_DRY_RUN", "0") == "1"
+        self.last_settings_error: str = ""
+        self.last_perception_error: str = ""
         self._delivery_gate = delivery_gate
         # Awareness UIA state cache (production path) — feeds the Accessibility tier
         # of Universal Perception. None on the standalone benchmark runner.
@@ -129,8 +205,89 @@ class GoalExecutor:
         # handler is dispatched to a registered tool's handler instead of silently
         # reporting success it never achieved.
         self._registry = registry
-        from friday.actions.file_tool import FileTool
-        self._file_tool = file_tool or FileTool()
+        # Profile settings (e.g. selected Chrome profile). A
+        # provider callable is resolved at use time so a settings
+        # change applies live, without rebuilding the executor;
+        # a plain dict is a snapshot for standalone callers.
+        self._settings_snapshot = dict(settings) \
+            if isinstance(settings, dict) else {}
+        self._settings_provider = settings_provider
+        # Injected tool wins (tests/standalone). Otherwise the
+        # tool is built from live profile settings at dispatch
+        # time (see _file_tool_for): a bare FileTool() only
+        # allows ~/Documents/FRIDAY, so absolute workspace paths
+        # the user configured were refused fail-closed with no
+        # way to allow them.
+        self._injected_file_tool = file_tool
+        self._file_tool_cache = {}
+
+    def _file_tool_for(self):
+        """FileTool confined to the configured roots.
+
+        Settings (live via settings_provider, so a settings
+        change applies without rebuilding the executor):
+        ``files.output_dir`` primary root for relative names,
+        ``files.workspace_roots`` extra allowed roots
+        (``;``/newline separated), and ``terminal.root`` counts
+        as a workspace root too -- it is the folder the user
+        already designated for JARVIS work. Cached per roots
+        tuple so the tool's created-files set (revising its
+        own fresh output without approval) survives a plan;
+        a roots change mid-plan fails closed on overwrite.
+        """
+        if self._injected_file_tool is not None:
+            return self._injected_file_tool
+        settings = self._settings
+        _out = settings.get("files.output_dir")
+        output_dir = _out.strip()[:1000] \
+            if isinstance(_out, str) and _out.strip() else None
+        roots = []
+        raw_roots = ";".join(
+            (settings.get(k)[:10000]
+             if isinstance(settings.get(k), str) else "")
+            for k in ("files.workspace_roots",
+                      "files.allowed_roots"))
+        for part in raw_roots.replace("\n", ";").split(";")[:50]:
+            part = part.strip()[:1000]
+            if part:
+                roots.append(part)
+        _term = settings.get("terminal.root")
+        terminal_root = _term.strip()[:1000] \
+            if isinstance(_term, str) else ""
+        if terminal_root:
+            roots.append(terminal_root)
+        key = (output_dir, tuple(roots))
+        tool = self._file_tool_cache.get(key)
+        if tool is None:
+            from friday.actions.file_tool import FileTool
+            tool = FileTool(output_dir=output_dir,
+                            allowed_roots=roots)
+            self._file_tool_cache = {key: tool}
+        return tool
+
+    @property
+    def _settings(self) -> Dict[str, Any]:
+        provider = getattr(self, "_settings_provider", None)
+        if provider is not None:
+            try:
+                live = provider()
+            except Exception as exc:  # noqa: BLE001
+                # Stale snapshot may carry old roots/toggles;
+                # recorded, never silently presented as live.
+                # Type only: exception text can carry secrets.
+                self.last_settings_error = type(exc).__name__
+                _log.warning("executor settings provider failed: %s",
+                             self.last_settings_error)
+                live = None
+            if isinstance(live, dict):
+                return dict(live)
+        return dict(getattr(self, "_settings_snapshot", {}) or {})
+
+    @_settings.setter
+    def _settings(self, value) -> None:
+        self._settings_snapshot = dict(value) \
+            if isinstance(value, dict) else {}
+        self._settings_provider = None
 
     def execute_plan(self, plan, goal: str) -> ExecutionResult:
         """Execute an OperatorPlan step by step with data flow.
@@ -142,32 +299,110 @@ class GoalExecutor:
         Returns:
             ExecutionResult with what was accomplished
         """
-        ctx = ExecutionContext(goal=goal)
+        ctx = ExecutionContext(goal=goal if isinstance(goal, str) else "")
         executed = 0
         skipped = 0
-
-        # Detect any web/research need across the plan
-        needs_web = any(
-            s.capability in (
-                ToolCapability.SEARCH_WEB,
-                ToolCapability.EXTRACT_WEB_CONTENT,
-                ToolCapability.NAVIGATE_URL,
-                ToolCapability.READ_DOM,
-            )
-            for s in plan.steps
-        )
-
-        for step in plan.steps:
-            if step.can_skip:
+        steps = getattr(plan, "steps", None)
+        if not isinstance(steps, (list, tuple)):
+            ctx.step_log.append("[error] plan has no step list; "
+                                "nothing executed")
+            ctx.last_result = "Not executed: malformed plan"
+            steps = []
+        if len(steps) > 500:
+            ctx.step_log.append(
+                f"[error] plan has {len(steps)} steps; refusing "
+                "beyond the 500-step bound")
+            ctx.last_result = "Not executed: plan too large"
+            steps = []
+        # A truncated/corrupt plan may still run its known steps,
+        # but its outcome can never read as goal success.
+        _plan_incomplete = hasattr(plan, "incomplete") and \
+            getattr(plan, "incomplete") is not False
+        if _plan_incomplete:
+            ctx.step_log.append(
+                "[error] plan is incomplete/truncated; "
+                "success will not be claimed")
+            ctx.withheld.append("plan incomplete/truncated")
+        _seen_consequential = set()
+        _consequential = {
+            ToolCapability.SEND_MESSAGE, ToolCapability.SEND_EMAIL,
+            ToolCapability.DELETE_FILE, ToolCapability.MOVE_FILE,
+            ToolCapability.RUN_COMMAND, ToolCapability.UPLOAD_FILE,
+            ToolCapability.OPERATE_WEBSITE}
+        for step in steps:
+            _desc = getattr(step, "description", "")
+            description = _desc[:200] if isinstance(_desc, str) else ""
+            _cap = getattr(step, "capability", None)
+            _target = getattr(step, "target", "")
+            # Already-finished steps never re-run (duplicate
+            # landed work); failed/running/unknown-status steps
+            # may have landed, so they are withheld, not replayed.
+            from friday.planner.decomposer import TaskStatus as _TS
+            _status = getattr(step, "status", _TS.PENDING)
+            if _status is _TS.COMPLETED or _status is _TS.SKIPPED:
                 skipped += 1
-                ctx.step_log.append(f"[skip] {step.description}: {step.skip_reason}")
+                ctx.step_log.append(
+                    f"[skip] already finished: {description}")
+                continue
+            if _status is not _TS.PENDING:
+                skipped += 1
+                ctx.withheld.append(
+                    f"step status unknown/failed, not re-run: "
+                    f"{description}")
+                ctx.step_log.append(
+                    f"[skip] status not pending, not re-run: "
+                    f"{description}")
+                continue
+            if getattr(step, "can_skip", False) is True:
+                skipped += 1
+                ctx.step_log.append(
+                    f"[skip] {description}: "
+                    f"{str(getattr(step, 'skip_reason', '') or '')[:200]}")
                 continue
 
-            if step.capability == ToolCapability.VERIFY_GOAL:
+            if _cap in _consequential:
+                _norm_target = " ".join(
+                    _target.split()).casefold() \
+                    if isinstance(_target, str) else ""
+                _params = getattr(step, "parameters", None)
+                _norm_params = tuple(sorted(
+                    (str(k)[:100],
+                     " ".join(v.split()).casefold()
+                     if isinstance(v, str) else repr(v)[:200])
+                    for k, v in list(_params.items())[:50])) \
+                    if isinstance(_params, dict) else ()
+                _key = (getattr(_cap, "value", str(_cap)),
+                        _norm_target, _norm_params)
+                if _key in _seen_consequential:
+                    # Identical consequential step twice in one
+                    # plan is a duplicate side effect, not work.
+                    ctx.step_log.append(
+                        f"[skip] duplicate consequential step: "
+                        f"{description}")
+                    skipped += 1
+                    continue
+                _seen_consequential.add(_key)
+            if getattr(step, "capability", None) == \
+                    ToolCapability.VERIFY_GOAL:
                 continue  # handled at end
 
-            result = self._execute_step(step, ctx)
-            ctx.step_log.append(f"[done] {step.description} -> {result[:80]}")
+            try:
+                result = self._execute_step(step, ctx)
+            except Exception as exc:  # noqa: BLE001
+                # The step may have landed before raising: its
+                # outcome is unknown, later steps may depend on
+                # it, and re-running could duplicate a landed
+                # consequential action. Stop the plan honestly.
+                result = (f"Step outcome unknown: "
+                          f"{type(exc).__name__} (plan stopped; "
+                          "not retrying)")
+                ctx.step_log.append(f"[error] {description} -> {result}")
+                ctx.last_result = result
+                executed += 1
+                break
+            if not isinstance(result, str):
+                result = f"Step outcome unknown: {type(result).__name__}"
+            ctx.step_log.append(f"[done] {description} -> {result[:80]}")
             ctx.last_result = result
             executed += 1
 
@@ -195,6 +430,12 @@ class GoalExecutor:
         ToolCapability.READ_DOM, ToolCapability.READ_SCREEN,
         ToolCapability.CLICK_ELEMENT, ToolCapability.TYPE_TEXT,
         ToolCapability.SWITCH_WINDOW,
+        # Delivery/command/website lanes are the most
+        # consequential of all: a dry run must never send,
+        # run, or operate through them (exec26).
+        ToolCapability.SEND_MESSAGE, ToolCapability.SEND_EMAIL,
+        ToolCapability.RUN_COMMAND, ToolCapability.OPERATE_WEBSITE,
+        ToolCapability.DELETE_FILE, ToolCapability.MOVE_FILE,
     })
 
     def _dispatch_table(self) -> Dict[Any, Any]:
@@ -234,15 +475,69 @@ class GoalExecutor:
         implicit if/elif ladder. Behavior is unchanged — the DRY-RUN guard and the
         description fallback are preserved exactly.
         """
-        cap = step.capability
-        target = step.target
+        cap = getattr(step, "capability", None)
+        if isinstance(cap, str) and not isinstance(
+                cap, ToolCapability):
+            try:
+                cap = ToolCapability(cap)
+            except ValueError:
+                return "Not executed: unknown capability"
+        if not isinstance(cap, ToolCapability):
+            return "Not executed: unknown capability"
+        _target = getattr(step, "target", "")
+        target = _target[:4000] if isinstance(_target, str) else ""
 
         # DRY-RUN GUARD: block VISIBLE/external actions (open app, navigate,
         # click, type, search) but ALLOW safe local operations (file create/edit,
         # content generation, verification). This stops phantom Chrome/Notepad
         # windows during tests while keeping file-based tests working.
-        if self._dry_run and cap in self._DRY_RUN_BLOCKED:
-            return f"[DRY-RUN] Would execute {cap.value}: {target}"
+        if self._dry_run and cap in self._DRY_RUN_BLOCKED \
+                and cap not in (ToolCapability.RUN_COMMAND,
+                                ToolCapability.SEND_MESSAGE,
+                                ToolCapability.SEND_EMAIL,
+                                ToolCapability.OPERATE_WEBSITE,
+                                ToolCapability.DELETE_FILE,
+                                ToolCapability.MOVE_FILE):
+            return (f"[DRY-RUN] Would execute "
+                    f"{getattr(cap, 'value', cap)}: {target}")
+        # Consequential lanes are dry-blocked in their dispatch
+        # handlers,
+        # after the permission gate has had its say (a withheld
+        # command must read WITHHELD, an approved one must
+        # still not run under dry-run). Registry tools are
+        # dry-blocked in _dispatch_via_registry.
+
+        # Frozen gates (overlay59, classifier v13): the capability
+        # gate below classifies by capability only, so a click/type/
+        # navigate step was autonomous whatever its label said
+        # ("Pay now", "Delete account"). The label-aware classifier
+        # runs first for interaction capabilities; delivery and
+        # already-irreversible capabilities keep their existing
+        # exact-approval owners downstream. ASK withholds exactly
+        # like a gate CONFIRM; FRIDAY_AUTOCONFIRM does not clear it.
+        if cap.value in ("click_element", "type_text", "navigate_url",
+                         "open_application", "operate_website",
+                         "upload_file", "move_file", "download_file"):
+            from friday.safety.frozen_gates import (
+                PlannedAction, classify_v13, scope_from_goal)
+            frozen = classify_v13(
+                PlannedAction(verb=cap.value, target=str(target or ""),
+                              detail=str(getattr(step, "description", "")
+                                         or "")),
+                scope_from_goal(ctx.goal))
+            ctx.gate_decisions.append(frozen)
+            if getattr(frozen, "allowed", None) is not True:
+                _rc = getattr(getattr(frozen, "reason_code", None),
+                              "value", "unknown")
+                _detail = getattr(frozen, "detail", "")
+                from friday.secrets_text import redact as _redact_note
+                note = _redact_note(
+                    f"WITHHELD by frozen gate ({str(_rc)[:60]}): "
+                    f"{cap.value} -> {target[:60]} — "
+                    f"{_detail[:500] if isinstance(_detail, str) else ''}"
+                )[:1000]
+                ctx.withheld.append(note)
+                return note
 
         # Ch 35 PERMISSION GATE — asked before every dispatch, so a withheld action
         # is genuinely not performed rather than merely disapproved of. Recorded on
@@ -253,11 +548,16 @@ class GoalExecutor:
                 cap, target, confidence=getattr(step, "confidence", None)
             )
             ctx.gate_decisions.append(decision)
-            if not decision.allowed:
-                note = (
-                    f"WITHHELD by permission gate ({decision.decision.value}): "
-                    f"{cap.value} -> {target[:60]} — {decision.reason}"
-                )
+            if getattr(decision, "allowed", None) is not True:
+                _dv = getattr(getattr(decision, "decision", None),
+                              "value", "confirm")
+                _reason = getattr(decision, "reason", "")
+                from friday.secrets_text import redact as _redact_note
+                note = _redact_note(
+                    f"WITHHELD by permission gate ({str(_dv)[:60]}): "
+                    f"{cap.value} -> {target[:60]} — "
+                    f"{_reason[:500] if isinstance(_reason, str) else ''}"
+                )[:1000]
                 ctx.withheld.append(note)
                 return note
 
@@ -274,7 +574,13 @@ class GoalExecutor:
         if registry_result is not None:
             return registry_result
 
-        return f"Executed: {step.description}"
+        # No built-in handler and no registered tool ran: say so.
+        # Claiming "Executed: <description>" here reported work
+        # that never happened (audit fixes11 integration).
+        _desc = getattr(step, "description", "")
+        return (f"Not executed: no handler or registered tool for "
+                f"capability {cap.value} (step: "
+                f"{_desc[:200] if isinstance(_desc, str) else ''})")
 
     def _dispatch_via_registry(self, cap, target: str, ctx: ExecutionContext):
         """Run ``cap`` through the highest-priority registered tool that has a handler.
@@ -287,28 +593,51 @@ class GoalExecutor:
         registry = self._registry
         if registry is None:
             return None
+        if self._dry_run:
+            return (f"[DRY-RUN] Would execute "
+                    f"{getattr(cap, 'value', cap)}: {target}")
         try:
             tools = registry.find_tools(cap)
-        except Exception as exc:  # noqa: BLE001 — a registry fault must not crash a step
-            return f"Registry lookup failed for {getattr(cap, 'value', cap)}: {exc}"
+        except Exception as exc:  # noqa: BLE001
+            return (f"Registry lookup failed for {cap.value}: "
+                    f"{type(exc).__name__}")
 
-        for tool in tools:
+        if not isinstance(tools, (list, tuple)):
+            return (f"Registry lookup failed for "
+                    f"{getattr(cap, 'value', cap)}: "
+                    f"{type(tools).__name__}, not a tool list")
+        for tool in tools[:20]:
             handler = getattr(tool, "handler", None)
             if not callable(handler):
                 continue
+            from friday.planner._constraints import (
+                explicit_failure, redacted_bounded)
+            _raw_name = getattr(tool, "name", "tool")
+            _name = redacted_bounded(_raw_name, 80) or "tool"
             try:
                 outcome = handler({"target": target, "goal": ctx.goal})
                 if inspect.isawaitable(outcome):
                     outcome = self._run_async(outcome)
-            except Exception as exc:  # noqa: BLE001 — reported as a failed step
-                return f"Tool '{tool.name}' failed: {exc}"
+            except Exception as exc:  # noqa: BLE001
+                return (f"Tool '{_name}' outcome unknown: "
+                        f"{type(exc).__name__}: "
+                        f"{redacted_bounded(str(exc), 500)} "
+                        "(may have landed; not retrying)")
 
             success = getattr(outcome, "is_success", None)
-            message = str(getattr(outcome, "message", "") or outcome or "")
-            if success is False:
-                error = getattr(outcome, "error", "") or message
-                return f"Tool '{tool.name}' did not succeed: {error}"
-            return f"{tool.name}: {message}" if message else f"{tool.name} completed"
+            _msg = getattr(outcome, "message", "")
+            if isinstance(outcome, str):
+                _msg = outcome
+            message = redacted_bounded(_msg, 1000)
+            _o_error = getattr(outcome, "error", "")
+            if success is not True or explicit_failure(outcome):
+                error = redacted_bounded(
+                    _o_error if isinstance(_o_error, str)
+                    and _o_error else message, 1000)
+                return (f"Tool '{_name}' did not succeed "
+                        f"(outcome unverified): "
+                        f"{error or 'no success evidence'}")
+            return f"{_name}: {message}" if message else f"{_name} completed"
 
         return None
 
@@ -322,35 +651,78 @@ class GoalExecutor:
         # TAB-SPAM GUARD: never open the same URL twice in one execution.
         if url and url in ctx.navigated_urls:
             return f"Already navigated to {url} (skipping duplicate open)"
-        if url and self._browser and self._browser.available:
-            result = self._browser.navigate(url)
-            if result.get("ok"):
-                landed = result.get("url", url)
+        if url and self._browser is not None and getattr(self._browser, 'available', False) is True:
+            from friday.browser_unknown import (
+                read_text_unknown, result_notes, typed)
+            try:
+                result = self._browser.navigate(url)
+            except Exception as exc:  # noqa: BLE001 - may have landed
+                ctx.navigated_urls.append(url)
+                return (f"Navigation outcome unknown for {url}: "
+                        f"{typed(exc)} (not retrying; duplicate risk)")
+            from friday.planner._constraints import explicit_failure
+            if isinstance(result, dict) and result.get("ok") is True \
+                    and not explicit_failure(
+                        result, ignore=("truncated", "verified")):
+                _landed = result.get("url")
+                landed = _landed[:2000] if isinstance(_landed, str) \
+                    and _landed else url
                 ctx.navigated_urls.append(url)
                 ctx.evidence.add_navigation(landed)  # EVIDENCE: confirmed navigation
                 # Visual evidence + block detection after landing.
                 from friday.verification.screenshot_evidence import (
                     is_blocked_page, blocked_reason, capture_screenshot,
                 )
-                page_text = self._browser.read_text() if hasattr(self._browser, "read_text") else ""
+                page_text, text_note = "", None
+                if hasattr(self._browser, "read_text"):
+                    try:
+                        _pt = self._browser.read_text()
+                        page_text = _pt[:200000] \
+                            if isinstance(_pt, str) else ""
+                        if not isinstance(_pt, str):
+                            text_note = "text unknown: non-text read"
+                    except Exception as exc:  # noqa: BLE001
+                        text_note = f"text unknown: {typed(exc)}"
+                    else:
+                        if text_note is None:
+                            text_note = read_text_unknown(
+                                self._browser, page_text)
+                else:
+                    text_note = "text unknown: no read_text()"
                 if is_blocked_page(page_text, landed):
                     shot = capture_screenshot(label="nav_blocked")
-                    if shot.is_real:
+                    if getattr(shot, 'is_real', False) is True:
                         ctx.evidence.add_screenshot(shot.path, shot.size, "nav_blocked")
                     ctx.blocked = True
                     return f"Navigated to {landed} but BLOCKED: {blocked_reason(page_text, landed)}"
                 shot = capture_screenshot(label="after_navigate")
-                if shot.is_real:
+                if getattr(shot, 'is_real', False) is True:
                     ctx.evidence.add_screenshot(shot.path, shot.size, "after_navigate")
-                return f"Navigated to {landed}"
-            return f"Navigation failed: {result.get('error','')}"
+                notes = result_notes(result)
+                if text_note:
+                    # Landed, but block state is UNKNOWN, not clean.
+                    notes.append(f"block state unknown ({text_note})")
+                return (f"Navigated to {landed}"
+                        + (f" ({'; '.join(notes)})" if notes else ""))
+            err = (result.get("error") if isinstance(result, dict)
+                   else f"{type(result).__name__}, not dict")
+            return f"Navigation failed: {err[:500] if isinstance(err, str) and err else 'unknown'}"
         elif url:
             # No real browser session. Open ONCE only — do NOT spam tabs
             # across replanning iterations. Unconfirmed, so no nav evidence.
             if url not in ctx.navigated_urls:
                 import webbrowser
-                webbrowser.open(url)
+                # Record before opening: if it raises after
+                # landing, a retry must not spam a second tab.
                 ctx.navigated_urls.append(url)
+                try:
+                    opened = webbrowser.open(url)
+                except Exception as exc:  # noqa: BLE001
+                    return (f"Open outcome unknown for {url}: "
+                            f"{type(exc).__name__} (not retrying)")
+                if opened is not True:
+                    return (f"Open unconfirmed for {url}: browser "
+                            "did not confirm (no evidence recorded)")
                 return f"Opened {url} (unconfirmed, no evidence recorded)"
             return f"Already opened {url} (skipping duplicate)"
         else:
@@ -360,7 +732,7 @@ class GoalExecutor:
             # search/research step — recording NAVIGATION — instead of trying to
             # launch the placeholder as a desktop app. General (Axiom 15): it uses
             # whatever sources were gathered, with no site-specific logic.
-            if self._browser and self._browser.available:
+            if self._browser is not None and getattr(self._browser, 'available', False) is True:
                 from friday.verification.evidence_law import EvidenceKind
                 gathered_urls = [
                     a.detail
@@ -372,18 +744,36 @@ class GoalExecutor:
                 )
                 if next_url:
                     ctx.navigated_urls.append(next_url)  # guard against re-nav loops
-                    result = self._browser.navigate(next_url)
-                    if result.get("ok"):
-                        landed = result.get("url", next_url)
+                    from friday.browser_unknown import result_notes, typed
+                    try:
+                        result = self._browser.navigate(next_url)
+                    except Exception as exc:  # noqa: BLE001
+                        return (f"Navigation outcome unknown for "
+                                f"gathered source {next_url}: {typed(exc)}"
+                                " (not retrying; duplicate risk)")
+                    from friday.planner._constraints import \
+                        explicit_failure
+                    if isinstance(result, dict) \
+                            and result.get("ok") is True \
+                            and not explicit_failure(
+                            result,
+                            ignore=("truncated", "verified")):
+                        _lu = result.get("url")
+                        landed = _lu[:2000] if isinstance(
+                            _lu, str) and _lu else next_url
                         ctx.evidence.add_navigation(landed)  # EVIDENCE: confirmed nav
                         from friday.verification.screenshot_evidence import (
                             capture_screenshot,
                         )
                         shot = capture_screenshot(label="after_navigate")
-                        if shot.is_real:
+                        if getattr(shot, 'is_real', False) is True:
                             ctx.evidence.add_screenshot(shot.path, shot.size, "after_navigate")
-                        return f"Navigated to gathered source {landed}"
-                    return f"Navigation to gathered source failed: {result.get('error','')}"
+                        notes = result_notes(result)
+                        return (f"Navigated to gathered source {landed}"
+                                + (f" ({'; '.join(notes)})" if notes else ""))
+                    err = (result.get("error") if isinstance(result, dict)
+                           else f"{type(result).__name__}, not dict")
+                    return f"Navigation to gathered source failed: {err[:500] if isinstance(err, str) and err else 'unknown'}"
 
             from friday.actions.system import SystemActions
             from friday.verification.evidence_law import looks_like_placeholder
@@ -394,7 +784,7 @@ class GoalExecutor:
                         f"'{target[:40]}' (no real URL was produced)")
             sys_actions = SystemActions()
             r = sys_actions.launch_app(target)
-            if not r.is_success:
+            if getattr(r, 'is_success', None) is not True:
                 # The target may be a natural-language description (e.g. "a local
                 # application") rather than an executable name. Try to resolve it by
                 # checking if any known launchable app name appears as a word in the
@@ -402,9 +792,13 @@ class GoalExecutor:
                 # logic (Axiom 15 — works for any described target).
                 from friday.actions.system import _APP_COMMANDS
                 resolved = None
-                target_words = set(target.lower().split())
+                # Whole-word/phrase match only: a substring
+                # ("edge" inside "knowledge") must never launch
+                # an app the user did not name.
+                import re as _re
                 for app_key in _APP_COMMANDS:
-                    if app_key in target_words or app_key in target.lower():
+                    if _re.search(r"\b" + _re.escape(app_key) + r"\b",
+                                  target.lower()):
                         resolved = app_key
                         break
                 if resolved is None:
@@ -418,11 +812,11 @@ class GoalExecutor:
                         "app registry and no real URL was produced)"
                     )
                 r = sys_actions.launch_app(resolved)
-                if r.is_success:
+                if getattr(r, 'is_success', None) is True:
                     target = resolved  # for the evidence detail below
-            if r.is_success:
+            if getattr(r, 'is_success', None) is True:
                 ctx.evidence.add_navigation(f"launched:{target}")
-            return r.message
+            return r.message if isinstance(getattr(r, 'message', None), str) and r.message else 'App launch outcome unverified'
 
     def _dispatch_read(self, target: str, cap, ctx: ExecutionContext) -> str:
         # If research already gathered content this run, reuse it instead
@@ -431,17 +825,42 @@ class GoalExecutor:
             from friday.verification.evidence_law import EvidenceKind
             sources = len(ctx.evidence.of_kind(EvidenceKind.SOURCE_URL))
             return f"Using {len(ctx.gathered_info)} already-gathered items ({sources} sources)"
-        if self._browser and self._browser.available:
-            text = self._browser.read_text()
+        if self._browser is not None and getattr(self._browser, 'available', False) is True:
+            from friday.browser_unknown import (
+                read_text_unknown, typed, url_unknown)
+            try:
+                _text = self._browser.read_text()
+                if not isinstance(_text, str):
+                    return ("Read unknown: non-text read "
+                            "(not an empty page)")
+                text = _text[:200000]
+            except Exception as exc:  # noqa: BLE001 - unknown, not empty
+                return f"Read unknown: {typed(exc)} (not an empty page)"
+            note = read_text_unknown(self._browser, text)
+            if note:
+                return f"Read unknown: {note} (not an empty page)"
             if text:
                 from friday.verification.screenshot_evidence import (
                     is_blocked_page, blocked_reason, capture_screenshot,
                 )
-                url_now = self._browser.current_url() if hasattr(self._browser, "current_url") else ""
+                url_now, url_note = "", None
+                if hasattr(self._browser, "current_url"):
+                    try:
+                        _u = self._browser.current_url()
+                        url_now = _u[:2000] if isinstance(_u, str) else ""
+                        if not isinstance(_u, str):
+                            url_note = "url unknown: non-text url"
+                    except Exception as exc:  # noqa: BLE001
+                        url_note = f"url unknown: {typed(exc)}"
+                    else:
+                        if url_note is None:
+                            url_note = url_unknown(self._browser, url_now)
+                else:
+                    url_note = "url unknown: no current_url()"
                 # A captcha/verification page is NOT real content.
                 if is_blocked_page(text, url_now):
                     shot = capture_screenshot(label="read_blocked")
-                    if shot.is_real:
+                    if getattr(shot, 'is_real', False) is True:
                         ctx.evidence.add_screenshot(shot.path, shot.size, "read_blocked")
                     ctx.blocked = True
                     return f"Read BLOCKED page: {blocked_reason(text, url_now)} (not recorded as info)"
@@ -451,10 +870,11 @@ class GoalExecutor:
                 if url_now:
                     ctx.evidence.add_source_url(url_now)
                 shot = capture_screenshot(label="after_read")
-                if shot.is_real:
+                if getattr(shot, 'is_real', False) is True:
                     ctx.evidence.add_screenshot(shot.path, shot.size, "after_read")
-                return f"Read {len(text)} chars from page"
-            return "No content read"
+                return (f"Read {len(text)} chars from page"
+                        + (f" (source {url_note})" if url_note else ""))
+            return "No content read (page known empty)"
         return "No browser to read from"
 
     def _dispatch_click(self, target: str, cap, ctx: ExecutionContext) -> str:
@@ -466,6 +886,13 @@ class GoalExecutor:
     def _dispatch_generate(self, target: str, cap, ctx: ExecutionContext) -> str:
         # Generate / Summarize (uses gathered info!)
         content = self._generate(target, ctx)
+        if not isinstance(content, str) or not content.strip():
+            return "[Generation failed: empty/non-text model output]"
+        if content.startswith(("[Generation", "[No model")):
+            # Failure text is not generated content and must
+            # not become evidence or file content downstream.
+            return content
+        content = content[:200000]
         ctx.generated_content = content
         ctx.evidence.add_generated_content(content)  # EVIDENCE: content produced
         return f"Generated {len(content)} chars"
@@ -474,25 +901,72 @@ class GoalExecutor:
         # Create File (uses generated content!)
         filename = self._infer_filename(target, ctx)
         content = ctx.generated_content or ctx.combined_info or f"Content for: {ctx.goal}"
-        result = self._file_tool.create_file(filename, content)
-        if result.is_success:
-            ctx.created_files.append(result.target)
-            # EVIDENCE: real file on disk with verified byte size
-            size = int(result.evidence.raw.get("size", 0)) if result.evidence else 0
+        result = self._file_tool_for().create_file(
+            filename, content)
+        from friday.planner._constraints import explicit_failure
+        if getattr(result, "is_success", None) is True and \
+                not explicit_failure(result) and \
+                isinstance(getattr(result, "target", None), str) \
+                and result.target:
+            # EVIDENCE: real file on disk with verified byte size.
+            # result.target is display-redacted (home -> ~);
+            # created_files/evidence must name the real file.
+            _raw = getattr(getattr(result, "evidence", None),
+                           "raw", None)
+            _real_path = _raw.get("path") if isinstance(
+                _raw, dict) else None
+            if not isinstance(_real_path, str) or not _real_path:
+                _real_path = result.target
+            if _real_path.startswith("~"):
+                # Display redaction rewrote home to ~; the
+                # recorded path must open the real file.
+                import os as _os
+                _real_path = _os.path.expanduser(_real_path)
+            if _real_path not in ctx.created_files:
+                ctx.created_files.append(_real_path)
+            _sz = _raw.get("size", 0) if isinstance(_raw, dict) else 0
+            size = _sz if isinstance(_sz, int) and \
+                not isinstance(_sz, bool) and _sz >= 0 else 0
             if size <= 0:
-                size = self._file_size(result.target)
-            ctx.evidence.add_file(result.target, size)
+                size = self._file_size(_real_path)
+            ctx.evidence.add_file(_real_path, max(size, 0))
+            if size < 0:
+                return (f"Created file: {result.target} "
+                        f"(size unknown: "
+                        f"{self.last_perception_error})")
             return f"Created file: {result.target} ({size} bytes)"
-        return f"File creation failed: {result.error}"
+        _e = getattr(result, "error", "")
+        return ("File creation failed: "
+                + (_e[:500] if isinstance(_e, str) and _e
+                   else "unverified outcome"))
 
     def _dispatch_edit_file(self, target: str, cap, ctx: ExecutionContext) -> str:
-        if ctx.created_files:
+        if isinstance(ctx.created_files, (list, tuple)) \
+                and ctx.created_files \
+                and isinstance(ctx.created_files[-1], str):
             content = ctx.generated_content or ctx.combined_info
-            result = self._file_tool.write_file(ctx.created_files[-1], content)
-            return result.message
+            if not content:
+                # Writing empty content would erase the file
+                # this run created; that is destruction, not
+                # an edit.
+                return ("Edit refused: no generated/gathered "
+                        "content to write (file left unchanged)")
+            result = self._file_tool_for().write_file(
+                ctx.created_files[-1], content)
+            from friday.planner._constraints import explicit_failure
+            if getattr(result, "is_success", None) is not True or \
+                    explicit_failure(result):
+                _e = getattr(result, "error", "")
+                return ("File edit failed/unverified: "
+                        + (_e[:500] if isinstance(_e, str) and _e
+                           else "no success evidence"))
+            _m = getattr(result, "message", "")
+            return _m if isinstance(_m, str) and _m else "File edited"
         return "No file to edit"
 
     def _dispatch_run_command(self, target: str, cap, ctx: ExecutionContext) -> str:
+        if self._dry_run:
+            return f"[DRY-RUN] Would execute run_command: {target}"
         # Reached only after the permission gate allowed it.
         # Still allowlist-only: chaining/injection refused,
         # approval-class commands refused here (exact approval
@@ -501,110 +975,82 @@ class GoalExecutor:
         from friday.terminal import TerminalRunner
         root = _Path(getattr(ctx, "workspace", None) or ".").resolve()
         result = TerminalRunner(root).run_string(target)
-        if result.classification != "safe_read":
-            return (f"Command refused ({result.classification}): "
-                    f"{result.detail}")
-        body = (result.stdout or result.stderr).strip()
-        return (f"Command exit {result.returncode}: "
-                f"{body[:1000]}")
+        _cls = getattr(result, "classification", "")
+        _rc0 = getattr(result, "returncode", None)
+        if _cls != "safe_read" \
+                or getattr(result, "timed_out", False) is not False \
+                or getattr(result, "truncated", False) is not False \
+                or not (isinstance(_rc0, int)
+                        and not isinstance(_rc0, bool) and _rc0 == 0):
+            _detail = getattr(result, "detail", "")
+            return (f"Command refused/unverified "
+                    f"({str(_cls)[:60]}): "
+                    f"{_detail[:500] if isinstance(_detail, str) else ''}")
+        _out = getattr(result, "stdout", "")
+        _err = getattr(result, "stderr", "")
+        body = ((_out if isinstance(_out, str) else "")
+                or (_err if isinstance(_err, str) else "")).strip()
+        _rc = getattr(result, "returncode", None)
+        from friday.planner._constraints import redacted_bounded
+        return (f"Command exit {_rc if isinstance(_rc, int) and not isinstance(_rc, bool) else 'unknown'}: "
+                f"{redacted_bounded(body, 1000)}")
 
     def _dispatch_delivery(self, target: str, cap, ctx: ExecutionContext) -> str:
+        if self._dry_run:
+            return (f"[DRY-RUN] Would execute "
+                    f"{getattr(cap, 'value', cap)}: {target}")
         # Send message / email (confirmation + verified delivery, M6)
         return self._execute_delivery(cap, target, ctx)
 
     def _dispatch_verify_result(self, target: str, cap, ctx: ExecutionContext) -> str:
-        return "Intermediate check passed"
-
-    def _ensure_chrome_foreground(self) -> None:
-        """Best-effort: bring Chrome to the foreground so the desktop controller
-        operates it (not the IDE or terminal). If Chrome isn't running, launch it
-        with the user's primary profile.
-        """
-        import subprocess
-        import time as _time
-
+        # Honest intermediate check: report the real evidence on
+        # hand; never claim "passed" without a check.  Semantic
+        # verification of the target belongs to the evidence-law
+        # verdict at goal end, not to this step.
+        artifacts = []
         try:
-            import pyautogui
-        except ImportError:
-            return
-
-        # Check if Chrome is already running and bring it forward
-        try:
-            chrome_windows = pyautogui.getWindowsWithTitle("Chrome")
-            if chrome_windows:
-                win = chrome_windows[0]
-                if getattr(win, "isMinimized", False):
-                    win.restore()
-                win.activate()
-                _time.sleep(0.5)
-                return
-        except Exception:
-            pass
-
-        # Chrome not running — launch it with the user's profile
-        try:
-            chrome_path = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
-            subprocess.Popen([
-                chrome_path,
-                "--profile-directory=Profile 1",
-            ])
-            _time.sleep(3.0)
-            # Bring it forward
-            chrome_windows = pyautogui.getWindowsWithTitle("Chrome")
-            if chrome_windows:
-                chrome_windows[0].activate()
-                _time.sleep(0.5)
-        except Exception:
-            pass
+            _arts = ctx.evidence.artifacts
+            if not isinstance(_arts, (list, tuple)):
+                raise TypeError("artifacts not a list")
+            artifacts = [a for a in _arts[:1000]
+                         if getattr(a, "is_real", False) is True]
+        except Exception as exc:  # noqa: BLE001 - unknown, not zero
+            return (f"Intermediate check unknown: evidence unreadable "
+                    f"({type(exc).__name__}); target not verified")
+        kinds = sorted({str(getattr(getattr(a, "kind", None),
+                                    "value", "unknown"))[:60]
+                        for a in artifacts})
+        detail = (f"{len(artifacts)} real evidence artifact(s)"
+                  + (f" [{', '.join(kinds)}]" if kinds else "")
+                  + f", {len(ctx.withheld) if isinstance(ctx.withheld, (list, tuple)) else 0} withheld"
+                  + (", blocked by verification wall"
+                     if getattr(ctx, "blocked", False) is not False
+                     else ""))
+        if not artifacts:
+            return (f"Intermediate check: {detail}; no evidence yet, "
+                    f"target not verified")
+        return (f"Intermediate check: {detail}; target not "
+                f"independently verified by this step")
 
     def _dispatch_operate_website(self, target: str, cap, ctx: ExecutionContext) -> str:
-        """Vision-first desktop agent (like OpenClaw). Screenshot → VLM → pyautogui.
+        """Legacy agentic website lane: retired, fail-closed.
 
-        No CDP, no DOM, no automation detection. The model SEES the screen and
-        decides what to click/type. Works on ANY application, ANY website, including
-        sites that block Playwright/Selenium (Instagram, banks, etc.).
+        Both former shapes (DesktopAgent full-screen VLM ->
+        pyautogui, and the WebAgent model click/type fallback) act
+        per model step with no per-action approval gate and no
+        screenshot redaction, so a step could send/post/delete/pay
+        without the hard floor being consulted. Rather than fall
+        through from one ungated lane to another, refuse honestly
+        and point at the governed human operator lane. No window
+        is foregrounded, no screenshot taken, nothing clicked or
+        typed, whatever approval released the capability step.
         """
-        if not self._model_router:
-            return "Cannot operate: no model router for decision-making"
-
-        # PRIMARY: Desktop Agent (vision-first)
-        try:
-            import pyautogui  # noqa: F401
-            from friday.capabilities.desktop_agent import DesktopAgent
-
-            self._ensure_chrome_foreground()
-            agent = DesktopAgent(self._model_router, max_steps=20)
-            result = agent.run(target)
-
-            if result.achieved:
-                ctx.evidence.add_navigation("desktop-agent-completed")
-                history = " → ".join(result.history[-5:]) if result.history else ""
-                return (
-                    f"Desktop agent completed ({result.steps_taken} steps): {history}"
-                )
-            reason = result.stuck_reason or "did not achieve goal within step budget"
-            history = " → ".join(result.history[-3:]) if result.history else ""
-            return (
-                f"Desktop agent incomplete after {result.steps_taken} steps: "
-                f"{reason}. Last: {history}"
-            )
-        except ImportError:
-            pass
-
-        # FALLBACK: WebAgent over Playwright
-        if not self._browser or not getattr(self._browser, "available", False):
-            return "Cannot operate: no desktop control and no browser"
-
-        from friday.capabilities.web_agent import WebAgent
-        agent = WebAgent(self._browser, self._model_router, max_steps=25)
-        result = agent.run(target, evidence=ctx.evidence)
-        if result.achieved:
-            ctx.evidence.add_navigation(result.final_url)
-            history = " → ".join(result.history[-5:]) if result.history else ""
-            return f"Website operation completed ({result.steps_taken} steps): {history}"
-        reason = result.stuck_reason or "did not achieve goal"
-        history = " → ".join(result.history[-3:]) if result.history else ""
-        return f"Website operation incomplete ({result.steps_taken} steps): {reason}. Last: {history}"
+        # Retired fail-closed in every mode, dry-run included:
+        # nothing executes here regardless of approval.
+        from friday.capabilities.desktop_agent import RETIRED_REASON
+        record_legacy_fallback(
+            "operate_website", "retired fail-closed")
+        return f"Cannot operate website: {RETIRED_REASON}"
 
     def execute_repair(self, repair_actions, goal: str, prior_result) -> bool:
         """Run a targeted repair (M4): execute only the repair actions, reusing
@@ -618,39 +1064,118 @@ class GoalExecutor:
 
         # Rebuild a context seeded from the prior result so repairs build on
         # what already exists (don't redo satisfied work).
-        ctx = ExecutionContext(goal=goal)
-        ctx.evidence = getattr(prior_result, "evidence", None) or ctx.evidence
-        ctx.generated_content = prior_result.final_content or ""
-        ctx.created_files = list(prior_result.created_files)
+        if getattr(prior_result, "blocked", False) is not False:
+            # Unknown blocked state: repair side effects do not run.
+            return False
+        if not isinstance(repair_actions, (list, tuple)):
+            return False
+        if len(repair_actions) > 50:
+            # Running only the first 50 and claiming repair
+            # happened hides the dropped remainder.
+            return False
+        ctx = ExecutionContext(
+            goal=goal if isinstance(goal, str) else "")
+        _evidence = getattr(prior_result, "evidence", None)
+        if _evidence is not None and hasattr(_evidence, "of_kind"):
+            ctx.evidence = _evidence
+        _final = getattr(prior_result, "final_content", "")
+        ctx.generated_content = _final[:200000] \
+            if isinstance(_final, str) else ""
+        _created = getattr(prior_result, "created_files", [])
+        ctx.created_files = [f[:1000] for f in _created
+                             if isinstance(f, str)][:200] \
+            if isinstance(_created, (list, tuple)) else []
         # Seed gathered info from existing evidence so PRODUCE/FILE repairs work.
         from friday.verification.evidence_law import EvidenceKind
-        for art in ctx.evidence.of_kind(EvidenceKind.GATHERED_INFO):
-            ctx.gathered_info.append(art.detail)
-
+        try:
+            _arts = ctx.evidence.of_kind(EvidenceKind.GATHERED_INFO)
+        except Exception:  # noqa: BLE001
+            _arts = []
+        if isinstance(_arts, (list, tuple)):
+            for art in _arts[:200]:
+                _detail = getattr(art, "detail", "")
+                if isinstance(_detail, str) and _detail:
+                    ctx.gathered_info.append(_detail[:20000])
         ran = 0
-        for order, action in enumerate(repair_actions):
+        _seen_actions = set()
+        _actions = list(repair_actions)[:50]
+        for order, action in enumerate(_actions):
+            _key = (getattr(action, "capability", None),
+                    str(getattr(action, "target", "") or ""))
+            if _key in _seen_actions:
+                # Replaying an identical repair could duplicate
+                # a landed consequential action.
+                ctx.step_log.append(
+                    f"[repair] duplicate skipped: "
+                    f"{str(getattr(action, 'description', ''))[:200]}")
+                continue
+            _seen_actions.add(_key)
+            _cap = getattr(action, "capability", None)
+            if isinstance(_cap, str) and not isinstance(
+                    _cap, ToolCapability):
+                try:
+                    _cap = ToolCapability(_cap)
+                except ValueError:
+                    continue
+            if not isinstance(_cap, ToolCapability):
+                continue
+            _t = getattr(action, "target", "")
+            _d = getattr(action, "description", "")
             step = OperatorStep(
-                capability=action.capability,
+                capability=_cap,
                 tool_name="repair",
-                target=action.target,
-                description=action.description,
+                target=_t[:2000] if isinstance(_t, str) else "",
+                description=_d[:2000] if isinstance(_d, str) else "",
                 status=TaskStatus.PENDING,
                 order=order,
             )
-            result = self._execute_step(step, ctx)
-            ctx.step_log.append(f"[repair] {action.description} -> {result[:80]}")
-            ran += 1
-            if ctx.blocked:
+            try:
+                result = self._execute_step(step, ctx)
+            except Exception as exc:  # noqa: BLE001
+                result = (f"Repair outcome unknown: "
+                          f"{type(exc).__name__} (stopped)")
+                ctx.step_log.append(
+                    f"[repair] {step.description[:200]} -> {result}")
+                break
+            if not isinstance(result, str):
+                result = "Repair outcome unknown"
+            ctx.step_log.append(f"[repair] {step.description[:200]} -> {result[:80]}")
+            # Only a step that actually ran (not withheld /
+            # not-executed / failed / unknown) counts: callers
+            # read True as "repair happened".
+            _low = result.lower()
+            if not result.startswith((
+                    "WITHHELD", "Not executed", "[DRY-RUN]",
+                    "Repair outcome unknown", "Not delivered",
+                    "Delivery gated", "No browser", "No click path",
+                    "No type path", "No file to edit",
+                    "Cannot operate", "Command refused",
+                    "Research BLOCKED", "Research skipped",
+                    "Navigation skipped", "Edit refused",
+                    "Already navigated", "Already opened")) and \
+                    "failed" not in _low[:80] and \
+                    "unverified" not in _low and \
+                    "outcome unknown" not in _low and \
+                    "blocked" not in _low[:80]:
+                ran += 1
+            if getattr(ctx, "blocked", False) is not False:
                 break
 
         # Merge repair outcomes back into the prior result.
         if ctx.generated_content:
             prior_result.final_content = ctx.generated_content
-        for f in ctx.created_files:
-            if f not in prior_result.created_files:
-                prior_result.created_files.append(f)
-        prior_result.step_log.extend(ctx.step_log)
-        if ctx.blocked:
+        if not isinstance(getattr(prior_result, "created_files", None),
+                          list):
+            prior_result.created_files = list(ctx.created_files)
+        else:
+            for f in ctx.created_files:
+                if f not in prior_result.created_files:
+                    prior_result.created_files.append(f)
+        if isinstance(getattr(prior_result, "step_log", None), list):
+            prior_result.step_log.extend(ctx.step_log[:500])
+        else:
+            prior_result.step_log = list(ctx.step_log)
+        if getattr(ctx, "blocked", False) is not False:
             prior_result.blocked = True
 
         return ran > 0
@@ -668,54 +1193,138 @@ class GoalExecutor:
 
         channel = (DeliveryChannel.EMAIL if cap == ToolCapability.SEND_EMAIL
                    else DeliveryChannel.MESSAGE)
-        body = ctx.generated_content or ctx.combined_info or ""
+        _gen = ctx.generated_content if isinstance(
+            getattr(ctx, "generated_content", None), str) else ""
+        body = _gen or ctx.combined_info or ""
+        if not isinstance(target, str) or not target.strip() \
+                or not body.strip():
+            return ("Not delivered (delivery gated): empty "
+                    "recipient or empty message body "
+                    "(nothing sent)")
+        _attachments = [f for f in ctx.created_files
+                        if isinstance(f, str)] \
+            if isinstance(ctx.created_files, (list, tuple)) else []
+        if len(_attachments) > 50:
+            # Sending with attachments silently dropped claims
+            # delivery of a different message.
+            return ("Not delivered (delivery gated): too many "
+                    "attachments for the verified send lane "
+                    "(nothing sent)")
+        if len(body) > 500:
+            # The web-send lane carries at most 500 chars of
+            # body; sending a truncated message and claiming
+            # delivery of the whole is fabricated success.
+            return ("Not delivered (delivery gated): message body "
+                    "too long for the verified send lane "
+                    "(nothing sent)")
 
         # Path A: a real browser + model router → operate the live site generically.
-        if (self._browser and getattr(self._browser, "available", False)
+        if (self._browser and getattr(self._browser, "available", False) is True
                 and self._model_router is not None):
             request = DeliveryRequest(
                 channel=channel, recipient=target, body=body,
-                attachments=list(ctx.created_files),
+                attachments=[f for f in ctx.created_files if isinstance(f, str)][:50] if isinstance(ctx.created_files, (list, tuple)) else [],
             )
 
             def _send_via_web(req: DeliveryRequest) -> bool:
                 from friday.capabilities.web_agent import WebAgent
+                record_legacy_fallback(
+                    "web_agent", "delivery send")
                 agent = WebAgent(self._browser, self._model_router, max_steps=14)
                 send_goal = (
                     f"Send a {channel.value} to '{req.recipient}'. "
                     f"Compose it and actually send it. Message body: {req.body[:500]}"
                 )
                 res = agent.run(send_goal, evidence=ctx.evidence)
-                return res.achieved
+                return getattr(res, "achieved", None) is True
 
             def _verify_sent(req: DeliveryRequest) -> str:
-                # Honest verification: re-observe and let the page text confirm.
-                text = self._browser.read_text(2000) if hasattr(self._browser, "read_text") else ""
-                for kw in ("sent", "message sent", "delivered", "your message has been"):
-                    if kw in text.lower():
+                # Honest verification: re-observe and let the page text
+                # confirm.  Empty text with last_error set is UNKNOWN:
+                # it confirms nothing (returning the diagnostic here
+                # would be read by the gate as confirmation), and the
+                # send must not be retried on its basis.
+                from friday.browser_unknown import read_text_unknown, typed
+                if not hasattr(self._browser, "read_text"):
+                    return ""
+                try:
+                    text = self._browser.read_text(2000) or ""
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("delivery verify unknown: %s", typed(exc))
+                    return ""
+                note = read_text_unknown(self._browser, text)
+                if note:
+                    _log.warning("delivery verify %s", note)
+                    return ""
+                if not isinstance(text, str):
+                    return ""
+                lowered = text.lower()
+                # Negated/failed phrasing contains the same
+                # keywords; it must never confirm a send.
+                if any(neg in lowered for neg in (
+                        "not sent", "unsent", "undelivered",
+                        "delivered: false", "delivered - false",
+                        "not confirmed", "failed to send",
+                        "couldn't send", "could not send",
+                        "not delivered", "delivery failed",
+                        "send failed", "not yet delivered",
+                        "not yet sent", "delivery pending",
+                        "sending failed", "failed to deliver")):
+                    return ""
+                for kw in ("message sent", "your message has been",
+                           "delivered"):
+                    if kw in lowered:
                         return f"page indicates sent ('{kw}')"
                 return ""
 
             gate = self._delivery_gate or _DefaultGate()
+            _prior_send = getattr(gate, "_send_fn", None)
+            _prior_verify = getattr(gate, "_verify_fn", None)
             gate._send_fn = _send_via_web
             gate._verify_fn = _verify_sent
-            result = gate.deliver(request)
-            if result.sent:
-                ctx.evidence.add_delivery_confirmation(result.confirmation_detail)
-                return f"Delivered to {target}: {result.confirmation_detail}"
-            return f"Not delivered: {result.reason}"
+            try:
+                result = gate.deliver(request)
+            finally:
+                # Never leave this run's send/verify closures
+                # installed on a shared gate for a later caller.
+                gate._send_fn = _prior_send
+                gate._verify_fn = _prior_verify
+            return self._delivery_outcome(result, target, ctx)
 
         # Path B: no browser → gated, honest (nothing sent).
         if self._delivery_gate is None:
             return (f"Delivery gated: '{target}' — no browser to operate and no "
                     f"delivery handler wired (nothing sent).")
-        request = DeliveryRequest(channel=channel, recipient=target, body=body,
-                                  attachments=list(ctx.created_files))
+        request = DeliveryRequest(
+            channel=channel, recipient=target, body=body,
+            attachments=[f for f in ctx.created_files
+                         if isinstance(f, str)][:50]
+            if isinstance(ctx.created_files, (list, tuple)) else [])
         result = self._delivery_gate.deliver(request)
-        if result.sent:
-            ctx.evidence.add_delivery_confirmation(result.confirmation_detail)
-            return f"Delivered to {target}: {result.confirmation_detail}"
-        return f"Not delivered: {result.reason}"
+        return self._delivery_outcome(result, target, ctx)
+
+    @staticmethod
+    def _delivery_outcome(result, target, ctx) -> str:
+        def _safe(value):
+            if not isinstance(value, str) or not value.strip():
+                return ""
+            from friday.planner._constraints import redacted_bounded
+            return redacted_bounded(value, 1000)
+        from friday.planner._constraints import (
+            explicit_failure, redacted_bounded)
+        _target = redacted_bounded(target, 200)
+        detail = _safe(getattr(result, "confirmation_detail", ""))
+        if getattr(result, "sent", None) is True and detail and \
+                not explicit_failure(result):
+            ctx.evidence.add_delivery_confirmation(detail)
+            return f"Delivered to {_target}: {detail}"
+        if getattr(result, "sent", None) is True:
+            return (f"Delivery unverified for {_target}: sent "
+                    "claimed without confirmation evidence "
+                    "(do not resend blind)")
+        return ("Not delivered: "
+                + (_safe(getattr(result, "reason", ""))
+                   or "unverified outcome"))
 
     def _execute_research(self, query: str, ctx: ExecutionContext) -> str:
         """Execute real research using the research capability.
@@ -728,9 +1337,10 @@ class GoalExecutor:
 
         # HARD verification (M23): never research an unfilled template placeholder
         # (e.g. "<<topic>>", "a given topic"). Acting on it produces junk evidence.
-        if looks_like_placeholder(query):
+        if not isinstance(query, str) or looks_like_placeholder(query):
+            _q = query[:40] if isinstance(query, str) else ""
             return (f"Research skipped: unresolved placeholder target "
-                    f"'{query[:40]}' — the goal was not instantiated")
+                    f"'{_q}' — the goal was not instantiated")
 
         result = research(
             query=query,
@@ -745,43 +1355,97 @@ class GoalExecutor:
             max_sources=2,
         )
 
-        if result.blocked:
+        def _safe(value, cap=500):
+            if not isinstance(value, str) or not value.strip():
+                return ""
+            from friday.planner._constraints import redacted_bounded
+            return redacted_bounded(value, cap)
+        _query = query[:200] if isinstance(query, str) else ""
+        if getattr(result, "blocked", False) is not False:
             ctx.blocked = True
-            return f"Research BLOCKED: {result.error}"
-
-        if result.success:
-            ctx.add_info(result.gathered_text)
-            return (f"Researched '{query}': read {result.sources_read} sources "
-                    f"({', '.join(result.source_urls[:3])})")
-
-        if result.gathered_text.strip():
-            # Got search results but couldn't open individual pages
-            ctx.add_info(result.gathered_text)
-            return f"Searched '{query}' (search results only, no source pages opened)"
-
-        return f"Research failed: {result.error or 'no browser available'}"
+            return ("Research BLOCKED: "
+                    + (_safe(getattr(result, "error", ""))
+                       or "blocked/unknown"))
+        _gathered = getattr(result, "gathered_text", "")
+        gathered = _gathered[:200000] \
+            if isinstance(_gathered, str) else ""
+        _unknown = getattr(result, "unknown", None)
+        unknown = [u[:200] for u in _unknown
+                   if isinstance(u, str)][:2] \
+            if isinstance(_unknown, (list, tuple)) else []
+        from friday.planner._constraints import explicit_failure
+        _urls_raw = getattr(result, "source_urls", None)
+        _has_urls = isinstance(_urls_raw, (list, tuple)) and any(
+            isinstance(u, str) and u.strip() for u in _urls_raw)
+        _read_raw = getattr(result, "sources_read", None)
+        _has_read = isinstance(_read_raw, int) and not isinstance(
+            _read_raw, bool) and _read_raw > 0
+        if getattr(result, "success", None) is True and \
+                not explicit_failure(result) and \
+                gathered.strip() and (_has_urls or _has_read):
+            ctx.add_info(gathered)
+            suffix = (f"; some reads unknown: {'; '.join(unknown)}"
+                      if unknown else "")
+            _urls = getattr(result, "source_urls", None)
+            urls = [u[:500] for u in _urls if isinstance(u, str)][:3] \
+                if isinstance(_urls, (list, tuple)) else []
+            _read = getattr(result, "sources_read", None)
+            read = _read if isinstance(_read, int) \
+                and not isinstance(_read, bool) \
+                and 0 <= _read <= 10000 else len(urls)
+            return (f"Researched '{_query}': read {read} sources "
+                    f"({', '.join(urls)}){suffix}")
+        if gathered.strip():
+            ctx.add_info(gathered)
+            suffix = (f"; unknown: {'; '.join(unknown)}"
+                      if unknown else "")
+            return (f"Searched '{_query}' (search results only, no "
+                    f"source pages opened{suffix})")
+        return ("Research failed: "
+                + (_safe(getattr(result, "error", ""))
+                   or "no browser available"))
 
     def _execute_click(self, target: str, ctx: ExecutionContext) -> str:
         """Click via Universal Action Layer primitives (tested, guarded)."""
         try:
             from friday.actions import primitives as P
             from friday.actions.target import Target
-            from friday.perception.world_state import WorldStateBuilder
 
             if P.get_resolver() is None:
                 # Primitives not initialized — fall back to direct browser.
-                if self._browser and self._browser.available:
-                    result = self._browser.click(target)
-                    return f"Clicked '{target}'" if result.get("ok") else f"Click failed: {result.get('error','')}"
+                if self._browser is not None and getattr(self._browser, 'available', False) is True:
+                    from friday.browser_unknown import result_notes, typed
+                    try:
+                        result = self._browser.click(target)
+                    except Exception as exc:  # noqa: BLE001 - may have landed
+                        return (f"Click outcome unknown for '{target}': "
+                                f"{typed(exc)} (do not click again)")
+                    from friday.planner._constraints import \
+                        explicit_failure
+                    if isinstance(result, dict) \
+                            and result.get("ok") is True and \
+                            not explicit_failure(
+                                result,
+                                ignore=("truncated", "verified")):
+                        notes = result_notes(result)
+                        return (f"Clicked '{target}'"
+                                + (f" ({'; '.join(notes)}; landed, do "
+                                   "not click again)" if notes else ""))
+                    err = (result.get("error") if isinstance(result, dict)
+                           else f"{type(result).__name__}, not dict")
+                    return f"Click failed: {err[:500] if isinstance(err, str) and err else 'unknown'}"
                 return "No click path available (primitives not initialized, no browser)"
 
             # Build a minimal WorldState from current browser/desktop state.
             ws = self._build_world_state()
             t = Target(text=target)
             result = self._run_async(P.click(t, ws))
-            if not result.is_success:
+            from friday.planner._constraints import explicit_failure
+            if getattr(result, 'is_success', None) is not True or \
+                    explicit_failure(
+                        result, ignore=("truncated", "verified")):
                 # Unresolved target: fail cleanly, never guess.
-                return f"Click failed: {result.error}"
+                return f"Click failed: {str(getattr(result, 'error', ''))[:500]}"
             # M23 verified-success (Req 7): on the live path with a REAL WorldState,
             # success requires an OBSERVED change in the World Model — never inferred
             # from dispatch alone. In dry-run/tests the adapter result stands.
@@ -791,36 +1455,62 @@ class GoalExecutor:
                     return (f"Clicked '{target}' but no observable World-Model "
                             f"change (unverified)")
             ctx.evidence.add_navigation(f"clicked:{target}")
-            return f"Clicked '{target}' (via {result.metadata.get('adapter', 'unknown')})"
-        except Exception as exc:
-            return f"Click failed: {exc}"
+            return f"Clicked '{target[:200]}' (via {str(result.metadata.get('adapter', 'unknown'))[:80] if isinstance(getattr(result, 'metadata', None), dict) else 'unknown'})"
+        except Exception as exc:  # noqa: BLE001
+            from friday.browser_unknown import typed
+            return f"Click failed/unknown: {typed(exc)} (do not click again blind)"
 
     def _execute_type(self, target: str, ctx: ExecutionContext) -> str:
         """Type via Universal Action Layer primitives (tested, guarded)."""
         try:
             from friday.actions import primitives as P
-            from friday.actions.target import Target
-            from friday.perception.world_state import WorldStateBuilder
 
             if P.get_resolver() is None:
-                if self._browser and self._browser.available:
-                    result = self._browser.type_text(target)
-                    return f"Typed text" if result.get("ok") else f"Type failed"
+                if self._browser is not None and getattr(self._browser, 'available', False) is True:
+                    from friday.browser_unknown import result_notes, typed
+                    try:
+                        result = self._browser.type_text(target)
+                    except Exception as exc:  # noqa: BLE001 - may have landed
+                        return (f"Type outcome unknown: {typed(exc)} "
+                                "(do not retype blind)")
+                    from friday.planner._constraints import \
+                        explicit_failure
+                    if isinstance(result, dict) \
+                            and result.get("ok") is True and \
+                            not explicit_failure(
+                                result,
+                                ignore=("truncated", "verified")):
+                        notes = result_notes(result)
+                        if result.get("verified") is not True and \
+                                "verified" in result:
+                            return ("Typed text (landed value not "
+                                    "verified; do not retype blind"
+                                    + (f"; {'; '.join(notes)}" if notes
+                                       else "") + ")")
+                        return ("Typed text"
+                                + (f" ({'; '.join(notes)})" if notes else ""))
+                    err = (result.get("error") if isinstance(result, dict)
+                           else f"{type(result).__name__}, not dict")
+                    return f"Type failed: {err[:500] if isinstance(err, str) and err else 'unknown'}"
                 return "No type path available (primitives not initialized, no browser)"
 
             ws = self._build_world_state()
             result = self._run_async(P.type_text(target, ws))
-            if not result.is_success:
+            from friday.planner._constraints import explicit_failure
+            if getattr(result, 'is_success', None) is not True or \
+                    explicit_failure(
+                        result, ignore=("truncated", "verified")):
                 # Unresolved target: fail cleanly, never blind-type.
-                return f"Type failed: {result.error}"
+                return f"Type failed: {str(getattr(result, 'error', ''))[:500]}"
             # M23 verified-success (Req 7): observed change required on the live path.
             if not self._dry_run and self._worldstate_is_real(ws):
                 after = self._build_world_state()
                 if not self._observed_change(ws, after):
                     return "Typed text but no observable World-Model change (unverified)"
-            return f"Typed text (via {result.metadata.get('adapter', 'unknown')})"
-        except Exception as exc:
-            return f"Type failed: {exc}"
+            return f"Typed text (via {str(result.metadata.get('adapter', 'unknown'))[:80] if isinstance(getattr(result, 'metadata', None), dict) else 'unknown'})"
+        except Exception as exc:  # noqa: BLE001
+            from friday.browser_unknown import typed
+            return f"Type failed/unknown: {typed(exc)} (do not retype blind)"
 
     @staticmethod
     def _worldstate_is_real(ws) -> bool:
@@ -830,10 +1520,14 @@ class GoalExecutor:
         actually perceived the environment; an empty WorldState (e.g. dry-run) falls
         back to the adapter's own result.
         """
+        def _real_list(value):
+            return isinstance(value, (list, tuple)) and bool(value)
+        _hash = getattr(ws, "screenshot_hash", None)
         return bool(
-            ws.ui_elements or ws.ocr_regions or ws.browser_elements
-            or ws.screenshot_hash
-        )
+            _real_list(getattr(ws, "ui_elements", None))
+            or _real_list(getattr(ws, "ocr_regions", None))
+            or _real_list(getattr(ws, "browser_elements", None))
+            or (isinstance(_hash, str) and bool(_hash.strip())))
 
     @staticmethod
     def _observed_change(before, after) -> bool:
@@ -842,12 +1536,16 @@ class GoalExecutor:
         Success is verified by an observed change (URL/element/text/focus/window/
         pixel-hash), never inferred from having dispatched an input.
         """
-        d = after.diff_from(before)
-        return bool(
-            d.get("hash_changed") or d.get("url_changed")
-            or d.get("screenshot_changed") or d.get("element_count_changed")
-            or d.get("focus_changed") or d.get("window_changed")
-        )
+        try:
+            d = after.diff_from(before)
+        except Exception:  # noqa: BLE001 - unknown change
+            return False
+        if not isinstance(d, dict):
+            return False
+        return any(d.get(key) is True for key in (
+            "hash_changed", "url_changed", "screenshot_changed",
+            "element_count_changed", "focus_changed",
+            "window_changed"))
 
     def _build_world_state(self):
         """Build a WorldState from the current browser state.
@@ -875,117 +1573,147 @@ class GoalExecutor:
                     from friday.perception.desktop import DesktopPerception
                     desktop = DesktopPerception(state_cache=self._state_cache)
                 populate_active_window(builder, desktop=desktop)
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001
+                self.last_perception_error = (
+                    f"active window populate failed: "
+                    f"{type(exc).__name__}")
+                _log.warning("executor %s",
+                             self.last_perception_error)
 
-        if self._browser and self._browser.available:
-            url = self._browser.current_url() if hasattr(self._browser, "current_url") else ""
+        if self._browser is not None and getattr(self._browser, 'available', False) is True:
+            from friday.browser_unknown import typed, url_unknown
+            url, url_note = "", None
+            if hasattr(self._browser, "current_url"):
+                try:
+                    _u = self._browser.current_url()
+                    url = _u[:2000] if isinstance(_u, str) else ""
+                    if not isinstance(_u, str):
+                        url_note = "url unknown: non-text url"
+                except Exception as exc:  # noqa: BLE001
+                    url_note = f"url unknown: {typed(exc)}"
+                else:
+                    if url_note is None:
+                        url_note = url_unknown(self._browser, url)
             title = ""
             elements = []
+            # connected=True only on a KNOWN observation.  A failed /
+            # unknown observe is not a connected browser with zero
+            # elements; adapters must not resolve targets against it.
+            connected = False
             if hasattr(self._browser, "observe_interactive"):
                 try:
                     snap = self._browser.observe_interactive()
-                    if snap.get("ok"):
-                        url = snap.get("url") or url
-                        title = snap.get("title") or ""
-                        for e in snap.get("elements", []):
-                            cx = e.get("x")
-                            cy = e.get("y")
-                            bbox = None
-                            if isinstance(cx, (int, float)) and isinstance(cy, (int, float)):
-                                # Center-anchored 1x1 bbox; adapters match by
-                                # text/selector/role, coords are for fallback.
-                                bbox = BoundingBox(x=int(cx), y=int(cy), width=1, height=1)
-                            elements.append(
-                                BrowserElement(
-                                    tag=e.get("tag", ""),
-                                    text=e.get("text", ""),
-                                    role=e.get("role", ""),
-                                    clickable=not e.get("editable", False),
-                                    visible=bool(e.get("in_view", True)),
-                                    bbox=bbox,
-                                    selector=e.get("selector", ""),
-                                )
+                except Exception as exc:  # noqa: BLE001
+                    self.last_perception_error = (
+                        f"browser observe failed: {typed(exc)}")
+                    _log.warning("browser observe unknown: %s", typed(exc))
+                    snap = None
+                if isinstance(snap, dict) and snap.get("ok") is True:
+                    connected = True
+                    _su = snap.get("url")
+                    url = _su[:2000] if isinstance(_su, str) \
+                        and _su else url
+                    _st = snap.get("title")
+                    title = _st[:500] if isinstance(_st, str) else ""
+                    raw_elements = snap.get("elements", [])
+                    if not isinstance(raw_elements, (list, tuple)):
+                        _log.warning(
+                            "browser elements unknown: %s, not list",
+                            type(raw_elements).__name__)
+                        connected = False
+                        raw_elements = []
+                    if len(raw_elements) > 2000:
+                        # Truncated observation is partial, not a
+                        # connected clean snapshot.
+                        connected = False
+                        raw_elements = raw_elements[:2000]
+                    dropped = 0
+                    for e in raw_elements:
+                        if not isinstance(e, dict):
+                            dropped += 1
+                            continue
+                        cx = e.get("x")
+                        cy = e.get("y")
+                        bbox = None
+                        import math as _math
+                        def _coord(v):
+                            # Magnitude before float(): float of a
+                            # huge int raises OverflowError.
+                            return isinstance(v, (int, float)) \
+                                and not isinstance(v, bool) \
+                                and abs(v) <= 100000 \
+                                and _math.isfinite(float(v))
+                        if _coord(cx) and _coord(cy):
+                            bbox = BoundingBox(
+                                x=int(cx), y=int(cy),
+                                width=1, height=1)
+                        def _s(key, cap=500):
+                            v = e.get(key, "")
+                            return v[:cap] if isinstance(v, str) else ""
+                        elements.append(
+                            BrowserElement(
+                                tag=_s("tag", 100),
+                                text=_s("text", 1000),
+                                role=_s("role", 100),
+                                # Unknown editable/in_view fail
+                                # closed: not clickable/visible.
+                                clickable=e.get("editable") is False
+                                    and e.get("disabled") is not True,
+                                visible=e.get("in_view") is True,
+                                bbox=bbox,
+                                selector=_s("selector", 500),
                             )
-                except Exception:
-                    # Observation is best-effort; fall back to empty elements.
-                    elements = []
+                        )
+                    if dropped:
+                        _log.warning(
+                            "browser observation partial: %d element(s) "
+                            "dropped as malformed", dropped)
+                elif snap is not None:
+                    err = (snap.get("error") if isinstance(snap, dict)
+                           else f"{type(snap).__name__}, not dict")
+                    _err = err[:500] if isinstance(err, str) \
+                        and err else "unknown"
+                    self.last_perception_error = (
+                        f"browser observe failed: {_err}")
+                    _log.warning("browser observe unknown: %s", _err)
+            elif not url_note:
+                connected = True
+            if url_note:
+                _log.warning("browser %s", url_note)
             builder.set_browser_state(
-                url=url, title=title, elements=elements, connected=True
+                url=url or None, title=title, elements=elements,
+                connected=connected,
             )
         return builder.build()
 
     def _run_async(self, coro, timeout: float = 90.0):
-        """Run an async coroutine synchronously with a hard timeout.
+        """Run an async coroutine synchronously, hard-bounded.
 
-        Always runs the coroutine in a dedicated worker thread with its own
-        event loop, so it works whether or not a loop is already running and
-        can NEVER hang forever (bounded by `timeout`). On timeout/error the
-        caller's except handler decides the fallback.
-
-        Cancellation hardening (Windows-safe): the worker wraps the coroutine
-        in asyncio.wait_for with the same timeout. If the *caller* times out
-        first (ThreadPoolExecutor.result), we call_soon_threadsafe to cancel
-        the task and close the loop, ensuring the coroutine is properly closed
-        and no 'RuntimeWarning: coroutine never awaited' is emitted.
+        Delegates to friday.bounded_async (dedicated worker
+        loop, wait_for + caller timeout, global worker-slot
+        cap so blocking-timeout orphans cannot pile up
+        threads, un-started coroutines closed). ``coro`` may
+        be a coroutine or a zero-arg factory returning one.
         """
-        _loop: Optional[asyncio.AbstractEventLoop] = None
-        _task: Optional[asyncio.Task] = None
-
-        async def _guarded():
-            nonlocal _task
-            _task = asyncio.current_task()
-            # `coro` may be a coroutine OR a zero-arg factory returning one. A
-            # factory is preferred by callers that must not create the coroutine
-            # until it is certain to be awaited (an un-awaited coroutine emits
-            # "coroutine was never awaited" if the worker never starts, e.g. during
-            # interpreter shutdown).
-            awaitable = coro() if callable(coro) else coro
-            return await asyncio.wait_for(awaitable, timeout=timeout)
-
-        def _worker():
-            nonlocal _loop
-            _loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(_loop)
-            try:
-                return _loop.run_until_complete(_guarded())
-            finally:
-                # Ensure any pending tasks are cleaned up.
-                try:
-                    _loop.run_until_complete(_loop.shutdown_asyncgens())
-                except Exception:
-                    pass
-                _loop.close()
-
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        from friday.bounded_async import run_async_bounded
         try:
-            future = pool.submit(_worker)
-            return future.result(timeout=timeout)
-        except (concurrent.futures.TimeoutError, TimeoutError):
-            # Cancel the running task so the coroutine is properly closed.
-            if _loop is not None and _task is not None and not _task.done():
-                _loop.call_soon_threadsafe(_task.cancel)
+            return run_async_bounded(
+                coro, timeout=timeout, default_timeout=90.0)
+        except BaseException as exc:
+            if isinstance(exc, TimeoutError):
+                self.last_async_cleanup_error = type(exc).__name__
             raise
-        except BaseException:
-            # The worker never got as far as awaiting the coroutine (e.g. the pool
-            # could not schedule it during interpreter/executor shutdown:
-            # "cannot schedule new futures after shutdown"). `_task` is assigned
-            # inside the coroutine, so `None` proves it never started — close it
-            # explicitly or Python emits "coroutine was never awaited". A factory
-            # never created one, so there is nothing to close in that case.
-            if _task is None and not callable(coro):
-                try:
-                    coro.close()
-                except Exception:  # noqa: BLE001 — already failing; closing is best-effort
-                    pass
-            raise
-        finally:
-            pool.shutdown(wait=False)
 
     def _generate(self, target: str, ctx: ExecutionContext) -> str:
         """Generate/synthesize content using the LLM with gathered info."""
+        target = target[:4000] if isinstance(target, str) else ""
         if not self._model_router:
-            return ctx.combined_info or f"Content about {target}"
+            if ctx.combined_info:
+                return ("[No model available; gathered "
+                        "information only, not synthesized]\n"
+                        + ctx.combined_info)
+            return (f"[Generation unavailable: no model router; "
+                    f"nothing was generated about {target}]")
 
         info = ctx.combined_info
         # Collect the real source URLs research recorded, to require citations.
@@ -1027,37 +1755,130 @@ class GoalExecutor:
                     temperature=0.4,
                 )
             )
-            return response.text
-        except Exception as exc:
-            return ctx.combined_info or f"[Generation error: {exc}]"
+            _text = getattr(response, "text", None)
+            _ok = getattr(response, "ok", None)
+            _finish = getattr(response, "finish_reason", None)
+            _g_error = getattr(response, "error", None)
+            from friday.planner._constraints import explicit_failure
+            if (_ok is not None and _ok is not True) or \
+                    explicit_failure(response, ignore=("verified",)) or \
+                    (isinstance(_finish, str) and _finish
+                     and _finish not in ("stop", "end_turn",
+                                         "stop_sequence")):
+                return ("[Generation failed: model output "
+                        "incomplete/unverified]")
+            if not isinstance(_text, str) or not _text.strip():
+                return "[Generation failed: empty/non-text model output]"
+            return _text[:200000]
+        except Exception as exc:  # noqa: BLE001
+            if ctx.combined_info:
+                return (f"[Generation failed: "
+                        f"{type(exc).__name__}; gathered "
+                        f"information only]\n" + ctx.combined_info)
+            return (f"[Generation error: {type(exc).__name__}]")
 
     def _verify_goal(self, goal: str, ctx: ExecutionContext) -> bool:
-        """Verify the goal was meaningfully completed."""
-        # Goal involving file creation → check file exists
-        if any(kw in goal.lower() for kw in ["create", "write", "save", "report", "document", "file"]):
-            return len(ctx.created_files) > 0
-        # Goal involving info gathering → check we gathered something
-        if any(kw in goal.lower() for kw in ["research", "find", "search", "check", "look"]):
-            return len(ctx.gathered_info) > 0 or bool(ctx.generated_content)
-        # Default: did we do anything meaningful?
-        return bool(ctx.last_result) or bool(ctx.generated_content)
+        """Verify the goal was meaningfully completed.
+
+        A failure/withheld/unknown string in last_result is not
+        success, and a blocked run never verifies. Default
+        success needs real evidence (or produced content), not
+        merely a non-empty result string.
+        """
+        if getattr(ctx, "blocked", False) is not False:
+            return False
+        _withheld = getattr(ctx, "withheld", None)
+        if isinstance(_withheld, (list, tuple)) and _withheld:
+            return False
+        if _withheld not in (None, [], ()):
+            return False  # corrupt withheld state is unknown
+        _last = getattr(ctx, "last_result", "")
+        last = _last.lower() if isinstance(_last, str) else "unknown"
+        if last.startswith((
+                "withheld", "not executed", "step outcome unknown",
+                "[dry-run]", "navigation failed", "click failed",
+                "type failed", "research failed", "file creation failed",
+                "not delivered", "delivery gated", "no browser",
+                "no click path", "no type path", "no file to edit",
+                "cannot operate", "command refused")):
+            return False
+        # An earlier failed/withheld step is not erased by a
+        # later benign step (e.g. an intermediate check).
+        _log = getattr(ctx, "step_log", None)
+        if isinstance(_log, (list, tuple)):
+            for _entry in _log[:500]:
+                if not isinstance(_entry, str):
+                    continue
+                _result_part = _entry.rsplit(" -> ", 1)[-1].lower()
+                if _result_part.startswith((
+                        "withheld", "not executed",
+                        "step outcome unknown", "navigation failed",
+                        "navigation outcome unknown", "click failed",
+                        "click outcome unknown", "type failed",
+                        "type outcome unknown", "research failed",
+                        "research skipped", "read unknown",
+                        "file creation failed",
+                        "file edit failed", "edit refused",
+                        "not delivered",
+                        "delivery gated", "delivery unverified",
+                        "command refused", "cannot operate",
+                        "tool outcome unknown", "tool '",
+                        "generation failed", "[generation",
+                        "repair outcome unknown")) or \
+                        "outcome unknown" in _result_part or \
+                        "unverified" in _result_part:
+                    return False
+        goal_text = goal.lower() if isinstance(goal, str) else ""
+        _files = ctx.created_files if isinstance(
+            getattr(ctx, "created_files", None), (list, tuple)) else []
+        _files = [f for f in _files if isinstance(f, str) and f]
+        _info = ctx.gathered_info if isinstance(
+            getattr(ctx, "gathered_info", None), (list, tuple)) else []
+        _info = [i for i in _info if isinstance(i, str) and i.strip()]
+        _gen = ctx.generated_content if isinstance(
+            getattr(ctx, "generated_content", None), str) else ""
+        if any(kw in goal_text for kw in ["create", "write", "save", "report", "document", "file"]):
+            return len(_files) > 0
+        if any(kw in goal_text for kw in ["research", "find", "search", "check", "look"]):
+            return len(_info) > 0 or bool(_gen.strip())
+        if _gen.strip() or _files or _info:
+            return True
+        try:
+            _arts = ctx.evidence.artifacts
+            if not isinstance(_arts, (list, tuple)):
+                return False
+            return any(getattr(a, "is_real", False) is True
+                       for a in _arts[:1000])
+        except Exception:  # noqa: BLE001 - unknown evidence
+            return False
 
     def _build_summary(self, goal: str, ctx: ExecutionContext) -> str:
         """Build a human-readable summary of what was accomplished."""
         parts = []
-        if ctx.created_files:
-            parts.append(f"Created: {', '.join(ctx.created_files)}")
-        if ctx.generated_content:
-            preview = ctx.generated_content[:400]
-            parts.append(f"Content:\n{preview}")
-        elif ctx.gathered_info:
-            parts.append(f"Gathered {len(ctx.gathered_info)} pieces of information")
+        _files = [f[:1000] for f in ctx.created_files
+                  if isinstance(f, str)][:20] \
+            if isinstance(getattr(ctx, "created_files", None),
+                          (list, tuple)) else []
+        if _files:
+            parts.append(f"Created: {', '.join(_files)}")
+        _gen = ctx.generated_content if isinstance(
+            getattr(ctx, "generated_content", None), str) else ""
+        if _gen:
+            parts.append(f"Content:\n{_gen[:400]}")
+        elif isinstance(getattr(ctx, "gathered_info", None),
+                        (list, tuple)) and ctx.gathered_info:
+            parts.append(
+                f"Gathered {len(ctx.gathered_info)} pieces "
+                "of information")
         if not parts:
-            parts.append(ctx.last_result or "Task processed")
-        return " | ".join(parts)
+            _last = getattr(ctx, "last_result", "")
+            parts.append(_last[:1000] if isinstance(_last, str)
+                         and _last else "Task processed")
+        return " | ".join(parts)[:4000]
 
     def _infer_filename(self, target: str, ctx: ExecutionContext) -> str:
         """Infer a filename from the target/goal."""
+        target = target[:4000] if isinstance(target, str) else ""
         # Look for an explicit filename in target
         target_lower = target.lower()
         for ext in [".docx", ".txt", ".md", ".html", ".csv", ".xlsx"]:
@@ -1065,10 +1886,11 @@ class GoalExecutor:
                 # Extract the word with the extension
                 for word in target.split():
                     if ext in word.lower():
-                        return word.strip(".,;:\"'")
+                        return word.strip(".,;:\"'")[:200]
 
         # Infer from goal keywords
-        goal_lower = ctx.goal.lower()
+        goal_lower = ctx.goal.lower() \
+            if isinstance(getattr(ctx, "goal", None), str) else ""
         if any(kw in goal_lower for kw in ["spreadsheet", "excel", ".xlsx", ".csv", "csv"]):
             ext = ".csv"
         elif "word" in goal_lower or "report" in goal_lower or "document" in goal_lower:
@@ -1085,12 +1907,16 @@ class GoalExecutor:
         return f"{base}{ext}"
 
     def _file_size(self, path: str) -> int:
-        """Return the byte size of a file on disk, or 0 if unreadable."""
+        """Byte size on disk; -1 when unknown (0 is a real
+        empty file and must not double as unreadable)."""
         import os
         try:
             return os.path.getsize(path)
-        except OSError:
-            return 0
+        except OSError as exc:
+            self.last_perception_error = (
+                f"file size unknown for {path}: "
+                f"{type(exc).__name__}")
+            return -1
 
     def _target_to_url(self, target: str) -> Optional[str]:
         """Resolve a target to a URL ONLY if it is already a URL/host (Axiom 15).

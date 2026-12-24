@@ -11,13 +11,20 @@ human, and it is how speed comes without service connectors.
 from __future__ import annotations
 
 import json
-import os
-import tempfile
+import math
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+# The nine broad toggles (friday.profile.model.TOGGLES). A corrupt
+# or unknown toggle must never default to a governing toggle the
+# user may have left on while the real one is off.
+_KNOWN_TOGGLES = frozenset({
+    "browser", "email", "files", "messaging", "coding",
+    "shopping_payments", "voice_listening",
+    "proactive_scheduled", "system_control"})
 
 
 @dataclass
@@ -31,31 +38,117 @@ class RoutineStep:
     preserve_draft: bool = False   # refuse to overwrite existing value
     selector: str = ""             # resolved DOM selector (Stagehand
                                    # shape); never secret/DM text
+    aria_label: str = ""           # visible/aria label evidence for
+                                   # the frozen gate; absence plus an
+                                   # opaque selector means ASK
     selector_healed: bool = False  # runtime: self-heal already used
     allow_submit_keys: bool = False  # explicit opt-in: newline/tab
     # in text act as Enter/Tab (confirm-gated steps only)
-    only_if_value: str = ""      # runtime only, never persisted:
+    only_if_value: Optional[str] = None  # runtime only:
     # type/clear only when the field still holds exactly this
     # (DM decline cleanup must not erase a user-edited draft)
+    optional: bool = False       # dialog-confirmation steps that
+    # may not appear (overwrite prompt, Play button); failure
+    # skips the step instead of failing the whole task
+
+    def __post_init__(self):
+        # Direct construction gets the same strict semantics as
+        # from_dict: "false"/1 never grants a safety flag, and
+        # non-text fields never reach the operator as objects.
+        for name in ("exact", "preserve_draft", "selector_healed",
+                     "allow_submit_keys", "optional"):
+            setattr(self, name, getattr(self, name) is True)
+        for name, cap in (("action", 60), ("layout_hash", 200)):
+            value = getattr(self, name)
+            # Overlong action/hash truncated is a different
+            # action/layout proof: invalid, never a prefix.
+            setattr(self, name,
+                    value if isinstance(value, str)
+                    and len(value) <= cap else "")
+        # Identity fields are not truncated: a truncated
+        # target/selector is a different control.  Bounds are
+        # enforced by validation/storage, which refuse.
+        for name in ("target", "expect", "selector",
+                     "aria_label"):
+            if not isinstance(getattr(self, name), str):
+                setattr(self, name, "")
+        if not isinstance(self.text, str):
+            self.text = ""
+        # None = no value fence; "" = fence on an empty field.
+        # Collapsing them would let a clear step erase a draft.
+        # Never truncate the value fence: a prefix fence would
+        # clear a longer user draft sharing the prefix. The
+        # executor refuses overlong fences at validation.
+        self.only_if_value = self.only_if_value \
+            if isinstance(self.only_if_value, str) else None
 
     def to_dict(self) -> dict:
-        return {"action": self.action, "target": self.target,
-                "text": self.text, "expect": self.expect,
-                "layout_hash": self.layout_hash, "exact": self.exact,
-                "preserve_draft": self.preserve_draft,
-                "allow_submit_keys": self.allow_submit_keys,
-                "selector": self.selector}
+        # Re-typed vs mutation: "false" flags never serialise
+        # as granted, secret-shaped text never persists, and
+        # overlong identity fields refuse instead of trimming
+        # into a different control/message.
+        from friday.human.perception import (
+            contains_secret_shape, redact_secret_shapes)
+        from friday.secrets_text import contains_secret
+        redact = redact_secret_shapes
+        caps = {"action": 60, "target": 4000, "text": 20000,
+                "expect": 4000, "layout_hash": 200,
+                "selector": 4000, "aria_label": 4000}
+        out = {}
+        for name, cap in caps.items():
+            value = getattr(self, name, "")
+            if not isinstance(value, str) or len(value) > cap:
+                raise ValueError(
+                    f"routine step {name} is corrupt/overlong")
+            out[name] = redact(value) if name in (
+                "action", "target", "expect", "selector",
+                "aria_label", "layout_hash") else value
+        if contains_secret(out["text"]) or \
+                contains_secret_shape(out["text"]) or \
+                "password" in out["target"].lower():
+            out["text"] = ""
+            out["selector"] = ""
+        for name in ("exact", "preserve_draft",
+                     "allow_submit_keys", "optional"):
+            out[name] = getattr(self, name, False) is True
+        return out
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "RoutineStep":
-        return cls(action=str(d["action"]), target=str(d.get("target", "")),
-                   text=str(d.get("text", "")), expect=str(d.get("expect", "")),
-                   layout_hash=str(d.get("layout_hash", "")),
-                   exact=bool(d.get("exact", False)),
-                   preserve_draft=bool(d.get("preserve_draft", False)),
-                   allow_submit_keys=bool(
-                       d.get("allow_submit_keys", False)),
-                   selector=str(d.get("selector", "")))
+        if not isinstance(d, dict) \
+                or not isinstance(d.get("action"), str) \
+                or not d["action"].strip():
+            raise ValueError("routine step needs an action string")
+
+        def _s(key: str, cap: int = 4000) -> str:
+            if key not in d:
+                return ""
+            value = d.get(key, "")
+            if not isinstance(value, str):
+                # Corrupt field present is not an empty field:
+                # a click with target=123 must not replay as a
+                # click on "".
+                raise ValueError(f"routine step {key} must be text")
+            if len(value) > cap:
+                # A truncated target/text/selector is a
+                # different control/message: refuse, never trim.
+                raise ValueError(f"routine step {key} too long")
+            return value
+
+        # Only exact True sets a flag: bool("false") is True,
+        # and allow_submit_keys/exact/preserve_draft are
+        # safety gates that corrupt storage must never grant.
+        if len(d["action"].strip()) > 60:
+            raise ValueError("routine step action too long")
+        return cls(action=d["action"].strip(),
+                   target=_s("target"), text=_s("text", 20000),
+                   expect=_s("expect"),
+                   layout_hash=_s("layout_hash", 200),
+                   exact=d.get("exact") is True,
+                   preserve_draft=d.get("preserve_draft") is True,
+                   allow_submit_keys=d.get("allow_submit_keys") is True,
+                   optional=d.get("optional") is True,
+                   selector=_s("selector"), aria_label=_s("aria_label"))
 
 
 @dataclass
@@ -68,27 +161,116 @@ class Routine:
     valid: bool = True
     updated_at: float = field(default_factory=time.time)
 
+    def __post_init__(self):
+        _invalid = False
+        if isinstance(self.goal_key, str) \
+                and len(self.goal_key) > 500:
+            _invalid = True  # truncated key collides goals
+        self.goal_key = self.goal_key[:500] \
+            if isinstance(self.goal_key, str) else ""
+        if self.toggle not in _KNOWN_TOGGLES:
+            _invalid = True  # unknown governance never defaults
+            self.toggle = self.toggle[:60] \
+                if isinstance(self.toggle, str) else ""
+        _steps = self.steps if isinstance(
+            self.steps, (list, tuple)) else []
+        if len(_steps) > 200 or not all(
+                isinstance(s, RoutineStep) for s in _steps):
+            _invalid = True  # dropped steps are not a routine
+        self.steps = list(_steps)[:200]
+        self._invalid = _invalid
+        for name in ("successes", "failures"):
+            value = getattr(self, name)
+            setattr(self, name, value if isinstance(value, int)
+                    and not isinstance(value, bool)
+                    and 0 <= value <= 1000000 else 0)
+        self.valid = self.valid is True and not self._invalid
+        if isinstance(self.updated_at, bool) \
+                or not isinstance(self.updated_at, (int, float)) \
+                or not 0 <= self.updated_at <= 4102444800 \
+                or not math.isfinite(float(self.updated_at)):
+            self.updated_at = 0.0
+
     def to_dict(self) -> dict:
-        return {"goal_key": self.goal_key, "toggle": self.toggle,
+        if not isinstance(self.steps, (list, tuple)) \
+                or len(self.steps) > 200 or not all(
+                    isinstance(s, RoutineStep)
+                    for s in self.steps) \
+                or not isinstance(self.goal_key, str) \
+                or len(self.goal_key) > 500:
+            raise ValueError("routine is corrupt/overlong")
+        def _count(v):
+            return v if isinstance(v, int) \
+                and not isinstance(v, bool) \
+                and 0 <= v <= 1000000 else 0
+        updated = self.updated_at if isinstance(
+            self.updated_at, (int, float)) \
+            and not isinstance(self.updated_at, bool) \
+            and 0 <= self.updated_at <= 4102444800 \
+            and math.isfinite(float(self.updated_at)) else 0.0
+        # Unknown toggle serialises as unknown (invalid on
+        # reload), never as a governing toggle, and never
+        # crashes a store save for other routines.
+        from friday.human.perception import redact_secret_shapes
+        return {"goal_key": redact_secret_shapes(self.goal_key),
+                "toggle": self.toggle
+                if self.toggle in _KNOWN_TOGGLES else "",
                 "steps": [s.to_dict() for s in self.steps],
-                "successes": self.successes, "failures": self.failures,
-                "valid": self.valid, "updated_at": self.updated_at}
+                "successes": _count(self.successes),
+                "failures": _count(self.failures),
+                "valid": self.valid is True
+                and self.toggle in _KNOWN_TOGGLES,
+                "updated_at": float(updated)}
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "Routine":
-        return cls(goal_key=str(d["goal_key"]),
-                   toggle=str(d.get("toggle", "browser")),
+        if not isinstance(d, dict) \
+                or not isinstance(d.get("goal_key"), str) \
+                or not d["goal_key"].strip():
+            raise ValueError("routine needs a goal_key string")
+        raw_steps = d.get("steps", [])
+        if not isinstance(raw_steps, (list, tuple)):
+            raise ValueError("routine steps must be a list")
+
+        def _count(key: str) -> int:
+            value = d.get(key, 0)
+            return value if isinstance(value, int) \
+                and not isinstance(value, bool) \
+                and 0 <= value <= 1000000 else 0
+
+        if len(raw_steps) > 200:
+            raise ValueError("routine has too many steps")
+        updated = d.get("updated_at", 0)
+        if isinstance(updated, bool) \
+                or not isinstance(updated, (int, float)) \
+                or not 0 <= updated <= 4102444800 \
+                or not math.isfinite(float(updated)):
+            updated = 0.0
+        if len(d["goal_key"]) > 500:
+            # Truncating an identity key collides distinct goals.
+            raise ValueError("routine goal_key too long")
+        # Missing governance is unknown governance: never
+        # default a stored routine to the browser toggle or
+        # to valid (post_init marks unknown toggle invalid).
+        toggle = d.get("toggle", "")
+        return cls(goal_key=d["goal_key"],
+                   toggle=toggle if isinstance(toggle, str)
+                   else "",
                    steps=[RoutineStep.from_dict(s)
-                          for s in d.get("steps", [])],
-                   successes=int(d.get("successes", 0)),
-                   failures=int(d.get("failures", 0)),
-                   valid=bool(d.get("valid", True)),
-                   updated_at=float(d.get("updated_at", 0)))
+                          for s in raw_steps],
+                   successes=_count("successes"),
+                   failures=_count("failures"),
+                   # Only exact True is valid: "false" must not
+                   # resurrect an invalidated routine.
+                   valid=d.get("valid", False) is True,
+                   updated_at=float(updated))
 
 
 def goal_key(goal: str) -> str:
     # Keep punctuation/amounts: "login to bank!" != "login to bank".
-    return " ".join(goal.strip().lower().split())
+    if not isinstance(goal, str):
+        return ""
+    return " ".join(goal.strip().lower().split())[:500]
 
 
 class RoutineStore:
@@ -103,52 +285,106 @@ class RoutineStore:
     def _load(self) -> None:
         if self.path.is_file():
             try:
-                data = json.loads(self.path.read_text(encoding="utf-8"))
-                self._routines = {k: Routine.from_dict(v)
-                                  for k, v in data.items()}
-            except (ValueError, KeyError, TypeError):
+                from friday.bounded_io import read_text_capped
+                data = json.loads(read_text_capped(self.path, 4194304))
+            except (ValueError, KeyError, TypeError, OSError):
                 self._routines = {}   # corrupt store never blocks JARVIS
+                return
+            if not isinstance(data, dict):
+                self._routines = {}
+                return
+            # Salvage per routine: one corrupt entry must not
+            # wipe every learned routine.
+            routines: Dict[str, Routine] = {}
+            for key, value in list(data.items())[:1000]:
+                try:
+                    routine = Routine.from_dict(value)
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if key != routine.goal_key:
+                    continue  # poisoned/mismatched identity mapping
+                routines[routine.goal_key] = routine
+            self._routines = routines
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=str(self.path.parent),
-                                   suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump({k: r.to_dict()
-                           for k, r in self._routines.items()},
-                          fh, indent=1)
-            os.replace(tmp, self.path)
-        except BaseException:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-            raise
+        from friday.atomic_io import write_text_atomic
+        write_text_atomic(self.path, json.dumps(
+            {k: r.to_dict() for k, r in self._routines.items()},
+            indent=1))
 
     @staticmethod
-    def _key(goal: str) -> str:
+    def _key(goal: str):
         # record() stores the redacted goal; lookups must redact the
         # same way or a secret-bearing goal could never be found,
-        # marked or invalidated again.
-        from friday.secrets_text import redact
-        return goal_key(redact(goal))
+        # marked or invalidated again. An overlong goal has no
+        # key: its truncated prefix could collide with a
+        # different routine's goal (get/mark/invalidate).
+        from friday.human.perception import (
+            redact_secret_shapes as redact)
+        if not isinstance(goal, str):
+            return None
+        normalised = " ".join(
+            redact(goal).strip().lower().split())
+        return normalised if len(normalised) <= 500 else None
 
     def get(self, goal: str) -> Optional[Routine]:
         with self._lock:
-            routine = self._routines.get(self._key(goal))
-            if routine is None or not routine.valid \
+            key = self._key(goal)
+            routine = self._routines.get(key) if key else None
+            if routine is None or routine.valid is not True \
+                    or not isinstance(routine.steps, (list, tuple)) \
                     or not routine.steps:
                 return None
             # Hand out a copy: replay mutates step layout hashes,
             # and that must not rewrite the stored routine in place.
-            return Routine.from_dict(routine.to_dict())
+            try:
+                _copy = Routine.from_dict(routine.to_dict())
+            except ValueError:
+                return None  # corrupt stored routine: no replay
+            # A mutated toggle/valid flag must not hand out a
+            # routine whose copy is invalid or ungoverned.
+            if _copy.valid is not True \
+                    or _copy.toggle not in _KNOWN_TOGGLES:
+                return None
+            return _copy
 
     def record(self, goal: str, toggle: str,
                steps: List[RoutineStep]) -> Routine:
-        from friday.secrets_text import contains_secret, redact
+        from friday.human.perception import (
+            contains_secret_shape,
+            redact_secret_shapes as redact)
+        from friday.secrets_text import contains_secret
+        if not isinstance(goal, str) or not goal.strip() \
+                or len(goal) > 20000 \
+                or not isinstance(steps, (list, tuple)) or not steps \
+                or len(steps) > 200 \
+                or toggle not in _KNOWN_TOGGLES:
+            raise ValueError("record needs a goal and bounded steps")
+        if len(goal_key(redact(goal))) >= 500 \
+                and len(" ".join(redact(goal).strip().lower()
+                                 .split())) > 500:
+            raise ValueError("goal too long to key a routine safely")
         clean = []
         for step in steps:
-            text = step.text
-            if contains_secret(text) or "password" in \
+            if not all(isinstance(getattr(step, f, None), str)
+                       for f in ("action", "target", "text",
+                                 "expect")):
+                raise ValueError("routine step fields must be text")
+            _selector = getattr(step, "selector", "")
+            _aria = getattr(step, "aria_label", "")
+            if not step.action.strip() or len(step.action) > 60 \
+                    or len(step.target) > 4000 \
+                    or len(step.expect) > 4000 \
+                    or len(step.text) > 20000 \
+                    or (isinstance(_aria, str)
+                        and len(_aria) > 4000) \
+                    or (isinstance(_selector, str)
+                        and len(_selector) > 4000):
+                raise ValueError("routine step field too long")
+            text = redact(step.text)
+            if contains_secret(step.text) or \
+                    contains_secret_shape(step.text) or \
+                    "password" in \
                     (step.target or "").lower():
                 text = ""  # secrets never persist in routines
             if goal_key(goal).startswith("dm:") \
@@ -158,57 +394,143 @@ class RoutineStore:
                 # message text never persists in routines.json.
                 text = ""
             selector = getattr(step, "selector", "") or ""
-            if contains_secret(selector) or "password" in \
+            if not isinstance(selector, str):
+                selector = ""
+            if contains_secret(selector) or \
+                    contains_secret_shape(selector) or \
+                    "password" in \
                     (step.target or "").lower() or (
                     goal_key(goal).startswith("dm:")
                     and step.action == "type"):
                 selector = ""  # selector must never encode a secret
+            else:
+                selector = redact(selector)
+                if len(selector) > 4000:
+                    raise ValueError("routine selector too long")
+            aria = getattr(step, "aria_label", "") or ""
+            if not isinstance(aria, str) or contains_secret(aria) \
+                    or contains_secret_shape(aria):
+                aria = ""
+            if len(redact(step.target)) > 4000 \
+                    or len(redact(step.expect)) > 4000 \
+                    or len(text) > 20000 \
+                    or len(redact(aria)) > 4000:
+                # Redaction expansion past a cap must refuse,
+                # never persist a truncated identity.
+                raise ValueError("routine step field too long")
             clean.append(RoutineStep(
                 action=step.action, target=redact(step.target),
                 text=text, expect="" if goal_key(goal).startswith(
                     "dm:") and step.action == "type"
                 else redact(step.expect),
-                layout_hash=step.layout_hash, exact=step.exact,
-                preserve_draft=getattr(step, "preserve_draft", False),
+                layout_hash=(step.layout_hash
+                             if isinstance(step.layout_hash, str)
+                             and len(step.layout_hash) <= 200
+                             else ""),
+                exact=getattr(step, "exact", False) is True,
+                preserve_draft=getattr(
+                    step, "preserve_draft", False) is True,
+                # Preserve the frozen-gate evidence + step
+                # semantics: dropping aria_label/optional
+                # silently changed what replay would do.
+                aria_label=redact(aria),
+                allow_submit_keys=getattr(
+                    step, "allow_submit_keys", False) is True,
+                optional=getattr(step, "optional", False) is True,
                 selector=selector))
         with self._lock:
             key = self._key(goal)
             prior = self._routines.get(key)
+            _evicted = None
+            if key not in self._routines \
+                    and len(self._routines) >= 1000:
+                oldest = min(
+                    self._routines.values(),
+                    key=lambda r: r.updated_at
+                    if isinstance(r.updated_at, (int, float))
+                    and not isinstance(r.updated_at, bool)
+                    and math.isfinite(float(r.updated_at))
+                    else 0.0)
+                _evicted = self._routines.pop(
+                    oldest.goal_key, None)
             routine = Routine(
-                goal_key=key, toggle=toggle, steps=clean,
-                successes=(prior.successes + 1 if prior else 1),
+                goal_key=key,
+                toggle=toggle,
+                steps=clean,
+                successes=(min(1000000, prior.successes + 1)
+                           if prior and isinstance(
+                               prior.successes, int)
+                           and not isinstance(
+                               prior.successes, bool)
+                           and prior.successes >= 0 else 1),
                 failures=0)
             self._routines[routine.goal_key] = routine
-            self._save()
-            return routine
+            try:
+                self._save()
+            except Exception:
+                # Disk and memory must not diverge silently.
+                if prior is not None:
+                    self._routines[key] = prior
+                else:
+                    self._routines.pop(key, None)
+                if _evicted is not None:
+                    self._routines[_evicted.goal_key] = _evicted
+                raise
+            return Routine.from_dict(routine.to_dict())
 
     def mark(self, goal: str, *, success: bool) -> None:
         with self._lock:
             return self._mark_locked(goal, success=success)
 
     def _mark_locked(self, goal: str, *, success: bool) -> None:
-        routine = self._routines.get(self._key(goal))
+        if success is not True and success is not False:
+            return  # malformed verdict changes nothing
+        key = self._key(goal)
+        routine = self._routines.get(key) if key else None
         if routine is None:
             return
+        _snapshot = Routine.from_dict(routine.to_dict())
         if success:
-            routine.successes += 1
+            routine.successes = min(1000000, routine.successes + 1) \
+                if isinstance(routine.successes, int) \
+                and not isinstance(routine.successes, bool) \
+                and routine.successes >= 0 else 1
             routine.failures = 0
         else:
-            routine.failures += 1
+            routine.failures = min(1000000, routine.failures + 1) \
+                if isinstance(routine.failures, int) \
+                and not isinstance(routine.failures, bool) \
+                and routine.failures >= 0 else 1
             # Two straight failures = layout probably changed for good.
             if routine.failures >= 2:
                 routine.valid = False
         routine.updated_at = time.time()
-        self._save()
+        try:
+            self._save()
+        except Exception:
+            self._routines[routine.goal_key] = _snapshot
+            raise
 
     def invalidate(self, goal: str) -> None:
         with self._lock:
-            routine = self._routines.get(self._key(goal))
+            key = self._key(goal)
+            routine = self._routines.get(key) if key else None
             if routine is not None:
+                _snapshot = Routine.from_dict(routine.to_dict())
                 routine.valid = False
-                self._save()
+                try:
+                    self._save()
+                except Exception:
+                    self._routines[routine.goal_key] = _snapshot
+                    raise
 
     def list(self) -> List[Routine]:
         with self._lock:
-            return sorted(self._routines.values(),
-                          key=lambda r: r.goal_key)
+            # Copies: callers must not mutate stored routines.
+            copies = []
+            for r in self._routines.values():
+                try:
+                    copies.append(Routine.from_dict(r.to_dict()))
+                except ValueError:
+                    continue  # corrupt entry listed as absent
+            return sorted(copies, key=lambda r: r.goal_key)

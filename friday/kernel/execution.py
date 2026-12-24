@@ -22,8 +22,78 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from friday.events.event import Event, make_event
 from friday.kernel.contracts.runtime import RuntimeContract
+from friday.exc_note import exc_note
 
 RUNTIME_NAME = "goal_execution"
+
+
+def _redacted_bounded(value, limit):
+    """Local copy (kernel import boundary): redact before
+    truncating, bounded window, partial secret token dropped."""
+    if not isinstance(value, str) or isinstance(limit, bool) \
+            or not isinstance(limit, int) or limit <= 0:
+        return ""
+    import re as _re
+    window = value[:limit + 1024]
+    parts = _re.split(r"(\s+)", window)
+    window = "".join(
+        part[:1000] if len(part) > 1000 and not part.isspace()
+        else part for part in parts)
+    try:
+        from friday.secrets_text import redact as _redact
+        result = _redact(window)[:limit]
+    except Exception:  # noqa: BLE001
+        return ""
+    if len(value) > limit and result and not result[-1].isspace():
+        tail = result.rsplit(None, 1)[-1]
+        if any(ch.isdigit() for ch in tail) or \
+                any(ch in tail for ch in "-_=/+:@"):
+            result = result[:len(result) - len(tail)].rstrip()
+    return result
+
+
+def _explicit_failure(record):
+    """Local copy (kernel import boundary): explicit failure
+    fields beside a success claim contradict it."""
+    def _get(name):
+        if isinstance(record, dict):
+            return record.get(name), name in record
+        try:
+            value = getattr(record, name, None)
+        except Exception:  # noqa: BLE001
+            return None, True
+        if callable(value):
+            return None, False
+        return value, hasattr(record, name)
+
+    for name in ("ok", "success", "is_success", "completed",
+                 "sent", "achieved", "handled"):
+        value, present = _get(name)
+        if present and value is not None and value is not True and (
+                value is False
+                or (isinstance(value, str)
+                    and value.strip().lower() in ("false", "no", "0"))
+                or (isinstance(value, int)
+                    and not isinstance(value, bool) and value == 0)):
+            return True
+    for name in ("status", "state", "result_status"):
+        value, present = _get(name)
+        if present and isinstance(value, str) and \
+                value.strip().lower() in (
+                    "failed", "failure", "error", "unknown",
+                    "partial", "timeout", "timed_out", "blocked",
+                    "denied", "refused", "cancelled", "canceled",
+                    "incomplete", "unverified", "needs_repair"):
+            return True
+    for name in ("blocked", "needs_repair", "truncated", "timed_out"):
+        value, present = _get(name)
+        if present and value is not False:
+            return True
+    value, present = _get("error")
+    return present and value is not None and (
+        (isinstance(value, str) and bool(value.strip()))
+        or (isinstance(value, (list, tuple)) and bool(value))
+        or value is True)
 
 
 @dataclass(frozen=True)
@@ -36,6 +106,23 @@ class GoalExecutionRecord:
     summary: str = ""
     created_files: Tuple[str, ...] = ()
     error: str = ""
+
+    def __post_init__(self):
+        # Only exact True completes; "false"/1 is not success,
+        # and a completed record carrying an error contradicts
+        # itself: unknown, never fabricated success.
+        object.__setattr__(
+            self, "completed",
+            self.completed is True
+            and not (isinstance(self.error, str) and self.error.strip()))
+        for attr in ("goal_id", "goal_text", "summary", "error"):
+            value = getattr(self, attr)
+            object.__setattr__(
+                self, attr, value[:20000] if isinstance(value, str) else "")
+        files = self.created_files
+        object.__setattr__(self, "created_files", tuple(
+            f for f in files if isinstance(f, str))[:100]
+            if isinstance(files, (list, tuple)) else ())
 
 
 class GoalExecutionRuntime(RuntimeContract):
@@ -54,6 +141,19 @@ class GoalExecutionRuntime(RuntimeContract):
         self._kernel: Any = None
         self._executed_count = 0
         self._degraded_reasons: List[str] = []
+        # Goal ids already executed: a replayed/duplicated
+        # goal.created must never re-run consequential work.
+        self._seen_goal_ids: set = set()
+        self._fallback_tick = 0
+
+    def _degrade(self, reason: str) -> None:
+        try:
+            from friday.secrets_text import redact as _redact
+            text = _redact(str(reason))[:300]
+        except Exception:  # noqa: BLE001
+            text = "degraded (reason withheld)"
+        self._degraded_reasons.append(text)
+        del self._degraded_reasons[:-100]
 
     # ------------------------------------------------------------------ core
 
@@ -63,6 +163,37 @@ class GoalExecutionRuntime(RuntimeContract):
         Never raises: a factory or ``.run`` failure is captured as a record with
         ``completed=False`` and the error text.
         """
+        if getattr(self, "_stopped", False) is not False:
+            return GoalExecutionRecord(
+                goal_id=goal_id, goal_text=goal_text, completed=False,
+                error="runtime stopped/unknown; goal not executed")
+        # Direct callers get the same validation as the event
+        # path: an empty/corrupt id cannot be deduplicated, so
+        # running it would allow duplicate consequential work.
+        if not isinstance(goal_id, str) or not goal_id \
+                or len(goal_id) > 200 \
+                or not isinstance(goal_text, str) \
+                or not goal_text.strip() or len(goal_text) > 20000:
+            self._degrade("execute_goal_fields_malformed")
+            return GoalExecutionRecord(
+                goal_id=goal_id if isinstance(goal_id, str) else "",
+                goal_text=goal_text if isinstance(goal_text, str) else "",
+                completed=False,
+                error="malformed goal id/text; goal not executed")
+        if True:
+            if goal_id in self._seen_goal_ids:
+                # Duplicate delivery/direct re-call: consequential
+                # work must never run twice for one goal id.
+                self._degrade(f"duplicate_goal_execute:{goal_id}")
+                return GoalExecutionRecord(
+                    goal_id=goal_id, goal_text=goal_text,
+                    completed=False,
+                    error="duplicate goal id; not re-executed")
+            self._seen_goal_ids.add(goal_id)
+            if len(self._seen_goal_ids) > 10000:
+                self._seen_goal_ids = set(
+                    sorted(self._seen_goal_ids)[-5000:])
+                self._degrade("seen_goal_ids_evicted")
         try:
             operator = self._operator_factory(goal_text)
             outcome = operator.run(goal_text)
@@ -71,23 +202,76 @@ class GoalExecutionRuntime(RuntimeContract):
                 goal_id=goal_id,
                 goal_text=goal_text,
                 completed=False,
-                error=str(exc),
+                error=exc_note(exc),
             )
 
-        completed = bool(getattr(outcome, "completed", False))
-        summary = str(getattr(outcome, "summary", "") or "")
-        created = getattr(outcome, "created_files", ()) or ()
+        # Only exact True completes: "false"/1/unknown outcomes
+        # are not fabricated success. Attribute access itself
+        # can raise (property/descriptor): that is a failed
+        # outcome record, never a crash out of execute_goal.
         try:
-            created_files = tuple(str(f) for f in created)
-        except TypeError:
+            completed = getattr(outcome, "completed", None) is True
+            _summary = getattr(outcome, "summary", "")
+            _created_raw = getattr(outcome, "created_files", ())
+            _error_raw = getattr(outcome, "error", "")
+        except Exception as exc:  # noqa: BLE001
+            return GoalExecutionRecord(
+                goal_id=goal_id, goal_text=goal_text, completed=False,
+                error=f"outcome unreadable: {type(exc).__name__}")
+        summary = _summary if isinstance(_summary, str) else ""
+        try:
+            summary = _redacted_bounded(summary, 200000)
+        except Exception:  # noqa: BLE001
+            summary = "[summary withheld]"
+        created = _created_raw
+        if isinstance(created, (list, tuple)):
+            # An overlong path truncated to 1000 chars names a
+            # different file: malformed evidence, not a file.
+            created_files = tuple(
+                f for f in created
+                if isinstance(f, str) and f and len(f) <= 1000)[:100]
+            if len(created_files) != len(created):
+                completed = False
+                self._degrade("created_files_malformed")
+        elif created:
+            # A bare string would iterate into per-character
+            # "files"; malformed evidence voids completion.
             created_files = ()
+            completed = False
+            self._degrade("created_files_malformed")
+        else:
+            created_files = ()
+        _error = _error_raw
+        error = _error if isinstance(_error, str) else ""
+        try:
+            error = _redacted_bounded(error, 200000)
+        except Exception:  # noqa: BLE001
+            error = "[error withheld]"
+        # Completed beside an explicit failure field (status
+        # failed / blocked / ok=False / needs_repair / truncated)
+        # contradicts itself, exactly like completed+error.
+        try:
+            if completed and _explicit_failure(outcome):
+                completed = False
+                self._degrade("outcome_completed_contradictory")
+                if not error.strip():
+                    error = "outcome contradicted its completion"
+        except Exception:  # noqa: BLE001
+            completed = False
+        if completed and error.strip():
+            # ok beside an error is contradictory, not success.
+            completed = False
+            self._degrade("outcome_completed_with_error")
+        if not completed and not error:
+            error = "goal did not complete (unverified outcome)"
 
         return GoalExecutionRecord(
             goal_id=goal_id,
             goal_text=goal_text,
             completed=completed,
-            summary=summary,
+            summary=summary[:4000],
             created_files=created_files,
+            error=error[:1000],
         )
 
     # --------------------------------------------------------------- wiring
@@ -98,11 +282,25 @@ class GoalExecutionRuntime(RuntimeContract):
 
     def initialize(self, kernel: Any) -> None:
         """Store the kernel and subscribe to ``goal.created`` (Ch 52)."""
+        if getattr(self, "_subscribed", False) is True and \
+                getattr(self, "_kernel", None) is kernel:
+            # Re-initializing would deliver every goal twice.
+            self._stopped = False
+            return
         self._kernel = kernel
+        self._stopped = False
         try:
-            kernel.subscribe("goal.created", self._on_goal_created)
+            _sub = kernel.subscribe("goal.created", self._on_goal_created)
+            if not _sub:
+                # Not subscribed: goals would silently never run
+                # behind a healthy-looking runtime.
+                self._subscribed = False
+                self._degrade("subscribe_failed: not subscribed")
+            else:
+                self._subscribed = True
         except Exception as exc:  # noqa: BLE001 — never break registration
-            self._degraded_reasons.append(f"subscribe_failed: {exc}")
+            self._subscribed = False
+            self._degrade(f"subscribe_failed: {exc_note(exc)}")
 
     def tick(self, logical_time: int) -> None:
         # Reactive runtime: all work is event-driven via _on_goal_created.
@@ -122,26 +320,67 @@ class GoalExecutionRuntime(RuntimeContract):
             try:
                 self._kernel.publish_event(event)
             except Exception as exc:  # noqa: BLE001
-                self._degraded_reasons.append(f"publish_failed: {exc}")
+                self._degrade(f"publish_failed: {exc_note(exc)}")
 
     def checkpoint(self) -> Dict[str, Any]:
-        return {"executed_count": self._executed_count}
+        # All seen ids (bounded at 10000 by execute/restore):
+        # truncating here would resurrect executed goals after
+        # a restore.
+        _count = self._executed_count
+        return {"executed_count": _count
+                if isinstance(_count, int)
+                and not isinstance(_count, bool)
+                and 0 <= _count <= 10 ** 12 else 0,
+                "seen_goal_ids": sorted(
+                    g for g in self._seen_goal_ids
+                    if isinstance(g, str) and g and len(g) <= 200)}
 
     def restore(self, state: Dict[str, Any]) -> None:
-        try:
-            self._executed_count = int((state or {}).get("executed_count", 0))
-        except (TypeError, ValueError):
-            self._executed_count = 0
+        if not isinstance(state, dict):
+            self._degrade("restore_state_malformed")
+            return
+        count = state.get("executed_count", 0)
+        if isinstance(count, int) and not isinstance(count, bool) \
+                and 0 <= count <= 10 ** 12:
+            # Never move the count backwards.
+            self._executed_count = max(self._executed_count, count)
+        elif "executed_count" in state:
+            self._degrade("restore_count_malformed")
+        seen = state.get("seen_goal_ids")
+        if "seen_goal_ids" in state and not isinstance(
+                seen, (list, tuple)):
+            # Corrupt seen-set reads as unknown, never as
+            # "nothing executed yet".
+            self._degrade("restore_seen_goal_ids_malformed")
+        if isinstance(seen, (list, tuple)) and len(seen) > 10000:
+            self._degrade("restore_seen_goal_ids_truncated")
+        if isinstance(seen, (list, tuple)):
+            # Restored seen-ids keep completed/cancelled goals
+            # from resurrecting after a checkpoint restore.
+            self._seen_goal_ids.update(
+                g for g in list(seen)[:10000]
+                if isinstance(g, str) and g and len(g) <= 200)
+            if len(self._seen_goal_ids) > 10000:
+                self._seen_goal_ids = set(
+                    sorted(self._seen_goal_ids)[-10000:])
+                self._degrade("seen_goal_ids_evicted")
 
     def shutdown(self) -> None:
-        return None
+        self._stopped = True
 
     def health(self) -> Dict[str, Any]:
         return {
             "name": RUNTIME_NAME,
-            "status": "degraded" if self._degraded_reasons else "ok",
+            "status": "stopped" if getattr(self, "_stopped", False)
+            is True else "degraded" if self._degraded_reasons
+            or getattr(self, "_stopped", False) is not False
+            else "ok",
             "executed_count": self._executed_count,
-            "degraded_reasons": list(self._degraded_reasons),
+            "degraded_reasons": [r[:300] for r in
+                                 self._degraded_reasons[-100:]
+                                 if isinstance(r, str)]
+            if isinstance(self._degraded_reasons, (list, tuple))
+            else ["degraded_reasons_malformed"],
         }
 
     # ---- event handler (never raises into the tick loop) -------------------
@@ -149,12 +388,27 @@ class GoalExecutionRuntime(RuntimeContract):
     def _on_goal_created(self, event: Any) -> None:
         """Reflect a ``goal.created`` event into execution + lifecycle emission."""
         try:
-            payload = getattr(event, "payload", None) or {}
+            payload = getattr(event, "payload", None)
+            if not isinstance(payload, dict):
+                self._degrade("goal_created_payload_malformed")
+                return
             goal_id = payload.get("goal_id")
             goal_text = payload.get("text")
-            if not goal_id or not goal_text:
+            if not isinstance(goal_id, str) or not goal_id \
+                    or len(goal_id) > 200 \
+                    or not isinstance(goal_text, str) \
+                    or not goal_text.strip() \
+                    or len(goal_text) > 20000:
+                self._degrade("goal_created_fields_malformed")
                 return
-
+            if getattr(self, "_stopped", False) is True:
+                self._degrade("goal_created_after_shutdown")
+                return
+            if goal_id in self._seen_goal_ids:
+                # Duplicate/replayed delivery: already executed
+                # (or in flight); never re-run.
+                self._degrade(f"duplicate_goal_created:{goal_id}")
+                return
             record = self.execute_goal(goal_id, goal_text)
             self._executed_count += 1
 
@@ -181,7 +435,7 @@ class GoalExecutionRuntime(RuntimeContract):
                     {"goal_id": record.goal_id, "error": record.error},
                 )
         except Exception as exc:  # noqa: BLE001 — a handler must never break the loop
-            self._degraded_reasons.append(f"on_goal_created_failed: {exc}")
+            self._degrade(f"on_goal_created_failed: {exc_note(exc)}")
 
     def _await_resume(self, goal_id: str, timeout: float = 300.0) -> bool:
         """Block while ``goal_id`` is suspended, up to ``timeout`` seconds.
@@ -200,26 +454,54 @@ class GoalExecutionRuntime(RuntimeContract):
         if not callable(probe):
             return False
 
-        import time
+        import math
 
-        waited = False
-        deadline = time.monotonic() + timeout
-        while True:
+        # A non-finite timeout must not pin this thread forever
+        # (poll14): NaN/negative waits not at all, infinity is
+        # clamped to the same ceiling friday.polling uses.
+        try:
+            _nan = math.isnan(float(timeout)) if isinstance(
+                timeout, (int, float)) else True
+        except OverflowError:
+            _nan = True  # huge int: corrupt, wait not at all
+        if not isinstance(timeout, (int, float)) \
+                or isinstance(timeout, bool) or _nan or timeout < 0:
+            timeout = 0.0
+        elif timeout > 3600.0:
+            timeout = 3600.0
+        # Bounded poll (dom15): same timeout/interval and
+        # degraded-reason semantics as the hand loop it
+        # replaces; a probe error stops the wait as before.
+        from friday.polling import poll_until
+
+        state = {"waited": False, "failed": False}
+
+        def _check():
             try:
-                suspended = bool(probe(goal_id))
-            except Exception as exc:  # noqa: BLE001 — cannot ask ⇒ not suspended
-                self._degraded_reasons.append(f"suspend_check_failed: {exc}")
-                return waited
-            if not suspended:
-                return waited
-            waited = True
-            if time.monotonic() >= deadline:
-                self._degraded_reasons.append(
-                    f"suspend_wait_timeout: goal {goal_id} still suspended after "
-                    f"{timeout:.0f}s"
-                )
-                return waited
-            time.sleep(0.02)
+                raw = probe(goal_id)
+            except Exception as exc:  # noqa: BLE001
+                self._degrade(
+                    f"suspend_check_failed: {exc_note(exc)}")
+                state["failed"] = True
+                return True, None
+            if not isinstance(raw, bool):
+                # Corrupt probe ("false"/0/None) is unknown,
+                # never "not suspended" and never a wait.
+                self._degrade("suspend_check_malformed")
+                state["failed"] = True
+                return True, None
+            suspended = raw
+            if suspended:
+                state["waited"] = True
+            return not suspended, None
+
+        outcome = poll_until(
+            _check, timeout_s=timeout, interval_s=0.02)
+        if outcome.timed_out and not state["failed"]:
+            self._degrade(
+                f"suspend_wait_timeout: goal {goal_id} still "
+                f"suspended after {timeout:.0f}s")
+        return state["waited"]
 
     def _record_episode(self, record: GoalExecutionRecord) -> None:
         """Record a completed goal via the optional sink; never raises."""
@@ -227,7 +509,7 @@ class GoalExecutionRuntime(RuntimeContract):
         if sink is None:
             return
         try:
-            sink.record_episode(
+            result = sink.record_episode(
                 {
                     "goal_id": record.goal_id,
                     "goal": record.goal_text,
@@ -236,8 +518,10 @@ class GoalExecutionRuntime(RuntimeContract):
                     "completed": record.completed,
                 }
             )
+            if result is not True and result is not None:
+                self._degrade("record_episode_reported_failure")
         except Exception as exc:  # noqa: BLE001 — memory failures never break execution
-            self._degraded_reasons.append(f"record_episode_failed: {exc}")
+            self._degrade(f"record_episode_failed: {exc_note(exc)}")
 
     def _emit(self, event_type: str, payload: Dict[str, Any]) -> None:
         """Publish a lifecycle event via the kernel; never raises into the loop."""
@@ -253,10 +537,20 @@ class GoalExecutionRuntime(RuntimeContract):
                 )
             )
         except Exception as exc:  # noqa: BLE001
-            self._degraded_reasons.append(f"emit_failed: {exc}")
+            self._degrade(f"emit_failed: {exc_note(exc)}")
 
     def _next_logical_time(self) -> int:
         try:
-            return int(self._kernel.health().get("tick", 0)) + 1
-        except Exception:  # noqa: BLE001
-            return 1
+            raw = self._kernel.health().get("tick", 0)
+            if isinstance(raw, bool) or not isinstance(raw, int) \
+                    or raw < 0 or raw > 2 ** 62:
+                raise TypeError("tick malformed")
+            tick = raw + 1
+        except Exception as exc:
+            self._degrade(
+                f"logical_time_unknown:{type(exc).__name__}")
+            tick = 0
+        # Monotonic: never re-issue a logical time.
+        self._fallback_tick = max(
+            getattr(self, "_fallback_tick", 0) + 1, tick)
+        return self._fallback_tick

@@ -11,22 +11,25 @@ from friday.human.executor import (
     HumanOperator, KillSwitch, StepResult, SubmitGuard,
     TaskResult,
 )
+from friday.human.operator_contract import (
+    OperatorContractError, run_operator, supports_preapproved,
+)
 from friday.human.perception import (
     Element, Observation, ObservationDiff, diff,
 )
 from friday.human.routines import (
     Routine, RoutineStep, RoutineStore, goal_key,
 )
-from friday.human.surfaces import (
-    BrowserSurface, DesktopSurface, OcrFallback, Surface,
-    SurfaceUnavailable, VisionFallback,
-)
+from friday.human.unknown_ui import UnknownUiHook, UnknownUiResult
+from friday.human.surfaces import BrowserSurface, DesktopSurface, OcrFallback, Surface, SurfaceUnavailable
 
 __all__ = [
     "Element", "Observation", "ObservationDiff", "diff",
     "Surface", "BrowserSurface", "DesktopSurface", "OcrFallback",
-    "VisionFallback", "SurfaceUnavailable",
+    "SurfaceUnavailable",
+    "UnknownUiHook", "UnknownUiResult",
     "HumanOperator", "KillSwitch", "StepResult", "SubmitGuard",
-    "TaskResult",
+    "TaskResult", "OperatorContractError", "run_operator",
+    "supports_preapproved",
     "Routine", "RoutineStep", "RoutineStore", "goal_key",
 ]

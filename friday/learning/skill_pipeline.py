@@ -34,11 +34,27 @@ application/site/window identity ever appears here (Axiom 15).
 
 from __future__ import annotations
 
+import math
+
+
+def _is_finite(value) -> bool:
+    """math.isfinite without OverflowError on huge ints."""
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+import hashlib
+import logging
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Dict, Tuple
 
 from friday.events.event import make_event
 from friday.learning.skill_stage import SkillStage
+from friday.exc_note import exc_note
+
+logger = logging.getLogger(__name__)
 
 # Snapshot key separator for the ``skills()`` projection (a non-printable unit
 # separator keeps the flattened "capability\x1fenvironment" key unambiguous).
@@ -63,12 +79,26 @@ class SkillRecord:
 
     def to_dict(self) -> Dict[str, Any]:
         """Return a JSON-safe projection (stage rendered as its ``.value``)."""
+        stage = self.stage if isinstance(self.stage, SkillStage) \
+            else SkillStage.OBSERVATION
+        evidence = self.evidence if isinstance(self.evidence, dict) else {}
+        clean_evidence = {}
+        for key, value in list(evidence.items())[:16]:
+            if isinstance(key, str) and isinstance(value, (int, float)) \
+                    and not isinstance(value, bool) \
+                    and value == value and abs(value) <= 10 ** 18:
+                try:
+                    from friday.secrets_text import redact as _redact
+                    clean_key = _redact(key)[:64]
+                except Exception:  # noqa: BLE001
+                    clean_key = "[withheld]"
+                clean_evidence[clean_key] = value
         return {
-            "stage": self.stage.value,
-            "generalized": bool(self.generalized),
-            "candidate_flag": bool(self.candidate_flag),
-            "emitted": bool(self.emitted),
-            "evidence": dict(self.evidence),
+            "stage": stage.value,
+            "generalized": self.generalized is True,
+            "candidate_flag": self.candidate_flag is True,
+            "emitted": self.emitted is True,
+            "evidence": clean_evidence,
         }
 
 
@@ -85,10 +115,15 @@ class SkillEvolutionPipeline:
 
     def __init__(self, *, max_skills: int = 500) -> None:
         self._kernel: Any = None
-        self._max_skills = max(1, int(max_skills))
+        self._max_skills = max(1, min(max_skills, 10000)) \
+            if isinstance(max_skills, int) \
+            and not isinstance(max_skills, bool) else 500
         # Insertion-ordered store (plain dict is insertion-ordered) keyed by
         # (capability, environment); bounded — oldest evicted beyond the cap.
         self._skills: Dict[Tuple[str, str], SkillRecord] = {}
+        self._seen_events: "OrderedDict[str, None]" = OrderedDict()
+        self.last_error: str = ""
+        self._last_tick: int = 0
 
     # ------------------------------------------------------------------ #
     # Wiring
@@ -98,9 +133,16 @@ class SkillEvolutionPipeline:
         if kernel is None:
             return
         self._kernel = kernel
-        kernel.subscribe("learning.validated", self._on_validated)
-        kernel.subscribe("reflection.skill", self._on_skill)
-        kernel.subscribe("learning.rejected", self._on_rejected)
+        for topic, handler in (
+                ("learning.validated", self._on_validated),
+                ("reflection.skill", self._on_skill),
+                ("learning.rejected", self._on_rejected)):
+            try:
+                kernel.subscribe(topic, handler)
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = (f"subscribe {topic} failed: "
+                                   f"{exc_note(exc)}")
+                logger.warning("skill_pipeline %s", self.last_error)
 
     # ------------------------------------------------------------------ #
     # Store helpers
@@ -111,14 +153,23 @@ class SkillEvolutionPipeline:
         Both fields are read via ``.get(...)`` and coerced to strings; ``environment``
         defaults to "" (the ``reflection.skill`` payload has no environment).
         """
-        capability = str(payload.get("capability", "") or "")
-        environment = str(payload.get("environment", "") or "")
-        return (capability, environment)
+        capability = payload.get("capability", "")
+        environment = payload.get("environment", "")
+        # Overlong identities are rejected, never truncated into a
+        # colliding key that merges two distinct skills' signals.
+        if (isinstance(capability, str) and len(capability) > 256) or (
+                isinstance(environment, str)
+                and len(environment) > 256):
+            return ("", "")
+        return (capability if isinstance(capability, str) else "",
+                environment if isinstance(environment, str) else "")
 
     def _get_or_create(self, key: Tuple[str, str]) -> SkillRecord:
         """Return the record for ``key``, creating (and bounding) it if new."""
         record = self._skills.get(key)
         if record is not None:
+            # LRU: active skills are not the eviction victims.
+            self._skills[key] = self._skills.pop(key)
             return record
         # New key: enforce the cap by evicting the oldest inserted entry first.
         if len(self._skills) >= self._max_skills:
@@ -138,11 +189,26 @@ class SkillEvolutionPipeline:
             key = self._key(payload)
             if not self._has_identity(key):
                 return  # no usable identity → skip, never create junk.
+            if self._explicit_failure(payload):
+                return
+            if "improvement" in payload:
+                improvement = payload.get("improvement")
+                if isinstance(improvement, bool) or not isinstance(
+                        improvement, (int, float)) \
+                        or improvement != improvement \
+                        or improvement in (float("inf"), float("-inf")) \
+                        or not 0 < improvement <= 2.0:
+                    return  # validated label with no improvement: skip
+            if self._is_duplicate_event(event):
+                return
             record = self._get_or_create(key)
             record.generalized = True
             self._advance(record, SkillStage.GENERALIZATION)
             self._maybe_emit(key, record)
-        except Exception:  # noqa: BLE001 — handlers never raise into the bus (A2.14.2)
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"handler failed: "
+                               f"{exc_note(exc)}")
+            logger.warning("skill_pipeline %s", self.last_error)
             return
 
     def _on_skill(self, event: Any) -> None:
@@ -156,11 +222,42 @@ class SkillEvolutionPipeline:
             key = self._key(payload)
             if not self._has_identity(key):
                 return  # no usable identity → skip, never create junk.
+            if self._explicit_failure(payload):
+                return
+            if "candidate" in payload and payload.get("candidate") is not True:
+                # Explicit non-True ("false"/0/None) is not a candidate;
+                # a missing flag means the event type itself is the signal
+                # (the real SkillReflector always sets candidate=True).
+                return
+            evidence, evidence_error = self._evidence_of(payload)
+            if not evidence_error and set(evidence) != {
+                    "mean_error", "verified_rate", "sample_count"}:
+                # Partial evidence reads missing fields as perfect
+                # (verified_rate 1.0 / mean_error 0.0): not a signal.
+                evidence_error = "incomplete skill evidence"
+            if not evidence_error and evidence and (
+                    evidence.get("sample_count", 1) < 2
+                    or evidence.get("verified_rate", 1.0) < 0.5
+                    or evidence.get("mean_error", 0.0) > 0.5):
+                # Evidence that contradicts maturity is not a
+                # candidate signal, whatever the flag claims.
+                evidence_error = "evidence contradicts skill maturity"
+            if evidence_error:
+                # Malformed evidence is not a candidate signal at all:
+                # it must not set the flag or ride into a proposal.
+                self.last_error = evidence_error
+                logger.warning("skill_pipeline %s", evidence_error)
+                return
+            if self._is_duplicate_event(event):
+                return
             record = self._get_or_create(key)
             record.candidate_flag = True
-            record.evidence = self._evidence_of(payload)
+            record.evidence = evidence
             self._maybe_emit(key, record)
-        except Exception:  # noqa: BLE001 — handlers never raise into the bus (A2.14.2)
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"handler failed: "
+                               f"{exc_note(exc)}")
+            logger.warning("skill_pipeline %s", self.last_error)
             return
 
     def _on_rejected(self, event: Any) -> None:
@@ -172,10 +269,21 @@ class SkillEvolutionPipeline:
         try:
             payload = self._payload_of(event)
             key = self._key(payload)
+            if self._is_duplicate_event(event):
+                return
             record = self._skills.get(key)
             if record is not None:
+                # Rejection disqualifies: it must not keep reading
+                # as a registry-stage emitted candidate.
                 record.generalized = False
-        except Exception:  # noqa: BLE001 — handlers never raise into the bus (A2.14.2)
+                record.candidate_flag = False
+                record.emitted = False
+                record.evidence = {}
+                record.stage = SkillStage.OBSERVATION
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"handler failed: "
+                               f"{exc_note(exc)}")
+            logger.warning("skill_pipeline %s", self.last_error)
             return
 
     # ------------------------------------------------------------------ #
@@ -183,7 +291,9 @@ class SkillEvolutionPipeline:
     # ------------------------------------------------------------------ #
     def _maybe_emit(self, key: Tuple[str, str], record: SkillRecord) -> None:
         """Emit one ``skill.candidate`` when both signals are present (dedup latch)."""
-        if not (record.generalized and record.candidate_flag and not record.emitted):
+        if not (record.generalized is True
+                and record.candidate_flag is True
+                and record.emitted is not True):
             return
         capability, environment = key
         payload = {
@@ -204,28 +314,46 @@ class SkillEvolutionPipeline:
         """Publish an event through the kernel; return True if it was published."""
         if self._kernel is None:
             return False
-        event = make_event(
-            event_type=event_type,
-            source="skill_pipeline",
-            logical_time=self._next_tick(),
-            payload=payload,
-        )
-        self._kernel.publish_event(event)
-        return True
+        try:
+            event = make_event(
+                event_type=event_type,
+                source="skill_pipeline",
+                logical_time=self._next_tick(),
+                payload=payload,
+            )
+            self._kernel.publish_event(event)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"emit {event_type} failed: "
+                               f"{exc_note(exc)}")
+            logger.warning("skill_pipeline %s", self.last_error)
+            return False
 
     def _next_tick(self) -> int:
-        """Best-effort next logical time from kernel health; defaults to 1."""
+        """Monotonic logical time; health failure never rewinds."""
         try:
-            return int(self._kernel.health().get("tick", 0)) + 1
-        except Exception:  # noqa: BLE001 — health must never break emission
-            return 1
+            raw_tick = self._kernel.health().get("tick", 0)
+            tick = raw_tick + 1 if isinstance(raw_tick, int) \
+                and not isinstance(raw_tick, bool) and raw_tick >= 0 \
+                else self._last_tick + 1
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"kernel health failed: "
+                               f"{exc_note(exc)}")
+            tick = self._last_tick + 1
+        self._last_tick = max(self._last_tick + 1, tick)
+        return self._last_tick
 
     # ------------------------------------------------------------------ #
     # Queries
     # ------------------------------------------------------------------ #
     def skill(self, capability: str, environment: str = "") -> Dict[str, Any]:
         """Return the record for a skill as a JSON-safe dict (default if unseen)."""
-        key = (str(capability or ""), str(environment or ""))
+        if (isinstance(capability, str) and len(capability) > 256) or (
+                isinstance(environment, str)
+                and len(environment) > 256):
+            return SkillRecord().to_dict()
+        key = (capability if isinstance(capability, str) else "",
+               environment if isinstance(environment, str) else "")
         record = self._skills.get(key)
         if record is None:
             return SkillRecord().to_dict()
@@ -241,6 +369,46 @@ class SkillEvolutionPipeline:
     # ------------------------------------------------------------------ #
     # Small pure helpers
     # ------------------------------------------------------------------ #
+    def _is_duplicate_event(self, event: Any) -> bool:
+        """Keyed duplicate delivery counted once (unkeyed legacy
+        replay preserved)."""
+        event_id = getattr(event, "id", None)
+        if not isinstance(event_id, str) or not event_id:
+            return False
+        key = hashlib.sha256(event_id.encode("utf-8")).hexdigest()
+        seen = getattr(self, "_seen_events", None)
+        if not isinstance(seen, OrderedDict):
+            seen = OrderedDict()
+            self._seen_events = seen
+        if key in seen:
+            return True
+        seen[key] = None
+        while len(seen) > 4096:
+            seen.popitem(last=False)
+        return False
+
+    @staticmethod
+    def _explicit_failure(payload: Dict[str, Any]) -> bool:
+        for key in ("status", "state", "result", "outcome"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip().lower().replace(
+                    "-", "_").replace(" ", "_") in (
+                    "failed", "failure", "error", "timeout", "timed_out",
+                    "partial", "unknown", "incomplete", "blocked",
+                    "denied", "cancelled", "canceled"):
+                return True
+        for key in ("error", "errors"):
+            if payload.get(key) not in (None, "", False, [], {}):
+                return True
+        for key in ("failed", "failure", "blocked", "partial",
+                    "truncated", "timed_out", "timeout", "cancelled",
+                    "canceled", "denied", "incomplete"):
+            if payload.get(key) not in (None, "", False, [], {}):
+                return True
+        return any(key in payload and payload[key] is not True
+                   for key in ("verified", "satisfied", "ok", "success",
+                               "completed", "succeeded", "done", "approved"))
+
     @staticmethod
     def _payload_of(event: Any) -> Dict[str, Any]:
         """Return the event payload as a plain dict, defensively (never raises)."""
@@ -249,33 +417,55 @@ class SkillEvolutionPipeline:
             return payload
         try:
             return dict(payload) if payload else {}
-        except Exception:  # noqa: BLE001 — malformed payload → treat as empty
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("skill_pipeline malformed payload: %s",
+                           type(exc).__name__)
             return {}
 
     @staticmethod
     def _has_identity(key: Tuple[str, str]) -> bool:
-        """True when the skill key carries a usable identity (not both empty)."""
-        return bool(key[0]) or bool(key[1])
+        """Capability is the identity; environment alone is not a skill."""
+        return bool(key[0].strip())
 
     @staticmethod
-    def _evidence_of(payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Extract a small JSON-safe evidence summary from a ``reflection.skill`` payload."""
+    def _evidence_of(payload: Dict[str, Any]):
+        """Evidence summary + typed error for malformed fields.
+
+        Non-numeric/NaN evidence is named, never silently
+        dropped into an empty-but-clean evidence dict."""
         evidence: Dict[str, Any] = {}
+        errors = []
         for source_key in ("mean_error", "verified_rate", "sample_count"):
             if source_key in payload:
                 value = payload.get(source_key)
                 try:
-                    evidence[source_key] = (
-                        int(value) if source_key == "sample_count" else float(value)
-                    )
-                except Exception:  # noqa: BLE001 — non-numeric evidence is skipped
-                    continue
-        return evidence
+                    if isinstance(value, bool):
+                        raise ValueError("bool is not evidence")
+                    if source_key == "sample_count":
+                        if not isinstance(value, int) \
+                                or not 0 <= value <= 1000000:
+                            raise ValueError("sample_count out of range")
+                        number = value
+                    else:
+                        if not isinstance(value, (int, float)):
+                            raise ValueError("non-numeric evidence")
+                        number = float(value)
+                        if not _is_finite(number) \
+                                or not 0.0 <= number <= 1.0:
+                            raise ValueError("evidence out of [0, 1]")
+                    evidence[source_key] = number
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{source_key}: "
+                                  f"{type(exc).__name__}")
+        return evidence, ("malformed evidence (" +
+                          ", ".join(errors) + ")" if errors else "")
 
     @staticmethod
     def _advance(record: SkillRecord, target: SkillStage) -> None:
         """Advance ``record.stage`` toward ``target`` (only increase, never regress)."""
-        if target.ordinal > record.stage.ordinal:
+        current = record.stage if isinstance(
+            record.stage, SkillStage) else SkillStage.OBSERVATION
+        if target.ordinal > current.ordinal:
             record.stage = target
 
 
@@ -299,8 +489,9 @@ def attach_skill_pipeline(
         return pipe
     try:
         pipe.attach(kernel)
-    except Exception:  # noqa: BLE001 — a wiring failure must never crash bootstrap
-        pass
+    except Exception as exc:  # noqa: BLE001
+        pipe.last_error = (f"attach failed: {exc_note(exc)}")
+        logger.warning("skill_pipeline %s", pipe.last_error)
     return pipe
 
 
@@ -312,5 +503,9 @@ def _make_pipeline(kwargs: Dict[str, Any]) -> SkillEvolutionPipeline:
         accepted = set(inspect.signature(SkillEvolutionPipeline.__init__).parameters) - {"self"}
         accepted_kwargs = {k: v for k, v in kwargs.items() if k in accepted}
         return SkillEvolutionPipeline(**accepted_kwargs)
-    except Exception:  # noqa: BLE001 — defensive: fall back to defaults
-        return SkillEvolutionPipeline()
+    except Exception as exc:  # noqa: BLE001
+        pipe = SkillEvolutionPipeline()
+        pipe.last_error = (f"pipeline construction failed, "
+                           f"defaults used: {exc_note(exc)}")
+        logger.warning("skill_pipeline %s", pipe.last_error)
+        return pipe

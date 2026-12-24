@@ -10,26 +10,156 @@ Status is a file + API, not a guess: heartbeat.json is written
 atomically (pid, state, orb, tasks, approvals, next job, loop
 health) for the tray/orb/CLI. Voice/chat pause/kill/resume and
 the CLI control file converge on the same methods.
+
+Ownership rules (daemon24 audit): only a daemon that actually
+started writes heartbeat.json or consumes control.json. A
+second instance that failed to acquire the lock (or merely
+constructed a JarvisDaemon) must never overwrite the owner's
+heartbeat, eat its pending control command, stop its voice
+loop, or release its lock. A stop that leaves loop threads
+alive is "stop_failed", keeps the lock, and says so -- it is
+never reported as a clean stop beside still-running loops.
 """
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-from friday.daemon.lock import AlreadyRunning, SingleInstanceLock
+from friday.daemon.lock import SingleInstanceLock
 from friday.daemon.logs import redact, setup_daemon_logging
 from friday.daemon.supervisor import LoopSupervisor, RestartPolicy
+from friday.exc_note import exc_note
 
+logger = logging.getLogger(__name__)
+
+_CONTROL_ACTIONS = ("pause", "resume", "kill", "reset_kill",
+                    "stop", "status")
+_CONTROL_MAX_BYTES = 65_536
+_HEARTBEAT_MAX_BYTES = 1_048_576
+# Distinct from True (added) / False (duplicate): notification
+# delivery failed and the caller may retry on a later tick.
+_NOTIFY_FAILED = object()
+
+
+def _explicit_failure(result: Any) -> bool:
+    """Canonical verdict (memory.interfaces): boolean flags,
+    compound/hyphen statuses, corrupt verdict values,
+    counts/codes and nested results beside success are
+    failure; running/paused heartbeat states stay clean."""
+    from friday.memory.interfaces import explicit_failure_payload
+    return explicit_failure_payload(result)
 
 def _atomic_write_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    from friday.atomic_io import write_text_atomic
+    write_text_atomic(path, json.dumps(data, indent=2))
+
+
+def _finite_float(value: Any) -> Optional[float]:
+    # Strict: a numeric string is corrupt state, not a number
+    # (control timestamps, counts, intervals).
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _strict_bool(value: Any) -> Optional[bool]:
+    """True/False only; "false"/1/0/None are unknown, never a flag."""
+    return value if isinstance(value, bool) else None
+
+
+def _count_value(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or value < 0 or value > 10 ** 9:
+        return None
+    return value
+
+
+def _safe_text(value: Any, cap: int = 300) -> str:
+    """Bounded, redacted text for status/heartbeat/logs.
+
+    Exception messages, job goals and event sources can carry
+    secrets and unbounded payloads; none of that may reach
+    heartbeat.json, the status API, or the log file verbatim.
+    """
+    if not isinstance(cap, int) or isinstance(cap, bool) or cap < 0:
+        cap = 300
+    cap = min(cap, 10000)
+    try:
+        text = value if isinstance(value, str) else str(value)
+        text = text[:200000]
+    except Exception:  # noqa: BLE001
+        text = f"<{type(value).__name__}>"
+    text = redact(text)
+    if len(text) > cap:
+        text = text[:cap] + " [truncated]"
+    return text
+
+
+def _safe_value(value: Any, depth: int = 0) -> Any:
+    """Bounded JSON-safe copy: finite numbers, capped strings
+    (redacted), capped containers, no arbitrary objects.
+
+    Maintenance sub-results come from many subsystems; one
+    non-serialisable or huge value must not break every
+    heartbeat write or bloat the orb poll forever.
+    """
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        # A huge int (10**5000) would bloat/crash JSON heartbeat.
+        return max(-(10 ** 18), min(10 ** 18, value))
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return _safe_text(value, cap=500)
+    if depth >= 4:
+        return f"<{type(value).__name__}>"
+    if isinstance(value, (list, tuple)):
+        from itertools import islice
+        items = list(islice(value, 21))
+        if len(items) > 20:
+            out = [_safe_value(item, depth + 1)
+                   for item in items[:19]]
+            out.append("[truncated]")
+            return out
+        return [_safe_value(item, depth + 1) for item in items]
+    if isinstance(value, dict):
+        from itertools import islice
+        pairs = list(islice(value.items(), 31))
+        out = {}
+        for key, item in pairs[:29 if len(pairs) > 30 else 30]:
+            safe_key = _safe_text(key, cap=80)
+            if safe_key in out:
+                # Distinct keys colliding after redaction/
+                # truncation must not silently overwrite.
+                suffix = 2
+                while f"{safe_key}#{suffix}" in out:
+                    suffix += 1
+                safe_key = f"{safe_key}#{suffix}"
+            # A value under a secret-labelled key is secret
+            # whatever shape it has; judge the original key
+            # with the canonical label test (totp/jwt/card/
+            # security-answer/...; author stays readable).
+            from friday.memory.interfaces import is_secret_key_name
+            if is_secret_key_name(key):
+                out[safe_key] = "[redacted]"
+            else:
+                out[safe_key] = _safe_value(item, depth + 1)
+        if len(pairs) > 30:
+            out["_truncated"] = True
+        return out
+    return f"<{type(value).__name__}>"
 
 
 class JarvisDaemon:
@@ -41,324 +171,1016 @@ class JarvisDaemon:
                  control_interval_s: float = 2.0,
                  presence_probe: Optional[Callable[[], Any]] = None,
                  clock: Callable[[], float] = time.time) -> None:
+        if panel is None:
+            raise ValueError("panel is required")
+        if not callable(clock):
+            raise ValueError("clock must be callable")
+        if presence_probe is not None and not callable(
+                presence_probe):
+            raise ValueError("presence_probe must be callable")
         self.panel = panel
         self.state_dir = Path(state_dir or
                               Path(panel.profile_dir) / "daemon")
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.clock = clock
         self.presence_probe = presence_probe
-        self.paused = bool(getattr(panel, "paused", False))
+        self.paused = _strict_bool(getattr(panel, "paused", False))
         self.started_at: Optional[float] = None
         self.lock = SingleInstanceLock(self.state_dir / "daemon.lock")
-        self.logger = setup_daemon_logging(self.state_dir / "logs")
         self.events: list = []
+        self.errors: list = []
         self.maintenance_state: Dict[str, dict] = {}
+        self._state_lock = threading.RLock()
+        self._lifecycle_lock = threading.RLock()
+        self._tick_errors: Dict[str, dict] = {}
+        self._log_error = ""
+        try:
+            self.logger = setup_daemon_logging(
+                self.state_dir / "logs")
+        except Exception as exc:  # noqa: BLE001
+            # An unwritable log dir must not brick the panel /
+            # daemon: run with the module logger, surface the
+            # failure in status, keep every other loop alive.
+            self.logger = logger
+            self._log_error = _safe_text(
+                f"{type(exc).__name__}: {exc}")
+            self._note_error("daemon logging setup", exc)
         self._stop = threading.Event()
+        self._started = False
+        self._ever_started = False
+        self._stopped_clean = False
+        self._stop_failed = False
+        self._heartbeat_owned = False
+        self._stop_requested = False
+        self._stopper_started = False
         policy = RestartPolicy(initial_backoff_s=2.0,
                                max_backoff_s=120.0, max_restarts=5,
                                window_s=600.0)
         self.supervisor = LoopSupervisor(
             clock=clock, on_event=self._on_loop_event)
+        # Due work must not wait a full interval after boot:
+        # scheduler/watchers/heartbeat/control tick at once
+        # even on a delayed start. Maintenance is heavy and
+        # idle-governed, but a full 600s first delay also
+        # stranded memory sync; 60s lets boot settle first.
         self.supervisor.add("scheduler", self._scheduler_tick,
-                            scheduler_interval_s, policy=policy)
+                            scheduler_interval_s, policy=policy,
+                            first_delay_s=0.0)
         self.supervisor.add("watchers", self._watcher_tick,
-                            watcher_interval_s, policy=policy)
+                            watcher_interval_s, policy=policy,
+                            first_delay_s=0.0)
         self.supervisor.add("heartbeat", self._heartbeat_tick,
-                            heartbeat_interval_s, policy=policy)
+                            heartbeat_interval_s, policy=policy,
+                            first_delay_s=0.0)
         self.supervisor.add("maintenance", self._maintenance_tick,
-                            maintenance_interval_s, policy=policy)
+                            maintenance_interval_s, policy=policy,
+                            first_delay_s=min(
+                                60.0,
+                                _finite_float(
+                                    maintenance_interval_s)
+                                or 60.0))
         self.supervisor.add("control", self._control_tick,
-                            control_interval_s, policy=policy)
-        panel.daemon = self
+                            control_interval_s, policy=policy,
+                            first_delay_s=0.0)
+        # Do not steal panel.daemon from a live daemon: a second
+        # JarvisDaemon constructed for the same panel (lock
+        # probe, maintenance helper) must not make the panel
+        # report the non-running instance's status.
+        existing = getattr(panel, "daemon", None)
+        if existing is None or existing is self or not (
+                getattr(existing, "running", False) is True
+                or getattr(existing, "_started", False) is True):
+            panel.daemon = self
         self._control_seen = 0.0
         self._control_seen_id = ""
-        self._stop_requested = False
-        # Stale control from before this process started must not
-        # replay (C-C2): baseline to existing file, then clear it.
+        self._control_seen_ids: list = []
+        # Baseline (read-only) to any pre-existing control file
+        # so a direct tick cannot replay a pre-boot command --
+        # but do NOT delete it here: this process may be a
+        # second instance and the file may be the running
+        # owner's pending command. start() consumes it once
+        # this daemon actually owns the loops.
+        self._baseline_control(delete=False)
+
+    # -- small helpers ------------------------------------------------------
+    def _now(self) -> float:
+        value = _finite_float(self.clock()) \
+            if callable(getattr(self, "clock", None)) else None
+        return value if value is not None else time.time()
+
+    def _note_error(self, what: str, exc: BaseException) -> str:
+        """Record a swallowed failure; never silent, never raises.
+
+        The stored note is redacted + capped (it reaches
+        heartbeat.json and the status API), and an identical
+        note repeated inside a minute is counted instead of
+        re-logged, so one persistently failing tick cannot
+        churn the log rotation or evict all other errors.
+        """
         try:
-            _cp = self.state_dir / "control.json"
-            if _cp.exists():
-                _data = json.loads(_cp.read_text(encoding="utf-8"))
-                self._control_seen = float(_data.get("ts") or 0)
-                self._control_seen_id = str(_data.get("id") or "")
-                _cp.unlink()
-        except Exception:
-            pass
+            note = _safe_text(
+                f"{what} failed: {type(exc).__name__}: {exc}",
+                cap=500)
+        except Exception:  # noqa: BLE001
+            note = f"{what} failed: {type(exc).__name__}"
+        try:
+            now = self._now()
+            with self._state_lock:
+                last = self.errors[-1] if self.errors else None
+                last_ts = _finite_float(last.get("ts")) \
+                    if isinstance(last, dict) else None
+                last_count = _count_value(last.get("count")) \
+                    if isinstance(last, dict) else None
+                if isinstance(last, dict) and \
+                        last.get("error") == note and \
+                        last_ts is not None and \
+                        0 <= now - last_ts < 60.0:
+                    # Future/corrupt ts or count must not make
+                    # an immortal dedupe bucket or crash here.
+                    last["count"] = (last_count or 1) + 1
+                    last["ts"] = now
+                    return note
+                if isinstance(last, dict) and (
+                        last_count is None
+                        and "count" in last):
+                    last["count"] = 1  # repair corrupt count
+                self.errors.append({"error": note, "ts": now})
+                del self.errors[:-50]
+            try:
+                self.logger.warning(redact(note))
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001 - errors list still stands
+            try:
+                self.errors.append({"error": note, "ts": 0.0})
+                del self.errors[:-50]
+            except Exception:  # noqa: BLE001
+                pass
+        return note
+
+    def _tick_error(self, name: str, exc: BaseException) -> None:
+        note = self._note_error(f"{name} tick", exc)
+        if not hasattr(self, "_tick_errors"):
+            self._tick_errors = {}
+        if not hasattr(self, "_state_lock"):
+            self._state_lock = threading.RLock()
+        with self._state_lock:
+            entry = self._tick_errors.get(name)
+            if not isinstance(entry, dict):
+                entry = {"count": 0}
+            entry.update({"error": note, "ts": self._now(),
+                          "count": (_count_value(
+                              entry.get("count")) or 0) + 1})
+            self._tick_errors[name] = entry
+
+    def _tick_ok(self, name: str) -> None:
+        if not hasattr(self, "_tick_errors"):
+            return
+        with self._state_lock:
+            self._tick_errors.pop(name, None)
 
     # -- lifecycle ---------------------------------------------------------
     def start(self, *, acquire_lock: bool = False,
               first_tick_delay: bool = True) -> dict:
-        if acquire_lock:
-            self.lock.acquire()   # raises AlreadyRunning
-        self.started_at = self.clock()
-        self._stop.clear()
-        self.supervisor.start(first_tick_delay=first_tick_delay)
-        self._heartbeat_tick()
-        self._log("daemon started pid=%s lock=%s", os.getpid(),
-                  self.lock.held)
-        return self.status()
+        if acquire_lock is not True and acquire_lock is not False:
+            # Unknown lock intent must not start unlocked while
+            # the caller believes it holds the single-instance
+            # lock.
+            raise ValueError("acquire_lock must be a bool")
+        with self._lifecycle_lock:
+            if self._started is True and self.running:
+                return self.status()  # idempotent: keep uptime
+            acquired_here = False
+            if acquire_lock is True and not self.lock.held:
+                self.lock.acquire()   # raises AlreadyRunning
+                acquired_here = True
+            # We own the loops now: a control file left from
+            # before this start must not replay.
+            self._baseline_control(delete=True)
+            self.started_at = self._now()
+            self._stop.clear()
+            self._stop_requested = False
+            self._stopper_started = False
+            self._stopped_clean = False
+            self._stop_failed = False
+            self._started = True
+            self._ever_started = True
+            self._heartbeat_owned = True
+            try:
+                self.supervisor.start(
+                    first_tick_delay=first_tick_delay is True)
+            except Exception as exc:
+                # Partial start: do not leave some loops running
+                # beside a raised start, a held lock, and a
+                # heartbeat claiming ownership.
+                self._note_error("supervisor start", exc)
+                try:
+                    self.supervisor.stop(timeout=2.0)
+                except Exception as stop_exc:  # noqa: BLE001
+                    self._note_error("supervisor start cleanup",
+                                     stop_exc)
+                self._started = False
+                self._heartbeat_owned = False
+                self._stop.set()
+                if acquired_here:
+                    self.lock.release()
+                raise
+            try:
+                self.supervisor.reset_tripped()
+            except Exception as exc:  # noqa: BLE001
+                self._note_error("reset tripped loops", exc)
+            self._heartbeat_tick()
+            self._log("daemon started pid=%s lock=%s",
+                      os.getpid(), self.lock.held)
+            return self.status()
 
-    def stop(self) -> dict:
-        self._stop.set()
-        self.supervisor.stop()
-        try:
-            self.panel.voice_loop.stop()
-        except Exception:
-            pass
-        self._write_heartbeat(state="stopped")
-        self.lock.release()
-        self._log("daemon stopped")
-        return self.status()
+    def stop(self, timeout_s: float = 5.0) -> dict:
+        with self._lifecycle_lock:
+            if self._started is not True and not self.running:
+                # Never started (e.g. lifespan finally after
+                # AlreadyRunning): no heartbeat overwrite, no
+                # voice stop, no lock release -- none of those
+                # are ours to touch.
+                return self.status()
+            if self._stopped_clean is True and not self.running:
+                return self.status()  # idempotent, no clobber
+            timeout = _finite_float(timeout_s)
+            timeout = 5.0 if timeout is None else max(
+                0.0, min(60.0, timeout))
+            self._stop.set()
+            try:
+                self.supervisor.stop(timeout=timeout)
+            except Exception as exc:  # noqa: BLE001
+                self._note_error("supervisor stop", exc)
+            self._stop_voice_bounded()
+            if self.running:
+                # Loop threads survived the stop budget. Say
+                # so, keep the lock (a second daemon beside
+                # hung loops would double-fire jobs), and keep
+                # heartbeat ownership so the truth stays fresh.
+                self._stop_failed = True
+                self._write_heartbeat(state="stop_failed")
+                self._log("daemon stop_failed: loops still alive")
+                return self.status()
+            self._stop_failed = False
+            self._stopped_clean = True
+            self._started = False
+            self._write_heartbeat(state="stopped")
+            self._heartbeat_owned = False
+            try:
+                if self.lock.release() is False:
+                    self._note_error(
+                        "lock release",
+                        RuntimeError(getattr(
+                            self.lock, "last_error", "")
+                            or "release reported failure"))
+            except Exception as exc:  # noqa: BLE001
+                self._note_error("lock release", exc)
+            self._log("daemon stopped")
+            return self.status()
+
+    def _stop_voice_bounded(self, timeout_s: float = 2.0) -> None:
+        """Voice stop must never hang kill/stop. Voice is never
+        started here -- this only stops a loop someone else
+        started, and only within a bounded wait."""
+        voice_loop = getattr(self.panel, "voice_loop", None)
+        stop = getattr(voice_loop, "stop", None)
+        if not callable(stop):
+            return
+        failure: list = []
+
+        def _run():
+            try:
+                stop()
+            except Exception as exc:  # noqa: BLE001
+                failure.append(exc)
+        thread = threading.Thread(
+            target=_run, name="jarvis-voice-stop", daemon=True)
+        thread.start()
+        bounded = _finite_float(timeout_s)
+        bounded = 2.0 if bounded is None else max(0.0, min(30.0, bounded))
+        thread.join(timeout=bounded)
+        if thread.is_alive():
+            self._note_error(
+                "voice loop stop",
+                TimeoutError(
+                    f"still stopping after {bounded}s"))
+        elif failure:
+            self._note_error("voice loop stop", failure[0])
 
     def run_forever(self) -> int:
-        """Standalone daemon main: lock, loops, wait, clean exit."""
-        self.start(acquire_lock=True, first_tick_delay=False)
+        """Standalone daemon main: lock, loops, wait, clean exit.
+
+        Exit codes are honest: 0 only for a requested/clean
+        stop, 1 when start fails, every loop dies, or stop
+        cannot verify the loops are gone. SIGTERM/SIGINT set
+        the stop flag so the finally-block cleanup (heartbeat
+        stopped, lock released) actually runs.
+        """
+        import signal
+        previous = {}
+        if threading.current_thread() is threading.main_thread():
+            def _on_signal(_signum, _frame):
+                self._stop_requested = True
+                self._stop.set()
+            for name in ("SIGTERM", "SIGINT"):
+                signum = getattr(signal, name, None)
+                if signum is None:
+                    continue
+                try:
+                    previous[signum] = signal.signal(
+                        signum, _on_signal)
+                except (ValueError, OSError) as exc:
+                    self._note_error(f"signal {name}", exc)
+        exit_code = 0
         try:
-            while not self._stop.wait(1.0):
-                if self._control_requested_stop():
-                    break
-        except KeyboardInterrupt:
-            pass
+            try:
+                self.start(acquire_lock=True,
+                           first_tick_delay=False)
+            except Exception as exc:  # noqa: BLE001
+                self._note_error("daemon start", exc)
+                return 1
+            try:
+                while not self._stop.wait(0.5):
+                    if self._control_requested_stop():
+                        break
+                    if not self.running:
+                        # Every loop tripped/died: a zombie
+                        # process holding the lock forever is
+                        # not a running daemon.
+                        self._note_error(
+                            "daemon loops",
+                            RuntimeError(
+                                "all supervised loops exited"))
+                        exit_code = 1
+                        break
+            except KeyboardInterrupt:
+                pass
+            finally:
+                status = self.stop()
+                if status.get("state") == "stop_failed":
+                    exit_code = 1
+            return exit_code
         finally:
-            self.stop()
-        return 0
+            for signum, handler in previous.items():
+                try:
+                    signal.signal(signum, handler)
+                except (ValueError, OSError):
+                    pass
 
     @property
     def running(self) -> bool:
-        return self.supervisor.running
+        try:
+            return self.supervisor.running is True
+        except Exception:  # noqa: BLE001
+            return False
 
     # -- control (voice/chat/CLI/API converge here) -------------------------
     def pause(self, *, source: str = "api") -> dict:
         self.paused = True
-        self.panel.paused = True
+        try:
+            self.panel.paused = True
+        except Exception as exc:  # noqa: BLE001
+            self._note_error("panel pause flag", exc)
         self._event("paused", source)
         self._heartbeat_tick()
         return self.status()
 
     def resume(self, *, source: str = "api") -> dict:
-        if not self.running and self.started_at is not None:
-            # Resume-after-stop must actually restart loops or say so.
+        with self._lifecycle_lock:
+            if self._stop_failed is True and self.running:
+                # Hung loops are not a resumable daemon.
+                self._event("resume_failed", source)
+                self._heartbeat_tick()
+                return self.status()
+            if not self.running and self._ever_started is True:
+                # Resume-after-stop must actually restart loops
+                # or say so.
+                try:
+                    self.start(acquire_lock=not self.lock.held,
+                               first_tick_delay=False)
+                except Exception as exc:  # noqa: BLE001
+                    self._note_error("resume restart", exc)
+                    self._event("resume_failed", source)
+                    self._heartbeat_tick()
+                    return self.status()
+            self.paused = False
             try:
-                self.start(acquire_lock=not self.lock.held,
-                           first_tick_delay=False)
-            except Exception:
-                pass
-        self.paused = False
-        self.panel.paused = False
-        self.supervisor.reset_tripped()
-        self._event("resumed", source)
-        self._heartbeat_tick()
-        return self.status()
+                self.panel.paused = False
+            except Exception as exc:  # noqa: BLE001
+                self._note_error("panel pause flag", exc)
+            try:
+                self.supervisor.reset_tripped()
+            except Exception as exc:  # noqa: BLE001
+                self._note_error("reset tripped loops", exc)
+            self._event("resumed", source)
+            self._heartbeat_tick()
+            return self.status()
 
     def kill(self, *, source: str = "api") -> dict:
-        self.panel.kill.trip()
-        for task in self.panel.tasks.values():
-            if task.status in ("queued", "running",
-                               "waiting_approval"):
+        trip_failed = False
+        try:
+            if _explicit_failure(self.panel.kill.trip()):
+                trip_failed = True
+                self._note_error(
+                    "kill switch trip",
+                    RuntimeError("trip reported refusal"))
+        except Exception as exc:  # noqa: BLE001
+            # Continue with tasks/voice regardless: a kill that
+            # stops halfway is worse than a recorded failure.
+            trip_failed = True
+            self._note_error("kill switch trip", exc)
+        try:
+            # Kill means every active task: a 1000-row snapshot
+            # left the rest running while status said killed.
+            tasks = list(self.panel.tasks.values())
+        except Exception as exc:  # noqa: BLE001
+            self._note_error("kill task snapshot", exc)
+            tasks = []
+        for task in tasks:
+            try:
+                if task.status not in ("queued", "running",
+                                       "waiting_approval"):
+                    continue
                 task.status = "killed"
                 task.result = "kill switch tripped"
-                try:
-                    self.panel.task_ledger.record(task.id, "killed")
-                except Exception:
-                    pass
+            except Exception as exc:  # noqa: BLE001
+                self._note_error("kill task", exc)
+                continue
+            try:
+                self.panel.task_ledger.record(task.id, "killed")
+            except Exception as exc:  # noqa: BLE001
+                self._note_error("kill ledger record", exc)
         try:
             from friday.voice import OrbState
             self.panel.orb_state = OrbState.ERROR
-            self.panel.voice_loop.stop()
-        except Exception:
-            pass
-        self._event("killed", source)
+        except Exception as exc:  # noqa: BLE001
+            self._note_error("kill orb", exc)
+        self._stop_voice_bounded()
+        # Tasks were killed either way, but a switch that
+        # refused to trip is not a killed daemon: governed
+        # work may still run and the event must say so.
+        self._event("kill_failed" if trip_failed else "killed",
+                    source)
         self._heartbeat_tick()
         return self.status()
 
     def reset_kill(self, *, source: str = "api") -> dict:
-        self.panel.kill.reset()
+        try:
+            self.panel.kill.reset()
+        except Exception as exc:  # noqa: BLE001
+            # A failed reset is not a reset: no kill_reset event,
+            # no idle orb, status keeps showing killed/unknown.
+            self._note_error("kill switch reset", exc)
+            self._event("kill_reset_failed", source)
+            self._heartbeat_tick()
+            return self.status()
+        if self._kill_tripped() is not False:
+            self._note_error(
+                "kill switch reset",
+                RuntimeError("kill switch still tripped/unknown "
+                             "after reset"))
+            self._event("kill_reset_failed", source)
+            self._heartbeat_tick()
+            return self.status()
         try:
             from friday.voice import OrbState
             self.panel.orb_state = OrbState.IDLE
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            self._note_error("kill reset orb", exc)
         self._event("kill_reset", source)
         self._heartbeat_tick()
         return self.status()
 
     def request(self, action: str, *, source: str = "cli") -> dict:
         """Write a control request for a daemon in another process."""
-        if action not in ("pause", "resume", "kill", "reset_kill",
-                          "stop", "status"):
+        if action not in _CONTROL_ACTIONS:
             raise ValueError(f"unknown daemon action {action!r}")
-        import uuid as _uuid
         _atomic_write_json(self.state_dir / "control.json", {
-            "action": action, "source": source, "ts": self.clock(),
-            "id": _uuid.uuid4().hex})
-        return {"requested": action, "source": source}
+            "action": action,
+            "source": _safe_text(source, cap=80) or "cli",
+            "ts": self._now(), "id": uuid.uuid4().hex})
+        return {"requested": action,
+                "source": _safe_text(source, cap=80) or "cli"}
 
     def _control_requested_stop(self) -> bool:
-        return getattr(self, "_stop_requested", False)
+        return getattr(self, "_stop_requested", False) is True
+
+    def _claim_control_file(self) -> Optional[Path]:
+        """Atomically claim control.json by rename.
+
+        Read-then-unlink races the writer: a command written
+        between our read and unlink would be deleted without
+        ever executing. Renaming first means we execute exactly
+        the file we claimed; a newer write lands at control.json
+        and is handled next tick.
+        """
+        path = self.state_dir / "control.json"
+        claimed = self.state_dir / (
+            f".control-claimed-{uuid.uuid4().hex}.json")
+        try:
+            os.replace(path, claimed)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            self._note_error("control claim", exc)
+            return None
+        return claimed
+
+    def _read_control_record(self, path: Path) -> dict:
+        from friday.bounded_io import read_text_capped
+        def _no_dupes(pairs):
+            obj = {}
+            for k, v in pairs:
+                if k in obj:
+                    raise ValueError(
+                        "duplicate JSON key in control record")
+                obj[k] = v
+            return obj
+        data = json.loads(read_text_capped(
+            path, _CONTROL_MAX_BYTES),
+            object_pairs_hook=_no_dupes)
+        if not isinstance(data, dict):
+            raise ValueError("control record is not an object")
+        return data
+
+    def _remember_control(self, ts: float, cid: str) -> None:
+        # A future-dated baseline record must not poison the
+        # watermark so every later legitimate command reads
+        # as stale forever.
+        ts = _finite_float(ts)
+        if ts is None:
+            ts = 0.0
+        ts = min(ts, self._now() + 300.0)
+        if ts > self._control_seen:
+            self._control_seen = ts
+        if cid:
+            self._control_seen_id = cid
+            if cid not in self._control_seen_ids:
+                self._control_seen_ids.append(cid)
+                del self._control_seen_ids[:-32]
+
+    def _baseline_control(self, *, delete: bool) -> None:
+        if delete:
+            # Clear claim leftovers from a crash mid-tick.
+            try:
+                for stale in list(self.state_dir.glob(
+                        ".control-claimed-*.json"))[:50]:
+                    stale.unlink(missing_ok=True)
+            except OSError as exc:
+                self._note_error("stale control claim clear", exc)
+            claimed = self._claim_control_file()
+            if claimed is None:
+                return
+            try:
+                data = self._read_control_record(claimed)
+                ts = _finite_float(data.get("ts")) or 0.0
+                cid = data.get("id")
+                self._remember_control(
+                    ts, cid if isinstance(cid, str) else "")
+            except Exception as exc:  # noqa: BLE001
+                self._note_error("stale control baseline", exc)
+                try:
+                    self._remember_control(
+                        claimed.stat().st_mtime, "")
+                except OSError:
+                    pass
+            finally:
+                try:
+                    claimed.unlink(missing_ok=True)
+                except OSError as exc:
+                    self._note_error("control claim clear", exc)
+            return
+        path = self.state_dir / "control.json"
+        try:
+            if not path.exists():
+                return
+            data = self._read_control_record(path)
+            ts = _finite_float(data.get("ts")) or 0.0
+            cid = data.get("id")
+            self._remember_control(
+                ts, cid if isinstance(cid, str) else "")
+        except Exception as exc:  # noqa: BLE001
+            self._note_error("stale control baseline", exc)
+            try:
+                self._remember_control(path.stat().st_mtime, "")
+            except OSError:
+                pass
 
     def _control_tick(self) -> None:
-        path = self.state_dir / "control.json"
-        if not path.exists():
+        claimed = self._claim_control_file()
+        if claimed is None:
             return
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            return
-        ts = float(data.get("ts") or 0)
-        cid = str(data.get("id") or "")
-        if cid and cid == getattr(self, "_control_seen_id", ""):
-            return
-        if not cid and ts <= getattr(self, "_control_seen", 0):
-            return
-        if ts < getattr(self, "_control_seen", 0) and not cid:
-            return
-        self._control_seen = max(ts, getattr(self, "_control_seen", 0))
-        self._control_seen_id = cid
-        try:
-            path.unlink()  # consumed: never replayed on restart
-        except OSError:
-            pass
+            try:
+                data = self._read_control_record(claimed)
+            except Exception as exc:  # noqa: BLE001
+                # Corrupt control != no command: record it once
+                # (the claimed file is deleted below, so this
+                # cannot spam every tick) -- the command,
+                # whatever it was, did NOT run.
+                self._note_error("control read", exc)
+                return
+        finally:
+            try:
+                claimed.unlink(missing_ok=True)
+            except OSError as exc:
+                self._note_error("control claim clear", exc)
         action = data.get("action")
         source = data.get("source", "cli")
-        if action == "pause":
-            self.pause(source=source)
-        elif action == "resume":
-            self.resume(source=source)
-        elif action == "kill":
-            self.kill(source=source)
-        elif action == "reset_kill":
-            self.reset_kill(source=source)
-        elif action == "stop":
-            self._stop_requested = True
-            self._stop.set()
+        ts = _finite_float(data.get("ts"))
+        cid = data.get("id", "")
+        if action not in _CONTROL_ACTIONS or \
+                not isinstance(source, str) or \
+                not isinstance(cid, str) or len(cid) > 128 or \
+                ts is None or ts <= 0 or \
+                ts > self._now() + 300.0:
+            # Malformed/future-dated records must not execute,
+            # poison the seen-watermark (NaN/inf did), or trip
+            # the control loop that carries kill/stop.
+            self._note_error(
+                "control record",
+                ValueError(
+                    f"invalid control record action={action!r}"))
+            return
+        source = _safe_text(source, cap=80) or "cli"
+        if cid and cid in self._control_seen_ids:
+            return  # replay of an already-consumed command
+        if cid and self._control_seen and \
+                ts < self._control_seen - 300.0:
+            # An id proves a fresh write only near its own
+            # timestamp; a long-stale record restored into the
+            # control slot is a replay, not a new command.
+            self._note_error(
+                "control record",
+                ValueError("stale control record ignored"))
+            return
+        if not cid and ts <= self._control_seen:
+            self._note_error(
+                "control record",
+                ValueError("stale control record ignored"))
+            return
+        self._remember_control(ts, cid)
+        try:
+            if action == "pause":
+                self.pause(source=source)
+            elif action == "resume":
+                self.resume(source=source)
+            elif action == "kill":
+                self.kill(source=source)
+            elif action == "reset_kill":
+                self.reset_kill(source=source)
+            elif action == "status":
+                self._heartbeat_tick()
+            elif action == "stop":
+                self._stop_requested = True
+                self._stop.set()
+                self._event("stop_requested", source)
+                if self._stopper_started is not True:
+                    # Actually stop the loops (panel mode has
+                    # no run_forever watching the flag), from a
+                    # side thread: supervisor.stop() joining the
+                    # control thread from itself would hang.
+                    self._stopper_started = True
+                    threading.Thread(
+                        target=self.stop,
+                        name="jarvis-daemon-stop",
+                        daemon=True).start()
+        except Exception as exc:  # noqa: BLE001
+            # One bad dispatch must not trip the control loop;
+            # the command is consumed and the failure recorded.
+            self._note_error(f"control {action}", exc)
 
     # -- loops ----------------------------------------------------------------
     def _governed(self) -> bool:
-        return not self.paused and not self.panel.kill.tripped
+        try:
+            # Corrupt pause/kill flags fail closed: only an
+            # exact False pause and exact False kill govern-on.
+            return _strict_bool(self.paused) is False and \
+                _strict_bool(self.panel.kill.tripped) is False
+        except Exception as exc:  # noqa: BLE001
+            # Unknown kill/pause state fails closed: heavy and
+            # scheduled work does not run on a guess.
+            self._note_error("governance check", exc)
+            return False
 
     def _scheduler_tick(self) -> None:
         if not self._governed():
             return
-        results = self.panel.scheduler.run_due()
-        for result in results:
-            self._log("job %s -> %s", result.get("job"),
-                      result.get("status"))
+        try:
+            results = self.panel.scheduler.run_due()
+        except Exception as exc:  # noqa: BLE001
+            # One bad job/store must not trip the scheduler loop
+            # into circuit-breaker death; next interval retries
+            # and status reports the degradation meanwhile.
+            self._tick_error("scheduler", exc)
+            return
+        if results is None:
+            self._tick_ok("scheduler")
+            return
+        if not isinstance(results, (list, tuple)):
+            self._tick_error(
+                "scheduler",
+                TypeError(f"run_due returned "
+                          f"{type(results).__name__}"))
+            return
+        failed = [r for r in results
+                  if isinstance(r, dict) and _explicit_failure(r)]
+        if failed:
+            self._tick_error(
+                "scheduler",
+                RuntimeError(
+                    f"{len(failed)} job result(s) reported "
+                    "failure"))
+        else:
+            self._tick_ok("scheduler")
+        for result in list(results)[:20]:
+            if isinstance(result, dict):
+                self._log("job %s -> %s", result.get("job"),
+                          result.get("status"))
+        if len(results) > 20:
+            self._log("job results truncated: %s total",
+                      len(results))
 
     def _watcher_tick(self) -> None:
         """File watchers poll faster than the scheduler loop."""
         if not self._governed():
             return
-        watchers = [j for j in self.panel.scheduler.list()
-                    if j.kind == "watch_file"]
-        if watchers:
-            self.panel.scheduler.run_due()
+        scheduler = self.panel.scheduler
+        try:
+            has_watchers = getattr(scheduler, "has_watchers", None)
+            if callable(has_watchers):
+                watchers = has_watchers() is True
+            else:
+                summary = getattr(
+                    scheduler, "active_summary", None)
+                if callable(summary):
+                    agg = summary()
+                    count = _count_value(agg.get("watchers")) \
+                        if isinstance(agg, dict) else None
+                    if count is None:
+                        raise TypeError("watcher count malformed")
+                    watchers = count > 0
+                else:
+                    watchers = any(
+                        getattr(j, "kind", "") == "watch_file"
+                        for j in list(scheduler.list())[:1000])
+            if watchers:
+                results = scheduler.run_due()
+                if isinstance(results, (list, tuple)) and any(
+                        isinstance(r, dict)
+                        and _explicit_failure(r) for r in results):
+                    raise RuntimeError(
+                        "watcher job result reported failure")
+                if _explicit_failure(results):
+                    raise RuntimeError(
+                        "watcher run_due reported failure")
+        except Exception as exc:  # noqa: BLE001
+            self._tick_error("watchers", exc)
+            return
+        self._tick_ok("watchers")
 
     def _heartbeat_tick(self) -> None:
-        self.lock.heartbeat()
-        self._write_heartbeat()
+        # Each sub-step isolated: a lock-write or panel-beat
+        # failure must not kill the heartbeat loop (a tripped
+        # heartbeat loop stops lock heartbeats, and after the
+        # stale window a second daemon could steal the lock
+        # beside still-running scheduler loops).
+        failures = []
+        try:
+            # heartbeat() returns False (lock.lost) when the
+            # lock file was replaced/taken over: another
+            # daemon may now own this profile, so surface it
+            # as a degraded tick instead of silently running
+            # beside it. Not-held-by-design (no acquire) is
+            # not a failure.
+            if (self.lock.held is True
+                    or self.lock.lost is True) and \
+                    self.lock.heartbeat() is not True:
+                failures.append((
+                    "lock heartbeat",
+                    RuntimeError(
+                        self.lock.last_error
+                        or "single-instance lock lost")))
+        except Exception as exc:  # noqa: BLE001
+            failures.append(("lock heartbeat", exc))
+        try:
+            if self._heartbeat_owned is True and \
+                    self._write_heartbeat() is not True:
+                failures.append((
+                    "heartbeat write",
+                    RuntimeError("heartbeat write failed")))
+        except Exception as exc:  # noqa: BLE001
+            failures.append(("heartbeat write", exc))
         try:
             self.panel.heartbeat.beat()
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            failures.append(("panel heartbeat", exc))
+        for what, exc in failures:
+            self._note_error(what, exc)
+        if failures:
+            self._tick_error("heartbeat", failures[0][1])
+        else:
+            self._tick_ok("heartbeat")
 
     def _maintenance_tick(self) -> None:
         """Heavy work only inside idle/battery budgets."""
         if not self._governed():
-            self.maintenance_state["last"] = {
+            self._store_maintenance({
                 "deferred": True, "reasons": ["paused or killed"],
-                "ts": self.clock()}
+                "ts": self._now()})
             return
         decision = self._idle_decision()
-        if decision["defer"]:
-            self.maintenance_state["last"] = {
-                "deferred": True, "reasons": decision["reasons"],
-                "ts": self.clock()}
+        if decision.get("defer") is not False:
+            raw_reasons = decision.get("reasons")
+            reasons = [str(r)[:200] for r in raw_reasons[:10]] \
+                if isinstance(raw_reasons, (list, tuple)) \
+                and raw_reasons else ["idle budget"]
+            self._store_maintenance({
+                "deferred": True, "reasons": reasons,
+                "ts": self._now()})
             self._log("maintenance deferred: %s",
-                      ", ".join(decision["reasons"]))
+                      ", ".join(str(r) for r in reasons[:5]))
             return
-        done = {}
-        try:
-            done["lifecycle"] = self.panel.lifecycle_poller \
-                .poll_once()
-        except Exception as exc:
-            done["lifecycle"] = {"error": str(exc)}
-        # Stale-state sync: settings changed after boot must
-        # change behaviour without a restart. MemoryBrain
-        # consent follows profile settings; a detected local
-        # embedding model attaches to the brain; revalidation
-        # queue surfaces once per item instead of never.
-        try:
-            done["memory_sync"] = self._sync_memory_state()
-        except Exception as exc:
-            done["memory_sync"] = {"error": str(exc)}
-        try:
-            done["consolidation"] = self.panel.memory_brain \
-                .sleep_consolidate()
-        except Exception as exc:
-            done["consolidation"] = {"error": str(exc)}
-        # Stream E: cloud queue + prospective memory were manual-
-        # only (POST /queue/sync; due_prospective never called),
-        # so laptop-off tasks and prospective reminders never
-        # surfaced without a panel click. Maintenance now syncs
-        # (when configured), expires due queue rows, and turns
-        # due prospective items into scheduler notifications.
-        # Claiming/executing GUI tasks still goes through the
-        # governed panel submit path, not the daemon directly.
-        try:
+        done: Dict[str, Any] = {}
+        step_failures: list = []
+
+        def _step(key, fn, merge=False):
+            # Governance is re-checked before every heavy step:
+            # a kill/pause landing mid-maintenance must stop
+            # the remaining steps, not just the next tick.
+            if not self._governed():
+                if merge:
+                    done[key] = {"skipped": "paused or killed"}
+                else:
+                    done[key] = {"skipped": "paused or killed"}
+                return
+            try:
+                result = fn()
+            except Exception as exc:  # noqa: BLE001
+                step_failures.append((key, exc))
+                done[key] = {"error": _safe_text(
+                    f"{type(exc).__name__}: {exc}", cap=500)}
+                return
+            if result is None and not merge:
+                return  # not configured: key stays absent
+            if _explicit_failure(result):
+                step_failures.append((key, RuntimeError(
+                    "step reported failure")))
+            if merge and isinstance(result, dict):
+                done.update(result)
+            else:
+                done[key] = result
+
+        def _offline_drill():
+            # hardening.offline_drill_enabled: periodically
+            # verify what still works offline, inside the idle
+            # maintenance budget. The controller itself refuses
+            # when disabled.
+            hardening = getattr(self.panel, "hardening", None)
+            if hardening is None:
+                return None
+            return hardening.run_offline_drill()
+
+        def _lifecycle():
+            poller = getattr(self.panel, "lifecycle_poller", None)
+            if poller is None:
+                return {"status": "not_configured"}
+            return poller.poll_once()
+
+        def _cloud():
+            # Cloud queue + prospective memory were manual-only;
+            # maintenance syncs (when configured), expires due
+            # queue rows, and claiming/executing GUI tasks goes
+            # through the governed panel submit path.
             queue = getattr(self.panel, "cloud_queue", None)
             client = getattr(self.panel, "cloud_client", None)
-            cloud = {}
+            cloud: Dict[str, Any] = {}
             if queue is not None:
                 cloud["expired"] = queue.expire_due()
             if client is not None:
                 cloud["sync"] = client.sync()
-                # Claim + execute through the governed submit
-                # path (toggles/approvals/kill), exactly like
-                # POST /queue/sync. Previously maintenance only
-                # notified -- every tick -- and laptop-off work
-                # never ran without a panel click.
                 cloud["claimed"] = self._claim_cloud_tasks(queue)
-            done["cloud"] = cloud or {"status": "not_configured"}
-        except Exception as exc:
-            done["cloud"] = {"error": str(exc)}
-        try:
-            due = self.panel.memory_brain.due_prospective()
-            seen = getattr(self, "_prospective_notified", None)
-            if seen is None:
-                seen = self._prospective_notified = set()
-            fresh = [i for i in due if i.get("id") not in seen]
-            for item in fresh:
-                seen.add(item.get("id"))
-                self._notify_once("Prospective reminder",
-                                  item.get("text", ""))
-            done["prospective_due"] = len(due)
-            done["prospective_notified"] = len(fresh)
-        except Exception as exc:
-            done["prospective_due"] = {"error": str(exc)}
-        # Agent resume: crash/sleep leftovers finish from their
-        # checkpoint, governed by pause/kill above. Only tasks
-        # with a completed stage checkpoint resume automatically;
-        # a task interrupted mid-execute is surfaced, not blindly
-        # re-run (its side effects are unknown).
-        try:
-            done["agent_resume"] = self._resume_agents()
-        except Exception as exc:
-            done["agent_resume"] = {"error": str(exc)}
-        self.maintenance_state["last"] = {
-            "deferred": False, "done": done, "ts": self.clock()}
+            return cloud or {"status": "not_configured"}
 
-    def _notify_once(self, title: str, body: str) -> bool:
+        _step("offline_drill", _offline_drill)
+        _step("lifecycle", _lifecycle)
+        # Stale-state sync: settings changed after boot must
+        # change behaviour without a restart.
+        _step("memory_sync", self._sync_memory_state)
+        _step("consolidation",
+              lambda: self.panel.memory_brain.sleep_consolidate())
+        _step("cloud", _cloud)
+        _step("prospective", self._prospective_step, merge=True)
+        # Agent resume: crash/sleep leftovers finish from their
+        # checkpoint, governed by pause/kill above.
+        _step("agent_resume", self._resume_agents)
+        if step_failures:
+            self._tick_error(
+                "maintenance",
+                RuntimeError(
+                    "steps failed: " + ", ".join(
+                        key for key, _exc in step_failures)))
+        else:
+            self._tick_ok("maintenance")
+        self._store_maintenance({
+            "deferred": False, "done": done, "ts": self._now()})
+
+    def _store_maintenance(self, record: dict) -> None:
+        safe = _safe_value(record)
+        lock = getattr(self, "_state_lock", None)
+        if lock is None:
+            self.maintenance_state["last"] = safe
+            return
+        with lock:
+            self.maintenance_state["last"] = safe
+
+    def _prospective_step(self) -> dict:
+        due = self.panel.memory_brain.due_prospective()
+        if not isinstance(due, (list, tuple)):
+            raise TypeError("due_prospective did not return a list")
+        due_total = len([i for i in list(due)[:500]
+                         if isinstance(i, dict)])
+        due_truncated = len(due) > 500
+        due = [item for item in list(due)[:500]
+               if isinstance(item, dict)
+               and isinstance(item.get("id"), (str, int))
+               and not isinstance(item.get("id"), bool)]
+        seen = getattr(self, "_prospective_notified", None)
+        if seen is None:
+            seen = self._prospective_notified = set()
+        # Bound the dedupe set to what is currently due: ids of
+        # items no longer due are forgotten, so the set cannot
+        # grow for the daemon's whole lifetime and a re-due
+        # item can notify again.
+        seen.intersection_update({i.get("id") for i in due})
+        fresh = []
+        fresh_ids = set()
+        for item in due:
+            if item.get("id") in seen or \
+                    item.get("id") in fresh_ids:
+                continue  # duplicate delivery counted once
+            fresh_ids.add(item.get("id"))
+            fresh.append(item)
+        notified = 0
+        for item in fresh:
+            if not self._governed():
+                break
+            result = self._notify_once(
+                "Prospective reminder",
+                _safe_text(item.get("text", ""), cap=500))
+            if result is _NOTIFY_FAILED:
+                # Delivery failed: do not mark seen, or the
+                # reminder is lost for as long as it stays due.
+                continue
+            seen.add(item.get("id"))
+            if result is True:
+                notified += 1
+        return {"prospective_due": due_total,
+                "prospective_notified": notified,
+                "prospective_truncated": due_truncated}
+
+    def _notify_once(self, title: str, body: str):
         """Notification dedupe across ticks and restarts: an
-        identical unread notification is not re-added."""
+        identical unread notification is not re-added.
+
+        Returns True (added), False (already present), or
+        _NOTIFY_FAILED (delivery failed; caller may retry).
+        """
+        title = _safe_text(title, cap=200)
+        body = _safe_text(body, cap=500)
+        scheduler = self.panel.scheduler
         try:
-            for note in self.panel.scheduler.notifications(
-                    unread_only=True):
-                if note.get("title") == title and \
+            page = getattr(scheduler, "notifications_page", None)
+            if callable(page):
+                rows = page(unread_only=True,
+                            limit=500)["notifications"]
+            else:
+                rows = scheduler.notifications(unread_only=True)
+            for note in list(rows or [])[:500]:
+                if isinstance(note, dict) and \
+                        note.get("title") == title and \
                         note.get("body") == body:
                     return False
-        except Exception:
-            pass
-        self.panel.scheduler.add_notification(title, body)
+        except Exception as exc:  # noqa: BLE001
+            # Dedupe check failed: still notify (a duplicate
+            # beats a lost reminder), but record it.
+            note = getattr(self, "_note_error", None)
+            if callable(note):
+                note("notification dedupe check", exc)
+        try:
+            if _explicit_failure(
+                    scheduler.add_notification(title, body)):
+                note = getattr(self, "_note_error", None)
+                if callable(note):
+                    note("notification add", RuntimeError(
+                        "add_notification reported refusal"))
+                return _NOTIFY_FAILED
+        except Exception as exc:  # noqa: BLE001
+            note = getattr(self, "_note_error", None)
+            if callable(note):
+                note("notification add", exc)
+            return _NOTIFY_FAILED
         return True
 
     def _sync_memory_state(self) -> dict:
@@ -367,39 +1189,78 @@ class JarvisDaemon:
         out: Dict[str, Any] = {}
         if brain is None:
             return {"status": "no_memory_brain"}
-        settings = getattr(panel.profile, "settings", None) or {}
-        out["consent_changed"] = brain.sync_consent(settings)
-        if getattr(brain, "embedder", None) is None:
-            try:
-                from friday.wiring import make_memory_embedder
-                embedder = make_memory_embedder(
-                    panel.router_service,
-                    getattr(panel, "local_models", None))
-            except Exception:
-                embedder = None
-            if embedder is not None:
-                brain.embedder = embedder
-                out["embedder"] = getattr(embedder, "name", "local")
+        settings = getattr(
+            getattr(panel, "profile", None), "settings", None)
+        if not isinstance(settings, dict):
+            settings = {}
+        try:
+            out["consent_changed"] = brain.sync_consent(settings)
+        except Exception as exc:  # noqa: BLE001
+            # One bad sub-step must not block attach/reembed/
+            # revalidation for the whole maintenance tick.
+            out["consent_error"] = _safe_text(
+                f"{type(exc).__name__}: {exc}", cap=500)
+            self._note_error("memory consent sync", exc)
+        # Shared attach helper (panel probe and the probe endpoint
+        # use the same one): embedder AND reranker attach,
+        # replace on identity change, detach only on a ready
+        # probe with no candidate. Failures are typed in the
+        # status, never raised into the maintenance tick.
+        try:
+            from friday.wiring import attach_memory_models
+            memory_models = attach_memory_models(
+                panel.router_service, brain,
+                getattr(panel, "local_models", None))
+            if not isinstance(memory_models, dict):
+                raise TypeError(
+                    "attach_memory_models did not return a dict")
+        except Exception as exc:  # noqa: BLE001
+            memory_models = {}
+            out["memory_models_error"] = _safe_text(
+                f"{type(exc).__name__}: {exc}", cap=500)
+            self._note_error("memory model attach", exc)
+        out["memory_models"] = memory_models
+        if memory_models.get("embedder"):
+            out["embedder"] = memory_models["embedder"]
+        for kind in ("embedder", "reranker"):
+            if memory_models.get(f"{kind}_error"):
+                out[f"{kind}_error"] = \
+                    memory_models[f"{kind}_error"]
         out["embedder_active"] = getattr(
             getattr(brain, "embedder", None), "name",
-            "hashing-v1-fallback")
+            None) or "hashing-v1-fallback"
+        out["reranker_active"] = getattr(
+            getattr(brain, "reranker", None), "name",
+            None) or None
         try:
             out["reembed"] = brain.reembed_batch(limit=100)
-        except Exception as exc:
-            out["reembed"] = {"error": str(exc)}
+        except Exception as exc:  # noqa: BLE001
+            out["reembed"] = {"error": _safe_text(
+                f"{type(exc).__name__}: {exc}", cap=500)}
         try:
             queue = brain.revalidation_queue(limit=20)
-        except Exception:
+            if not isinstance(queue, (list, tuple)):
+                raise TypeError(
+                    "revalidation_queue did not return a list")
+            queue = [item for item in queue
+                     if isinstance(item, dict)]
+        except Exception as exc:  # noqa: BLE001
+            # Unknown queue is not an empty queue.
             queue = []
+            out["revalidation_error"] = _safe_text(
+                f"{type(exc).__name__}: {exc}", cap=500)
+            self._note_error("revalidation queue", exc)
         notified = 0
         for item in queue:
-            if self._notify_once(
-                    "Memory needs re-checking",
-                    f"'{item.get('text', '')[:120]}' may be "
-                    f"stale ({item.get('reason', '')}). Confirm "
-                    "or correct it in the panel."):
+            result = self._notify_once(
+                "Memory needs re-checking",
+                f"'{str(item.get('text', ''))[:120]}' may be "
+                f"stale ({item.get('reason', '')}). Confirm "
+                "or correct it in the panel.")
+            if result is True:
                 notified += 1
-        out["revalidation_pending"] = len(queue)
+        out["revalidation_pending"] = (
+            None if "revalidation_error" in out else len(queue))
         out["revalidation_notified"] = notified
         return out
 
@@ -410,26 +1271,83 @@ class JarvisDaemon:
         claimed = []
         if queue is None or submit is None:
             return claimed
-        for queued in queue.claim_ready_gui(allow_local=False):
+        rows = queue.claim_ready_gui(allow_local=False)
+        if not isinstance(rows, (list, tuple)):
+            raise TypeError("claim_ready_gui did not return a list")
+        seen_keys = set()
+        for queued in list(rows)[:100]:
+            goal = getattr(queued, "goal", "")
+            key = getattr(queued, "idempotency_key", "")
+            if key and key in seen_keys:
+                # Duplicate delivery of one lease submits once.
+                claimed.append({"goal": _safe_text(goal),
+                                "status": "duplicate"})
+                continue
+            if key:
+                seen_keys.add(key)
+            if not self._governed():
+                # Remaining claimed leases expire and retry;
+                # executing them after kill/pause would not.
+                claimed.append({"goal": _safe_text(goal),
+                                "status": "skipped_governed"})
+                continue
             try:
-                task = submit(queued.goal)
-            except Exception as exc:
-                queue.fail(queued.idempotency_key, str(exc))
-                claimed.append({"goal": queued.goal,
-                                "status": "error"})
+                task = submit(goal)
+                if not isinstance(task, dict):
+                    raise TypeError(
+                        "submit_task did not return a dict")
+            except Exception as exc:  # noqa: BLE001
+                # Per-task isolation: one bad submission must
+                # not strand every other claimed task.
+                try:
+                    queue.fail(key, exc_note(exc))
+                except Exception as fail_exc:  # noqa: BLE001
+                    self._note_error("cloud queue fail", fail_exc)
+                claimed.append({
+                    "goal": _safe_text(goal), "status": "error",
+                    "error": _safe_text(
+                        f"{type(exc).__name__}: {exc}", cap=500)})
                 continue
             status = task.get("status", "queued")
-            if status in ("denied", "killed", "error"):
-                queue.fail(queued.idempotency_key,
-                           task.get("result") or status)
-            elif status == "waiting_approval":
-                pass  # lease reclaims if approval never comes
-            else:
-                queue.complete(
-                    queued.idempotency_key,
-                    {"task_id": task.get("id"), "status": status,
-                     "result": task.get("result")})
-            claimed.append({"goal": queued.goal, "status": status})
+            if _explicit_failure(task):
+                # ok:False/error beside "completed" is not a
+                # completed lease.
+                status = "error"
+            try:
+                settle = None
+                if status in ("denied", "killed", "error"):
+                    settle = queue.fail(key, _safe_text(
+                        task.get("result") or status, cap=500))
+                elif status == "waiting_approval":
+                    pass  # lease reclaims if approval never comes
+                elif status not in ("queued", "running",
+                                    "completed", "done"):
+                    # Unknown outcome is never a completed lease.
+                    settle = queue.fail(key, _safe_text(
+                        f"unknown submit status {status!r}",
+                        cap=200))
+                else:
+                    settle = queue.complete(
+                        key,
+                        {"task_id": task.get("id"),
+                         "status": status,
+                         "result": task.get("result")})
+                if _explicit_failure(settle):
+                    raise RuntimeError(
+                        "queue settle reported refusal")
+            except Exception as exc:  # noqa: BLE001
+                self._note_error("cloud queue settle", exc)
+                claimed.append({
+                    "goal": _safe_text(goal),
+                    "status": "settle_error",
+                    "error": _safe_text(
+                        f"{type(exc).__name__}: {exc}", cap=500)})
+                continue
+            claimed.append({"goal": _safe_text(goal),
+                            "status": _safe_text(status, cap=80)})
+        if len(rows) > 100:
+            claimed.append({"status": "truncated",
+                            "skipped": len(rows) - 100})
         return claimed
 
     def _resume_agents(self) -> dict:
@@ -437,24 +1355,34 @@ class JarvisDaemon:
         if agents is None:
             return {"status": "no_agent_runtime"}
         incomplete = agents.store.incomplete()
+        if not isinstance(incomplete, (list, tuple)):
+            raise TypeError("incomplete() did not return a list")
+        incomplete_truncated = len(incomplete) > 200
+        incomplete = [t for t in incomplete
+                      if isinstance(t, dict)][:200]
         if not incomplete:
-            return {"status": "idle", "resumed": 0}
+            return {"status": "idle", "resumed": 0,
+                    "truncated": incomplete_truncated}
         resumable = [t for t in incomplete
                      if t.get("stage") in ("plan", "execute",
                                            "verify", "curate")
                      and isinstance(t.get("state"), dict)
                      and "_corrupt_state" not in t["state"]]
-        stranded = [t for t in incomplete if t not in resumable]
-        for task in stranded:
+        resumable_ids = {id(t) for t in resumable}
+        stranded = [t for t in incomplete
+                    if id(t) not in resumable_ids]
+        for task in stranded[:20]:
             self._notify_once(
                 "Interrupted task needs a decision",
-                f"'{task.get('goal', '')[:120]}' was interrupted "
-                "before a stage checkpoint; JARVIS will not "
-                "blindly re-run it. Re-issue it if still wanted.")
+                f"'{str(task.get('goal', ''))[:120]}' was "
+                "interrupted before a stage checkpoint; JARVIS "
+                "will not blindly re-run it. Re-issue it if "
+                "still wanted.")
         if not resumable:
             return {"status": "stranded_only",
-                    "stranded": len(stranded), "resumed": 0}
-        if getattr(self, "_resuming_agents", False):
+                    "stranded": len(stranded), "resumed": 0,
+                    "truncated": incomplete_truncated}
+        if getattr(self, "_resuming_agents", False) is True:
             return {"status": "already_resuming"}
         self._resuming_agents = True
         try:
@@ -462,72 +1390,282 @@ class JarvisDaemon:
             results = asyncio.run(agents.resume_incomplete())
         finally:
             self._resuming_agents = False
-        return {"status": "resumed", "resumed": len(results),
+        if not isinstance(results, (list, tuple)):
+            raise TypeError(
+                "resume_incomplete did not return a list")
+        resumed_ids = set()
+        resumed = 0
+        for r in results:
+            if not isinstance(r, dict) or _explicit_failure(r):
+                continue
+            if r.get("status") not in ("resumed", "completed",
+                                       "done", "running"):
+                continue
+            rid = r.get("id")
+            if rid is not None:
+                if rid in resumed_ids:
+                    continue  # duplicate evidence counted once
+                resumed_ids.add(rid)
+            resumed += 1
+        return {"status": "resumed", "resumed": resumed,
                 "stranded": len(stranded),
+                "truncated": incomplete_truncated
+                or len(results) > 20,
                 "results": [{"id": r.get("id"),
                              "status": r.get("status")}
-                            for r in results]}
+                            for r in results[:20]
+                            if isinstance(r, dict)]}
 
     def _idle_decision(self) -> dict:
-        from friday.router.buddy import Presence, background_decision
-        presence = None
-        if self.presence_probe is not None:
-            presence = self.presence_probe()
-        if presence is None:
-            presence = Presence()
-            try:
-                import psutil
-                batt = psutil.sensors_battery()
-                if batt is not None:
-                    presence.on_battery = not batt.power_plugged
-                    presence.plugged_in = bool(batt.power_plugged)
-                    presence.battery_percent = int(batt.percent)
-                presence.user_cpu_percent = psutil.cpu_percent(
-                    interval=0.1)
-            except Exception:
-                pass
-        decision = background_decision(
-            presence, self.panel.router_service.budgets)
-        return decision.to_dict()
+        """Unknown presence defers heavy work; it never runs
+        maintenance on a guessed plugged-in/idle machine and
+        never trips the maintenance loop."""
+        try:
+            from friday.router.buddy import (
+                Presence, background_decision)
+            presence = None
+            if self.presence_probe is not None:
+                presence = self.presence_probe()
+            if presence is None:
+                presence = Presence()
+                try:
+                    import psutil
+                    batt = psutil.sensors_battery()
+                    if batt is not None:
+                        plugged = _strict_bool(batt.power_plugged)
+                        if plugged is None:
+                            raise TypeError(
+                                "battery plugged state unknown")
+                        presence.on_battery = not plugged
+                        presence.plugged_in = plugged
+                        pct = _finite_float(batt.percent)
+                        if pct is None:
+                            raise TypeError(
+                                "battery percent unknown")
+                        presence.battery_percent = int(
+                            max(0.0, min(100.0, pct)))
+                    presence.user_cpu_percent = psutil.cpu_percent(
+                        interval=0.1)
+                except Exception as exc:  # noqa: BLE001
+                    self._note_error("presence probe", exc)
+                    presence.user_cpu_percent = 100.0
+            decision = background_decision(
+                presence, self.panel.router_service.budgets)
+            out = decision.to_dict()
+            if not isinstance(out, dict) or \
+                    not isinstance(out.get("defer"), bool):
+                raise TypeError("idle decision malformed")
+            reasons = out.get("reasons")
+            out["reasons"] = [str(r) for r in reasons[:10]] \
+                if isinstance(reasons, (list, tuple)) else []
+            return out
+        except Exception as exc:  # noqa: BLE001
+            self._tick_error("maintenance", exc)
+            return {"defer": True,
+                    "reasons": [f"presence unknown: "
+                                f"{type(exc).__name__}"]}
 
     # -- status ------------------------------------------------------------------
+    def _kill_tripped(self) -> Optional[bool]:
+        try:
+            return _strict_bool(self.panel.kill.tripped)
+        except Exception:  # noqa: BLE001
+            return None
+
     def state(self) -> str:
-        if self.panel.kill.tripped:
+        killed = self._kill_tripped()
+        if killed is None:
+            return "unknown"
+        if killed:
             return "killed"
-        if self.paused:
+        if getattr(self, "_stop_failed", False) is True \
+                and self.running:
+            return "stop_failed"
+        if getattr(self, "_stopped_clean", False) is True or (
+                getattr(self, "_ever_started", False) is True
+                and self._stop.is_set() and not self.running):
+            return "stopped"
+        if _strict_bool(self.paused) is True:
             return "paused"
         if self.running:
             return "running"
         return "stopped"
 
     def status(self) -> dict:
+        """Never raises, never invents idle/zero for unknown.
+
+        Status backs the orb poll, heartbeat file and API: a
+        failing subsystem reports None + a degraded reason
+        instead of taking the whole payload (and the heartbeat
+        loop) down with it.
+        """
         panel = self.panel
-        jobs = panel.scheduler.list()
-        nxt = min((j.next_run for j in jobs if j.next_run),
-                  default=None)
+        degraded: list = []
+        # Scheduler aggregate.
+        jobs_count = nxt = watchers = None
+        try:
+            summary = getattr(panel.scheduler,
+                              "active_summary", None)
+            if callable(summary):
+                agg = summary()
+                if not isinstance(agg, dict):
+                    raise TypeError("scheduler summary malformed")
+                jobs_count = _count_value(agg.get("count"))
+                nxt = _finite_float(agg.get("next_run"))
+                watchers = _count_value(agg.get("watchers"))
+                if jobs_count is None or watchers is None:
+                    raise TypeError("scheduler counts malformed")
+            else:
+                all_jobs = list(panel.scheduler.list())
+                if len(all_jobs) > 10000:
+                    # A truncated count presented as exact is
+                    # fabricated; unknown is honest.
+                    raise TypeError(
+                        "too many jobs to count exactly")
+                jobs = all_jobs
+                jobs_count = len(jobs)
+                nxt = min(
+                    (v for v in (_finite_float(
+                        getattr(j, "next_run", None)) for j in jobs)
+                     if v is not None),
+                    default=None)
+                watchers = sum(
+                    1 for j in jobs
+                    if getattr(j, "kind", "") == "watch_file")
+        except Exception as exc:  # noqa: BLE001
+            degraded.append(_safe_text(
+                f"scheduler status unknown: "
+                f"{type(exc).__name__}: {exc}"))
+        # Tasks / approvals.
+        def _count(collection, statuses, cap=10000):
+            values = list(collection.values())
+            if cap is not None and len(values) > cap:
+                # A truncated count presented as exact is
+                # fabricated; unknown is honest.
+                return None
+            return sum(1 for item in values
+                       if getattr(item, "status", None)
+                       in statuses)
+        try:
+            active_tasks = _count(
+                panel.tasks,
+                ("queued", "running", "waiting_approval"))
+            if active_tasks is None:
+                degraded.append(
+                    "task status unknown: too many tasks to count")
+        except Exception as exc:  # noqa: BLE001
+            active_tasks = None
+            degraded.append(_safe_text(
+                f"task status unknown: "
+                f"{type(exc).__name__}: {exc}"))
+        try:
+            # Panel approvals are uncapped by design.
+            pending_approvals = _count(panel.approvals,
+                                       ("pending",), cap=None)
+        except Exception as exc:  # noqa: BLE001
+            pending_approvals = None
+            degraded.append(_safe_text(
+                f"approval status unknown: "
+                f"{type(exc).__name__}: {exc}"))
+        # Loops.
+        try:
+            loops = self.supervisor.status()
+            if not isinstance(loops, dict):
+                raise TypeError("supervisor status malformed")
+            loops = _safe_value(loops)
+        except Exception as exc:  # noqa: BLE001
+            loops = {}
+            degraded.append(_safe_text(
+                f"loop status unknown: "
+                f"{type(exc).__name__}: {exc}"))
+        for name, loop in loops.items():
+            if isinstance(loop, dict) and loop.get("state") in (
+                    "tripped", "hung"):
+                degraded.append(
+                    f"loop {name} is {loop['state']}")
+        with self._state_lock:
+            tick_errors = _safe_value(dict(self._tick_errors))
+            events = _safe_value(list(self.events[-20:]))
+            errors = _safe_value(list(self.errors[-20:]))
+            maintenance = _safe_value(
+                dict(self.maintenance_state))
+        if loops.get("_truncated") is True or \
+                tick_errors.get("_truncated") is True:
+            degraded.append(
+                "loop/tick status truncated; health unknown "
+                "for omitted entries")
+        for name in tick_errors:
+            if name == "_truncated":
+                continue
+            degraded.append(f"{name} tick failing")
+        if isinstance(self._log_error, str) and self._log_error:
+            degraded.append(
+                "daemon logging unavailable: "
+                + _safe_text(self._log_error, cap=300))
+        if getattr(self, "_stop_failed", False) is True \
+                and self.running:
+            degraded.append("stop failed: loops still alive")
+        killed = self._kill_tripped()
+        if killed is None:
+            degraded.append("kill switch state unknown")
+        paused = _strict_bool(self.paused)
+        if paused is None:
+            degraded.append("pause state unknown")
+        try:
+            orb = _safe_text(panel.orb_state.value, cap=80)
+            if not orb:
+                raise ValueError("orb state empty")
+        except Exception:  # noqa: BLE001
+            orb = "unknown"
+            degraded.append("orb state unknown")
+        try:
+            lock_held = _strict_bool(self.lock.held)
+            if lock_held is None:
+                raise TypeError("lock held flag malformed")
+        except Exception:  # noqa: BLE001
+            lock_held = None
+            degraded.append("lock state unknown")
+        lock_error = _safe_text(
+            getattr(self.lock, "last_error", "") or "")
+        state = self.state()
+        started_at = _finite_float(self.started_at)
+        uptime = 0.0
+        if started_at is not None and self._ever_started is True:
+            uptime = round(max(0.0, self._now() - started_at), 1)
+        progress = self._progress_summary()
+        if isinstance(progress, dict) and progress.get("error"):
+            degraded.append("progress status unknown")
+        if degraded:
+            health = "degraded"
+        elif state == "running":
+            health = "ok"
+        else:
+            health = state
         return {
-            "state": self.state(), "pid": os.getpid(),
-            "started_at": self.started_at,
-            "uptime_s": (round(self.clock() - self.started_at, 1)
-                         if self.started_at else 0),
-            "paused": self.paused, "killed": panel.kill.tripped,
-            "orb": panel.orb_state.value,
-            "lock_held": self.lock.held,
-            "loops": self.supervisor.status(),
-            "active_tasks": sum(
-                1 for t in panel.tasks.values() if t.status in (
-                    "queued", "running", "waiting_approval")),
-            "pending_approvals": sum(
-                1 for a in panel.approvals.values()
-                if a.status == "pending"),
-            "progress": self._progress_summary(),
-            "jobs": len(jobs), "next_job_at": nxt,
-            "watchers": sum(1 for j in jobs
-                            if j.kind == "watch_file"),
-            "maintenance": self.maintenance_state,
-            "heartbeat_file": str(self.state_dir / "heartbeat.json"),
+            "state": state, "health": health,
+            "degraded_reasons": degraded[:20],
+            "degraded_reasons_truncated": len(degraded) > 20,
+            "pid": os.getpid(),
+            "started_at": started_at,
+            "uptime_s": uptime,
+            "paused": paused, "killed": killed,
+            "orb": orb,
+            "lock_held": lock_held,
+            "loops": loops,
+            "active_tasks": active_tasks,
+            "pending_approvals": pending_approvals,
+            "progress": progress,
+            "jobs": jobs_count, "next_job_at": nxt,
+            "watchers": watchers,
+            "maintenance": maintenance,
+            "heartbeat_file": str(
+                self.state_dir / "heartbeat.json"),
             "log_file": str(self.state_dir / "logs" / "daemon.log"),
-            "events": self.events[-20:],
+            "log_error": _safe_text(self._log_error, cap=500),
+            "tick_errors": tick_errors,
+            "events": events,
+            "errors": errors,
+            "lock_error": lock_error,
         }
 
     def _progress_summary(self) -> dict:
@@ -537,27 +1675,48 @@ class JarvisDaemon:
                     "waiting_approval": 0, "orb_state": "idle"}
         try:
             snap = tracker.snapshot(include_finished=0)
-            return {"active": snap["active"],
-                    "queued": snap["queued"],
-                    "waiting_approval": snap["waiting_approval"],
-                    "orb_state": snap["orb_state"],
-                    "current": (snap["tasks"][0]["goal"]
-                                if snap["tasks"] else "")}
-        except Exception:
-            return {"active": 0, "queued": 0,
-                    "waiting_approval": 0, "orb_state": "idle"}
+            if not isinstance(snap, dict):
+                raise TypeError("progress snapshot malformed")
+            tasks = snap.get("tasks") or []
+            if not isinstance(tasks, (list, tuple)):
+                raise TypeError("progress tasks malformed")
+            counts = {k: _count_value(snap.get(k)) for k in
+                      ("active", "queued", "waiting_approval")}
+            if any(v is None for v in counts.values()):
+                raise TypeError("progress counts malformed")
+            current = ""
+            if tasks and isinstance(tasks[0], dict):
+                current = _safe_text(tasks[0].get("goal", ""))
+            return {"active": counts["active"],
+                    "queued": counts["queued"],
+                    "waiting_approval": counts["waiting_approval"],
+                    "orb_state": _safe_text(
+                        snap["orb_state"], cap=80),
+                    "current": current}
+        except Exception as exc:  # noqa: BLE001
+            # Unknown progress is not idle/empty.
+            self._note_error("progress snapshot", exc)
+            return {"active": None, "queued": None,
+                    "waiting_approval": None,
+                    "orb_state": "unknown",
+                    "error": _safe_text(
+                        f"{type(exc).__name__}: {exc}", cap=500)}
 
     def orb_status(self) -> dict:
         """Tray/orb payload: one glance, no panel needed."""
         status = self.status()
         return {
             "state": status["state"], "orb": status["orb"],
+            "health": status["health"],
             "label": {
                 "running": "JARVIS running",
                 "paused": "JARVIS paused",
                 "killed": "JARVIS stopped (kill switch)",
                 "stopped": "JARVIS not running",
-            }[status["state"]],
+                "stop_failed": "JARVIS stop failed (loops alive)",
+                "unknown": "JARVIS state unknown",
+            }.get(status["state"],
+                  f"JARVIS {status['state']}"),
             "pending_approvals": status["pending_approvals"],
             "active_tasks": status["active_tasks"],
             "progress": status.get("progress", {}),
@@ -566,42 +1725,90 @@ class JarvisDaemon:
                         "open_panel"],
         }
 
-    def _write_heartbeat(self, state: Optional[str] = None) -> None:
+    def _write_heartbeat(
+            self, state: Optional[str] = None) -> bool:
+        if getattr(self, "_heartbeat_owned", False) is not True:
+            return False
         data = self.status()
-        if state:
+        if state in ("stopped", "stop_failed"):
             data["state"] = state
-        data["heartbeat_at"] = self.clock()
+        elif state is not None:
+            # Callers may only force a stopped-ish state; a
+            # forced "running" beside dead loops is a lie.
+            data["state"] = "stop_failed" if self.running \
+                else "stopped"
+        elif self._stop.is_set():
+            # An in-flight heartbeat tick must not overwrite a
+            # stopped/stop_failed heartbeat with "running".
+            data["state"] = "stop_failed" if self.running \
+                else "stopped"
+        if data["state"] == "stopped" and self.running:
+            data["state"] = "stop_failed"
+        data["heartbeat_at"] = self._now()
         try:
             _atomic_write_json(self.state_dir / "heartbeat.json",
                                data)
-        except OSError as exc:
-            self._log("heartbeat write failed: %s", exc)
+        except Exception as exc:  # noqa: BLE001
+            self._note_error("heartbeat write", exc)
+            return False
+        return True
 
     @staticmethod
     def read_heartbeat(state_dir: Path) -> Optional[dict]:
         path = Path(state_dir) / "heartbeat.json"
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
+            from friday.bounded_io import read_text_capped
+            def _no_dupes(pairs):
+                obj = {}
+                for k, v in pairs:
+                    if k in obj:
+                        raise ValueError(
+                            "duplicate JSON key in heartbeat")
+                    obj[k] = v
+                return obj
+            data = json.loads(read_text_capped(
+                path, _HEARTBEAT_MAX_BYTES),
+                object_pairs_hook=_no_dupes)
+            return data if isinstance(data, dict) else None
+        except FileNotFoundError:
+            return None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("heartbeat read failed: %s",
+                           _safe_text(
+                               f"{type(exc).__name__}: {exc}"))
             return None
 
     # -- events / logging -----------------------------------------------------------
     def _event(self, name: str, source: str) -> None:
-        entry = {"event": name, "source": source,
-                 "ts": self.clock()}
-        self.events.append(entry)
-        del self.events[:-100]
-        self._log("%s via %s", name, source)
+        entry = {"event": _safe_text(name, cap=80),
+                 "source": _safe_text(source, cap=80),
+                 "ts": self._now()}
+        with self._state_lock:
+            self.events.append(entry)
+            del self.events[:-100]
+        self._log("%s via %s", entry["event"], entry["source"])
 
     def _on_loop_event(self, event: dict) -> None:
-        self.events.append(event)
-        del self.events[:-100]
-        self._log("loop %s %s %s", event.get("loop"),
-                  event.get("event"), redact(event.get("error", "")))
+        safe = _safe_value(event) if isinstance(event, dict) \
+            else {"event": "unknown"}
+        with self._state_lock:
+            self.events.append(safe)
+            del self.events[:-100]
+        self._log("loop %s %s %s", safe.get("loop"),
+                  safe.get("event"), safe.get("error", ""))
 
     def _log(self, message: str, *args) -> None:
         try:
-            self.logger.info(redact(message % args if args
-                                    else message))
-        except Exception:
-            pass
+            text = message % args if args else message
+        except Exception:  # noqa: BLE001
+            text = f"{message} {args!r}"
+        try:
+            self.logger.info(_safe_text(text, cap=2000))
+        except Exception as exc:  # noqa: BLE001
+            with self._state_lock:
+                self.errors.append({
+                    "error": _safe_text(
+                        f"log failed: {type(exc).__name__}: {exc}",
+                        cap=500),
+                    "ts": self._now()})
+                del self.errors[:-50]

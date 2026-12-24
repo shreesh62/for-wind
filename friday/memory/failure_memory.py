@@ -18,11 +18,16 @@ Design:
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from friday.memory.interfaces import MemoryEntry, MemoryStore, MemoryTier
+from friday.memory.interfaces import (
+    MemoryEntry, MemoryStore, MemoryTier, error_note,
+    event_dedupe_key, explicit_failure_payload, finite_float,
+    safe_count, safe_int)
 from friday.memory.stores import JSONFileStore
+from friday.verification.failure import StructuredFailure
 
 
 @dataclass
@@ -43,6 +48,23 @@ class FailureRecord:
     timestamp: float = 0.0
 
     def __post_init__(self):
+        for name in ("requirement", "domain", "category",
+                     "capability", "environment", "goal_id",
+                     "message", "recovery_class"):
+            value = getattr(self, name)
+            setattr(self, name,
+                    "" if value is None else str(value))
+        self.requirement = self.requirement[:4000]
+        self.message = self.message[:4000]
+        for _name in ("domain", "category", "capability",
+                      "environment", "goal_id", "recovery_class"):
+            setattr(self, _name, getattr(self, _name)[:500])
+        # Corrupt severity is unknown (0), not a fabricated 1;
+        # the field default only applies when omitted.
+        self.severity = safe_int(self.severity, 0, lo=0, hi=100)
+        self.recoverable = self.recoverable is True
+        self.recovery_actionable = self.recovery_actionable is True
+        self.timestamp = finite_float(self.timestamp, 0.0)
         if not self.timestamp:
             self.timestamp = time.time()
 
@@ -82,49 +104,99 @@ class FailureMemory:
     ) -> None:
         self._store: MemoryStore = JSONFileStore(store_path, max_entries=max_entries)
         self._kernel: Any = None
+        self._subscribed: set = set()
+        self._seen_events: "OrderedDict[str, None]" = OrderedDict()
+        self.last_error = ""
 
     # --------------------------------------------------------------- wiring
 
     def attach(self, kernel: Any) -> None:
         """Subscribe to the M24 failure/recovery events (Ch 52 — kernel-driven)."""
-        self._kernel = kernel
-        kernel.subscribe("verification.completed", self._on_verification)
-        kernel.subscribe("recovery.proposed", self._on_recovery)
+        if self._kernel is kernel and len(self._subscribed) == 2:
+            return  # re-attach must not double-record events
+        if self._kernel is not kernel:
+            self._subscribed = set()
+            self._kernel = kernel
+        # Track each subscription separately: if the second
+        # subscribe failed, _kernel was already set and a
+        # retry returned early, so recovery annotation was
+        # silently never wired (and re-subscribing the first
+        # topic would double-record). Closures ignore a
+        # superseded kernel that cannot be unsubscribed.
+        for topic, handler in (
+                ("verification.completed", self._on_verification),
+                ("recovery.proposed", self._on_recovery)):
+            if topic in self._subscribed:
+                continue
+            def _guarded(event, _kernel=kernel, _handler=handler):
+                if self._kernel is _kernel:
+                    _handler(event)
+            kernel.subscribe(topic, _guarded)
+            self._subscribed.add(topic)
 
     def _on_verification(self, event: Any) -> None:
         """Record an unmet verdict as a failure. Never raises into the bus."""
         try:
             payload = getattr(event, "payload", {}) or {}
-            if not payload:
+            if not isinstance(payload, dict) or not payload:
                 return  # malformed / empty event — nothing to remember
-            if payload.get("satisfied"):
+            # Only a real True is satisfied: "false" is truthy
+            # and previously suppressed the failure record.
+            # satisfied=True beside an explicit error is a
+            # failure; an explicit ok/success with no failure
+            # field is a pass, not a fabricated failure.
+            if not explicit_failure_payload(payload) and (
+                    payload.get("satisfied") is True
+                    or payload.get("ok") is True
+                    or payload.get("success") is True):
                 return  # only failures are remembered
+            event_id = event_dedupe_key(getattr(event, "id", None))
+            if event_id:
+                if event_id in self._seen_events:
+                    return  # duplicate delivery, not new evidence
+                self._seen_events[event_id] = None
+                while len(self._seen_events) > 4096:
+                    self._seen_events.popitem(last=False)
+            requirement = payload.get("requirement", "") or ""
             self.record_failure(
-                requirement=payload.get("requirement", "") or "",
+                requirement=str(requirement),
                 # A verification-stage detection: an unmet requirement.
                 domain="verification",
                 category="verification_failed",
-                capability=payload.get("capability", "") or "",
-                environment=payload.get("environment", "") or "",
-                goal_id=payload.get("goal_id", "") or "",
-                message=payload.get("requirement", "") or "",
+                capability=str(payload.get("capability", "") or ""),
+                environment=str(payload.get("environment", "") or ""),
+                goal_id=str(payload.get("goal_id", "") or ""),
+                message=str(requirement),
             )
-        except Exception:  # noqa: BLE001 — memory must never break the bus
+            self.last_error = ""
+        except Exception as exc:  # noqa: BLE001 - never break bus
+            self.last_error = error_note(
+                exc, "failure memory event failed")
             return
 
     def _on_recovery(self, event: Any) -> None:
         """Annotate the most recent failure for this goal with the recovery proposal."""
         try:
             payload = getattr(event, "payload", {}) or {}
-            goal_id = payload.get("goal_id", "") or ""
+            if not isinstance(payload, dict):
+                return
+            goal_id = str(payload.get("goal_id", "") or "")
             if not goal_id:
                 return
             self._annotate_recovery(
                 goal_id=goal_id,
                 recovery_class=str(payload.get("failure_class", "") or ""),
-                actionable=payload.get("chosen") is not None,
+                # chosen is a dict alternative or None; False/""
+                # /"false" is not an actionable recovery.
+                actionable=isinstance(
+                    payload.get("chosen"), dict)
+                and bool(payload.get("chosen"))
+                and not explicit_failure_payload(
+                    payload.get("chosen")),
             )
-        except Exception:  # noqa: BLE001 — memory must never break the bus
+        except Exception as exc:  # noqa: BLE001 - never break bus
+            self.last_error = error_note(
+                exc, "failure memory recovery annotate failed")
             return
 
     # ---------------------------------------------------------------- record
@@ -150,32 +222,55 @@ class FailureMemory:
         )
         return self._store.store(record.to_memory_entry())
 
-    def record_structured(self, failure: Any) -> str:
-        """Record a first-class M24 ``StructuredFailure`` directly (richest path)."""
+    def record_structured(
+            self, failure: "StructuredFailure | Any") -> str:
+        """Record a first-class M24 ``StructuredFailure`` directly (richest path).
+
+        A real ``StructuredFailure`` is consumed through its typed
+        fields; any other (duck-typed) object keeps the previous
+        getattr-based behaviour unchanged.
+        """
+        if isinstance(failure, StructuredFailure):
+            return self.record_failure(
+                requirement=str(failure.requirement or ""),
+                domain=getattr(failure.domain, "value",
+                               str(failure.domain)),
+                category=failure.category or "",
+                capability=failure.capability or "",
+                environment=failure.environment or "",
+                goal_id=failure.goal_id or "",
+                severity=safe_int(failure.severity, 1, lo=0, hi=100),
+                message=str(failure.message or ""),
+                recoverable=failure.recoverable is True,
+            )
         return self.record_failure(
-            requirement=getattr(failure, "requirement", "") or "",
+            requirement=str(getattr(failure, "requirement", "") or ""),
             domain=getattr(getattr(failure, "domain", None), "value",
                            str(getattr(failure, "domain", "unknown"))),
             category=getattr(failure, "category", "") or "",
             capability=getattr(failure, "capability", "") or "",
             environment=getattr(failure, "environment", "") or "",
             goal_id=getattr(failure, "goal_id", "") or "",
-            severity=int(getattr(failure, "severity", 1) or 1),
-            message=getattr(failure, "message", "") or "",
-            recoverable=bool(getattr(failure, "recoverable", True)),
+            severity=safe_int(getattr(failure, "severity", 1), 1,
+                              lo=0, hi=100),
+            message=str(getattr(failure, "message", "") or ""),
+            recoverable=getattr(failure, "recoverable", True) is True,
         )
 
     def _annotate_recovery(
         self, *, goal_id: str, recovery_class: str, actionable: bool
     ) -> bool:
         """Update the newest failure entry for ``goal_id`` with recovery info."""
-        for entry in self._store.list_recent(limit=200):
-            if entry.metadata.get("goal_id") == goal_id:
-                entry.metadata["recovery_class"] = recovery_class
-                entry.metadata["recovery_actionable"] = actionable
-                self._store.delete(entry.entry_id)
-                self._store.store(entry)
-                return True
+        for entry in self._store.list_recent(
+                limit=self._store.count() or 1):
+            meta = entry.metadata if isinstance(
+                entry.metadata, dict) else {}
+            if meta.get("goal_id") == goal_id:
+                entry.metadata["recovery_class"] = str(
+                    recovery_class or "")
+                entry.metadata["recovery_actionable"] = (
+                    actionable is True)
+                return self._store.update(entry) is True
         return False
 
     # ----------------------------------------------------------------- query
@@ -189,9 +284,14 @@ class FailureMemory:
         limit: int = 10,
     ) -> List[FailureRecord]:
         """Return recent failures filtered by capability/environment/domain."""
+        k = safe_count(limit, 0)
+        if k == 0:
+            return []
         out: List[FailureRecord] = []
-        for entry in self._store.list_recent(limit=max(limit * 5, 50)):
-            m = entry.metadata
+        for entry in self._store.list_recent(
+                limit=self._store.count() or 1):
+            m = entry.metadata if isinstance(
+                entry.metadata, dict) else {}
             if capability is not None and m.get("capability") != capability:
                 continue
             if environment is not None and m.get("environment") != environment:
@@ -199,7 +299,7 @@ class FailureMemory:
             if domain is not None and m.get("domain") != domain:
                 continue
             out.append(self._entry_to_record(entry))
-            if len(out) >= limit:
+            if len(out) >= k:
                 break
         return out
 
@@ -211,9 +311,15 @@ class FailureMemory:
         environment: Optional[str] = None,
     ) -> bool:
         """True if a matching failure was previously recorded."""
-        req = (requirement or "").strip().lower()
-        for entry in self._store.list_recent(limit=500):
-            m = entry.metadata
+        req = str(requirement or "").strip().lower()
+        if not req:
+            return False
+        # A 500-row window answered "never failed" for older
+        # failures still in the capped store; scan it all.
+        for entry in self._store.list_recent(
+                limit=self._store.count() or 1):
+            m = entry.metadata if isinstance(
+                entry.metadata, dict) else {}
             if capability is not None and m.get("capability") != capability:
                 continue
             if environment is not None and m.get("environment") != environment:
@@ -232,7 +338,8 @@ class FailureMemory:
         """Count recorded failures matching the filters."""
         count = 0
         for entry in self._store.list_recent(limit=self._store.count() or 1):
-            m = entry.metadata
+            m = entry.metadata if isinstance(
+                entry.metadata, dict) else {}
             if capability is not None and m.get("capability") != capability:
                 continue
             if environment is not None and m.get("environment") != environment:
@@ -248,9 +355,13 @@ class FailureMemory:
         recovered = 0
         recent = self._store.list_recent(limit=self._store.count() or 1)
         for entry in recent:
-            dom = entry.metadata.get("domain", "unknown")
+            meta = entry.metadata if isinstance(
+                entry.metadata, dict) else {}
+            dom = meta.get("domain", "unknown")
+            if not isinstance(dom, str):
+                dom = "unknown"
             by_domain[dom] = by_domain.get(dom, 0) + 1
-            if entry.metadata.get("recovery_actionable"):
+            if meta.get("recovery_actionable") is True:
                 recovered += 1
         return {
             "total_failures": self._store.count(),
@@ -265,7 +376,7 @@ class FailureMemory:
 
     @staticmethod
     def _entry_to_record(entry: MemoryEntry) -> FailureRecord:
-        m = entry.metadata
+        m = entry.metadata if isinstance(entry.metadata, dict) else {}
         return FailureRecord(
             requirement=m.get("requirement", ""),
             domain=m.get("domain", "unknown"),
@@ -273,11 +384,14 @@ class FailureMemory:
             capability=m.get("capability", ""),
             environment=m.get("environment", ""),
             goal_id=m.get("goal_id", ""),
-            severity=int(m.get("severity", 1) or 1),
+            severity=m.get("severity", 0),
             message=m.get("message", ""),
-            recoverable=bool(m.get("recoverable", True)),
+            # "false" is truthy; only a stored real bool counts.
+            # Missing recoverable is unknown, not recoverable.
+            recoverable=m.get("recoverable", False) is True,
             recovery_class=m.get("recovery_class", ""),
-            recovery_actionable=bool(m.get("recovery_actionable", False)),
+            recovery_actionable=(
+                m.get("recovery_actionable", False) is True),
             timestamp=entry.timestamp,
         )
 

@@ -9,20 +9,42 @@ quota guards.
 """
 from __future__ import annotations
 
-import hashlib
-import io
 import json
+import math
 import re
 import time
-import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Optional
 
 from friday.escalation.core import leak_scan
+from friday.exc_note import exc_note
 
-SECRET_NAME_HINTS = ("credential", "secret", "password", "token",
-                     ".key", ".pem", "id_rsa", ".env")
+SECRET_NAME_HINTS = ("credential", "secret", "password", "passwd",
+                     "token", "api_key", "apikey", "keychain",
+                     ".key", ".pem", ".p12", ".pfx", ".keystore",
+                     "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+                     ".env", ".netrc", ".npmrc", ".pypirc",
+                     "privatekey", "private_key", "ssh_key",
+                     "encryption_key", "signing_key", "oauth",
+                     "bearer", "vault", "kubeconfig",
+                     "backup_code", "backup-code", "recovery_code",
+                     "recovery-code", "totp", "passphrase",
+                     "keystore", "wallet", "seedphrase",
+                     "logins.json", "login data", "key4.db",
+                     "service-account", "auth.json",
+                     ".jks", ".keytab", ".ppk", ".kdbx", "2fa",
+                     "security_answer", "secret_answer",
+                     "encryptionkey", "signingkey",
+                     "accesskey", "sshkey", "keypair",
+                     "keyring", "pass_phrase", "seed_phrase",
+                     "mnemonic_phrase", "recovery_phrase",
+                     ".gnupg")
+_SECRET_NAME_PARTS = {"auth", "cookie", "cookies", "session",
+                      "private", "passwd", "jwt", "seed",
+                      "mnemonic", "otp", "totp", "shadow",
+                      "passphrase", "netrc", "kubeconfig", "cvv",
+                      "cvc"}
 MAX_BACKUP_FILES = 5000
 MAX_BACKUP_BYTES = 1024 * 1024 * 1024
 
@@ -36,21 +58,42 @@ class LatencyBudgets:
     idle_cpu_percent_one_core: float = 5.0
     idle_ram_mb: float = 300.0
 
+    @staticmethod
+    def _finite(value, default=None):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return default
+        try:
+            value = float(value)
+        except OverflowError:
+            return default
+        return value if math.isfinite(value) else default
+
     def check(self, op: str, elapsed_ms: float) -> dict:
-        budget = getattr(self, f"{op}_ms", None)
-        if budget is None:
-            return {"op": op, "ok": True, "detail": "no budget set"}
-        return {"op": op, "ok": elapsed_ms <= budget,
-                "elapsed_ms": round(elapsed_ms, 2), "budget_ms": budget,
-                "detail": "within budget" if elapsed_ms <= budget
-                else f"{op} took {elapsed_ms:.0f}ms over "
+        op = op if isinstance(op, str) else ""
+        budget = self._finite(getattr(self, f"{op}_ms", None))
+        elapsed = self._finite(elapsed_ms)
+        if budget is None or budget <= 0:
+            return {"op": op[:50], "ok": False,
+                    "detail": "no valid budget set; unknown, not ok"}
+        if elapsed is None or elapsed < 0:
+            return {"op": op[:50], "ok": False, "budget_ms": budget,
+                    "detail": "elapsed time invalid; unknown, not ok"}
+        return {"op": op[:50], "ok": elapsed <= budget,
+                "elapsed_ms": round(elapsed, 2), "budget_ms": budget,
+                "detail": "within budget" if elapsed <= budget
+                else f"{op[:50]} took {elapsed:.0f}ms over "
                      f"{budget:.0f}ms budget; profile before adding "
                      "features"}
 
     def check_idle(self, cpu_percent: float, ram_mb: float) -> dict:
-        ok = cpu_percent <= self.idle_cpu_percent_one_core and \
-            ram_mb <= self.idle_ram_mb
-        return {"ok": ok, "cpu_percent": cpu_percent, "ram_mb": ram_mb,
+        cpu = self._finite(cpu_percent)
+        ram = self._finite(ram_mb)
+        cpu_budget = self._finite(self.idle_cpu_percent_one_core)
+        ram_budget = self._finite(self.idle_ram_mb)
+        ok = (cpu is not None and ram is not None
+              and cpu_budget is not None and ram_budget is not None
+              and 0 <= cpu <= cpu_budget and 0 <= ram <= ram_budget)
+        return {"ok": ok, "cpu_percent": cpu, "ram_mb": ram,
                 "detail": "idle buddy budget held" if ok else
                 "idle budget breached: unload models, defer "
                 "background work"}
@@ -70,19 +113,20 @@ def offline_drill(*, local_model: bool, queue_available: bool,
          "detail": "deterministic, no network"},
         {"capability": "profile memory recall", "works": True,
          "detail": "local SQLite/FTS"},
-        {"capability": "local model reasoning", "works": local_model,
-         "detail": "on-device model" if local_model else
+        {"capability": "local model reasoning",
+         "works": local_model is True,
+         "detail": "on-device model" if local_model is True else
          "no local model installed; reasoning queues"},
         {"capability": "free-tier cloud models", "works": False,
          "detail": "offline; requests queue, never fake an answer"},
         {"capability": "big-AI escalation", "works": False,
          "detail": "needs Chrome + network; "
          + ("this task queues until back online"
-            if escalation_needed else "not needed right now")},
+            if escalation_needed is True else "not needed right now")},
         {"capability": "laptop-off cloud queue sync",
          "works": False,
          "detail": "local outbox keeps tasks safely"
-         if queue_available else "queue not configured"},
+         if queue_available is True else "queue not configured"},
         {"capability": "GUI work on local apps", "works": True,
          "detail": "desktop apps do not need the network"},
     ]
@@ -95,10 +139,26 @@ def offline_drill(*, local_model: bool, queue_available: bool,
 def verify_audit_chain(path: Path) -> dict:
     """Verify a hash-chained JSONL audit trail (repair format)."""
     from friday.repair import AuditTrail
-    trail = AuditTrail(Path(path))
-    entries = trail.entries()
-    ok = trail.verify()
-    return {"ok": ok, "entries": len(entries),
+    if Path(path).is_symlink() or (
+            Path(path).exists() and Path(path).is_file()
+            and Path(path).stat().st_nlink > 1):
+        # A linked audit trail verifies someone else's file.
+        return {"ok": False, "entries": 0,
+                "detail": "audit trail is linked; refusing "
+                          "to trust linked history"}
+    try:
+        trail = AuditTrail(Path(path))
+        # Exact streamed count: entries() is a 5000-tail, so
+        # reporting its length understated long histories.
+        from friday.bounded_io import iter_lines_capped
+        count = sum(1 for line in iter_lines_capped(Path(path))
+                    if line.strip()) if Path(path).exists() else 0
+        ok = trail.verify() is True
+    except Exception as exc:  # noqa: BLE001 - unknown is not intact
+        return {"ok": False, "entries": 0,
+                "detail": f"audit chain could not be verified "
+                          f"({exc_note(exc)}); do not trust history"}
+    return {"ok": ok, "entries": min(count, 10 ** 9),
             "detail": "hash chain intact" if ok else
             "AUDIT TAMPERED or corrupt: chain does not verify; "
             "investigate before trusting history"}
@@ -106,11 +166,20 @@ def verify_audit_chain(path: Path) -> dict:
 
 # ---------------------------------------------------------------- backup
 def _is_secret_name(name: str) -> bool:
-    lowered = name.lower()
-    return any(hint in lowered for hint in SECRET_NAME_HINTS)
+    import unicodedata
+    # Fullwidth/zero-width spellings name the same file on
+    # the filesystems that matter; judge the normalised name.
+    lowered = "".join(
+        c for c in unicodedata.normalize("NFKC", name)
+        if unicodedata.category(c) != "Cf").lower()
+    if any(hint in lowered for hint in SECRET_NAME_HINTS):
+        return True
+    parts = set(re.split(r"[^a-z0-9]+", lowered))
+    return bool(parts & _SECRET_NAME_PARTS)
 
 
-_WINDOWS_RESERVED = {"con", "prn", "aux", "nul"} | \
+_WINDOWS_RESERVED = {"con", "prn", "aux", "nul",
+                     "conin$", "conout$"} | \
     {f"com{i}" for i in range(1, 10)} | \
     {f"lpt{i}" for i in range(1, 10)}
 
@@ -120,6 +189,8 @@ def _unsafe_member_name(name: str) -> Optional[str]:
     reserved device name, trailing dot/space component."""
     if not name or name.endswith("/"):
         return None
+    if any(ord(c) < 0x20 or ord(c) == 0x7f for c in name):
+        return "control character in name"
     normalized = name.replace("\\", "/")
     pure = PurePosixPath(normalized)
     if pure.is_absolute() or ".." in pure.parts or \
@@ -135,191 +206,113 @@ def _unsafe_member_name(name: str) -> Optional[str]:
     return None
 
 
-def backup_profile(profile_dir: Path, dest: Path) -> dict:
-    """Zip a profile with a hash manifest; secrets never included.
-
-    Symlinks are never followed: a link inside the profile that
-    points outside it (or anywhere) is skipped and reported, so a
-    backup cannot smuggle files from outside the profile. Binary
-    stores (SQLite DBs) may contain personal data by design and
-    are labelled as such in the result/manifest. A size refusal
-    leaves no partial zip at the destination."""
-    profile_dir, dest = Path(profile_dir), Path(dest)
-    if not profile_dir.is_dir():
-        return {"status": "refused", "detail": "profile folder missing"}
-    manifest: Dict[str, str] = {}
-    skipped: List[str] = []
-    personal_data: List[str] = []
-    total = 0
-    root = profile_dir.resolve()
-    files = []
-    for path in sorted(profile_dir.rglob("*")):
-        rel = path.relative_to(profile_dir).as_posix()
-        if path.is_symlink():
-            skipped.append(f"{rel}: symlink not followed, excluded")
-            continue
-        if not path.is_file():
-            continue
-        try:
-            resolved = path.resolve()
-        except OSError:
-            skipped.append(f"{rel}: unresolvable, excluded")
-            continue
-        if root not in resolved.parents and resolved != root:
-            skipped.append(f"{rel}: resolves outside profile, "
-                           "excluded")
-            continue
-        files.append(path)
-    if len(files) > MAX_BACKUP_FILES:
-        return {"status": "refused",
-                "detail": f"too many files ({len(files)})"}
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dest = dest.with_suffix(dest.suffix + ".tmp")
+def _data_has_secret(data: bytes) -> bool:
+    """Chunked secret scan for any file size. ``leak_scan``
+    refuses text over 200k chars as unscannable, so scan in
+    overlapping chunks; a scanner failure fails closed."""
+    chunk = 100_000
+    overlap = 8192
     try:
-        with zipfile.ZipFile(tmp_dest, "w",
-                             zipfile.ZIP_DEFLATED) as archive:
-            for path in files:
-                rel = path.relative_to(profile_dir).as_posix()
-                if _is_secret_name(rel):
-                    skipped.append(
-                        f"{rel}: secret-looking name excluded")
-                    continue
-                data = path.read_bytes()
-                total += len(data)
-                if total > MAX_BACKUP_BYTES:
-                    return {"status": "refused",
-                            "detail": "profile exceeds backup "
-                                      "size cap; no partial "
-                                      "backup left"}
-                if rel.endswith((".toml", ".json", ".md", ".txt")) \
-                        and leak_scan(data.decode(
-                            "utf-8", errors="replace")):
-                    skipped.append(
-                        f"{rel}: contains secret-like content, "
-                        "excluded")
-                    continue
-                if rel.endswith((".db", ".sqlite", ".sqlite3")):
-                    personal_data.append(rel)
-                manifest[rel] = hashlib.sha256(data).hexdigest()
-                archive.writestr(rel, data)
-            archive.writestr("backup-manifest.json", json.dumps(
-                {"version": 1, "created_at": time.time(),
-                 "files": manifest,
-                 "personal_data_files": personal_data,
-                 "note": "database files may contain personal "
-                         "data; credentials stay in the OS "
-                         "keychain and are never included"},
-                indent=1))
-        tmp_dest.replace(dest)
-    finally:
-        if tmp_dest.exists():
-            tmp_dest.unlink()
-    return {"status": "ok", "dest": str(dest),
-            "files": len(manifest), "bytes": total,
-            "skipped": skipped,
-            "personal_data_files": personal_data,
-            "note": "credentials stay in the OS keychain and are "
-                    "never in backups; re-enter keys after restore; "
-                    "database files in the backup may contain "
-                    "personal data"}
-
-
-def restore_profile(backup: Path, dest_dir: Path, *,
-                    overwrite: bool = False,
-                    allow_manifestless: bool = False) -> dict:
-    """Restore only a manifest-verified backup. A manifest-less
-    zip is refused unless explicitly approved
-    (allow_manifestless); duplicate members, Windows
-    case-collisions, ADS/reserved names, symlinks, traversal and
-    secret-looking entries are quarantined, never restored."""
-    backup, dest_dir = Path(backup), Path(dest_dir)
-    if dest_dir.exists() and any(dest_dir.iterdir()) and not overwrite:
-        return {"status": "refused",
-                "detail": "destination not empty; pass overwrite "
-                          "explicitly or pick a fresh folder"}
-    try:
-        archive = zipfile.ZipFile(backup)
-    except (zipfile.BadZipFile, OSError) as exc:
-        return {"status": "refused", "detail": f"bad backup: {exc}"}
-    infos = archive.infolist()
-    if len(infos) > MAX_BACKUP_FILES + 1:
-        return {"status": "refused", "detail": "too many members"}
-    manifest = {}
-    if "backup-manifest.json" in archive.namelist():
-        try:
-            manifest = json.loads(
-                archive.read("backup-manifest.json")).get("files", {})
-        except ValueError:
-            return {"status": "refused",
-                    "detail": "corrupt backup manifest"}
-    elif not allow_manifestless:
-        return {"status": "refused",
-                "detail": "backup has no manifest; refusing to "
-                          "restore unverified contents without "
-                          "explicit approval (allow_manifestless)",
-                "manifest_verified": False}
-    restored, quarantined = [], []
-    seen_lower: Dict[str, str] = {}
-    total = 0
-    for info in infos:
-        name = info.filename
-        if name == "backup-manifest.json" or name.endswith("/"):
-            continue
-        unsafe = _unsafe_member_name(name)
-        if unsafe or \
-                (info.external_attr >> 16) & 0o170000 == 0o120000 or \
-                _is_secret_name(name):
-            quarantined.append(
-                f"{name}: unsafe/secret entry refused"
-                + (f" ({unsafe})" if unsafe else ""))
-            continue
-        lowered = name.replace("\\", "/").lower()
-        if lowered in seen_lower:
-            quarantined.append(
-                f"{name}: duplicate/case-colliding member "
-                f"(already saw {seen_lower[lowered]}), refused")
-            continue
-        seen_lower[lowered] = name
-        if manifest and name not in manifest:
-            quarantined.append(
-                f"{name}: not in backup manifest, refused")
-            continue
-        data = archive.read(info)
-        total += len(data)
-        if total > MAX_BACKUP_BYTES:
-            return {"status": "refused",
-                    "detail": "backup exceeds size cap"}
-        expected = manifest.get(name)
-        if expected and hashlib.sha256(data).hexdigest() != expected:
-            quarantined.append(f"{name}: hash mismatch, not restored")
-            continue
-        pure = PurePosixPath(name.replace("\\", "/"))
-        target = dest_dir.joinpath(*pure.parts)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-        restored.append(name)
-    return {"status": "ok" if restored else "empty",
-            "restored": restored, "quarantined": quarantined,
-            "manifest_verified": bool(manifest)}
+        for start in range(0, max(len(data), 1), chunk):
+            piece = data[start:start + chunk + overlap]
+            if leak_scan(piece.decode("utf-8", errors="replace")):
+                return True
+            if start + chunk >= len(data):
+                break
+    except Exception:  # noqa: BLE001 - unscanned is not clean
+        return True
+    return False
 
 
 class HardeningController:
     """Kill switch + budgets + drill, one status surface."""
 
-    def __init__(self, profile_dir: Path, kill=None) -> None:
+    def __init__(self, profile_dir: Path, kill=None,
+                 drill_facts_fn=None) -> None:
         from friday.human import KillSwitch
         self.profile_dir = Path(profile_dir)
         self.kill = kill or KillSwitch()
         self.budgets = LatencyBudgets()
+        # Live facts for the offline drill:
+        # () -> {enabled, local_model, queue_available}. The
+        # panel supplies real values; standalone defaults keep
+        # the historical status shape.
+        self.drill_facts_fn = drill_facts_fn
+        self.last_drill: Optional[dict] = None
+        self.last_drill_at: float = 0.0
+
+    def drill_facts(self) -> dict:
+        facts = {"enabled": True, "local_model": False,
+                 "queue_available": True}
+        if self.drill_facts_fn is not None:
+            try:
+                supplied = self.drill_facts_fn()
+                if not isinstance(supplied, dict):
+                    raise TypeError("drill facts not a dict")
+                facts.update(supplied)
+            except Exception as exc:
+                # Unknown facts are not the optimistic
+                # defaults (queue available etc.).
+                facts.update({
+                    "enabled": True, "local_model": False,
+                    "queue_available": False,
+                    "facts_error": type(exc).__name__})
+        return facts
+
+    def run_offline_drill(self) -> dict:
+        """Run the drill now, unless the user turned it off
+        (hardening.offline_drill_enabled)."""
+        facts = self.drill_facts()
+        if facts.get("facts_error"):
+            return {"status": "unknown", "offline": None,
+                    "checks": [],
+                    "summary": "offline drill facts could "
+                               "not be read "
+                               f"({facts['facts_error']}); "
+                               "readiness unknown, not ready"}
+        if facts.get("enabled", True) is not True:
+            return {"status": "disabled", "offline": None,
+                    "checks": [],
+                    "summary": "offline drill is off in "
+                               "Settings (hardening."
+                               "offline_drill_enabled)"}
+        result = offline_drill(
+            local_model=facts.get("local_model") is True,
+            queue_available=facts.get("queue_available") is True)
+        self.last_drill = result
+        self.last_drill_at = time.time()
+        return result
 
     def status_view(self) -> dict:
+        import copy
         audit_path = self.profile_dir / "repair" / "repair-audit.jsonl"
+        try:
+            _tripped = getattr(self.kill, "tripped", None)
+            # Unknown kill state fails closed, matching the
+            # repair gate: "false"/1/a raising property is
+            # not "not killed".
+            _killed = _tripped is not False \
+                and _tripped is not None
+        except Exception:  # noqa: BLE001
+            _killed = True
         return {
-            "killed": self.kill.tripped,
-            "budgets": vars(self.budgets),
+            "killed": _killed,
+            # Copies: vars()/last_drill aliased live state, so
+            # a status consumer could rewrite budgets/drill.
+            "budgets": dict(vars(self.budgets)),
+            # A broken symlink is a planted link, not "no
+            # trail yet": exists() follows it to nothing and
+            # reported a clean empty history.
             "audit": verify_audit_chain(audit_path)
-            if audit_path.exists() else
+            if audit_path.exists() or audit_path.is_symlink() else
             {"ok": True, "entries": 0, "detail": "no audit trail yet"},
-            "offline_drill": offline_drill(local_model=False,
-                                           queue_available=True),
+            # Disabled wins over a stale earlier result.
+            "offline_drill": copy.deepcopy(
+                self.run_offline_drill()
+                if self.drill_facts().get(
+                    "enabled", True) is not True
+                else self.last_drill
+                if self.last_drill is not None
+                else self.run_offline_drill()),
+            "offline_drill_at": self.last_drill_at or None,
         }

@@ -8,12 +8,103 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional, Tuple
 
 from friday.events.event import Event
+
+_MAX_LINE_BYTES = 4 * 1024 * 1024
+_CHECKPOINT_RE = re.compile(
+    r"\.checkpoint\.(-?\d+)\.(\d+)(?:\.[0-9a-f]+)?\.json$")
+
+
+def _strict_loads(text: str):
+    """JSON with duplicate object keys refused: last-wins
+    parsing let a line carry two payloads/event_types where
+    different readers see different records."""
+    def _no_dupes(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key: {key}")
+            obj[key] = value
+        return obj
+    return json.loads(
+        text, object_pairs_hook=_no_dupes,
+        parse_constant=lambda c: (_ for _ in ()).throw(
+            ValueError(f"non-finite JSON constant {c}")))
+
+
+def _canonical_state(state) -> None:
+    """Canonical JSON only, bounded in total: int keys
+    silently became strings, tuples became lists, huge
+    ints/NaN/surrogates changed or crashed across the
+    checkpoint round-trip, and node/string totals were
+    unbounded until the serialized text was built."""
+    counter = [0, 0]
+
+    def walk(value, depth=0):
+        counter[0] += 1
+        if counter[0] > 200_000 or depth > 32:
+            raise ValueError("checkpoint state too large/deep")
+        if isinstance(value, dict):
+            if len(value) > 10000:
+                raise ValueError("checkpoint state too large")
+            for key, item in value.items():
+                if not isinstance(key, str) \
+                        or len(key) > 512 \
+                        or any(0xD800 <= ord(c) <= 0xDFFF
+                               for c in key):
+                    raise ValueError(
+                        "checkpoint state key is not a "
+                        "bounded string")
+                counter[1] += len(key)
+                walk(item, depth + 1)
+        elif isinstance(value, list):
+            if len(value) > 10000:
+                raise ValueError("checkpoint state too large")
+            for item in value:
+                walk(item, depth + 1)
+        elif isinstance(value, bool) or value is None:
+            pass
+        elif isinstance(value, str):
+            if len(value) > 1_000_000 or any(
+                    0xD800 <= ord(c) <= 0xDFFF
+                    for c in value):
+                raise ValueError(
+                    "checkpoint string too large")
+            counter[1] += len(value)
+        elif isinstance(value, int):
+            if value.bit_length() > 127:
+                raise ValueError("checkpoint int too large")
+        elif isinstance(value, float):
+            import math
+            if not math.isfinite(value):
+                raise ValueError(
+                    "checkpoint float is not finite")
+        else:
+            raise ValueError(
+                "checkpoint state is not JSON data: "
+                f"{type(value).__name__}")
+        if counter[1] > 8_000_000:
+            raise ValueError("checkpoint state too large")
+
+    walk(state)
+
+
+def _safe_logical_time(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    import math
+    return int(num) if math.isfinite(num) else default
 
 
 class EventStore:
@@ -24,6 +115,10 @@ class EventStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._append_count = 0
+        # Corrupt/torn/duplicate lines skipped by the most
+        # recent replay: replay degradation is observable,
+        # never read as a clean complete log.
+        self.last_replay_skipped = 0
 
     @property
     def path(self) -> Path:
@@ -35,40 +130,224 @@ class EventStore:
             return self._append_count
 
     def append(self, event: Event) -> None:
-        line = json.dumps(event.to_dict(), sort_keys=True, separators=(",", ":"))
+        if not isinstance(event, Event):
+            raise TypeError(
+                f"event is {type(event).__name__}, not Event")
+        if self._path.is_symlink():
+            raise ValueError(
+                "event store path is a symlink; refusing to "
+                "append through a link")
+        try:
+            if self._path.exists() and \
+                    self._path.stat().st_nlink > 1:
+                # A hardlink aliases a file outside the store:
+                # appending (and the 0o600 fchmod) would write
+                # through to the other name's file.
+                raise ValueError(
+                    "event store path is hardlinked; refusing "
+                    "to append through an alias")
+        except OSError:
+            pass
+        if event.signature and not event.verify():
+            # Appending a tampered signed event reported
+            # durability for a record replay would skip.
+            raise ValueError(
+                "event signature does not verify; refusing "
+                "to append a tampered event")
+        # Strict JSON, proven before the file is touched: NaN
+        # payloads wrote invalid JSON other parsers reject, and
+        # a serialization failure must not leave a torn line.
+        line = json.dumps(event.to_dict(), sort_keys=True,
+                          separators=(",", ":"), allow_nan=False)
+        if len(line.encode("utf-8")) > _MAX_LINE_BYTES:
+            raise ValueError("event too large to append")
         with self._lock:
-            with self._path.open("a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
+            existed = self._path.exists()
+            needs_newline = False
+            if existed and self._path.stat().st_size > 0:
+                # A previous torn write left no trailing newline;
+                # appending straight onto it would fuse two
+                # events into one corrupt line and lose both.
+                with self._path.open("rb") as fh:
+                    fh.seek(-1, os.SEEK_END)
+                    needs_newline = fh.read(1) != b"\n"
+            # Create with 0o600 from the first byte: chmod after
+            # writing left a world-readable window (and a
+            # pre-existing loose file stayed loose forever).
+            fd = os.open(str(self._path),
+                         os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                         0o600)
+            try:
+                if existed:
+                    try:
+                        os.fchmod(fd, 0o600)
+                    except (OSError, AttributeError):
+                        pass
+                with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                    fd = None
+                    if needs_newline:
+                        fh.write("\n")
+                    fh.write(line + "\n")
+                    fh.flush()
+                    # "Durable" must survive a crash, not just close.
+                    os.fsync(fh.fileno())
+            finally:
+                if fd is not None:
+                    os.close(fd)
+            if not existed:
+                # Directory entry durability for the new log.
+                try:
+                    dir_fd = os.open(str(self._path.parent),
+                                     os.O_RDONLY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+                except OSError:
+                    pass
             self._append_count += 1
 
     def replay(self, from_logical_time: int = 0) -> Iterator[Event]:
-        """Yield stored events with logical_time > from_logical_time, in order."""
-        if not self._path.exists():
-            return
-        with self._path.open("r", encoding="utf-8") as fh:
-            for raw in fh:
-                raw = raw.strip()
-                if not raw:
-                    continue
-                event = Event.from_dict(json.loads(raw))
-                if event.logical_time > from_logical_time:
-                    yield event
+        """Yield stored events with logical_time > from_logical_time, in order.
+
+        A torn final line (crash mid-append) or one corrupt
+        line must not make the whole log unreplayable forever:
+        bad lines are skipped and counted in
+        ``last_replay_skipped``. Duplicate ids (a retried
+        append) replay once. Lines are read under the lock so
+        a concurrent append cannot tear a line mid-read.
+        """
+        if isinstance(from_logical_time, bool) or not isinstance(
+                from_logical_time, int) \
+                or from_logical_time < 0 \
+                or from_logical_time > 2 ** 62:
+            raise ValueError(
+                "replay from_logical_time is not a valid int")
+        threshold = from_logical_time
+        if self._path.is_symlink() or (
+                self._path.exists()
+                and self._path.is_file()
+                and self._path.stat().st_nlink > 1):
+            # Append refuses linked paths; replay reading
+            # through one presented another file's events as
+            # this store's history.
+            raise ValueError(
+                "event store path is linked; refusing to "
+                "replay through a link")
+        events = []
+        skipped = 0
+        seen_ids = set()
+        with self._lock:
+            if self._path.exists():
+                from friday.bounded_io import iter_lines_capped
+                for raw in iter_lines_capped(
+                        self._path, _MAX_LINE_BYTES):
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        event = Event.from_dict(_strict_loads(raw))
+                    except Exception:
+                        skipped += 1
+                        continue
+                    # A signed event whose signature no longer
+                    # matches was tampered with or torn; never
+                    # replay it as genuine. Unsigned legacy
+                    # rows still replay.
+                    if event.signature and not event.verify():
+                        skipped += 1
+                        continue
+                    if event.logical_time > threshold:
+                        # Dedupe among yielded events only: a
+                        # below-threshold first copy must not
+                        # swallow the in-range duplicate.
+                        if event.id:
+                            if event.id in seen_ids:
+                                skipped += 1
+                                continue
+                            seen_ids.add(event.id)
+                        events.append(event)
+            self.last_replay_skipped = skipped
+        # Eager snapshot: as a generator, validation and the
+        # skipped count were deferred until first iteration,
+        # so a caller checking last_replay_skipped right after
+        # replay() read a stale clean 0, and appends between
+        # call and iteration leaked into the replay.
+        return iter(events)
 
     def checkpoint(self, state: Dict[str, Any], at_logical_time: int) -> str:
         """Persist a state snapshot; returns the checkpoint file path."""
+        if not isinstance(state, dict):
+            raise ValueError("checkpoint state is not an object")
+        # Canonical JSON only: int keys silently became
+        # strings, tuples became lists and huge ints crashed
+        # or changed value across the checkpoint round-trip,
+        # so the restored state was not the state saved.
+        _canonical_state(state)
+        # Strict: "5"/1.9/negative/huge are corrupt, not a time
+        # to truncate into a plausible checkpoint name.
+        if isinstance(at_logical_time, bool) \
+                or not isinstance(at_logical_time, int) \
+                or at_logical_time < 0 or at_logical_time > 2 ** 62:
+            raise ValueError("checkpoint logical_time is invalid")
+        logical = at_logical_time
+        # Unique suffix: two checkpoints in the same millisecond
+        # at the same logical time overwrote each other.
         checkpoint_path = self._path.with_suffix(
-            f".checkpoint.{at_logical_time}.{int(time.time() * 1000)}.json"
+            f".checkpoint.{logical}.{int(time.time() * 1000)}"
+            f".{uuid.uuid4().hex[:8]}.json"
         )
-        payload = {"logical_time": at_logical_time, "state": state}
+        payload = {"logical_time": logical, "state": state}
+        # Serialize strictly before writing; write atomically
+        # so a crash never leaves a torn checkpoint that
+        # latest_checkpoint then hands to a restore.
+        text = json.dumps(payload, sort_keys=True, allow_nan=False)
+        if len(text.encode("utf-8")) > 16777216:
+            # load_checkpoint caps reads at 16MB; writing more
+            # would create a checkpoint that can never restore.
+            raise ValueError("checkpoint state too large")
         with self._lock:
-            checkpoint_path.write_text(
-                json.dumps(payload, sort_keys=True), encoding="utf-8"
-            )
+            from friday.atomic_io import write_text_atomic
+            write_text_atomic(checkpoint_path, text, mode=0o600)
         return str(checkpoint_path)
 
     def load_checkpoint(self, path: str) -> Tuple[Dict[str, Any], int]:
-        payload = json.loads(Path(path).read_text(encoding="utf-8"))
-        return payload["state"], int(payload["logical_time"])
+        if Path(path).is_symlink() or (
+                Path(path).exists()
+                and Path(path).is_file()
+                and Path(path).stat().st_nlink > 1):
+            raise ValueError(
+                "checkpoint is linked; refusing to restore "
+                "through a link")
+        from friday.bounded_io import read_text_capped
+        payload = _strict_loads(read_text_capped(path, 16777216))
+        if not isinstance(payload, dict):
+            raise ValueError("checkpoint payload is not an object")
+        state = payload.get("state")
+        if not isinstance(state, dict):
+            raise ValueError("checkpoint state is not an object")
+        # Write-side canonical validation must hold on load
+        # too: a hand-written checkpoint carrying NaN, a
+        # huge int, surrogates or unbounded nesting restored
+        # state checkpoint() would never have written.
+        _canonical_state(state)
+        if "logical_time" not in payload:
+            raise ValueError("checkpoint has no logical_time")
+        logical = payload["logical_time"]
+        if isinstance(logical, bool) or not isinstance(logical, int) \
+                or logical < 0 or logical > 2 ** 62:
+            raise ValueError("checkpoint logical_time is invalid")
+        # Name/content binding: latest_checkpoint picks by
+        # the name's logical time, so a checkpoint whose
+        # payload time disagrees restores older state (and
+        # replays from the wrong threshold) while looking
+        # like the latest.
+        match = _CHECKPOINT_RE.search(Path(path).name)
+        if match and (len(match.group(1)) > 19
+                      or int(match.group(1)) != logical):
+            raise ValueError(
+                "checkpoint name/content logical_time mismatch")
+        return state, logical
 
     def replay_from_checkpoint(
         self, checkpoint_path: str
@@ -77,8 +356,52 @@ class EventStore:
         return state, self.replay(from_logical_time=logical_time)
 
     def latest_checkpoint(self) -> Optional[str]:
-        checkpoints = sorted(
-            self._path.parent.glob(self._path.stem + ".checkpoint.*.json"),
-            key=lambda p: p.stat().st_mtime,
-        )
-        return str(checkpoints[-1]) if checkpoints else None
+        """Newest checkpoint by logical time, then write time.
+
+        mtime alone picks a copied/restored old checkpoint
+        over the real latest; glob patterns built from the
+        file stem also misfire on stems containing glob
+        characters, and a file vanishing mid-scan crashed it.
+        """
+        prefix = self._path.stem + ".checkpoint."
+        best = None
+        best_key = None
+        try:
+            candidates = self._path.parent.iterdir()
+        except OSError:
+            return None
+        scanned = 0
+        for candidate in candidates:
+            scanned += 1
+            if scanned > 100_000:
+                break  # bounded scan; best-so-far stands
+            if candidate.is_symlink():
+                continue  # never restore through a link
+            if not candidate.name.startswith(prefix):
+                continue
+            match = _CHECKPOINT_RE.search(candidate.name)
+            if not match:
+                continue
+            try:
+                if not candidate.is_file() or \
+                        candidate.stat().st_nlink > 1:
+                    # Hardlinked checkpoints are refused by
+                    # load_checkpoint; presenting one as the
+                    # latest hands restore an unusable path.
+                    continue
+                mtime = candidate.stat().st_mtime
+            except OSError:
+                continue
+            # Absurd digit runs are not a logical time: int()
+            # on thousands of digits raises, and a negative
+            # logical time is never a real checkpoint.
+            if len(match.group(1)) > 19 or len(match.group(2)) > 19 \
+                    or match.group(1).startswith("-"):
+                continue
+            key = (int(match.group(1)), int(match.group(2)), mtime)
+            if key[0] > 2 ** 62:
+                continue
+            if best_key is None or key > best_key:
+                best_key = key
+                best = candidate
+        return str(best) if best is not None else None

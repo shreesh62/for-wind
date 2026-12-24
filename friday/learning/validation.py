@@ -23,15 +23,42 @@ data models in :mod:`friday.learning.models`. It MUST NOT import ``friday.memory
 
 from __future__ import annotations
 
+import math
+
+def _is_finite(value) -> bool:
+    """math.isfinite without OverflowError on huge ints."""
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
 from friday.learning.models import Principle, ValidationResult, ValidationStatus
+
+
+def _strict(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:  # huge int is corrupt, not a crash
+        return None
+    return number if _is_finite(number) else None
 
 
 class LearningValidator:
     """Ch 15.4/15.19 — promote a learning only after measurable, verified improvement."""
 
     def __init__(self, *, min_improvement: float = 0.05, retire_floor: float = 0.2) -> None:
-        self._min_improvement = min_improvement
-        self._retire_floor = retire_floor
+        # NaN/negative thresholds would validate worsening or never
+        # retire; unknown policy falls back to documented defaults.
+        parsed = _strict(min_improvement)
+        # Negative/zero policy would validate no improvement at all.
+        self._min_improvement = parsed \
+            if parsed is not None and 0.0 < parsed <= 2.0 else 0.05
+        parsed = _strict(retire_floor)
+        self._retire_floor = parsed \
+            if parsed is not None and 0.0 <= parsed <= 1.0 else 0.2
 
     def validate(
         self,
@@ -48,7 +75,55 @@ class LearningValidator:
         of Ch 15.19) or when the improvement falls below ``min_improvement``.
         """
 
-        improvement = observed - baseline
+        base = _strict(baseline)
+        obs = _strict(observed)
+        # Measurements are unit scores: an out-of-range value is
+        # corrupt evidence, not a clamped fabricated improvement.
+        if base is not None and not 0.0 <= base <= 1.0:
+            base = None
+        if obs is not None and not 0.0 <= obs <= 1.0:
+            obs = None
+        if not isinstance(principle, Principle) or not principle.id:
+            return ValidationResult(
+                status=ValidationStatus.REJECTED,
+                principle_id="",
+                improvement=0.0,
+                reason="unknown principle",
+            )
+        # A principle with no provenance/support/applicability is
+        # fabricated, however large the claimed improvement.
+        _support = getattr(principle, "support", None)
+        _sources = getattr(principle, "source_signatures", ())
+        _applies = getattr(principle, "applicability", ())
+        _statement = getattr(principle, "statement", "")
+        _confidence = _strict(getattr(principle, "confidence", None))
+        if isinstance(_support, bool) or not isinstance(_support, int) \
+                or not 2 <= _support <= 1000000 \
+                or _confidence is None \
+                or not 0.0 <= _confidence <= 1.0 \
+                or not isinstance(_sources, (list, tuple)) \
+                or not any(isinstance(v, str) and v.strip()
+                           for v in _sources) \
+                or not isinstance(_applies, (list, tuple)) \
+                or not any(isinstance(v, str) and v.strip()
+                           for v in _applies) \
+                or not isinstance(_statement, str) \
+                or not _statement.strip() \
+                or "insufficient" in _statement.lower():
+            return ValidationResult(
+                status=ValidationStatus.REJECTED,
+                principle_id=principle.id,
+                improvement=0.0,
+                reason="principle lacks provenance/support",
+            )
+        if base is None or obs is None:
+            return ValidationResult(
+                status=ValidationStatus.REJECTED,
+                principle_id=getattr(principle, "id", ""),
+                improvement=0.0,
+                reason="invalid measurement (non-finite baseline/observed)",
+            )
+        improvement = max(-2.0, min(2.0, obs - base))
 
         if verified is not True:
             return ValidationResult(
@@ -58,14 +133,17 @@ class LearningValidator:
                 reason="unverified experience (hard gate, Ch 15.19)",
             )
 
-        if improvement < self._min_improvement:
+        threshold = _strict(self._min_improvement)
+        threshold = threshold \
+            if threshold is not None and 0.0 < threshold <= 2.0 else 0.05
+        if improvement < threshold:
             return ValidationResult(
                 status=ValidationStatus.REJECTED,
                 principle_id=principle.id,
                 improvement=improvement,
                 reason=(
                     f"improvement {improvement:.4f} below min_improvement "
-                    f"{self._min_improvement:.4f}"
+                    f"{threshold:.4f}"
                 ),
             )
 
@@ -75,7 +153,7 @@ class LearningValidator:
             improvement=improvement,
             reason=(
                 f"verified improvement {improvement:.4f} >= min_improvement "
-                f"{self._min_improvement:.4f}"
+                f"{threshold:.4f}"
             ),
         )
 
@@ -86,4 +164,10 @@ class LearningValidator:
         Fires exactly at or below the floor so a principle sitting on the boundary is retired.
         """
 
-        return current_confidence <= self._retire_floor
+        confidence = _strict(current_confidence)
+        if confidence is None or not 0.0 <= confidence <= 1.0:
+            return True  # unknown/corrupt confidence: retire
+        floor = _strict(self._retire_floor)
+        floor = floor \
+            if floor is not None and 0.0 <= floor <= 1.0 else 0.2
+        return confidence <= floor

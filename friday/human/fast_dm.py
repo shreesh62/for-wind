@@ -52,6 +52,13 @@ APPS = {
 # "message jasleen on instagram saying hi" / "instagram pe jasleen
 # ko message karo: hi" / "send 'hi' to jasleen on whatsapp"
 _PATTERNS = [
+    # Quoted message first: send 'meet at 5 to discuss' to <person> on
+    # whatsapp -- the unquoted pattern would split at the "to" inside
+    # the quotes and invent a recipient out of the message tail.
+    re.compile(
+        r"^send\s+(?P<q>['\"])(?P<msg>.+?)(?P=q)\s+to\s+"
+        r"(?P<who>.+?)\s+on\s+"
+        r"(?P<app>instagram|whatsapp|gmail)$", re.IGNORECASE),
     re.compile(
         r"^(?:message|dm|text)\s+(?P<who>.+?)\s+on\s+"
         r"(?P<app>instagram|whatsapp|gmail)(?:\s+"
@@ -80,9 +87,86 @@ class DmPlan:
     pre_confirm_steps: List[RoutineStep] = field(default_factory=list)
     send_steps: List[RoutineStep] = field(default_factory=list)
 
+    def __post_init__(self):
+        if not isinstance(self.app, str) or self.app not in APPS \
+                or not isinstance(self.recipient, str) \
+                or not self.recipient.strip() \
+                or len(self.recipient) > 60 \
+                or "@" in self.recipient or "/" in self.recipient \
+                or "\\" in self.recipient \
+                or any(ord(c) < 32 or ord(c) == 127
+                       for c in self.recipient) \
+                or not isinstance(self.message, str) \
+                or not self.message.strip() \
+                or len(self.message) > 4000:
+            raise ValueError("invalid DM plan")
+        self.recipient = self.recipient.strip()
+        self.toggle = APPS[self.app]["toggle"]
+        for name in ("pre_confirm_steps", "send_steps"):
+            steps = getattr(self, name)
+            if steps is None:
+                steps = []
+            if not isinstance(steps, (list, tuple)) \
+                    or len(steps) > 50 or not all(
+                        isinstance(s, RoutineStep) for s in steps):
+                raise ValueError("invalid DM plan steps")
+            setattr(self, name, list(steps))
+
+
+    def _valid_identity(self) -> bool:
+        if not (self.app in APPS
+                and self.toggle == APPS[self.app]["toggle"]
+                and isinstance(self.recipient, str)
+                and bool(self.recipient.strip())
+                and len(self.recipient) <= 60
+                and not any(ord(c) < 32 or ord(c) == 127
+                            for c in self.recipient)
+                and not any(c in self.recipient
+                            for c in "@/\\")
+                and isinstance(self.message, str)
+                and bool(self.message.strip())
+                and len(self.message) <= 4000):
+            return False
+        # Steps are bound to the identity: a mutated step
+        # list (recipient click swapped, send target
+        # changed, draft text altered) is not the plan the
+        # confirm prompt names, however valid the identity
+        # fields still read.  Runtime layout hashes and the
+        # selector-heal flag are execution state, not
+        # identity, and are ignored.
+        try:
+            expected = build_dm_plan(
+                self.app, self.recipient.strip(),
+                self.message)
+        except ValueError:
+            return False
+
+        def _shape(steps):
+            if not isinstance(steps, (list, tuple)):
+                return None
+            out = []
+            for step in steps:
+                if not isinstance(step, RoutineStep):
+                    return None
+                out.append((
+                    step.action, step.target, step.text,
+                    step.expect, step.exact is True,
+                    step.preserve_draft is True,
+                    step.allow_submit_keys is True,
+                    step.optional is True, step.selector,
+                    step.aria_label, step.only_if_value))
+            return out
+
+        return _shape(self.pre_confirm_steps) == \
+            _shape(expected.pre_confirm_steps) \
+            and _shape(self.send_steps) == \
+            _shape(expected.send_steps)
+
     @property
     def routine_key(self) -> str:
         """Stable across message text: muscle memory per app+person."""
+        if not self._valid_identity():
+            return "dm:invalid"
         return f"dm:{self.app}:{self.recipient.strip().lower()}"
 
     @property
@@ -91,6 +175,8 @@ class DmPlan:
         when the pre-confirm draft actually landed (preserve_draft
         refusal means the composer holds the user's own draft,
         which must never be cleared)."""
+        if not self._valid_identity():
+            return []  # mutated plan clears nothing
         cfg = APPS[self.app]
         return [RoutineStep("type", cfg["composer_label"], text="",
                             exact=True,
@@ -98,6 +184,8 @@ class DmPlan:
 
     @property
     def confirm_prompt(self) -> str:
+        if not self._valid_identity():
+            return "Invalid message plan; nothing to confirm."
         return (f"Send on {self.app} to {self.recipient}: "
                 f"{self.message!r}? (yes/no)")
 
@@ -105,21 +193,43 @@ class DmPlan:
 def parse_dm_command(text: str) -> Optional[DmPlan]:
     """Exact-shape parse only. Anything fuzzier returns None and
     the general planner handles it -- the fast path never guesses."""
-    cleaned = " ".join((text or "").strip().split())
+    if not isinstance(text, str) or len(text) > 10000:
+        return None
+    # Strip only: collapsing internal whitespace would alter
+    # the exact message the user asked to send.
+    cleaned = text.strip()
     for pattern in _PATTERNS:
         m = pattern.match(cleaned)
         if not m:
             continue
         app = m.group("app").lower()
-        who = m.group("who").strip(" @'\"")
-        msg = m.group("msg").strip(" '\"")
-        if not who or not msg or len(who) > 60:
+        who = " ".join(m.group("who").split()).strip(" @'\"")
+        msg = m.group("msg").strip()
+        # Strip one matching quote pair only, never characters
+        # that are part of the message itself.
+        if len(msg) >= 2 and msg[0] == msg[-1] and msg[0] in "'\"":
+            msg = msg[1:-1]
+        if not who or not msg or len(who) > 60 or len(msg) > 4000 \
+                or "@" in who or "/" in who or "\\" in who \
+                or any(ord(c) < 32 or ord(c) == 127 for c in who):
             return None
         return build_dm_plan(app, who, msg)
     return None
 
 
 def build_dm_plan(app: str, recipient: str, message: str) -> DmPlan:
+    if not isinstance(app, str) or app not in APPS:
+        raise ValueError("unknown messaging app")
+    if not isinstance(recipient, str) or not recipient.strip() \
+            or len(recipient) > 60 \
+            or any(ord(c) < 32 or ord(c) == 127 for c in recipient) \
+            or "@" in recipient or "/" in recipient \
+            or "\\" in recipient:
+        raise ValueError("recipient must be a non-empty name")
+    if not isinstance(message, str) or not message.strip() \
+            or len(message) > 4000:
+        raise ValueError("message must be non-empty text")
+    recipient = recipient.strip()
     cfg = APPS[app]
     pre = [
         RoutineStep("open", cfg["inbox"],
@@ -137,7 +247,7 @@ def build_dm_plan(app: str, recipient: str, message: str) -> DmPlan:
         # preserve_draft: speculative draft must never overwrite
         # an existing unsent composer draft (Stream C residual).
         RoutineStep("type", cfg["composer_label"], text=message,
-                    expect=message[:40], exact=True,
+                    expect=message, exact=True,
                     preserve_draft=True),
     ]
     send = [
@@ -155,16 +265,19 @@ def build_dm_plan(app: str, recipient: str, message: str) -> DmPlan:
                   send_steps=send)
 
 
-def resolve_recipient(candidates: List[str],
-                      recipient: str) -> Optional[str]:
-    """Exact (case-insensitive) unique match or None. Substring
-    matches are ambiguity, not permission to guess a person."""
-    exact = [c for c in candidates
-             if c.strip().lower() == recipient.strip().lower()]
-    return exact[0] if len(exact) == 1 else None
-
-
 def instagram_thread_url(username: str) -> str:
     """Deep link when the handle is known: skips inbox+search."""
+    if not isinstance(username, str):
+        return ""
+    handle = username.strip().lstrip("@")
+    if not re.fullmatch(r"[A-Za-z0-9._]+", handle or ""):
+        return ""
+    if not handle or len(handle) > 60 \
+            or handle.strip(".") == "" \
+            or handle.startswith(".") or handle.endswith(".") \
+            or ".." in handle \
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127
+                   for c in handle):
+        return ""
     return "https://www.instagram.com/direct/t/" + quote(
-        username.strip().lstrip("@")) + "/"
+        handle, safe="") + "/"

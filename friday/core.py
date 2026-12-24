@@ -11,17 +11,132 @@ The engine ensures NO action returns unverified success.
 
 from __future__ import annotations
 
-import time
-from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+import math
+from dataclasses import dataclass, replace as _dc_replace
+from typing import Any, Callable, Dict, Optional
 
-from friday.actions.result import ActionEvidence, ActionResult, ActionStatus, ActionTimer
+from friday.exc_note import exc_note as _exc_note
+
+from friday.actions.result import ActionResult, ActionStatus, ActionTimer
 from friday.perception.world_state import WorldState, WorldStateBuilder
 from friday.perception.screen import ScreenCapture
 from friday.perception.desktop import DesktopPerception
 from friday.perception.browser import BrowserPerception
 from friday.perception.priority import PerceptionResolver
 from friday.verification.verifier import ActionVerifier, VerificationVerdict
+
+
+def _safe_raw(value: Any) -> Optional[str]:
+    """Bounded, redacted raw-result note; a hostile __str__
+    or a secret in the result must not crash/leak post-action."""
+    try:
+        if not value:
+            return None
+    except Exception:
+        pass
+    try:
+        from friday.browser_unknown import _bounded_note
+        return _bounded_note(value, limit=200)
+    except Exception:
+        return f"{type(value).__name__} (unprintable)"
+
+
+_VERDICT_KEYS = ("ok", "success", "verified", "approved",
+                 "completed", "succeeded", "done")
+_FAILURE_STATUSES = (
+    "failed", "failure", "error", "errored", "timeout",
+    "timed_out", "cancelled", "canceled", "denied", "blocked",
+    "partial", "partial_success", "unverified", "not_verified",
+    "skipped", "aborted", "rejected",
+    # Unknown/incomplete/pending beside ok=True is a
+    # contradictory verdict, not a completed outcome.
+    "unknown", "incomplete", "pending", "queued", "running",
+    "in_progress", "not_done", "truncated")
+
+
+def _error_present(error: Any) -> bool:
+    if error is True:
+        return True
+    if isinstance(error, str):
+        return bool(error.strip())
+    if isinstance(error, (list, tuple, set, dict)):
+        return bool(error)
+    if isinstance(error, bool) or error is None:
+        return False
+    if isinstance(error, (int, float)):
+        return error != 0
+    if callable(error):
+        return False
+    # An exception/object in the error slot is an error.
+    return True
+
+
+def _code_present(value: Any) -> bool:
+    """Non-zero exit/return/error code is a failure verdict."""
+    return isinstance(value, int) \
+        and not isinstance(value, bool) and value != 0
+
+
+def _explicit_failure(raw: Any) -> bool:
+    """True when the action's own return verdict is failure:
+    bare False, a dict/object whose verdict field (ok/success/
+    verified/approved/completed/succeeded/done) is present and
+    not exactly True, a failure status, a non-empty error(s),
+    or a failed ActionResult."""
+    if raw is False:
+        return True
+    if isinstance(raw, ActionResult):
+        return raw.is_success is not True
+    if isinstance(raw, dict):
+        try:
+            if any(key in raw and raw[key] is not True
+                   for key in _VERDICT_KEYS):
+                return True
+            if raw.get("truncated") is True:
+                return True
+            if any(_code_present(raw.get(key)) for key in (
+                    "exit_code", "returncode", "error_code")):
+                return True
+            status = raw.get("status")
+            if status is False or _code_present(status):
+                return True
+            if isinstance(status, str) and \
+                    status.strip().lower() in _FAILURE_STATUSES:
+                return True
+            return _error_present(raw.get("error")) or \
+                _error_present(raw.get("errors"))
+        except Exception:  # noqa: BLE001 - corrupt verdict
+            return True
+    # Check every verdict attribute present: ok=True beside
+    # verified=False (or a failed status/error) is a failure,
+    # not whichever attribute happens to be read first.
+    for attr in _VERDICT_KEYS:
+        if hasattr(raw, attr):
+            try:
+                value = getattr(raw, attr)
+            except Exception:  # noqa: BLE001 - corrupt verdict
+                return True
+            if callable(value):
+                continue
+            if value is not True:
+                return True
+    try:
+        if getattr(raw, "truncated", None) is True:
+            return True
+        if any(_code_present(getattr(raw, key, None))
+               for key in ("exit_code", "returncode",
+                           "error_code")):
+            return True
+        status = getattr(raw, "status", None)
+        if status is False or _code_present(status):
+            return True
+        if isinstance(status, str) and status.strip().lower() \
+                in _FAILURE_STATUSES:
+            return True
+        return _error_present(getattr(raw, "error", None)) or \
+            _error_present(getattr(raw, "errors", None))
+    except Exception:  # noqa: BLE001 - corrupt verdict
+        return True
 
 
 @dataclass
@@ -56,18 +171,62 @@ class FridayEngine:
             print(f"Needs repair: {result.repair_hints}")
     """
 
+    @staticmethod
+    def _sanitise_config(config: Optional[EngineConfig]
+                         ) -> EngineConfig:
+        """Corrupt config fails safe, never permissive.
+
+        A settings round-trip can hand back "false" strings:
+        truthiness would read allow_unverified_success="false"
+        as permission for unverified success, and an unbounded
+        max_repair_attempts would re-run a consequential action
+        without limit.  Only real bools count; repair attempts
+        clamp to 1..10; the perception timeout stays finite.
+        """
+        cfg = config if isinstance(config, EngineConfig) \
+            else EngineConfig()
+        verify = cfg.verify_all_actions \
+            if isinstance(cfg.verify_all_actions, bool) else True
+        allow = cfg.allow_unverified_success \
+            if isinstance(cfg.allow_unverified_success, bool) \
+            else False
+        attempts = cfg.max_repair_attempts
+        if isinstance(attempts, bool) \
+                or not isinstance(attempts, int):
+            attempts = 3
+        attempts = max(1, min(attempts, 10))
+        timeout = cfg.perception_timeout_ms
+        try:
+            timeout_value = float(timeout)
+        except (TypeError, ValueError, OverflowError):
+            timeout_value = float("nan")
+        if isinstance(timeout, bool) or not isinstance(
+                timeout, (int, float)) \
+                or not math.isfinite(timeout_value) \
+                or timeout_value <= 0:
+            timeout_value = 2000.0
+        return _dc_replace(
+            cfg, verify_all_actions=verify,
+            allow_unverified_success=allow,
+            max_repair_attempts=attempts,
+            perception_timeout_ms=min(timeout_value, 60000.0))
+
     def __init__(
         self,
         state_cache=None,
         config: Optional[EngineConfig] = None,
     ) -> None:
-        self._config = config or EngineConfig()
+        self._config = self._sanitise_config(config)
         self._screen = ScreenCapture()
         self._desktop = DesktopPerception(state_cache=state_cache)
         self._browser = BrowserPerception(state_cache=state_cache)
         self._verifier = ActionVerifier()
         self._resolver = PerceptionResolver()
         self._state_cache = state_cache
+        # Last browser-perception unknown diagnostic (summary
+        # unreadable / elements dropped), for perceive_as_dict.
+        self._browser_unknown = None
+        self._browser_dropped_elements = 0
 
     @property
     def verifier(self) -> ActionVerifier:
@@ -90,8 +249,17 @@ class FridayEngine:
         try:
             quality = self._resolver.get_perception_quality(state)
             summary["semantic_coverage"] = quality.get("semantic_coverage", 0.0)
-        except Exception:
-            summary["semantic_coverage"] = 0.0
+        except Exception as exc:
+            # Unknown coverage is not measured 0% coverage.
+            summary["semantic_coverage"] = None
+            summary["semantic_coverage_error"] = type(exc).__name__
+        # Browser unknown-vs-empty: an unreadable summary is not a
+        # connected browser with zero elements, and dropped elements
+        # make the element list partial, not complete.
+        summary["browser_connected"] = state.browser_connected
+        summary["browser_unknown"] = self._browser_unknown
+        summary["browser_dropped_elements"] = (
+            self._browser_dropped_elements)
         # Normalize cursor to list for JSON
         cursor = summary.get("cursor")
         if isinstance(cursor, tuple):
@@ -129,17 +297,69 @@ class FridayEngine:
         if screen_hash:
             builder.set_screenshot_hash(screen_hash)
 
-        # Browser perception
+        # Browser perception.  ``connected`` only probes summary
+        # presence; each getter re-reads it.  If the summary became
+        # unreadable (summary_known False), the None/[] shapes are
+        # UNKNOWN, not a connected browser on an empty page.
+        self._browser_unknown = None
+        self._browser_dropped_elements = 0
         if self._browser.connected:
+            # Capture last_error after EACH getter: a clean later
+            # read clears it, so checking only at the end would
+            # erase an earlier field partial (url/title) and a
+            # bbox-only partial with nothing dropped.
+            notes = []
+
+            def _capture():
+                err = getattr(self._browser, "last_error", None)
+                if err:
+                    from friday.browser_unknown import _bounded_note
+                    note = _bounded_note(err)
+                    if note and note not in notes:
+                        notes.append(note)
+
             url = self._browser.get_current_url()
+            _capture()
             title = self._browser.get_page_title()
+            _capture()
             browser_elements = self._browser.get_visible_elements()
-            builder.set_browser_state(
-                url=url,
-                title=title,
-                elements=browser_elements,
-                connected=True,
-            )
+            _capture()
+            if getattr(self._browser, "summary_known", True) is not True:
+                self._browser_unknown = (
+                    "; ".join(notes) or "browser summary unknown")
+                builder.set_browser_state(
+                    url=None, title=None, elements=[],
+                    connected=False,
+                )
+            else:
+                dropped = getattr(
+                    self._browser, "dropped_elements", 0)
+                if isinstance(dropped, bool) or not isinstance(
+                        dropped, int) or dropped < 0:
+                    self._browser_dropped_elements = 0
+                    if dropped:
+                        notes.append(
+                            "dropped element count unknown")
+                else:
+                    self._browser_dropped_elements = dropped
+                if self._browser_dropped_elements:
+                    notes.append(
+                        f"{self._browser_dropped_elements} browser "
+                        "element(s) dropped as unconvertible; element "
+                        "list is partial")
+                if notes:
+                    self._browser_unknown = "; ".join(
+                        dict.fromkeys(notes))
+                builder.set_browser_state(
+                    url=url,
+                    title=title,
+                    elements=browser_elements,
+                    connected=True,
+                )
+        elif getattr(self._browser, "last_error", None):
+            from friday.browser_unknown import _bounded_note
+            self._browser_unknown = _bounded_note(
+                self._browser.last_error)
 
         return builder.build()
 
@@ -169,14 +389,35 @@ class FridayEngine:
         Returns:
             ActionResult with verification evidence
         """
+        skip_perception = skip_perception is True
         with ActionTimer() as timer:
             # OBSERVE (before)
             before_state = None
+            before_error = None
             if not skip_perception:
                 try:
                     before_state = self.perceive()
-                except Exception:
-                    before_state = None
+                except Exception as exc:
+                    before_error = type(exc).__name__
+            if before_error is not None:
+                # Blind execution is not a fallback: without a
+                # before-state the action's preconditions and
+                # outcome are both unknown, so do not run it.
+                return ActionResult(
+                    status=ActionStatus.NEEDS_REPAIR,
+                    action_type=action_type, target=target,
+                    message=(f"{action_type} not executed: "
+                             f"perception failed before acting "
+                             f"({before_error})"),
+                    error=f"perception_unavailable:{before_error}",
+                    error_category="perception_unavailable",
+                    repair_hints=["retry_perception",
+                                  "check_preconditions"],
+                    started_at=timer.started_at,
+                    completed_at=timer.completed_at,
+                    duration_ms=timer.duration_ms,
+                    metadata={"executed": False,
+                              "perception_error": before_error})
 
             # ACT
             action_error = None
@@ -184,7 +425,17 @@ class FridayEngine:
             try:
                 action_raw_result = action_fn()
             except Exception as exc:
-                action_error = str(exc)
+                action_error = _exc_note(exc)
+            if action_error is None and _explicit_failure(
+                    action_raw_result):
+                # An explicit False / ok-not-True return is a
+                # failure verdict from the action itself;
+                # perception or skipped verification must not
+                # relabel it success.
+                action_error = (
+                    "action reported failure: "
+                    + str(_safe_raw(action_raw_result)
+                          or type(action_raw_result).__name__))
 
         # Handle action failure
         if action_error:
@@ -200,16 +451,74 @@ class FridayEngine:
 
         # OBSERVE (after)
         after_state = None
-        if not skip_perception and before_state:
+        after_error = None
+        after_poll_timed_out = False
+        if not skip_perception and before_state is not None:
             try:
-                # Small delay to let UI settle
-                time.sleep(0.1)
-                after_state = self.perceive()
-            except Exception:
-                after_state = None
+                # Poll perceive+verify until VERIFIED within the
+                # old fixed 0.1s settle deadline: early exit when
+                # the outcome is already measurable, same worst
+                # case, and the final snapshot is never earlier
+                # than the old settle when unverified.
+                from friday.polling import poll_until
+
+                def _check_after():
+                    state = self.perceive()
+                    if self._config.verify_all_actions:
+                        verdict = self._verifier.verify(
+                            action_type, target, before_state,
+                            state, expected).verdict
+                        return (verdict
+                                == VerificationVerdict.VERIFIED), state
+                    return (state.state_hash
+                            != before_state.state_hash), state
+
+                _outcome = poll_until(
+                    _check_after, timeout_s=0.1, interval_s=0.02)
+                after_state = _outcome.value
+                # A settle timeout is evidence the outcome was
+                # NOT observed in budget; it rides the result
+                # metadata instead of being dropped (poll14).
+                # Verification below still decides success.
+                after_poll_timed_out = _outcome.timed_out
+            except Exception as exc:
+                after_error = type(exc).__name__
+        if after_error is not None:
+            # The action landed but its outcome is unknown:
+            # never unverified success (unless explicitly
+            # configured) and never an automatic retry, which
+            # could duplicate a consequential action.
+            if self._config.allow_unverified_success:
+                return ActionResult.success(
+                    action=action_type, target=target,
+                    message=(f"{action_type} executed but "
+                             f"unverified: perception failed "
+                             f"after acting ({after_error})"),
+                    started_at=timer.started_at,
+                    duration_ms=timer.duration_ms,
+                    metadata={"executed": True, "verified": False,
+                              "do_not_retry": True,
+                              "perception_error": after_error})
+            return ActionResult(
+                status=ActionStatus.NEEDS_REPAIR,
+                action_type=action_type, target=target,
+                message=(f"{action_type} executed but outcome "
+                         f"unknown: perception failed after "
+                         f"acting ({after_error}); do not retry "
+                         f"blindly"),
+                error=f"perception_unavailable:{after_error}",
+                error_category="outcome_unknown",
+                repair_hints=["reobserve_before_retry"],
+                started_at=timer.started_at,
+                completed_at=timer.completed_at,
+                duration_ms=timer.duration_ms,
+                metadata={"executed": True, "verified": False,
+                          "do_not_retry": True,
+                          "perception_error": after_error})
 
         # VERIFY
-        if before_state and after_state and self._config.verify_all_actions:
+        if before_state is not None and after_state is not None \
+                and self._config.verify_all_actions:
             verification = self._verifier.verify(
                 action_type=action_type,
                 target=target,
@@ -225,7 +534,8 @@ class FridayEngine:
                     evidence=verification.evidence,
                     started_at=timer.started_at,
                     duration_ms=timer.duration_ms,
-                    metadata={"raw_result": str(action_raw_result)[:200] if action_raw_result else None},
+                    metadata={"raw_result": _safe_raw(action_raw_result),
+                              "settle_timed_out": after_poll_timed_out},
                 )
             elif verification.verdict == VerificationVerdict.FAILED:
                 return ActionResult.failed(
@@ -260,17 +570,25 @@ class FridayEngine:
                         started_at=timer.started_at,
                         completed_at=timer.completed_at,
                         duration_ms=timer.duration_ms,
+                        metadata={"settle_timed_out":
+                                  after_poll_timed_out},
                     )
                     return result
 
-        # No perception available — return raw success (legacy fallback)
+        # Verification was explicitly skipped/disabled by the
+        # caller or config: report execution honestly as
+        # unverified, never as perception-backed success.
+        why = ("perception skipped by caller" if skip_perception
+               else "verification disabled by config")
         return ActionResult.success(
             action=action_type,
             target=target,
-            message=f"{action_type} completed (perception unavailable)",
+            message=f"{action_type} completed unverified ({why})",
             started_at=timer.started_at,
             duration_ms=timer.duration_ms,
-            metadata={"raw_result": str(action_raw_result)[:200] if action_raw_result else None},
+            metadata={"executed": True, "verified": False,
+                      "settle_timed_out": after_poll_timed_out,
+                      "raw_result": _safe_raw(action_raw_result)},
         )
 
     def execute_with_repair(
@@ -306,20 +624,46 @@ class FridayEngine:
                 expected=expected,
             )
 
-            if result.is_success and result.verified:
+            if result.is_success is True \
+                    and result.verified is True:
                 return result
 
             last_result = result
 
-            if not result.needs_repair:
+            if result.needs_repair is not True:
                 return result  # Hard failure, don't retry
+            if (result.metadata or {}).get("do_not_retry"):
+                # Outcome unknown: re-running could duplicate a
+                # landed consequential action.
+                return result
 
             # Attempt repair
-            if repair_fn and attempt < self._config.max_repair_attempts - 1:
+            if callable(repair_fn) and attempt < self._config.max_repair_attempts - 1:
                 try:
-                    repair_fn(result)
-                except Exception:
-                    pass
+                    repair_raw = repair_fn(result)
+                    if _explicit_failure(repair_raw):
+                        # A repair that reports failure did not
+                        # restore preconditions; retrying blind
+                        # could duplicate the action.
+                        result.metadata = {
+                            **(result.metadata or {}),
+                            "repair_error": "repair reported failure",
+                            "do_not_retry": True}
+                        result.message = (
+                            f"{result.message}; repair reported "
+                            "failure, not retrying")
+                        return result
+                except Exception as exc:
+                    # A failed repair means preconditions were
+                    # not restored; retrying blind is unsafe.
+                    result.metadata = {
+                        **(result.metadata or {}),
+                        "repair_error": type(exc).__name__,
+                        "do_not_retry": True}
+                    result.message = (
+                        f"{result.message}; repair failed "
+                        f"({type(exc).__name__}), not retrying")
+                    return result
 
         return last_result or ActionResult.failed(
             action=action_type,
