@@ -281,7 +281,7 @@ def _inventory():
                 node.body[0], ast.Pass)
             if blind or passonly:
                 exc = ast.unparse(node.type) if node.type else "bare"
-                counts[(str(p.relative_to(ROOT)), exc,
+                counts[(p.relative_to(ROOT).as_posix(), exc,
                         blind, passonly)] += 1
     return counts
 
