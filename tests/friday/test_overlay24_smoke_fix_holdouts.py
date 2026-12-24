@@ -275,9 +275,18 @@ def reopen_surface(tmp_path, *, selected=True):
         window_focuser=lambda hwnd: True)
     loop, capture = vision_loop()
     surface._vision_loop = loop
+    # Conclusive end state (fix93): exact tab selected AND
+    # editor content exact against disk.
+    from types import SimpleNamespace
+    editor = FakeWindow()
+    editor.elements = [SimpleNamespace(
+        element_info=SimpleNamespace(
+            name="", control_type="Edit"),
+        iface_value=SimpleNamespace(
+            CurrentValue="first line\nsecond line\n"))]
     surface._select_exact_file_tab = (
         lambda filename, budget_s=2.0:
-        (object(), object(), selected))
+        (editor, object(), selected))
     surface._blocking_dialog_after = (
         lambda raw, budget_s=3.0:
         "could not verify modal scan (inconclusive)")
@@ -295,7 +304,7 @@ def test_reopen_error_after_attempt_rescued_by_end_state(tmp_path):
 
     surface._close_and_reopen_file_inner = boom
     out = surface.close_and_reopen_file(str(target))
-    assert "end state verified after error" in out
+    assert "end state verified" in out
     assert target.name in out
     assert capture.regions  # error ambiguity consulted pixels
     assert "captures=0" not in out.split("vision-counters[")[1][:60]

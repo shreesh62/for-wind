@@ -3614,7 +3614,13 @@ class HumanOperator:
         if want_level is None:
             return False, (f"{step.action} target "
                            f"{step.target!r} is not a level")
+        # A read-back figure outranks other labelled numbers:
+        # "volume 30% (endpoint read-back level 0.550)"
+        # reports the request beside the actual level, and
+        # only the actual level can pass.
         labelled = _re.findall(
+            r"read-?back[^0-9]{0,24}(\d+(?:\.\d+)?)\s*%?",
+            low) or _re.findall(
             r"(?:level|volume|brightness)\s*[:=]?\s*"
             r"(\d+(?:\.\d+)?)\s*%?", low)
         all_numbers = _re.findall(r"\d+(?:\.\d+)?", main)
@@ -3625,7 +3631,7 @@ class HumanOperator:
             if len(all_numbers) == 1 else [])
         for got in numbers:
             fraction = got / 100.0 if got > 1.5 else got
-            if abs(fraction - want_level) <= 0.02:
+            if abs(fraction - want_level) <= 0.02 + 1e-9:
                 return True, (text if text.startswith("evidence:")
                               else f"evidence: {text}")
         return False, (f"read-back {text!r} does not match "

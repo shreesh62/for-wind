@@ -134,10 +134,40 @@ class AudioAdapter:
             # caller asked for; out of range is refused.
             raise ValueError("volume level must be within 0..1")
         result = self._real().set_volume(level)
+        self._require_level_evidence(result, value)
+        return _redact(result)[:500]
+
+    @staticmethod
+    def _require_level_evidence(result, level: float) -> None:
+        """Absolute-set evidence must report a measured level
+        within tolerance of the request.  A backend returning
+        success wording beside a different (or no) level --
+        app-session volume, a stale endpoint, a bare "done"
+        -- is not proof the system volume is at the target,
+        and must not be claimed as such upstream."""
         from friday.actions.result import failure_evidence_text
         if failure_evidence_text(result):
             raise TypeError("backend returned no volume evidence")
-        return _redact(result)[:500]
+        import re as _re
+        text = str(result).lower()
+        # A read-back figure outranks any other labelled
+        # number: "volume set to 30, read-back 55" reports
+        # the requested level beside the actual one, and
+        # only the actual one is evidence.
+        labelled = _re.findall(
+            r"read-?back[^0-9]{0,24}(\d+(?:\.\d+)?)\s*%?",
+            text) or _re.findall(
+            r"(?:level|volume)\s*[:=]?\s*"
+            r"(\d+(?:\.\d+)?)\s*%?", text)
+        for raw in labelled:
+            got = float(raw)
+            fraction = got / 100.0 if got > 1.5 else got
+            if abs(fraction - level) <= 0.02 + 1e-9:
+                return
+        raise TypeError(
+            "backend volume evidence does not report the "
+            f"requested level {level:.2f}: "
+            + _redact(str(result))[:200])
 
     def volume_control(self, action: str, value: str = "") -> str:
         if not isinstance(action, str) or not action:
@@ -145,6 +175,12 @@ class AudioAdapter:
         if isinstance(value, bool):
             raise TypeError("volume value must be a number")
         result = self._real().volume_control(action, value)
+        if action == "set":
+            percent = _parse_number(value, "volume percent") \
+                if value != "" else 0.0
+            self._require_level_evidence(
+                result, max(0.0, min(1.0, percent / 100.0)))
+            return _redact(result)[:500]
         from friday.actions.result import failure_evidence_text
         if failure_evidence_text(result):
             raise TypeError("backend returned no volume evidence")

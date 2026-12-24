@@ -7402,15 +7402,75 @@ class DesktopSurface:
                     and self._vision_loop.ocr_available))
             if not verified:
                 raise
+            # The transient error is attempt history, not the
+            # final read-back: it rides in the [attempts: ...]
+            # bracket the verifier strips, so failure wording
+            # from a hiccup that the conclusive end state
+            # superseded cannot overturn the claim (recurring
+            # T10 advisory: reopen end-state PASS, JARVIS
+            # claimed error).
+            diag = _exc_note(exc).replace("[", "(") \
+                .replace("]", ")")
             return (f"evidence: reopened {filename} from "
-                    f"{raw}; end state verified after error "
-                    f"({_exc_note(exc)}); {note}")
+                    f"{raw}; end state verified; {note} "
+                    f"[attempts: transient verify error: "
+                    f"{diag}]")
+
+    def _editor_content_exact(self, win, raw) -> bool:
+        """True only when a readable editor document/edit
+        value equals the file on disk exactly (line-ending
+        and final-newline normalisation only).  Unreadable
+        value, unreadable disk, or different content are all
+        not proof -- a same-named tab from another folder
+        must never pass as this file."""
+        from pathlib import Path as _Path
+        try:
+            disk = _Path(str(raw)).expanduser() \
+                .read_bytes().decode("utf-8")
+        except Exception:
+            return False
+
+        def norm(text):
+            return str(text).replace("\r\n", "\n") \
+                .replace("\r", "\n").rstrip("\n")
+
+        if win is None or not hasattr(win, "descendants") \
+                and not hasattr(win, "children"):
+            return False
+        import time as _time
+        try:
+            rows = self._collect_controls(
+                win, cap=120,
+                deadline=_time.monotonic() + 1.5)
+        except Exception:
+            return False
+        for row in rows:
+            _name, role = self._ctrl_name_role(row["ctrl"])
+            if role.lower() not in ("document", "edit"):
+                continue
+            try:
+                iface = row["ctrl"].iface_value
+                value = str(iface.CurrentValue or "") \
+                    if iface is not None else ""
+            except Exception:
+                continue
+            if value and norm(value) == norm(disk):
+                return True
+            if not disk.strip() and not value.strip():
+                return True
+        return False
 
     def _reopen_end_state(self, filename, raw):
-        """(verified, note): exact tab selected + foreground
-        + no conclusive blocking dialog. An inconclusive
-        modal scan beside a selected foreground exact tab is
-        noted, not converted into failure."""
+        """(verified, note): the conclusive bundle that may
+        supersede a transient verify error -- exact tab
+        selected, editor content exact against disk, and no
+        blocking dialog found.  Anything less (tab not
+        selected, content different/unreadable, a dialog
+        actually showing) is not proven and never claimed.
+        An inconclusive modal scan that found no dialog,
+        beside exact selected content, is noted: a modal
+        over this editor would block the selection/content
+        read that just succeeded."""
         try:
             win, _tab, selected = self._select_exact_file_tab(
                 filename, budget_s=2.0)
@@ -7419,6 +7479,9 @@ class DesktopSurface:
                            + _exc_note(exc))
         if win is None or not selected:
             return False, "exact tab not selected"
+        if not self._editor_content_exact(win, raw):
+            return False, ("editor content not proven exact "
+                           "against disk")
         foreground = ""
         for info in self._windows():
             if filename.lower() in str(
@@ -7442,10 +7505,12 @@ class DesktopSurface:
         if blocking and not blocking.startswith(
                 "could not verify"):
             return False, f"blocking dialog: {blocking}"
-        note = foreground + ", no blocking dialog"
+        note = (foreground + ", editor content exact "
+                "against disk, no blocking dialog")
         if blocking:
-            note = (foreground + "; modal scan inconclusive "
-                    "but exact file selected/foreground")
+            note = (foreground + ", editor content exact "
+                    "against disk; modal scan inconclusive, "
+                    "no dialog found")
         return True, note
 
     def _close_and_reopen_file_inner(self, path: str) -> str:
@@ -7663,15 +7728,49 @@ class DesktopSurface:
             "verified" if not was_open else
             "tab close not verified; exact tab selected "
             "after reopen")
+        # Main segment = proven final state only.  Auxiliary
+        # notes (visual proof hiccup, recovery failures,
+        # inconclusive scans, the open step's own wording)
+        # are attempt history in the bracket the verifier
+        # strips: their failure wording must not overturn a
+        # conclusive reopen (exact tab selected, no blocking
+        # dialog) into a claimed error, and equally must not
+        # dress an unproven state as done -- the main
+        # segment above is what carries the claim.
+        main_notes = []
+        diag_notes = []
+        if foreground_note == "; brought to foreground":
+            main_notes.append("brought to foreground")
+        elif foreground_note:
+            diag_notes.append(foreground_note.strip("; "))
+        if content_note in ("disk content verified",
+                            "editor content verified "
+                            "against disk"):
+            main_notes.append(content_note)
+        else:
+            diag_notes.append(content_note)
+        if modal_note:
+            diag_notes.append(modal_note.strip("; "))
+        if visual_note and ("visually verified" in visual_note
+                            or "non-blank" in visual_note):
+            main_notes.append(visual_note.strip("; "))
+        elif visual_note:
+            diag_notes.append(visual_note.strip("; "))
+        if dismissed:
+            main_notes.append(
+                f"dismissed {len(dismissed)} stale "
+                "file dialog(s)")
+        diag_notes.extend(recovery_notes)
+        if evidence:
+            diag_notes.append(str(evidence))
+        diag = "; ".join(
+            d.replace("[", "(").replace("]", ")")
+            for d in diag_notes if d)
         return (f"evidence: {'closed tab and ' if closed else ''}"
                 f"reopened {filename} from {raw}; {attribution}"
-                f"{foreground_note}, {content_note}"
-                f"{modal_note}{visual_note}"
-                + (f"; dismissed {len(dismissed)} stale "
-                   "file dialog(s)" if dismissed else "")
-                + ("; " + "; ".join(recovery_notes)
-                   if recovery_notes else "")
-                + f"; {evidence}")
+                + (", " + ", ".join(main_notes)
+                   if main_notes else "")
+                + (f" [attempts: {diag}]" if diag else ""))
 
 
     def _vision_verify_editor(self, filename, win) -> str:

@@ -590,6 +590,14 @@ class PycawAudioBackend:
                  platform: Optional[str] = None, sleeper=None,
                  media_polls: int = 8, media_poll_s: float = 0.2):
         self._endpoint = endpoint
+        # An injected endpoint is the caller's; a self-resolved
+        # one is a snapshot of the default device at resolve
+        # time and goes stale when the default output changes
+        # (headphones in/out, device switch): set+read-back on
+        # the stale endpoint agree with each other while the
+        # actual system volume never moves (PC smoke
+        # 20261224-225419 T03 claimed done, endpoint elsewhere).
+        self._endpoint_injected = endpoint is not None
         self._media = media_manager
         self._platform = platform
         self._sleep = sleeper or time.sleep
@@ -609,7 +617,9 @@ class PycawAudioBackend:
         self.last_media_error = ""
         self.last_timeline_error = ""
 
-    def _ep(self):
+    def _ep(self, refresh: bool = False):
+        if refresh and not self._endpoint_injected:
+            self._endpoint = None
         if self._endpoint is None:
             _require_windows(self._platform)
             pycaw = _import("pycaw.pycaw", "pycaw")
@@ -623,7 +633,7 @@ class PycawAudioBackend:
     # -- volume (WASAPI, always read back) -------------------------
     def get_volume(self) -> float:
         value = _finite_number(
-            self._ep().GetMasterVolumeLevelScalar())
+            self._ep(refresh=True).GetMasterVolumeLevelScalar())
         if value is None or not 0.0 <= value <= 1.0:
             self.last_volume_error = (
                 "volume read-back corrupt; level unknown")
@@ -632,7 +642,7 @@ class PycawAudioBackend:
 
     def is_muted(self) -> bool:
         try:
-            muted = self._ep().GetMute()
+            muted = self._ep(refresh=True).GetMute()
             if muted is True or (isinstance(muted, int)
                                  and not isinstance(muted, bool)
                                  and muted == 1):
@@ -652,6 +662,84 @@ class PycawAudioBackend:
             raise SurfaceUnavailable(
                 self.last_volume_error) from exc
 
+    # Absolute-set tolerance: claim only when the settled
+    # read-back of the CURRENT default endpoint is this close
+    # to the requested level (matches the executor's verify
+    # tolerance, well inside any observer's near-target band).
+    _VOLUME_TOL = 0.02
+
+    def _settled_volume(self, level: float) -> float:
+        """Read-back that has stopped moving (bounded).
+
+        A single immediate read can lie both ways: lagging
+        drivers report the old level after a good set, and
+        others report the requested level then settle
+        elsewhere.  Poll until two consecutive readings agree
+        within tolerance of each other (settled, wherever it
+        landed) or the bounded budget ends; the last reading
+        is the one judged."""
+        # Minimum window first: lagging read-back returns a
+        # constant old level, so two equal early readings do
+        # not prove settling.  Poll the whole window, then
+        # extend only while still moving.
+        readback = self.get_volume()
+        for _ in range(3):
+            self._sleep(0.12)
+            readback = self.get_volume()
+        for _ in range(4):
+            self._sleep(0.12)
+            nxt = self.get_volume()
+            settled = abs(nxt - readback) <= self._VOLUME_TOL
+            readback = nxt
+            if settled:
+                break
+        return readback
+
+    def _volume_step_toward(self, level: float,
+                            readback: float) -> float:
+        """Endpoint step keys (VolumeStepUp/Down) as the
+        correction lane when absolute sets do not land
+        (quantised/stuck endpoint).  Bounded steps, re-read
+        after each, stop within tolerance, on overshoot past
+        tolerance, or when steps stop moving the level."""
+        ep = self._ep(refresh=True)
+        up = getattr(ep, "VolumeStepUp", None)
+        down = getattr(ep, "VolumeStepDown", None)
+        if not callable(up) or not callable(down):
+            return readback
+        stalled = 0
+        for _ in range(80):
+            if abs(readback - level) <= self._VOLUME_TOL + 1e-9:
+                break
+            step = up if readback < level else down
+            try:
+                step(None)
+            except TypeError:
+                step()
+            nxt = self.get_volume()
+            if abs(nxt - readback) <= 1e-9:
+                stalled += 1
+                if stalled >= 3:
+                    readback = nxt
+                    break
+            else:
+                stalled = 0
+            crossed = (readback - level) * (nxt - level) < 0
+            readback = nxt
+            if crossed and abs(readback - level) \
+                    > self._VOLUME_TOL:
+                # One step back toward the target, then judge:
+                # oscillating around a quantised grid must not
+                # burn the whole budget.
+                back = down if readback > level else up
+                try:
+                    back(None)
+                except TypeError:
+                    back()
+                readback = self.get_volume()
+                break
+        return readback
+
     def set_volume(self, level: float) -> str:
         _lvl = _finite_number(level)
         if _lvl is None:
@@ -659,33 +747,94 @@ class PycawAudioBackend:
             # turned into mute or full volume.
             raise ValueError("volume level must be a finite number")
         level = max(0.0, min(1.0, _lvl))
-        ep = self._ep()
-        ep.SetMasterVolumeLevelScalar(level, None)
-        if level > 0:
+        commanded = level
+        readback = None
+        muted_block = False
+        last_error = ""
+        attempts = 0
+        for attempt in range(4):
+            attempts = attempt + 1
+            # Fresh default endpoint every attempt: a cached
+            # endpoint can be a device that is no longer the
+            # system output, where set+read-back agree while
+            # the real system volume never moves.
+            ep = self._ep(refresh=True)
             try:
-                ep.SetMute(0, None)
+                ep.SetMasterVolumeLevelScalar(commanded, None)
             except Exception as exc:
-                self.last_volume_error = (
-                    "unmute failed: " + _exc_note(exc))
+                last_error = ("endpoint set failed: "
+                              + _exc_note(exc))
+                self.last_volume_error = last_error
+                continue
+            if level > 0:
+                try:
+                    ep.SetMute(0, None)
+                except Exception as exc:
+                    self.last_volume_error = (
+                        "unmute failed: " + _exc_note(exc))
             try:
-                if self.is_muted():
-                    raise SurfaceUnavailable(
-                        "volume set but endpoint is still "
-                        "muted (unmute did not land)")
+                readback = self._settled_volume(level)
             except SurfaceUnavailable:
                 raise
             except Exception as exc:
-                self.last_volume_error = (
-                    "mute read-back failed: "
-                    + _exc_note(exc))
-                raise SurfaceUnavailable(
-                    self.last_volume_error) from exc
-        readback = self.get_volume()
-        if abs(readback - level) > 0.02:
+                last_error = ("volume read-back failed: "
+                              + _exc_note(exc))
+                self.last_volume_error = last_error
+                continue
+            muted_block = False
+            if level > 0:
+                try:
+                    muted_block = self.is_muted()
+                except SurfaceUnavailable:
+                    raise
+                except Exception as exc:
+                    self.last_volume_error = (
+                        "mute read-back failed: "
+                        + _exc_note(exc))
+                    raise SurfaceUnavailable(
+                        self.last_volume_error) from exc
+            if abs(readback - level) <= self._VOLUME_TOL + 1e-9 \
+                    and not muted_block:
+                break
+            if muted_block and abs(readback - level) \
+                    <= self._VOLUME_TOL:
+                continue  # retry the unmute on a fresh endpoint
+            # Delta compensation: an endpoint that lands a
+            # fixed offset / quantised step away from the
+            # commanded level is commanded past the target by
+            # the measured error, bounded to 0..1.
+            corrected = max(0.0, min(
+                1.0, level + (level - readback)))
+            if corrected == commanded:
+                break
+            commanded = corrected
+        if readback is not None and not muted_block and \
+                abs(readback - level) > self._VOLUME_TOL + 1e-9:
+            try:
+                readback = self._volume_step_toward(
+                    level, readback)
+                readback = self._settled_volume(level)
+            except Exception as exc:
+                last_error = ("volume step correction failed: "
+                              + _exc_note(exc))
+                self.last_volume_error = last_error
+        if readback is None:
             raise SurfaceUnavailable(
-                "volume read-back mismatch; outcome unknown")
+                "volume set could not be verified: "
+                + (last_error or "no endpoint read-back"))
+        if muted_block:
+            raise SurfaceUnavailable(
+                "volume set but endpoint is still "
+                "muted (unmute did not land)")
+        if abs(readback - level) > self._VOLUME_TOL + 1e-9:
+            raise SurfaceUnavailable(
+                f"volume set to {level:.2f} but endpoint "
+                f"read-back is {readback:.2f} after bounded "
+                "correction; not claiming the requested level"
+                + (f" ({last_error})" if last_error else ""))
         return (f"evidence: volume {round(readback * 100)}% "
-                f"(endpoint read-back {readback:.2f})")
+                f"(endpoint read-back level {readback:.3f}, "
+                f"target {level:.2f}, attempts {attempts})")
 
     def adjust_volume(self, delta: float) -> str:
         number = _finite_number(delta)
@@ -696,7 +845,7 @@ class PycawAudioBackend:
     def set_mute(self, muted: bool) -> str:
         if not isinstance(muted, bool):
             raise TypeError("muted must be a bool")
-        ep = self._ep()
+        ep = self._ep(refresh=True)
         ep.SetMute(1 if muted else 0, None)
         readback = self.is_muted()
         if readback != muted:
