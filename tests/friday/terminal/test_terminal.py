@@ -23,7 +23,16 @@ def git_init(root: Path):
                    cwd=root, check=True)
     subprocess.run(["git", "config", "user.name", "Test"],
                    cwd=root, check=True)
-    (root / "a.txt").write_text("hello\n", encoding="utf-8")
+    # Hermetic line endings: a host with core.autocrlf=true (typical
+    # Windows Git) would otherwise report the committed LF file as
+    # modified, which is host config, not runner behaviour.
+    subprocess.run(["git", "config", "core.autocrlf", "false"],
+                   cwd=root, check=True)
+    subprocess.run(["git", "config", "core.eol", "lf"],
+                   cwd=root, check=True)
+    subprocess.run(["git", "config", "core.filemode", "false"],
+                   cwd=root, check=True)
+    (root / "a.txt").write_bytes(b"hello\n")
     subprocess.run(["git", "add", "a.txt"], cwd=root, check=True)
     subprocess.run(["git", "commit", "-qm", "init"], cwd=root,
                    check=True)
