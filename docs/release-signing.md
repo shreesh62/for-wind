@@ -14,19 +14,34 @@ the exact sequence to change that, in order.
   for everything below that is not ready; warnings are not
   passes.
 - Lockfiles: `requirements-lock-linux.txt`,
-  `requirements-lock-windows.txt` (uv cross-platform resolve,
+  `requirements-lock-windows.txt` (pinned + sha256 hashes for
+  the target platform; install with `--require-hashes`,
   regenerate on Windows before release) and
   `shell/package-lock.json`. (`desktop_tauri/`, `mobile_dashboard/`
   and the root `package.json` were deleted as legacy duplicates in
   stream B; `shell/` is the only Tauri frontend.)
-  Missing: `shell/src-tauri/Cargo.lock` (no Cargo in the Linux
-  build VM) and `shell/src-tauri/icons/icon.ico`.
-- `shell/src-tauri/tauri.conf.json` still has placeholder
-  updater `pubkey` (`REPLACE_WITH_TAURI_SIGNER_PUBLIC_KEY`) and
-  endpoint (`OWNER/REPO`). The shell config validator
-  intentionally fails on the placeholder pubkey.
+  Still missing: `shell/src-tauri/Cargo.lock` (no cargo in the
+  Linux build VM, verified 2026-12-23; the validator and the
+  installer dry run name it on every run, and
+  `--strict-release` fails until it exists. Never hand-write it.)
+  Icons exist since 2026-12-23: a generated orb set in
+  `shell/src-tauri/icons/` (`shell/tools/make_icon.py`), a
+  stand-in until a real logo replaces it via `tauri icon`.
+- `shell/src-tauri/tauri.conf.json` updater endpoint points at
+  `shreesh62/for-wind` releases; the `pubkey` is still the
+  placeholder (`REPLACE_WITH_TAURI_SIGNER_PUBLIC_KEY`). Only the
+  owner can generate the keypair (step 2); the validator
+  intentionally fails on the placeholder, and update checks fail
+  closed until a real key is pasted in.
+- One canonical installer: `packaging/installer.nsi` (shell +
+  daemon sidecar). The Tauri bundle is disabled
+  (`bundle.active=false`) for now even though
+  `bundle.resources` already carries the sidecar: build the
+  sidecar before `tauri build -- --no-bundle`, and re-enable
+  the Tauri bundle only after Windows proof incl. uninstall
+  hooks, then retire `installer.nsi`.
 
-## Step 0: finish the lockfiles and icon (Windows PC)
+## Step 0: finish the lockfile (Windows PC)
 
 ```powershell
 cd shell
@@ -34,20 +49,25 @@ npm ci                      # uses committed package-lock.json
 cd src-tauri
 cargo generate-lockfile     # creates Cargo.lock; commit it
 cd ..
-npm run tauri icon path\to\logo.png   # creates src-tauri/icons/*
+# optional, when a real logo exists (generated orb set ships meanwhile):
+npm run tauri icon path\to\logo.png   # replaces src-tauri/icons/*
 ```
 
-Commit `Cargo.lock` and the icons. From then on build with
+Commit `Cargo.lock`. From then on build with
 `cargo build --locked` / `npm ci` so versions cannot drift.
+Gate: `python scripts/build_installer.py --dry-run
+--strict-release` must pass before a release is cut (it fails
+while the pubkey placeholder, Cargo.lock, signing or GPL
+warnings remain).
 
 ## Step 1: unsigned installer dry run, then real unsigned build
 
 ```powershell
 python scripts/build_installer.py --dry-run   # must exit 0
-pip install -c constraints.txt -r requirements-lock-windows.txt
+pip install --require-hashes -r requirements-lock-windows.txt
 pyinstaller packaging/jarvis-daemon.spec
-npm --prefix shell run tauri build            # NSIS bundle
-makensis packaging/installer.nsi
+npm --prefix shell run tauri build -- --no-bundle   # shell exe only
+makensis packaging/installer.nsi              # the one installer
 Get-FileHash .\Jarvis-Setup.exe -Algorithm SHA256
 ```
 
@@ -57,9 +77,15 @@ More info -> Run anyway for early builds, never tell users to
 disable SmartScreen globally, and never ship a self-signed
 certificate as if it helped end users (it does not).
 
-Before any bundled community release, resolve the GPL
-distribution warning in `NOTICE.md` (mouseinfo / phonemizer /
-eSpeak NG inside the PyInstaller sidecar).
+Before publishing any bundled installer, run
+`python scripts/build_installer.py --dry-run
+--for-distribution`: it FAILS while GPL components
+(mouseinfo / phonemizer / eSpeak NG) are inside the
+PyInstaller sidecar. Resolve the GPL distribution warning
+in `NOTICE.md` (GPL-3.0 terms for the combined work, or
+remove/replace those components) before a community
+release. A local owner build is not distribution and only
+warns.
 
 ## Step 2: Tauri updater signing (free, do before first auto-update)
 
@@ -77,8 +103,14 @@ npm run tauri signer generate -- -w $env:USERPROFILE\.tauri\jarvis.key
   means anyone can ship "updates". It must never enter git.
 - Paste the contents of `jarvis.key.pub` into
   `shell/src-tauri/tauri.conf.json` `plugins.updater.pubkey`
-  (the key content, not a file path) and replace `OWNER/REPO`
-  in the endpoint with the real GitHub repo.
+  (the key content, not a file path). The endpoint already
+  points at `shreesh62/for-wind` releases.
+- First prove the Tauri bundle as a complete installer on
+  Windows (sidecar via `bundle.resources` already wired;
+  uninstall hooks still needed, set `bundle.active=true`,
+  retire `packaging/installer.nsi`): updater artifacts from a
+  shell-only bundle would update users into an app with no
+  daemon.
 - Build with the private key in the environment (CI secret or
   local env, never committed):
 
@@ -134,9 +166,8 @@ signtool verify /pa /v .\Jarvis-Setup.exe
 Get-AuthenticodeSignature .\Jarvis-Setup.exe
 ```
 
-If the custom `packaging/installer.nsi` is used instead of
-Tauri's NSIS bundle, sign after `makensis` (and sign the inner
-exes before packaging):
+The canonical `packaging/installer.nsi` is signed after
+`makensis` (sign the inner exes before packaging):
 
 ```powershell
 signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a .\Jarvis-Setup.exe

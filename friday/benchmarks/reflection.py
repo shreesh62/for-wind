@@ -23,6 +23,7 @@ competence scorecard and is NEVER written into the committed competence baseline
 
 from __future__ import annotations
 
+
 from dataclasses import dataclass, field
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
@@ -76,6 +77,22 @@ class ReflectionSample:
     calibration: float
     verified: bool
 
+    def __post_init__(self) -> None:
+        for name in ("capability", "environment"):
+            value = getattr(self, name)
+            object.__setattr__(
+                self, name,
+                value if isinstance(value, str)
+                and len(value) <= 256 else "")
+        for name in ("prediction_error", "calibration"):
+            value = getattr(self, name)
+            object.__setattr__(
+                self, name,
+                float(value) if isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and value == value and 0.0 <= value <= 1.0 else 1.0)
+        object.__setattr__(self, "verified", self.verified is True)
+
 
 @dataclass(frozen=True)
 class ReflectionScenario:
@@ -90,6 +107,32 @@ class ReflectionScenario:
     samples: Tuple[ReflectionSample, ...]
     expected_proposals: FrozenSet[str]
 
+
+
+def _count(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 10 ** 9 else None
+
+def _clean_by_type(value):
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for k, v in list(value.items())[:64]:
+        if not isinstance(k, str):
+            continue
+        try:
+            from friday.secrets_text import redact
+            key = redact(k)[:64] or "unknown"
+        except Exception:  # noqa: BLE001
+            key = "[withheld]"
+        out[key] = out.get(key, 0) + (_count(v) or 0)
+    return out
+
+
+def _ratio(num, den):
+    n, d = _count(num), _count(den)
+    if n is None or d is None or d <= 0 or n > d:
+        return 0.0
+    return n / d
 
 # ----------------------------------------------------------------------- metrics
 
@@ -119,12 +162,13 @@ class ReflectionMetrics:
         With no scenarios there is nothing to score (0.0). With scenarios but no
         emitted proposals there are no false positives, so precision is perfect.
         """
-        if self.total_scenarios <= 0:
+        # No emitted labels = unmeasured, never perfect.
+        if _count(self.total_scenarios) in (None, 0):
             return 0.0
-        denom = self.true_positives + self.false_positives
-        if denom <= 0:
-            return 1.0
-        return max(0.0, min(1.0, self.true_positives / denom))
+        tp, fp = _count(self.true_positives), _count(self.false_positives)
+        if tp is None or fp is None:
+            return 0.0
+        return _ratio(tp, tp + fp)
 
     @property
     def recall(self) -> float:
@@ -133,51 +177,49 @@ class ReflectionMetrics:
         With no scenarios there is nothing to score (0.0). With scenarios but no
         expected proposals there are no false negatives, so recall is perfect.
         """
-        if self.total_scenarios <= 0:
+        if _count(self.total_scenarios) in (None, 0):
             return 0.0
-        denom = self.true_positives + self.false_negatives
-        if denom <= 0:
-            return 1.0
-        return max(0.0, min(1.0, self.true_positives / denom))
+        tp, fn = _count(self.true_positives), _count(self.false_negatives)
+        if tp is None or fn is None:
+            return 0.0
+        return _ratio(tp, tp + fn)
 
     @property
     def exact_match_rate(self) -> float:
         """Fraction of scenarios whose emitted set matched expectations, in [0,1]."""
-        if self.total_scenarios <= 0:
-            return 0.0
-        return max(0.0, min(1.0, self.exact_match / self.total_scenarios))
+        return _ratio(self.exact_match, self.total_scenarios)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "total_scenarios": self.total_scenarios,
-            "true_positives": self.true_positives,
-            "false_positives": self.false_positives,
-            "false_negatives": self.false_negatives,
-            "exact_match": self.exact_match,
+            "total_scenarios": _count(self.total_scenarios) or 0,
+            "true_positives": _count(self.true_positives) or 0,
+            "false_positives": _count(self.false_positives) or 0,
+            "false_negatives": _count(self.false_negatives) or 0,
+            "exact_match": min(_count(self.exact_match) or 0, _count(self.total_scenarios) or 0),
             "precision": round(self.precision, 4),
             "recall": round(self.recall, 4),
             "exact_match_rate": round(self.exact_match_rate, 4),
-            "by_type_emitted": dict(self.by_type_emitted),
+            "by_type_emitted": _clean_by_type(self.by_type_emitted),
         }
 
     def to_markdown(self) -> str:
         lines = [
             "# Reflection Layers Benchmark",
             "",
-            f"- Scenarios: {self.total_scenarios}",
+            f"- Scenarios: {_count(self.total_scenarios) or 0}",
             f"- Precision: {self.precision:.4f} "
-            f"(TP {self.true_positives} / FP {self.false_positives})",
+            f"(TP {_count(self.true_positives) or 0} / FP {_count(self.false_positives) or 0})",
             f"- Recall: {self.recall:.4f} "
-            f"(TP {self.true_positives} / FN {self.false_negatives})",
+            f"(TP {_count(self.true_positives) or 0} / FN {_count(self.false_negatives) or 0})",
             (
-                f"- Exact-match scenarios: {self.exact_match}/{self.total_scenarios} "
+                f"- Exact-match scenarios: {min(_count(self.exact_match) or 0, _count(self.total_scenarios) or 0)}/{_count(self.total_scenarios) or 0} "
                 f"({self.exact_match_rate:.4f})"
             ),
             "",
             "| Proposal type | emissions |",
             "|---|---|",
         ]
-        for proposal_type, count in sorted(self.by_type_emitted.items()):
+        for proposal_type, count in sorted(_clean_by_type(self.by_type_emitted).items()):
             lines.append(f"| {proposal_type} | {count} |")
         return "\n".join(lines)
 

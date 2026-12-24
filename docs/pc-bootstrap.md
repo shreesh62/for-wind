@@ -1,5 +1,10 @@
 # PC bootstrap after the 20 Dec 2026 desktop transfer
 
+> **Historical event record (2026-12-20 transfer).** The wake-up
+> steps below describe that one transfer, not a fresh install;
+> use `docs/QUICKSTART.md` for installing today.
+
+
 State: branch `jarvis-complete-v1` code was overlaid onto
 `C:\Projects\JARVIS\for wind` file by file (252 of 256 changed/new
 files exact; see below). Nothing was deleted except three stale

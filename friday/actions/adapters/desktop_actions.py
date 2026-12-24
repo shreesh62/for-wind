@@ -17,13 +17,20 @@ from __future__ import annotations
 import asyncio
 from typing import List, Optional
 
-from friday._lazy_pyautogui import pyautogui  # lazy: headless-safe
+from friday._lazy_pyautogui import pyautogui
+from friday.human.pointer_layout import (
+    pyautogui_pointer_return)  # lazy: headless-safe
 
 from friday.actions.result import ActionEvidence, ActionResult
 from friday.actions.target import Target
 from friday.perception.priority import ResolvedElement
 from friday.perception.types import PerceptionSource
 from friday.perception.world_state import WorldState
+from friday.exc_note import exc_note
+from friday.actions.adapters._validate import (
+    bounded_items, geometry_invalid, invalid, safe_text, inventory_truncated, target_text,
+    valid_coordinates, valid_key, valid_keys, valid_point,
+    valid_scroll, valid_typed_text)
 
 
 class DesktopActionsAdapter:
@@ -50,12 +57,10 @@ class DesktopActionsAdapter:
         and no coordinates but has a window_title, or when target only has
         coordinates.
         """
-        # Explicit coordinates — we can always click there
-        if target.coordinates is not None:
+        if valid_coordinates(
+                getattr(target, "coordinates", None)) is not None:
             return True
-
-        # Window management target
-        if target.window_title:
+        if target_text(target, "window_title"):
             return True
 
         # OS-level action: target has no semantic hint (text/role/selector/automation_id)
@@ -74,11 +79,12 @@ class DesktopActionsAdapter:
         - If target has window_title, find the window and create element.
         - Otherwise return None.
         """
-        # Coordinate-based resolution
-        if target.coordinates is not None:
-            x, y = target.coordinates
+        coords = valid_coordinates(
+            getattr(target, "coordinates", None))
+        if coords is not None:
+            x, y = coords
             return ResolvedElement(
-                text=target.text or f"({x}, {y})",
+                text=target_text(target, "text") or f"({x}, {y})",
                 source=PerceptionSource.UIA,
                 priority=60,
                 confidence=1.0,
@@ -87,16 +93,18 @@ class DesktopActionsAdapter:
                 raw_element=None,
             )
 
-        # Window title resolution
-        if target.window_title:
+        title = target_text(target, "window_title")
+        if title:
             # Check if we can find the window in world state
             if (
-                world_state.active_window
-                and target.window_title.lower()
+                getattr(world_state, "active_window", None)
+                and isinstance(getattr(
+                    world_state.active_window, "title", None), str)
+                and title.lower()
                 in world_state.active_window.title.lower()
             ):
                 return ResolvedElement(
-                    text=world_state.active_window.title,
+                    text=world_state.active_window.title[:500],
                     source=PerceptionSource.UIA,
                     priority=60,
                     confidence=0.9,
@@ -107,39 +115,53 @@ class DesktopActionsAdapter:
 
             # Try to find via pyautogui (window may not be in world_state)
             try:
-                windows = pyautogui.getWindowsWithTitle(target.window_title)
+                windows = bounded_items(
+                    pyautogui.getWindowsWithTitle(title), 1000)
+                if len(windows) > 1:
+                    exact = [w for w in windows
+                             if isinstance(
+                                 getattr(w, "title", None), str)
+                             and w.title.strip().lower()
+                             == title.strip().lower()]
+                    windows = exact if len(exact) == 1 else []
                 if windows:
                     win = windows[0]
                     return ResolvedElement(
-                        text=win.title,
+                        text=(win.title[:500]
+                              if isinstance(win.title, str)
+                              else title),
                         source=PerceptionSource.UIA,
                         priority=60,
                         confidence=0.8,
                         clickable=False,
                         bbox=(win.left, win.top, win.width, win.height)
-                        if hasattr(win, "left")
+                        if valid_point((getattr(win, "left", None),
+                                        getattr(win, "top", None),
+                                        getattr(win, "width", None),
+                                        getattr(win, "height", None)))
                         else None,
                         raw_element=None,
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                self.last_resolve_error = type(exc).__name__
 
-            # Still return a placeholder element for window operations
+            if target.has_semantic_hint:
+                # A semantic target may still resolve via a
+                # later adapter; a placeholder must not block it.
+                return None
+            # Placeholder for window operations only: not
+            # observed to exist, confidence 0, never a resolved
+            # element claim.
             return ResolvedElement(
-                text=target.window_title,
-                source=PerceptionSource.UIA,
-                priority=60,
-                confidence=0.5,
-                clickable=False,
-                bbox=None,
-                raw_element=None,
-            )
+                text=title, source=PerceptionSource.UIA,
+                priority=60, confidence=0.0, clickable=False,
+                bbox=None, raw_element=None)
 
         # OS-level action (no semantic hint, no coordinates, no window_title)
         # Return a generic element so hotkeys/keyboard can proceed
         if not target.has_semantic_hint:
             return ResolvedElement(
-                text=target.text or "os_action",
+                text=target_text(target, "text") or "os_action",
                 source=PerceptionSource.UIA,
                 priority=60,
                 confidence=0.7,
@@ -158,57 +180,89 @@ class DesktopActionsAdapter:
         """Execute a single click at resolved coordinates."""
         try:
             x, y = self._get_coordinates(element)
-            await asyncio.to_thread(pyautogui.click, x, y)
+        except Exception:
+            return geometry_invalid("click", safe_text(element))
+        try:
+            # Real pointer returns to the user after
+            # this foreground action (even on failure).
+            with pyautogui_pointer_return(
+                    pyautogui) as _guard:
+                _guard.expect((x, y))
+                await asyncio.to_thread(pyautogui.click, x, y)
             return ActionResult.success(
                 action="click",
-                target=element.text,
-                evidence=ActionEvidence(state_changed=True),
+                target=safe_text(element),
+                evidence=ActionEvidence(), metadata={"landed": True, "do_not_retry": True, "unknown_notes": ["effect not measured"]},
             )
         except Exception as exc:
             return ActionResult.failed(
                 action="click",
-                error=str(exc),
-                target=element.text,
+                error=exc_note(exc),
+                target=safe_text(element),
                 error_category="adapter_failed",
-                repair_hints=["retry", "re_resolve_target", "check_coordinates"],
+                repair_hints=["re_observe", "re_resolve_target", "check_coordinates"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True},
             )
 
     async def double_click(self, element: ResolvedElement) -> ActionResult:
         """Execute a double click at resolved coordinates."""
         try:
             x, y = self._get_coordinates(element)
-            await asyncio.to_thread(pyautogui.doubleClick, x, y)
+        except Exception:
+            return geometry_invalid("double_click",
+                                    safe_text(element))
+        try:
+            # Real pointer returns to the user after
+            # this foreground action (even on failure).
+            with pyautogui_pointer_return(
+                    pyautogui) as _guard:
+                _guard.expect((x, y))
+                await asyncio.to_thread(pyautogui.doubleClick, x, y)
             return ActionResult.success(
                 action="double_click",
-                target=element.text,
-                evidence=ActionEvidence(state_changed=True),
+                target=safe_text(element),
+                evidence=ActionEvidence(), metadata={"landed": True, "do_not_retry": True, "unknown_notes": ["effect not measured"]},
             )
         except Exception as exc:
             return ActionResult.failed(
                 action="double_click",
-                error=str(exc),
-                target=element.text,
+                error=exc_note(exc),
+                target=safe_text(element),
                 error_category="adapter_failed",
-                repair_hints=["retry", "re_resolve_target", "check_coordinates"],
+                repair_hints=["re_observe", "re_resolve_target", "check_coordinates"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True},
             )
 
     async def right_click(self, element: ResolvedElement) -> ActionResult:
         """Execute a right click at resolved coordinates."""
         try:
             x, y = self._get_coordinates(element)
-            await asyncio.to_thread(pyautogui.rightClick, x, y)
+        except Exception:
+            return geometry_invalid("right_click",
+                                    safe_text(element))
+        try:
+            # Real pointer returns to the user after
+            # this foreground action (even on failure).
+            with pyautogui_pointer_return(
+                    pyautogui) as _guard:
+                _guard.expect((x, y))
+                await asyncio.to_thread(pyautogui.rightClick, x, y)
             return ActionResult.success(
                 action="right_click",
-                target=element.text,
-                evidence=ActionEvidence(state_changed=True),
+                target=safe_text(element),
+                evidence=ActionEvidence(), metadata={"landed": True, "do_not_retry": True, "unknown_notes": ["effect not measured"]},
             )
         except Exception as exc:
             return ActionResult.failed(
                 action="right_click",
-                error=str(exc),
-                target=element.text,
+                error=exc_note(exc),
+                target=safe_text(element),
                 error_category="adapter_failed",
-                repair_hints=["retry", "re_resolve_target", "check_coordinates"],
+                repair_hints=["re_observe", "re_resolve_target", "check_coordinates"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True},
             )
 
     # ------------------------------------------------------------------
@@ -218,39 +272,46 @@ class DesktopActionsAdapter:
     async def type_text(
         self, text: str, element: Optional[ResolvedElement] = None
     ) -> ActionResult:
-        """Type text into whatever is currently focused."""
+        if not valid_typed_text(text, ascii_only=True):
+            return invalid("type_text", "focused element", "text")
         try:
             await asyncio.to_thread(pyautogui.write, text)
             return ActionResult.success(
                 action="type_text",
-                target=text,
-                evidence=ActionEvidence(state_changed=True),
+                target="focused element",
+                evidence=ActionEvidence(), metadata={"landed": True, "do_not_retry": True, "unknown_notes": ["effect not measured"]},
             )
         except Exception as exc:
             return ActionResult.failed(
                 action="type_text",
-                error=str(exc),
-                target=text,
+                error=exc_note(exc),
+                target="focused element",
                 error_category="adapter_failed",
-                repair_hints=["retry", "click_target_first", "focus_input"],
+                repair_hints=["re_observe", "click_target_first", "focus_input"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True},
             )
 
     async def press_key(self, key: str) -> ActionResult:
-        """Press a single key."""
+        key = valid_key(key)
+        if key is None:
+            return invalid("press_key", "", "key")
         try:
             await asyncio.to_thread(pyautogui.press, key)
             return ActionResult.success(
                 action="press_key",
                 target=key,
-                evidence=ActionEvidence(state_changed=True),
+                evidence=ActionEvidence(), metadata={"landed": True, "do_not_retry": True, "unknown_notes": ["effect not measured"]},
             )
         except Exception as exc:
             return ActionResult.failed(
                 action="press_key",
-                error=str(exc),
+                error=exc_note(exc),
                 target=key,
                 error_category="adapter_failed",
-                repair_hints=["retry", "check_key_name"],
+                repair_hints=["re_observe", "check_key_name"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True},
             )
 
     async def press_hotkey(self, keys: List[str]) -> ActionResult:
@@ -258,20 +319,25 @@ class DesktopActionsAdapter:
 
         This is the primary use case for OS-level shortcuts.
         """
+        keys = valid_keys(keys)
+        if keys is None:
+            return invalid("press_hotkey", "", "keys")
         try:
             await asyncio.to_thread(pyautogui.hotkey, *keys)
             return ActionResult.success(
                 action="press_hotkey",
                 target="+".join(keys),
-                evidence=ActionEvidence(state_changed=True),
+                evidence=ActionEvidence(), metadata={"landed": True, "do_not_retry": True, "unknown_notes": ["effect not measured"]},
             )
         except Exception as exc:
             return ActionResult.failed(
                 action="press_hotkey",
-                error=str(exc),
+                error=exc_note(exc),
                 target="+".join(keys),
                 error_category="adapter_failed",
-                repair_hints=["retry", "check_key_names"],
+                repair_hints=["re_observe", "check_key_names"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True},
             )
 
     # ------------------------------------------------------------------
@@ -285,37 +351,54 @@ class DesktopActionsAdapter:
         element: Optional[ResolvedElement] = None,
     ) -> ActionResult:
         """Scroll at coordinates or screen center."""
+        spec = valid_scroll(direction, amount)
+        if spec is None or spec[0] in ("left", "right", "l", "r"):
+            return invalid("scroll", f"{direction} {amount}", "scroll")
+        direction, amount = spec
+        if element is not None and valid_point(
+                getattr(element, "bbox", None)) is None:
+            return invalid("scroll", safe_text(element),
+                           "scroll element geometry")
         try:
-            # Determine scroll amount (positive = up, negative = down)
-            scroll_amount = amount if direction == "up" else -amount
+            scroll_amount = amount if direction in ("up", "u") else -amount
 
-            if element and element.bbox:
-                # Scroll at element coordinates
-                x = element.bbox[0] + element.bbox[2] // 2
-                y = element.bbox[1] + element.bbox[3] // 2
-                await asyncio.to_thread(pyautogui.scroll, scroll_amount, x=x, y=y)
+            pt = valid_point(getattr(element, "bbox", None)) if element else None
+            if pt is not None:
+                x, y = pt
+                # Real pointer returns to the user after
+                # this foreground action (even on failure).
+                with pyautogui_pointer_return(
+                        pyautogui) as _guard:
+                    _guard.expect((x, y))
+                    await asyncio.to_thread(pyautogui.scroll, scroll_amount, x=x, y=y)
             else:
                 # Scroll at screen center
                 screen_w, screen_h = pyautogui.size()
-                await asyncio.to_thread(
-                    pyautogui.scroll,
-                    scroll_amount,
-                    x=screen_w // 2,
-                    y=screen_h // 2,
-                )
+                with pyautogui_pointer_return(
+                        pyautogui) as _guard:
+                    _guard.expect(
+                        (screen_w // 2, screen_h // 2))
+                    await asyncio.to_thread(
+                        pyautogui.scroll,
+                        scroll_amount,
+                        x=screen_w // 2,
+                        y=screen_h // 2,
+                    )
 
             return ActionResult.success(
                 action="scroll",
                 target=f"{direction} {amount}",
-                evidence=ActionEvidence(state_changed=True),
+                evidence=ActionEvidence(), metadata={"landed": True, "do_not_retry": True, "unknown_notes": ["effect not measured"]},
             )
         except Exception as exc:
             return ActionResult.failed(
                 action="scroll",
-                error=str(exc),
+                error=exc_note(exc),
                 target=f"{direction} {amount}",
                 error_category="adapter_failed",
-                repair_hints=["retry", "check_coordinates"],
+                repair_hints=["re_observe", "check_coordinates"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True},
             )
 
     # ------------------------------------------------------------------
@@ -329,24 +412,40 @@ class DesktopActionsAdapter:
         try:
             src_x, src_y = self._get_coordinates(source)
             dest_x, dest_y = self._get_coordinates(dest)
+        except Exception:
+            return geometry_invalid(
+                "drag",
+                f"{safe_text(source)} -> {safe_text(dest)}")
+        try:
 
-            await asyncio.to_thread(pyautogui.moveTo, src_x, src_y)
-            await asyncio.to_thread(pyautogui.mouseDown)
-            await asyncio.to_thread(pyautogui.moveTo, dest_x, dest_y, duration=0.3)
-            await asyncio.to_thread(pyautogui.mouseUp)
+            # Real pointer returns to the user after
+            # this foreground action (even on failure).
+            with pyautogui_pointer_return(
+                    pyautogui) as _guard:
+                _guard.expect((dest_x, dest_y))
+                await asyncio.to_thread(pyautogui.moveTo, src_x, src_y)
+                await asyncio.to_thread(pyautogui.mouseDown)
+                try:
+                    await asyncio.to_thread(pyautogui.moveTo, dest_x, dest_y, duration=0.3)
+                finally:
+                    # Button always comes up, even on failure,
+                    # before the pointer-return guard moves it.
+                    await asyncio.to_thread(pyautogui.mouseUp)
 
             return ActionResult.success(
                 action="drag",
-                target=f"{source.text} -> {dest.text}",
-                evidence=ActionEvidence(state_changed=True),
+                target=f"{safe_text(source)} -> {safe_text(dest)}",
+                evidence=ActionEvidence(), metadata={"landed": True, "do_not_retry": True, "unknown_notes": ["effect not measured"]},
             )
         except Exception as exc:
             return ActionResult.failed(
                 action="drag",
-                error=str(exc),
-                target=f"{source.text} -> {dest.text}",
+                error=exc_note(exc),
+                target=f"{safe_text(source)} -> {safe_text(dest)}",
                 error_category="adapter_failed",
-                repair_hints=["retry", "re_resolve_target", "check_coordinates"],
+                repair_hints=["re_observe", "re_resolve_target", "check_coordinates"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True},
             )
 
     # ------------------------------------------------------------------
@@ -354,16 +453,26 @@ class DesktopActionsAdapter:
     # ------------------------------------------------------------------
 
     async def focus_window(self, target: Target) -> ActionResult:
-        """Bring a window matching the target to the foreground."""
+        title = target_text(target, "window_title")
+        if not title:
+            return invalid("focus_window", "", "window title")
         try:
-            windows = await asyncio.to_thread(
-                pyautogui.getWindowsWithTitle, target.window_title
-            )
+            raw_windows = await asyncio.to_thread(
+                pyautogui.getWindowsWithTitle, title)
+            if inventory_truncated(raw_windows, 1000):
+                return ActionResult.failed(
+                    action="focus_window",
+                    error=("window inventory truncated at 1000; "
+                           "a duplicate past the cap is "
+                           "unproven, refusing ambiguous focus"),
+                    target=title, error_category="ambiguous",
+                    repair_hints=["re_observe"])
+            windows = bounded_items(raw_windows, 1000)
             if not windows:
                 return ActionResult.failed(
                     action="focus_window",
-                    error=f"No window found with title: {target.window_title}",
-                    target=target.window_title,
+                    error=f"No window found with title: {title}",
+                    target=title,
                     error_category="window_not_found",
                     repair_hints=[
                         "launch_application",
@@ -372,25 +481,39 @@ class DesktopActionsAdapter:
                     ],
                 )
 
+            if len(windows) > 1:
+                exact = [w for w in windows
+                         if isinstance(getattr(w, "title", None), str)
+                         and w.title.strip().lower()
+                         == title.strip().lower()]
+                if len(exact) != 1:
+                    return ActionResult.failed(
+                        action="focus_window",
+                        error=(f"ambiguous: {len(windows)} windows "
+                               "match; refusing to focus the first"),
+                        target=title, error_category="ambiguous",
+                        repair_hints=["re_observe"])
+                windows = exact
             window = windows[0]
             # Activate the window
             await asyncio.to_thread(self._activate_window, window)
 
             return ActionResult.success(
                 action="focus_window",
-                target=target.window_title,
-                evidence=ActionEvidence(
-                    state_changed=True,
-                    window_changed=True,
-                ),
+                target=title,
+                evidence=ActionEvidence(),
+                metadata={"landed": True, "do_not_retry": True,
+                          "unknown_notes": ["foreground not measured"]},
             )
         except Exception as exc:
             return ActionResult.failed(
                 action="focus_window",
-                error=str(exc),
-                target=target.window_title,
+                error=exc_note(exc),
+                target=title,
                 error_category="adapter_failed",
-                repair_hints=["retry", "check_window_title", "launch_application"],
+                repair_hints=["re_observe", "check_window_title", "launch_application"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True},
             )
 
     # ------------------------------------------------------------------
@@ -402,11 +525,11 @@ class DesktopActionsAdapter:
 
         Uses bbox center if available, otherwise raises ValueError.
         """
-        if element.bbox is not None:
-            x, y, w, h = element.bbox
-            return (x + w // 2, y + h // 2)
+        pt = valid_point(getattr(element, "bbox", None))
+        if pt is not None:
+            return pt
         raise ValueError(
-            f"Cannot determine coordinates for element: {element.text}"
+            f"Cannot determine coordinates for element: {safe_text(element)}"
         )
 
     @staticmethod
@@ -415,7 +538,9 @@ class DesktopActionsAdapter:
 
         Handles minimized windows by restoring them first.
         """
-        if hasattr(window, "isMinimized") and window.isMinimized:
+        if getattr(window, "isMinimized", False) is True:
             window.restore()
-        if hasattr(window, "activate"):
-            window.activate()
+        activate = getattr(window, "activate", None)
+        if not callable(activate):
+            raise ValueError("window has no activate(); foreground unknown")
+        activate()

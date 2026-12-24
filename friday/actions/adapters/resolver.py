@@ -18,9 +18,11 @@ priority tiers rank Accessibility above raw Mouse above Pixel:
 
 from __future__ import annotations
 
+import math
 from typing import List, Optional, Tuple
 
 from friday.actions.adapters.base import AdapterProtocol
+from friday.actions.result import canonical_key
 from friday.actions.target import Target
 from friday.perception.priority import ResolvedElement
 from friday.perception.world_state import WorldState
@@ -46,7 +48,22 @@ class AdapterResolver:
             adapters: List of adapters implementing AdapterProtocol.
                       Will be sorted internally by priority (highest first).
         """
-        self._adapters = sorted(adapters, key=lambda a: a.priority, reverse=True)
+        def _prio(a):
+            v = getattr(a, "priority", None)
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return float("-inf")
+            if isinstance(v, float) and not math.isfinite(v):
+                return float("-inf")
+            # Huge ints clamp instead of overflowing float().
+            return max(-1e18, min(float(v), 1e18)) \
+                if abs(v) <= 10 ** 18 else (
+                    1e18 if v > 0 else -1e18)
+        items = list(adapters) if isinstance(
+            adapters, (list, tuple)) else []
+        # Sort before capping: truncating input order first could
+        # silently drop the highest-priority adapter.
+        self._adapters = sorted(
+            items, key=_prio, reverse=True)[:32]
 
     def resolve(
         self,
@@ -70,12 +87,39 @@ class AdapterResolver:
             Tuple of (adapter, resolved_element) if an adapter can handle
             and resolve the target, or None if no adapter succeeds.
         """
-        excluded = set(exclude or [])
+        if isinstance(exclude, str):
+            excluded = {canonical_key(exclude).replace("_", "")}
+        elif isinstance(exclude, (list, tuple, set, frozenset)):
+            entries = list(exclude)
+            if len(entries) > 1024 or not all(
+                    isinstance(e, str) for e in entries):
+                # Cannot honour every exclusion within bound:
+                # refuse rather than re-route to a failed adapter.
+                return None
+            # Spelling is not a loophole: "Desktop" /
+            # "desktop-actions" / "desktopActions" / a
+            # zero-width respelling all exclude the adapter
+            # that already failed.
+            excluded = {canonical_key(e).replace("_", "")
+                        for e in entries}
+        elif exclude is None:
+            excluded = set()
+        else:
+            # Corrupt exclude (dict/generator/scalar): ignoring it
+            # could re-route to an adapter that already failed.
+            return None
         for adapter in self._adapters:
-            if adapter.name in excluded:
+            name = getattr(adapter, "name", None)
+            if not isinstance(name, str) \
+                    or canonical_key(name).replace("_", "") \
+                    in excluded:
                 continue
-            if adapter.can_handle(target, world_state):
+            try:
+                if adapter.can_handle(target, world_state) is not True:
+                    continue
                 element = adapter.resolve_element(target, world_state)
-                if element is not None:
-                    return (adapter, element)
+            except Exception:
+                continue  # one corrupt adapter must not kill cascade
+            if element is not None:
+                return (adapter, element)
         return None

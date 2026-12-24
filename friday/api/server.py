@@ -18,6 +18,8 @@ import os
 import socket
 import sys
 from pathlib import Path
+from friday.exc_note import exc_note
+from friday.placeholder_keys import is_placeholder_key
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -35,10 +37,34 @@ def load_env() -> None:
     Launching from another directory must not silently change
     which secrets are used.
     """
-    from dotenv import load_dotenv
+    from dotenv import dotenv_values, load_dotenv
     override = os.getenv("JARVIS_ENV_FILE", "").strip()
-    env_path = Path(override) if override else PROJECT_ROOT / ".env"
+    # Relative override resolves against the project root, not
+    # the cwd, so launching elsewhere cannot silently swap
+    # which secrets file is loaded.
+    env_path = (Path(override) if Path(override).is_absolute()
+                else PROJECT_ROOT / override) if override \
+        else PROJECT_ROOT / ".env"
     if env_path.is_file():
+        # A stale exported placeholder (change-me from a guide)
+        # must not mask the real key first-run generated into
+        # .env: load_dotenv never overrides the environment, so
+        # drop placeholder exports the file can replace.  A real
+        # exported value still wins over the file.
+        try:
+            file_values = dotenv_values(env_path)
+        except Exception:
+            file_values = {}
+        for name, file_value in (file_values or {}).items():
+            if not any(tag in name.upper() for tag in
+                       ("KEY", "TOKEN", "SECRET")):
+                continue
+            current = os.environ.get(name)
+            if current is not None and \
+                    is_placeholder_key(current) and \
+                    file_value and \
+                    not is_placeholder_key(file_value):
+                del os.environ[name]
         load_dotenv(env_path)
 
 
@@ -46,25 +72,112 @@ def resolve_host_port(host=None, port=None):
     """Resolve + validate host/port identically for all launchers.
 
     Returns (host, port) or raises ValueError with guidance.
+    Strict: bool/float ports and hosts with whitespace or
+    shell-ish characters are refused, not coerced/truncated.
     """
-    host = host or os.getenv("JARVIS_HOST") \
-        or os.getenv("FRIDAY_HOST") or DEFAULT_HOST
+    if host is None:
+        host = os.getenv("JARVIS_HOST") \
+            or os.getenv("FRIDAY_HOST") or DEFAULT_HOST
     raw_port = port if port is not None else (
         os.getenv("JARVIS_PORT") or os.getenv("FRIDAY_PORT")
         or str(DEFAULT_PORT))
-    try:
-        port_int = int(raw_port)
-        if not 1 <= port_int <= 65535:
-            raise ValueError
-    except (TypeError, ValueError):
+    # Never repr/str a huge int port: digit-cap ValueError
+    # would replace the guidance with a crash.
+    _shown = raw_port if isinstance(raw_port, str) \
+        and len(raw_port) <= 32 else type(raw_port).__name__
+    if isinstance(raw_port, bool) or \
+            not isinstance(raw_port, (int, str)):
         raise ValueError(
-            f"JARVIS_PORT={raw_port!r} is not a valid port "
+            f"JARVIS_PORT={_shown!r} is not a valid port "
             f"(1-65535). Unset it to use the default "
             f"{DEFAULT_PORT}, or set JARVIS_PORT={DEFAULT_PORT + 1}.")
-    if not str(host).strip():
+    if isinstance(raw_port, int):
+        port_int = raw_port
+    else:
+        text_port = raw_port.strip()
+        if not text_port.isascii() or not text_port.isdigit() \
+                or len(text_port) > 5:
+            raise ValueError(
+                f"JARVIS_PORT={_shown!r} is not a valid port "
+                f"(1-65535). Unset it to use the default "
+                f"{DEFAULT_PORT}, or set "
+                f"JARVIS_PORT={DEFAULT_PORT + 1}.")
+        port_int = int(text_port)
+    if not 1 <= port_int <= 65535:
+        raise ValueError(
+            f"JARVIS_PORT={_shown!r} is not a valid port "
+            f"(1-65535). Unset it to use the default "
+            f"{DEFAULT_PORT}, or set JARVIS_PORT={DEFAULT_PORT + 1}.")
+    if not isinstance(host, str):
+        # bool/int/bytes hosts are corrupt config, not a
+        # hostname to coerce ("True" bound nothing real).
+        raise ValueError(
+            f"JARVIS_HOST must be text; unset it to use "
+            f"{DEFAULT_HOST}.")
+    host = host.strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]  # bracketed IPv6 literal
+    if len(host) > 253:
+        raise ValueError(
+            f"JARVIS_HOST is too long; unset it to use "
+            f"{DEFAULT_HOST}.")
+    if not host:
         raise ValueError("JARVIS_HOST must not be empty; unset "
                          f"it to use {DEFAULT_HOST}.")
-    return str(host).strip(), port_int
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127
+           or ch in "/\\@?#_%" for ch in host):
+        raise ValueError(
+            "JARVIS_HOST is not a valid host; unset "
+            f"it to use {DEFAULT_HOST}.")
+    if ":" in host:
+        # A colon host must be a real IPv6 literal, not
+        # "not:a:host" / "example.com:8801" garbage that
+        # only fails later at bind time.
+        import ipaddress
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            raise ValueError(
+                "JARVIS_HOST is not a valid host; unset "
+                f"it to use {DEFAULT_HOST}.") from None
+    if ":" not in host and not all(
+            label and len(label) <= 63
+            and not label.startswith("-")
+            and not label.endswith("-")
+            # ASCII LDH labels only (punycode xn-- included):
+            # fullwidth/homoglyph "localhost" spellings are
+            # not the loopback name and must not bind as if
+            # they were a configured hostname.
+            and all(c.isascii() and (c.isalnum() or c == "-")
+                    for c in label)
+            for label in host.split(".")):
+        raise ValueError(
+            "JARVIS_HOST is not a valid host; unset "
+            f"it to use {DEFAULT_HOST}.")
+    if host.lower() == "localhost":
+        host = "localhost"
+    return host, port_int
+
+
+def _is_loopback_host(host) -> bool:
+    """Loopback bind check: the whole 127.0.0.0/8 range and
+    ::1/localhost, not just the exact default strings (a
+    127.0.0.2 bind previously demanded a key as if public,
+    while LOCALHOST was treated as non-loopback)."""
+    host = str(host or "").strip().lower()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if host in _LOOPBACK:
+        return True
+    import ipaddress
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    return addr.is_loopback
 
 
 def kernel_enabled() -> bool:
@@ -76,7 +189,18 @@ def kernel_enabled() -> bool:
                  "FRIDAY_USE_KERNEL_EXECUTION"):
         value = os.getenv(name)
         if value is not None:
-            return value.strip() not in ("0", "false", "no", "")
+            normalized = value.strip().lower()
+            if normalized in ("0", "false", "no", "off", ""):
+                return False
+            if normalized not in ("1", "true", "yes", "on"):
+                # Default-on preserved, but a typo'd rollback
+                # must not silently enable: name the variable.
+                # Never echo the value: a secret pasted into
+                # the wrong variable must not land in logs.
+                print(f"[⚠] {name} value not recognized; "
+                      "kernel stays ON (use 0 to roll back, "
+                      "1 to enable)")
+            return True
     return True
 
 
@@ -96,7 +220,11 @@ def _acquire_instance_lock():
         from friday.daemon.lock import (
             AlreadyRunning, SingleInstanceLock)
         from friday.profile.store import ProfileStore
-        root = os.getenv("JARVIS_PROFILES_ROOT") or None
+        # Explicit profile pin beats a stale profiles root
+        # (same precedence as PanelState).
+        root = None if os.getenv(
+            "JARVIS_PROFILE_DIR", "").strip() else (
+            os.getenv("JARVIS_PROFILES_ROOT") or None)
         store = ProfileStore(Path(root) if root else None)
         slug = store.active_profile() or (
             store.list_profiles() or ["default"])[0]
@@ -107,10 +235,10 @@ def _acquire_instance_lock():
             lock.acquire()
             return lock, ""
         except AlreadyRunning as exc:
-            return None, str(exc)
+            return None, exc_note(exc)
     except Exception as exc:  # lock is best-effort pre-guard;
         # daemon lifespan still enforces single scheduler.
-        return None, f"instance lock unavailable: {exc}"
+        return None, f"instance lock unavailable: {exc_note(exc)}"
 
 
 def _attach(kernel, label, fn):
@@ -121,7 +249,8 @@ def _attach(kernel, label, fn):
         print(f"[✓] Kernel: {label} active")
         return result
     except Exception as exc:  # noqa: BLE001 - degradation boundary
-        print(f"[⚠] Kernel: {label} wiring skipped: {exc!r}")
+        print(f"[⚠] Kernel: {label} wiring skipped: "
+              f"{exc_note(exc)}")
         return None
 
 
@@ -216,7 +345,9 @@ def _build_kernel(panel, singular_memory):
             model_router=panel.router_adapter,
             max_iterations=2,
             kernel=kernel,
-            memory=singular_memory)
+            memory=singular_memory,
+            settings_provider=lambda: dict(
+                panel.profile.settings or {}))
 
     runtime = GoalExecutionRuntime(
         _operator_factory,
@@ -312,7 +443,9 @@ def create_app():
     print(f"[panel] local models: {panel.local_models}")
     print(f"[panel] cloud configured: "
           f"{panel.cloud_client is not None}")
-    print(f"[panel] voice: {panel.voice_components['files']}")
+    voice = getattr(panel, "voice_components", None)
+    print(f"[panel] voice: "
+          f"{voice.get('files') if isinstance(voice, dict) else 'unknown'}")
     print(f"[✓] Memory: profile-scoped "
           f"{panel.memory.counts()} (no global FridayMemory)")
 
@@ -325,7 +458,7 @@ def create_app():
             kernel = _build_kernel(panel, singular_memory)
         except Exception as exc:
             print(f"[⚠] Kernel execution wiring failed, using "
-                  f"conversation/operator path: {exc}")
+                  f"conversation/operator path: {exc_note(exc)}")
             kernel = None
             use_kernel = False
     elif second_instance:
@@ -343,10 +476,13 @@ def create_app():
             allow_legacy_fallback=False,
             use_kernel_execution=use_kernel),
         kernel=kernel,
-        memory=singular_memory)
+        memory=singular_memory,
+        settings_provider=lambda: dict(
+            panel.profile.settings or {}))
     print("[✓] Bridge: JARVIS routing active")
 
-    api_key = os.getenv("REMOTE_API_KEY", "")
+    from friday.placeholder_keys import real_key_or_empty
+    api_key = real_key_or_empty(os.getenv("REMOTE_API_KEY", ""))
     app = create_jarvis_api(
         bridge=bridge,
         memory=singular_memory,
@@ -376,10 +512,15 @@ def start_server(host: str = None, port: int = None):
     # Fail closed on exposure: never bind beyond localhost
     # without a key (checked after .env load, so a key that
     # only lives in .env counts).
-    if host not in _LOOPBACK and not os.getenv("REMOTE_API_KEY", ""):
+    from friday.placeholder_keys import real_key_or_empty
+    if not _is_loopback_host(host) and not real_key_or_empty(
+            os.getenv("REMOTE_API_KEY", "")):
         raise SystemExit(
-            "Refusing to bind non-localhost host without "
-            "REMOTE_API_KEY set. Set REMOTE_API_KEY first.")
+            "Refusing to bind non-localhost host without a "
+            "real REMOTE_API_KEY (a template placeholder does "
+            "not count). Run python packaging/first_run.py "
+            "--no-input to generate one, or set REMOTE_API_KEY "
+            "to a long random value.")
     print("=" * 50)
     print("  JARVIS API Server")
     print("=" * 50)
@@ -390,7 +531,15 @@ def start_server(host: str = None, port: int = None):
     else:
         print("[📖] API docs disabled (set JARVIS_ENABLE_DOCS=1 "
               "to enable /docs)")
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    # Bounded frames/concurrency at the transport too: the
+    # legacy WS lane caps messages at 64 KB in-handler, but
+    # uvicorn's 16 MB default buffered them first.
+    # access_log off: uvicorn's access line includes the full
+    # path+query, and the legacy WS lane still accepts
+    # ?token=<api key> — that key must not land in logs.
+    uvicorn.run(app, host=host, port=port, log_level="info",
+                access_log=False,
+                ws_max_size=65536, limit_concurrency=128)
 
 
 def main(argv=None) -> int:
@@ -405,7 +554,7 @@ def main(argv=None) -> int:
     try:
         host, port = resolve_host_port()
     except ValueError as exc:
-        print(f"JARVIS could not start: {exc}")
+        print(f"JARVIS could not start: {exc_note(exc)}")
         print("Next steps (no code editing): see "
               "docs/QUICKSTART.md.")
         return 2
@@ -422,8 +571,8 @@ def main(argv=None) -> int:
     finally:
         probe.close()
     try:
-        import uvicorn  # noqa: F401
-        from friday.api.routes.panel import PanelState  # noqa: F401
+        import uvicorn  # noqa: F401  dependency probe; start_server re-imports
+        from friday.api.routes.panel import PanelState  # noqa: F401  dependency probe
     except ImportError as exc:
         print(f"JARVIS could not start: a dependency is "
               f"missing ({exc.name or exc}). Install with: pip "
@@ -432,9 +581,10 @@ def main(argv=None) -> int:
               "then run this again.")
         return 2
     print(f"JARVIS panel: http://{host}:{port}/panel")
-    print("First run: finish the wizard, paste a free NVIDIA "
-          "or OpenRouter key in Settings -> Model providers, "
-          "press Test (saved is not green).")
+    print("First run: finish the wizard. A detected local "
+          "chat model needs no key; otherwise paste a free "
+          "NVIDIA or OpenRouter key in the Model providers "
+          "section and press Test (saved is not green).")
     start_server(host=host, port=port)
     return 0
 

@@ -17,6 +17,7 @@ Stdlib only.
 from __future__ import annotations
 
 import hashlib
+import math
 import hmac
 import json
 import secrets as _secrets
@@ -27,9 +28,15 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+from friday.exc_note import exc_note
 
 MAX_PAYLOAD_BYTES = 64 * 1024          # D1 row / Worker body sanity
+MAX_GOAL_CHARS = 2000                  # matches panel QueueCreate cap
 MAX_TTL_SECONDS = 30 * 86400
+MAX_ACTIVE_TASKS = 1000       # queued/executing rows; enqueue refuses beyond
+MAX_TERMINAL_KEPT = 500       # done/failed/expired history retained
+MAX_CLAIM_BATCH = 50          # GUI claims per wake pass
+TERMINAL_STATUSES = ("done", "expired", "conflict", "failed")
 KINDS = ("prepare", "research", "gui")
 # kinds the cloud may finish by itself; gui is prepare-only there
 CLOUD_COMPLETABLE = ("prepare", "research")
@@ -45,10 +52,107 @@ class ConflictError(QueueError):
     """Same idempotency key, different payload."""
 
 
+def _validate_json_value(value: Any, depth: int = 0,
+                         budget: list = None) -> None:
+    """Payloads must be finite, JSON-shaped and bounded.
+
+    NaN/inf hash differently across Python/JS, non-string keys
+    collide after stringification, and deeply nested payloads
+    crash the canonicaliser with RecursionError.
+    """
+    if budget is None:
+        budget = [10000]
+    budget[0] -= 1
+    if budget[0] < 0 or depth > 32:
+        raise QueueError("payload too deeply nested or too large")
+    if value is None or isinstance(value, (str, bool)):
+        if isinstance(value, str) and (len(value) > 65536 or any(
+                0xD800 <= ord(c) <= 0xDFFF for c in value)):
+            # Lone surrogates crash UTF-8 encoding downstream
+            # (hash/body) with a raw UnicodeEncodeError.
+            raise QueueError("payload string too long or malformed")
+        return
+    if isinstance(value, int):
+        if abs(value) > 10 ** 18:
+            raise QueueError("payload integer out of range")
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise QueueError("payload numbers must be finite")
+        return
+    if isinstance(value, dict):
+        if len(value) > 1000:
+            raise QueueError("payload object too large")
+        for key, item in value.items():
+            if not isinstance(key, str) or len(key) > 500 or any(
+                    0xD800 <= ord(c) <= 0xDFFF for c in key):
+                raise QueueError("payload keys must be strings")
+            _validate_json_value(item, depth + 1, budget)
+        return
+    if isinstance(value, (list, tuple)):
+        if len(value) > 1000:
+            raise QueueError("payload list too large")
+        for item in value:
+            _validate_json_value(item, depth + 1, budget)
+        return
+    raise QueueError("payload must be JSON-shaped")
+
+
+def _canonical_json(value: Any) -> str:
+    """Cross-language canonical JSON (mirrored in worker.js).
+
+    Sorted keys, compact separators, integral floats as ints
+    (Python json prints 1.0, JS JSON.stringify prints 1), unicode
+    unescaped. The Worker recomputes payload_hash from this exact
+    form and rejects a supplied hash that does not match, so the
+    definition must not drift between the two implementations;
+    holdout vectors pin it."""
+    if isinstance(value, float) and value.is_integer() \
+            and abs(value) < 1e15:
+        value = int(value)
+    if isinstance(value, dict):
+        items = ",".join(
+            json.dumps(str(k), ensure_ascii=False) + ":"
+            + _canonical_json(value[k]) for k in sorted(value))
+        return "{" + items + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(
+            _canonical_json(v) for v in value) + "]"
+    return json.dumps(value, ensure_ascii=False,
+                      separators=(",", ":"))
+
+
 def payload_hash(goal: str, kind: str, payload: dict) -> str:
+    if not isinstance(goal, str) or not isinstance(kind, str) \
+            or not isinstance(payload, dict) \
+            or len(goal) > MAX_GOAL_CHARS or len(kind) > 64 or any(
+                0xD800 <= ord(c) <= 0xDFFF for c in goal + kind):
+        raise QueueError("goal/kind/payload are malformed")
+    _validate_json_value(payload)
+    body = _canonical_json(
+        {"goal": goal, "kind": kind, "payload": payload})
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _legacy_payload_hash(goal: str, kind: str, payload: dict) -> str:
+    """Pre-canonical definition, accepted only when comparing a
+    hash stored by an older local queue / Worker row, so an
+    upgrade does not manufacture conflicts for existing tasks.
+    Never sent for new tasks."""
     body = json.dumps({"goal": goal, "kind": kind, "payload": payload},
                       sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _finite_number(value):
+    """Finite float or None; huge ints overflow float()."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 @dataclass
@@ -65,16 +169,62 @@ class QueueTask:
     result: str = ""
     attempts: int = 0
     duplicate: bool = False
+    # Lease proof for the claiming executor; never serialised
+    # into status views (to_dict omits it).
+    claim_token: str = ""
 
     def to_dict(self) -> dict:
-        return {"idempotency_key": self.idempotency_key,
-                "goal": self.goal, "kind": self.kind,
-                "payload": self.payload, "status": self.status,
-                "created_at": self.created_at,
-                "expires_at": self.expires_at, "version": self.version,
-                "prepared_result": self.prepared_result,
-                "result": self.result, "attempts": self.attempts,
-                "duplicate": self.duplicate}
+        # Re-typed vs mutation: a payload mutated to carry a
+        # secret/NaN, or duplicate="false", must not
+        # serialise raw. claim_token stays omitted.
+        from friday.secrets_text import redact, redact_obj
+        def _text(value, limit):
+            # Redact before truncating: slicing first split a
+            # secret at the cap and leaked its prefix.
+            return redact(value)[:limit] \
+                if isinstance(value, str) else ""
+        payload = {}
+        if isinstance(self.payload, dict):
+            try:
+                _validate_json_value(self.payload)
+                payload = redact_obj(self.payload)
+            except Exception:
+                payload = {"_withheld": "corrupt payload"}
+        return {
+            "idempotency_key": _text(self.idempotency_key, 128),
+            "goal": _text(self.goal, MAX_GOAL_CHARS),
+            "kind": self.kind if self.kind in KINDS else "gui",
+            "payload": payload,
+            "status": self.status if self.status in STATUSES
+            else "failed",
+            "created_at": _finite_number(self.created_at) or 0.0,
+            "expires_at": _finite_number(self.expires_at) or 0.0,
+            "version": max(1, min(
+                int(_finite_number(self.version) or 1), 10 ** 9)),
+            "prepared_result": _text(self.prepared_result, 8000),
+            "result": _text(self.result, 8000),
+            "attempts": max(0, min(
+                int(_finite_number(self.attempts) or 0), 10 ** 9)),
+            "duplicate": self.duplicate is True}
+
+
+def _bounded_result(value: Any) -> str:
+    """Stored result text: redacted, bounded, honest truncation."""
+    try:
+        text = value if isinstance(value, str) else str(value)
+    except Exception:  # noqa: BLE001 - hostile __str__
+        return "[withheld: result could not be rendered]"
+    if not isinstance(text, str):
+        return "[withheld: result could not be rendered]"
+    was_long = len(text) > 8000
+    try:
+        from friday.secrets_text import redact
+        text = redact(text[:9000])
+    except Exception:
+        text = "[withheld: redaction failed]"
+    if was_long or len(text) > 8000:
+        text = text[:7900] + "\n...[truncated]"
+    return text
 
 
 class LocalQueue:
@@ -92,9 +242,9 @@ class LocalQueue:
         self._conn = self._open()
 
     def _open(self) -> sqlite3.Connection:
-        try:
-            conn = sqlite3.connect(str(self.db_path),
-                                   check_same_thread=False)
+        from friday.sqlite_guard import open_resilient
+
+        def init(conn):
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS tasks ("
@@ -111,46 +261,49 @@ class LocalQueue:
                     "ALTER TABLE tasks ADD COLUMN claimed_at REAL")
             conn.execute("SELECT count(*) FROM tasks").fetchone()
             conn.commit()
-            return conn
-        except sqlite3.DatabaseError:
-            stamp = int(self.clock())
-            bad = self.db_path.with_name(
-                f"cloud-queue.corrupt-{stamp}.db")
-            try:
-                self.db_path.replace(bad)
-                self.quarantined = str(bad)
-            except OSError:
-                self.quarantined = "unmovable"
-            conn = sqlite3.connect(str(self.db_path),
-                                   check_same_thread=False)
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS tasks ("
-                "key TEXT PRIMARY KEY, goal TEXT, kind TEXT, "
-                "payload TEXT, payload_hash TEXT, status TEXT, "
-                "created_at REAL, expires_at REAL, version INTEGER, "
-                "prepared_result TEXT DEFAULT '', "
-                "result TEXT DEFAULT '', attempts INTEGER DEFAULT 0, "
-                "claim_token TEXT DEFAULT '', claimed_at REAL)")
-            conn.commit()
-            return conn
+
+        conn, self.quarantined, self.db_path = open_resilient(
+            self.db_path, init)
+        return conn
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def _now(self) -> float:
+        try:
+            now = float(self.clock())
+        except Exception as exc:
+            raise QueueError(
+                f"queue clock failed: {exc_note(exc)}") from exc
+        if not math.isfinite(now):
+            raise QueueError("queue clock is non-finite")
+        return now
 
     # -- enqueue ------------------------------------------------------
     def enqueue(self, goal: str, *, kind: str = "gui",
                 payload: Optional[dict] = None,
                 idempotency_key: Optional[str] = None,
                 ttl_seconds: float = 7 * 86400) -> QueueTask:
-        goal = (goal or "").strip()
+        if not isinstance(goal, str):
+            raise QueueError("goal must be a string")
+        goal = goal.strip()
+        if any(0xD800 <= ord(c) <= 0xDFFF for c in goal):
+            raise QueueError("goal is malformed")
         if not goal:
             raise QueueError("goal is empty")
+        if len(goal) > MAX_GOAL_CHARS:
+            raise QueueError(
+                f"goal too long (>{MAX_GOAL_CHARS} chars); "
+                "queue a task description and keep big text "
+                "in a local file reference")
         if kind not in KINDS:
             raise QueueError(f"unknown kind: {kind}")
-        payload = payload or {}
+        if payload is None:
+            payload = {}
         if not isinstance(payload, dict):
             raise QueueError("payload must be an object")
+        _validate_json_value(payload)
         from friday.secrets_text import contains_secret, payload_has_secret
         if contains_secret(goal) or payload_has_secret(payload):
             raise QueueError(
@@ -159,31 +312,55 @@ class LocalQueue:
         try:
             body = json.dumps(payload, ensure_ascii=False)
         except (TypeError, ValueError) as exc:
-            raise QueueError(f"payload not JSON-serializable: {exc}")
+            raise QueueError(f"payload not JSON-serializable: {exc_note(exc)}")
         if len(body.encode("utf-8")) + len(goal.encode("utf-8")) \
                 > MAX_PAYLOAD_BYTES:
             raise QueueError(
                 f"payload too large (>{MAX_PAYLOAD_BYTES} bytes); "
                 "store big data locally and queue a reference")
-        if ttl_seconds <= 0 or ttl_seconds > MAX_TTL_SECONDS:
+        if _finite_number(ttl_seconds) is None \
+                or ttl_seconds <= 0 \
+                or ttl_seconds > MAX_TTL_SECONDS:
+            # NaN would make expires_at NaN: never expires, never
+            # pruned. A string would crash the comparison.
             raise QueueError("ttl out of range (1s .. 30d)")
-        key = idempotency_key or uuid.uuid4().hex
-        if len(key) > 128 or not key.strip():
+        key = idempotency_key if idempotency_key is not None \
+            else uuid.uuid4().hex
+        if not isinstance(key, str) or len(key) > 128 \
+                or not key.strip() or any(
+                    ord(c) < 32 or ord(c) == 127
+                    or 0xD800 <= ord(c) <= 0xDFFF for c in key):
             raise QueueError("bad idempotency key")
-        now = self.clock()
+        self.expire_due()
+        now = self._now()
         ph = payload_hash(goal, kind, payload)
         with self._lock:
             row = self._conn.execute(
                 "SELECT payload_hash FROM tasks WHERE key=?",
                 (key,)).fetchone()
             if row:
-                if row[0] != ph:
+                if row[0] not in (ph, _legacy_payload_hash(
+                        goal, kind, payload)):
                     raise ConflictError(
                         "idempotency key already used with a "
                         "different payload")
+                if row[0] != ph:
+                    self._conn.execute(
+                        "UPDATE tasks SET payload_hash=? WHERE key=?",
+                        (ph, key))
+                    self._conn.commit()
                 task = self._get_locked(key)
                 task.duplicate = True
                 return task
+            active = self._conn.execute(
+                "SELECT count(*) FROM tasks WHERE status NOT IN "
+                "('done','expired','conflict','failed')"
+            ).fetchone()[0]
+            if active >= MAX_ACTIVE_TASKS:
+                raise QueueError(
+                    f"queue full ({MAX_ACTIVE_TASKS} active tasks); "
+                    "let queued work finish or expire first")
+            self._prune_terminal_locked()
             self._conn.execute(
                 "INSERT INTO tasks (key,goal,kind,payload,"
                 "payload_hash,status,created_at,expires_at,version,"
@@ -195,12 +372,66 @@ class LocalQueue:
             return self._get_locked(key)
 
     def _row_task(self, row) -> QueueTask:
+        # A corrupt row must not crash list/claim/status: it
+        # surfaces as a failed task with an empty payload.
+        raw_payload = row[3] if isinstance(row[3], str) else ""
+        payload_corrupt = False
+        try:
+            # A corrupt oversized payload column must not be
+            # parsed into an unbounded in-memory/status payload.
+            if len(raw_payload) > MAX_PAYLOAD_BYTES * 2:
+                raise ValueError("payload column too large")
+            def _no_dupes(pairs):
+                obj = {}
+                for k, v in pairs:
+                    if k in obj:
+                        raise ValueError(
+                            "duplicate JSON key in payload")
+                    obj[k] = v
+                return obj
+            payload = json.loads(raw_payload or "{}",
+                                 object_pairs_hook=_no_dupes)
+            if not isinstance(payload, dict):
+                payload = {}
+                payload_corrupt = True
+            else:
+                _validate_json_value(payload)
+        except (ValueError, TypeError, QueueError):
+            payload = {}
+            payload_corrupt = True
+        def _num(value, default=0.0):
+            number = _finite_number(value)
+            return default if number is None else number
+        def _int(value, default=0):
+            number = _finite_number(value)
+            return default if number is None else int(number)
+        status = row[5] if row[5] in STATUSES else "failed"
+        # Corrupt rows fail closed: an empty goal, unknown
+        # kind, or unparseable payload in a live status was
+        # claimable/executable as a fabricated empty task.
+        if status not in TERMINAL_STATUSES and (
+                payload_corrupt
+                or row[2] not in KINDS
+                or not isinstance(row[1], str)
+                or not row[1].strip()):
+            status = "failed"
+        # Corrupt rows are untrusted text: goal/payload/results
+        # reach status views, so redact like a live write would
+        # have screened them.
+        from friday.secrets_text import redact, redact_obj
         return QueueTask(
-            idempotency_key=row[0], goal=row[1], kind=row[2],
-            payload=json.loads(row[3] or "{}"), status=row[5],
-            created_at=row[6], expires_at=row[7], version=row[8],
-            prepared_result=row[9] or "", result=row[10] or "",
-            attempts=row[11] or 0)
+            idempotency_key=str(row[0] or "")[:128],
+            goal=redact(row[1])[:MAX_GOAL_CHARS]
+            if isinstance(row[1], str) else "",
+            kind=row[2] if row[2] in KINDS else "gui",
+            payload=redact_obj(payload), status=status,
+            created_at=_num(row[6]), expires_at=_num(row[7]),
+            version=max(1, _int(row[8], 1)),
+            prepared_result=redact(row[9])[:8000]
+            if isinstance(row[9], str) else "",
+            result=redact(row[10])[:8000]
+            if isinstance(row[10], str) else "",
+            attempts=max(0, _int(row[11], 0)))
 
     _COLS = ("key,goal,kind,payload,payload_hash,status,created_at,"
              "expires_at,version,prepared_result,result,attempts")
@@ -212,41 +443,100 @@ class LocalQueue:
         return self._row_task(row) if row else None
 
     def get(self, key: str) -> Optional[QueueTask]:
+        if not isinstance(key, str) or len(key) > 128:
+            return None
+        self.expire_due()
         with self._lock:
             return self._get_locked(key)
 
-    def list(self, status: Optional[str] = None) -> List[QueueTask]:
+    def _prune_terminal_locked(self) -> int:
+        """Keep only the newest terminal rows (idempotency history
+        is bounded; active work is never pruned)."""
+        cur = self._conn.execute(
+            "DELETE FROM tasks WHERE status IN "
+            "('done','expired','conflict','failed') AND key NOT IN "
+            "(SELECT key FROM tasks WHERE status IN "
+            "('done','expired','conflict','failed') "
+            "ORDER BY created_at DESC LIMIT ?)",
+            (MAX_TERMINAL_KEPT,))
+        self._conn.commit()
+        return cur.rowcount
+
+    def list(self, status: Optional[str] = None,
+             limit: int = MAX_ACTIVE_TASKS + MAX_TERMINAL_KEPT
+             ) -> List[QueueTask]:
+        if _finite_number(limit) is None:
+            limit = MAX_ACTIVE_TASKS + MAX_TERMINAL_KEPT
+        if int(limit) <= 0:
+            return []  # zero/negative asks for nothing
+        limit = max(1, min(int(limit),
+                           MAX_ACTIVE_TASKS + MAX_TERMINAL_KEPT))
+        if status is not None and status not in STATUSES:
+            return []
+        self.expire_due()
         with self._lock:
             if status:
                 rows = self._conn.execute(
                     f"SELECT {self._COLS} FROM tasks WHERE status=? "
-                    "ORDER BY created_at", (status,)).fetchall()
+                    "ORDER BY created_at LIMIT ?",
+                    (status, limit)).fetchall()
             else:
                 rows = self._conn.execute(
                     f"SELECT {self._COLS} FROM tasks "
-                    "ORDER BY created_at").fetchall()
+                    "ORDER BY created_at LIMIT ?",
+                    (limit,)).fetchall()
             return [self._row_task(r) for r in rows]
 
-    def _set(self, key: str, **fields: Any) -> None:
+    _SETTABLE = {"status", "payload_hash", "prepared_result",
+                 "result", "attempts", "version", "claim_token",
+                 "claimed_at", "expires_at"}
+
+    def _set(self, key: str, _expected=None,
+             _expected_token=None, **fields: Any) -> bool:
+        if not fields or any(k not in self._SETTABLE
+                             for k in fields):
+            raise QueueError("refusing to set unknown queue field")
+        if "status" in fields and fields["status"] not in STATUSES:
+            raise QueueError("refusing unknown queue status")
         cols = ", ".join(f"{k}=?" for k in fields)
+        where = "key=?"
+        params = [*fields.values(), key]
+        if _expected:
+            # Conditional transition: a late completion/failure
+            # must not overwrite a terminal state that landed
+            # between the caller's read and this write.
+            marks = ",".join("?" * len(_expected))
+            where += f" AND status IN ({marks})"
+            params.extend(_expected)
+        if _expected_token is not None:
+            where += " AND claim_token=?"
+            params.append(_expected_token)
         with self._lock:
-            self._conn.execute(
-                f"UPDATE tasks SET {cols} WHERE key=?",
-                (*fields.values(), key))
+            cur = self._conn.execute(
+                f"UPDATE tasks SET {cols} WHERE {where}", params)
             self._conn.commit()
+            return cur.rowcount == 1
 
     def expire_due(self) -> int:
-        now = self.clock()
+        now = self._now()
         with self._lock:
             # Executing lease: reclaim after 15 min (crash/approval
             # strand), expire after TTL.
+            # typeof guards: a text/NULL expiry compares greater
+            # than every number in SQLite and would be immortal;
+            # a future claimed_at would never reclaim its lease.
             self._conn.execute(
                 "UPDATE tasks SET status='ready_gui', claim_token='' "
-                "WHERE status='executing' AND claimed_at IS NOT NULL "
-                "AND claimed_at<? AND expires_at>=?",
-                (now - 900, now))
+                "WHERE status='executing' AND (claimed_at IS NULL "
+                "OR typeof(claimed_at) NOT IN ('integer','real') "
+                "OR claimed_at<? OR claimed_at>?) "
+                "AND typeof(expires_at) "
+                "IN ('integer','real') AND expires_at>=?",
+                (now - 900, now + 900, now))
             cur = self._conn.execute(
-                "UPDATE tasks SET status='expired' WHERE expires_at<? "
+                "UPDATE tasks SET status='expired' WHERE "
+                "(typeof(expires_at) NOT IN ('integer','real') "
+                "OR expires_at<?) "
                 "AND status IN ('queued_local','queued_cloud',"
                 "'prepared','ready_gui','executing')", (now,))
             self._conn.commit()
@@ -254,15 +544,29 @@ class LocalQueue:
 
     def status_view(self) -> dict:
         self.expire_due()
-        counts: Dict[str, int] = {}
-        for task in self.list():
-            counts[task.status] = counts.get(task.status, 0) + 1
+        with self._lock:
+            self._prune_terminal_locked()
+            counts: dict = {}
+            for row in self._conn.execute(
+                    "SELECT status, count(*) FROM tasks "
+                    "GROUP BY status"):
+                # Corrupt status strings are untrusted text:
+                # they must not leak verbatim into status.
+                name = row[0] if row[0] in STATUSES else "unknown"
+                counts[name] = counts.get(name, 0) + (
+                    row[1] if isinstance(row[1], int) else 0)
+            rows = self._conn.execute(
+                f"SELECT {self._COLS} FROM tasks "
+                "ORDER BY created_at DESC LIMIT 50").fetchall()
         return {"counts": counts,
-                "tasks": [t.to_dict() for t in self.list()][-50:],
+                "tasks": [self._row_task(r).to_dict()
+                          for r in reversed(rows)],
                 "quarantined_db": self.quarantined}
 
     # -- wake execution (desktop GUI, exactly once) -------------------
     def claim_ready_gui(self, *, allow_local: bool = True) -> List[QueueTask]:
+        # Only exact True may claim locally-queued work.
+        allow_local = allow_local is True
         """Claim prepared GUI tasks for desktop execution. Claiming
         is atomic; a second claim returns nothing for the same task,
         so a wake-sync replay cannot double-execute."""
@@ -274,19 +578,41 @@ class LocalQueue:
                 + ("('ready_gui','prepared','queued_local',"
                    "'queued_cloud')" if allow_local else
                    "('ready_gui','prepared','queued_cloud')")
-                + " AND kind='gui' ORDER BY created_at").fetchall()
+                + " AND kind='gui' AND goal IS NOT NULL "
+                "AND length(trim(goal)) > 0 "
+                "ORDER BY created_at LIMIT ?",
+                (MAX_CLAIM_BATCH,)).fetchall()
             for row in rows:
                 token = uuid.uuid4().hex
                 cur = self._conn.execute(
                     "UPDATE tasks SET status='executing', claimed_at=?, "
                     "claim_token=? WHERE key=? AND status=?",
-                    (self.clock(), token, row[0], row[5]))
+                    (self._now(), token, row[0], row[5]))
                 if cur.rowcount == 1:
                     self._conn.commit()
-                    claimed.append(self._get_locked(row[0]))
+                    task = self._get_locked(row[0])
+                    task.claim_token = token
+                    claimed.append(task)
             return claimed
 
-    def complete(self, key: str, result: str) -> QueueTask:
+    def _check_claim_token(self, key, claim_token):
+        if claim_token is None:
+            return
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT claim_token FROM tasks WHERE key=?",
+                (key,)).fetchone()
+        if not row or not isinstance(claim_token, str) \
+                or row[0] != claim_token:
+            # A stale executor whose lease was reclaimed must
+            # not complete/fail the new execution.
+            raise QueueError("stale claim token")
+
+    def complete(self, key: str, result: str,
+                 claim_token: Optional[str] = None) -> QueueTask:
+        if not isinstance(key, str):
+            raise QueueError("no such task")
+        self._check_claim_token(key, claim_token)
         task = self.get(key)
         if task is None:
             raise QueueError("no such task")
@@ -297,17 +623,42 @@ class LocalQueue:
                                "queued_cloud"):
             raise QueueError(
                 f"cannot complete task in status {task.status}")
-        self._set(key, status="done", result=str(result)[:8000])
+        if not self._set(
+                key, _expected=("executing", "ready_gui",
+                                "prepared", "queued_cloud"),
+                _expected_token=claim_token,
+                status="done", result=_bounded_result(result)):
+            task = self.get(key)
+            if task is not None and task.status == "done":
+                task.duplicate = True
+                return task
+            raise QueueError(
+                "task state changed before completion")
         return self.get(key)
 
-    def fail(self, key: str, detail: str) -> QueueTask:
+    def fail(self, key: str, detail: str,
+             claim_token: Optional[str] = None) -> QueueTask:
+        if not isinstance(key, str):
+            raise QueueError("no such task")
+        self._check_claim_token(key, claim_token)
         task = self.get(key)
         if task is None:
             raise QueueError("no such task")
-        if task.status in ("done", "expired", "failed"):
+        if task.status in TERMINAL_STATUSES:
             task.duplicate = True  # terminal state is immutable
             return task
-        self._set(key, status="failed", result=str(detail)[:8000])
+        if not self._set(
+                key, _expected=tuple(
+                    s for s in STATUSES
+                    if s not in TERMINAL_STATUSES),
+                _expected_token=claim_token,
+                status="failed", result=_bounded_result(detail)):
+            task = self.get(key)
+            if task is not None and \
+                    task.status in TERMINAL_STATUSES:
+                task.duplicate = True
+                return task
+            raise QueueError("task state changed before failure")
         return self.get(key)
 
 
@@ -325,12 +676,41 @@ class RequestSigner:
         self.clock = clock
 
     def sign(self, method: str, path: str, body: bytes) -> Dict[str, str]:
-        ts = str(int(self.clock()))
+        # Canonical fields must not contain the separator:
+        # a newline in device/method/path would let one
+        # signed form be reinterpreted as another.
+        for value in (self.device_id, method, path):
+            if not isinstance(value, str) or not value \
+                    or len(value) > 500 or any(
+                        ord(c) < 32 or ord(c) == 127
+                        for c in value):
+                raise QueueError("signing field is malformed")
+        if not isinstance(body, (bytes, bytearray)):
+            raise QueueError("signing body must be bytes")
+        try:
+            now = float(self.clock())
+        except Exception as exc:
+            raise QueueError(
+                f"signing clock failed: {exc_note(exc)}") from exc
+        if not math.isfinite(now):
+            raise QueueError("signing clock is non-finite")
+        ts = str(int(now))
         nonce = _secrets.token_hex(16)
-        canonical = "\n".join([method.upper(), path, ts, nonce,
-                               hashlib.sha256(body).hexdigest()])
-        secret = self._secret_provider()
-        if not secret:
+        # v2 canonical binds the device id into the signature:
+        # v1 left x-jarvis-device unsigned, so a captured request
+        # could be replayed under another device header inside
+        # the timestamp window. Worker mirrors this exactly;
+        # deploying one side without the other fails closed 401.
+        canonical = "\n".join(
+            ["v2", self.device_id, method.upper(), path, ts, nonce,
+             hashlib.sha256(body).hexdigest()])
+        try:
+            secret = self._secret_provider()
+        except Exception as exc:
+            raise QueueError(
+                f"queue secret unavailable: {exc_note(exc)}"
+            ) from exc
+        if not isinstance(secret, str) or not secret:
             raise QueueError("queue secret not configured")
         sig = hmac.new(secret.encode(), canonical.encode(),
                        hashlib.sha256).hexdigest()
@@ -339,33 +719,12 @@ class RequestSigner:
                 "X-Jarvis-Signature": sig}
 
 
-def verify_signature(secret: str, method: str, path: str, body: bytes,
-                     headers: Dict[str, str], *,
-                     now: float, window_seconds: float = 300,
-                     seen_nonces: Optional[set] = None) -> bool:
-    """Mirror of the Worker check, for tests and any local receiver.
-    Rejects stale timestamps and nonce replay."""
-    try:
-        ts = int(headers["X-Jarvis-Timestamp"])
-        nonce = headers["X-Jarvis-Nonce"]
-        sig = headers["X-Jarvis-Signature"]
-    except (KeyError, ValueError, TypeError):
-        return False
-    if abs(now - ts) > window_seconds or not nonce:
-        return False
-    if seen_nonces is not None:
-        if nonce in seen_nonces:
-            return False
-    canonical = "\n".join([method.upper(), path, str(ts), nonce,
-                           hashlib.sha256(body).hexdigest()])
-    expect = hmac.new(secret.encode(), canonical.encode(),
-                      hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expect, sig):
-        return False
-    if seen_nonces is not None:
-        seen_nonces.add(nonce)
-    return True
-
+def _resp_failed(resp) -> bool:
+    """Canonical verdict (memory.interfaces): explicit
+    failure body beside a success HTTP status."""
+    from friday.memory.interfaces import explicit_failure_payload
+    return isinstance(resp, dict) and \
+        explicit_failure_payload(resp)
 
 # ---------------------------------------------------------------- sync
 class CloudQueueClient:
@@ -387,7 +746,7 @@ class CloudQueueClient:
         return self.transport(method, path, body, headers)
 
     def sync(self) -> dict:
-        if not self.enabled:
+        if self.enabled is not True:
             return {"status": "disabled", "pushed": 0, "pulled": 0,
                     "detail": "cloud queue toggle is off"}
         self.queue.expire_due()
@@ -408,14 +767,49 @@ class CloudQueueClient:
                                 attempts=task.attempts + 1)
                 return {"status": "offline", "pushed": pushed,
                         "pulled": pulled,
-                        "detail": f"offline, kept locally: {exc}"}
-            if status == 409:
-                self.queue._set(task.idempotency_key, status="conflict")
-                conflicts += 1
-            elif status in (200, 201):
+                        "detail": f"offline, kept locally: {exc_note(exc)}"}
+            if isinstance(status, bool) or not isinstance(
+                    status, int):
                 self.queue._set(task.idempotency_key,
-                                status="queued_cloud")
-                pushed += 1
+                                attempts=task.attempts + 1)
+                return {"status": "error", "pushed": pushed,
+                        "pulled": pulled,
+                        "detail": "malformed cloud status; "
+                                  "remaining tasks kept local"}
+            if status in (200, 201) and isinstance(resp, dict) \
+                    and _resp_failed(resp):
+                # HTTP 200 with an explicit failure body is
+                # not proof the cloud stored the task.
+                self.queue._set(task.idempotency_key,
+                                attempts=task.attempts + 1)
+                return {"status": "error", "pushed": pushed,
+                        "pulled": pulled,
+                        "detail": "cloud refused the task; "
+                                  "remaining tasks kept local"}
+            if status in (200, 201) and not isinstance(resp, dict):
+                # A success status with a malformed body is not
+                # proof the cloud stored the task.
+                self.queue._set(task.idempotency_key,
+                                attempts=task.attempts + 1)
+                return {"status": "error", "pushed": pushed,
+                        "pulled": pulled,
+                        "detail": "malformed cloud response; "
+                                  "remaining tasks kept local"}
+            if status == 409:
+                if self.queue._set(
+                        task.idempotency_key,
+                        _expected=("queued_local",),
+                        status="conflict"):
+                    conflicts += 1
+            elif status in (200, 201):
+                # Conditional: a task completed/expired while
+                # the push was in flight must not be resurrected
+                # to queued_cloud for duplicate execution.
+                if self.queue._set(
+                        task.idempotency_key,
+                        _expected=("queued_local",),
+                        status="queued_cloud"):
+                    pushed += 1
             else:
                 self.queue._set(task.idempotency_key,
                                 attempts=task.attempts + 1)
@@ -424,73 +818,194 @@ class CloudQueueClient:
                             "pulled": pulled,
                             "detail": f"cloud {status}; backing off, "
                                       "remaining tasks kept local"}
-        # pull cloud state (prepared research / ready GUI)
-        try:
-            status, resp = self._call(
-                "GET", f"/v1/tasks?device={self.signer.device_id}", {})
-        except Exception as exc:
-            return {"status": "offline", "pushed": pushed, "pulled": 0,
-                    "detail": f"pull offline: {exc}"}
-        if status != 200:
-            return {"status": "error", "pushed": pushed, "pulled": 0,
-                    "detail": f"cloud returned {status}"}
-        if not isinstance(resp, dict) or not isinstance(
-                resp.get("tasks", []), list):
-            return {"status": "error", "pushed": pushed, "pulled": 0,
-                    "detail": "malformed cloud response; local "
+                # Any other refusal (4xx auth/validation) is a
+                # failed push, never a final "ok" sync.
+                return {"status": "error", "pushed": pushed,
+                        "pulled": pulled,
+                        "detail": f"cloud refused push ({status}); "
+                                  "remaining tasks kept local"}
+        # pull cloud state (prepared research / ready GUI),
+        # cursor-paginated: one oldest-100 page permanently
+        # wedged sync once terminal rows filled it.
+        remotes: List[dict] = []
+        cursor = ""
+        seen_cursors = {""}
+        truncated = False
+        for _page in range(100):          # bounded: 100*100 tasks
+            from urllib.parse import quote as _quote
+            path = ("/v1/tasks?device="
+                    + _quote(self.signer.device_id, safe=""))
+            if cursor:
+                path += "&cursor=" + _quote(cursor, safe="")
+            try:
+                status, resp = self._call("GET", path, {})
+            except Exception as exc:
+                return {"status": "offline", "pushed": pushed,
+                        "pulled": 0,
+                        "detail": f"pull offline: {exc_note(exc)}"}
+            if isinstance(status, bool) or not isinstance(
+                    status, int) or status != 200:
+                return {"status": "error", "pushed": pushed,
+                        "pulled": 0,
+                        "detail": "cloud returned "
+                                  f"{status if isinstance(status, int) and not isinstance(status, bool) else 'malformed'}"}
+            if isinstance(resp, dict) and _resp_failed(resp):
+                return {"status": "error", "pushed": pushed,
+                        "pulled": 0,
+                        "detail": "cloud pull refused; local "
+                                  "state untouched"}
+            if not isinstance(resp, dict) or not isinstance(
+                    resp.get("tasks", []), list):
+                return {"status": "error", "pushed": pushed,
+                        "pulled": 0,
+                        "detail": "malformed cloud response; local "
+                                  "state untouched"}
+            page = resp.get("tasks", [])
+            if len(page) > 100 or len(remotes) + len(page) > 10000:
+                return {"status": "error", "pushed": pushed,
+                        "pulled": 0, "truncated": True,
+                        "detail": "cloud page too large; local "
+                                  "state untouched"}
+            remotes.extend(page)
+            raw_cursor = resp.get("next_cursor") or ""
+            if not isinstance(raw_cursor, str) \
+                    or len(raw_cursor) > 500:
+                return {"status": "error", "pushed": pushed,
+                        "pulled": 0,
+                        "detail": "malformed cloud cursor; local "
+                                  "state untouched"}
+            cursor = raw_cursor
+            if not cursor:
+                break
+            if cursor in seen_cursors:
+                truncated = True
+                break
+            seen_cursors.add(cursor)
+        else:
+            truncated = bool(cursor)
+        if truncated:
+            # A repeating/exhausted cursor means the pull is
+            # incomplete: processing a partial page as a full
+            # sync would fabricate completeness.
+            return {"status": "error", "pushed": pushed,
+                    "pulled": 0, "truncated": True,
+                    "detail": "cloud pull truncated; local "
                               "state untouched"}
-        for remote in resp.get("tasks", []):
+        _seen_remote = set()
+        for remote in remotes:
+            if isinstance(remote, dict):
+                _rk = remote.get("idempotency_key")
+                if isinstance(_rk, str) and _rk in _seen_remote:
+                    continue  # duplicate row, not new evidence
+                if isinstance(_rk, str):
+                    _seen_remote.add(_rk)
             if not isinstance(remote, dict):
                 conflicts += 1
                 continue
             key = remote.get("idempotency_key", "")
+            if not isinstance(key, str) or not key \
+                    or len(key) > 128 or any(
+                        ord(c) < 32 or ord(c) == 127 for c in key):
+                conflicts += 1
+                continue
+            # Remote numeric fields are untrusted: malformed
+            # version/expiry is a conflict, never a crash and
+            # never a fabricated state transition.
+            version = remote.get("version", 1)
+            expires = remote.get("expires_at")
+            if isinstance(version, bool) or not isinstance(
+                    version, int) or not 1 <= version <= 10 ** 9:
+                conflicts += 1
+                continue
+            if expires is not None and \
+                    _finite_number(expires) is None:
+                conflicts += 1
+                continue
             local = self.queue.get(key)
             if local is None:
                 # task created while laptop off (e.g. from phone):
                 # adopt it locally, GUI still executes here on wake
                 try:
+                    ttl = MAX_TTL_SECONDS if expires is None else min(
+                        MAX_TTL_SECONDS, max(
+                            60.0, float(expires)
+                            - self.queue._now()))
                     adopted = self.queue.enqueue(
                         remote.get("goal", ""), kind=remote.get(
                             "kind", "gui"),
-                        payload=remote.get("payload") or {},
+                        payload=remote.get("payload")
+                        if isinstance(remote.get("payload"), dict)
+                        else {},
                         idempotency_key=key,
-                        ttl_seconds=min(
-                            MAX_TTL_SECONDS, max(
-                                60.0, float(remote.get(
-                                    "expires_at", 0))
-                                - self.queue.clock())))
+                        ttl_seconds=ttl)
                 except (QueueError, ValueError, TypeError):
                     conflicts += 1
                     continue
                 local = adopted
+            if local.status in TERMINAL_STATUSES or \
+                    local.status == "executing":
+                # Terminal/executing local work is immutable:
+                # a stale or hostile pull (even a hash
+                # mismatch) must not resurrect or overwrite it.
+                continue
             remote_hash = remote.get("payload_hash", "")
             local_hash = payload_hash(local.goal, local.kind,
                                       local.payload)
-            if remote_hash and remote_hash != local_hash:
-                self.queue._set(key, status="conflict")
-                conflicts += 1
+            if not isinstance(remote_hash, str) or not remote_hash \
+                    or remote_hash not in (
+                    local_hash, _legacy_payload_hash(
+                        local.goal, local.kind, local.payload)):
+                if self.queue._set(
+                        key, _expected=("queued_local",
+                                        "queued_cloud",
+                                        "prepared", "ready_gui"),
+                        status="conflict"):
+                    conflicts += 1
                 continue
-            if local.status in ("done", "executing", "expired",
-                                "conflict", "failed"):
-                continue                 # never resurrect finished work
-            if float(remote.get("expires_at", local.expires_at)) \
-                    < self.queue.clock():
-                self.queue._set(key, status="expired")
+            if expires is not None and float(expires) \
+                    < self.queue._now():
+                self.queue._set(
+                    key, _expected=("queued_local", "queued_cloud",
+                                    "prepared", "ready_gui"),
+                    status="expired")
                 continue
-            if int(remote.get("version", 1) or 1) < local.version:
+            if version < local.version:
                 continue  # stale pull must not regress state
             new_status = remote.get("status", local.status)
             if new_status == "done" and local.kind == "gui":
                 # cloud must never claim GUI done; treat as prepared
                 new_status = "ready_gui"
-            if new_status in STATUSES and new_status != "queued_local":
-                self.queue._set(
-                    key, status=new_status,
-                    prepared_result=str(
-                        remote.get("prepared_result", ""))[:8000],
-                    version=max(local.version,
-                                int(remote.get("version", 1))))
-                pulled += 1
+            # The cloud may prepare/ready/fail/expire work; it
+            # may never claim local execution, and done is only
+            # for cloud-completable kinds.
+            allowed = {"queued_cloud", "prepared", "ready_gui",
+                       "expired", "conflict", "failed"}
+            if local.kind in CLOUD_COMPLETABLE:
+                allowed.add("done")
+            if new_status in allowed:
+                # Equal-version stale pulls must not regress a
+                # task (prepared -> queued_cloud) or erase a
+                # prepared result with an empty one.
+                rank = {"queued_cloud": 0, "prepared": 1,
+                        "ready_gui": 2, "done": 3, "failed": 3,
+                        "expired": 3, "conflict": 3}
+                if version == local.version and rank.get(
+                        new_status, 0) < rank.get(local.status, 0):
+                    continue
+                prepared = _bounded_result(
+                    remote.get("prepared_result", ""))
+                if not prepared and local.prepared_result:
+                    prepared = local.prepared_result
+                if self.queue._set(
+                        key, _expected=("queued_local",
+                                        "queued_cloud",
+                                        "prepared", "ready_gui"),
+                        status=new_status,
+                        prepared_result=prepared,
+                        version=max(local.version, version)):
+                    pulled += 1
+            elif new_status != local.status:
+                conflicts += 1
         self.queue.expire_due()
         return {"status": "ok", "pushed": pushed, "pulled": pulled,
                 "conflicts": conflicts}

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import sqlite3
 import threading
 import time
@@ -24,66 +25,374 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 STAGES = ("plan", "execute", "verify", "curate")
 
+_MAX_STATE_CHARS = 100_000
+_MAX_GOAL_CHARS = 4000
+
+
+
+def _canon(value) -> str:
+    """Canonical verdict/key spelling: fullwidth, zero-width,
+    camelCase and separator variants are one identity."""
+    if not isinstance(value, str):
+        return ""
+    import re as _re
+    import unicodedata as _ud
+    text = "".join(ch for ch in _ud.normalize("NFKC", value)
+                   if _ud.category(ch) != "Cf")
+    text = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
+    return _re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+
+
+def _claim_ok(value) -> bool:
+    return value is True or (isinstance(value, int)
+                             and not isinstance(value, bool)
+                             and value == 1) or _canon(value) in (
+                                 "true", "yes", "on", "1", "ok",
+                                 "success", "done", "verified",
+                                 "completed", "passed", "finished",
+                                 "complete")
+
+
+def _flag_set(value) -> bool:
+    if value is None or value is False:
+        return False
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value != 0
+    if isinstance(value, str):
+        return _canon(value) not in (
+            "", "false", "no", "off", "0", "none", "error_free",
+            "no_error", "not_failed", "failure_free")
+    return True
+
+
+_FAILURE_STATUSES = frozenset({
+    "failed", "failure", "error", "denied", "killed",
+    "cancelled", "canceled", "partial", "incomplete", "unknown",
+    "timeout", "timed_out", "refused", "landed_unknown",
+    "needs_approval", "queued", "blocked", "paused",
+    "human_lane", "waiting", "not_completed", "not_done",
+    "pending", "running", "skipped", "unverified",
+    "not_started", "in_progress", "needs_choice", "incomplete",
+    "needs_choice", "awaiting_approval", "approval_needed"})
+
+
+def _record_failure(record) -> bool:
+    """Explicit failure evidence in a verdict record, under any
+    canonical key/status spelling. Benign error_free/error_code=0
+    and author/verification_status fields stay clean."""
+    if not isinstance(record, dict):
+        return True
+    for key, value in list(record.items())[:256]:
+        name = _canon(key)
+        if name in ("error", "errors", "failed", "is_failed", "has_failed",
+                    "truncated", "is_truncated", "landed_unknown",
+                    "needs_approval", "refusal", "refused",
+                    "blocked", "cancelled", "canceled"):
+            if _flag_set(value):
+                return True
+        elif name in ("error_code", "status_code", "http_status",
+                      "code"):
+            if isinstance(value, bool) or value is None:
+                if value is not None:
+                    return True
+            elif isinstance(value, (int, float)):
+                if value not in (0, 200, 201, 202, 204) and not (
+                        name == "code" and value == 0):
+                    # error_code=0 is benign; a bare code is only
+                    # failure evidence when it is an HTTP error.
+                    if name != "code" or value >= 400:
+                        return True
+            elif _canon(value) not in ("", "0", "ok", "success",
+                                       "none", "error_free"):
+                return True
+        elif name == "status":
+            if value is not None and not isinstance(value, str):
+                if isinstance(value, (int, float)) and not isinstance(
+                        value, bool):
+                    if value >= 400:
+                        return True
+                else:
+                    return True
+            elif _canon(value) in _FAILURE_STATUSES:
+                return True
+        elif name in ("ok", "success", "done", "verified",
+                      "completed", "passed", "finished",
+                      "complete", "is_done", "is_complete",
+                      "is_success", "succeeded"):
+            if not _claim_ok(value):
+                return True
+        elif name in ("finish_reason", "finishreason"):
+            if _canon(value) in ("length", "content_filter",
+                                 "error", "max_tokens", "refusal",
+                                 "incomplete", "failed"):
+                return True
+    return False
+
+def _strict_true(value) -> bool:
+    """Only a real True is consent/ok/verified: "false", 1 and
+    other truthy corruptions fail closed."""
+    return value is True
+
+
+def _bounded_text(value, cap: int) -> str:
+    text = value if isinstance(value, str) else ""
+    return _redact(text[:20000])[:cap]
+
+
+def _clean_epoch(value) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    try:
+        epoch = float(value)
+    except OverflowError:
+        return 0.0
+    return epoch if math.isfinite(epoch) and 0 <= epoch <= 4102444800 \
+        else 0.0
+
+
+
+def _redact(text):
+    try:
+        from friday.secrets_text import redact
+        # Bound BEFORE redaction: secret regexes over a
+        # megabyte blob are a self-DoS.
+        return redact(str(text or "")[:20000])
+    except Exception as exc:
+        # Fail closed: unredacted text must never reach the
+        # checkpoint DB because the redactor choked.
+        return f"[redaction unavailable: {type(exc).__name__}]"
+
+
+def _pre_bound(obj, depth=0):
+    if depth > 8:
+        return "[truncated]"
+    if isinstance(obj, str):
+        return obj[:10000]
+    if isinstance(obj, dict):
+        return {str(k)[:128]: _pre_bound(v, depth + 1)
+                for k, v in list(obj.items())[:128]}
+    if isinstance(obj, (list, tuple)):
+        return [_pre_bound(v, depth + 1)
+                for v in list(obj)[:256]]
+    if obj is None or isinstance(obj, bool):
+        return obj
+    if isinstance(obj, int):
+        # 10**100000 serialises to a 100k-digit JSON number
+        # (and crashes int->str limits): bound it honestly.
+        return obj if abs(obj) <= 10 ** 18 else "[huge number]"
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    return str(obj)[:1000]
+
+
+def _bound_truncates(obj, depth=0) -> bool:
+    """True when _pre_bound would drop part of obj. Silent
+    truncation checkpointed as complete state lets resume
+    verify a partial result as the whole thing."""
+    if depth > 8:
+        return True
+    if isinstance(obj, str):
+        return len(obj) > 10000
+    if isinstance(obj, dict):
+        return len(obj) > 128 or any(
+            len(str(k)) > 128 or _bound_truncates(v, depth + 1)
+            for k, v in list(obj.items())[:128])
+    if isinstance(obj, (list, tuple)):
+        return len(obj) > 256 or any(
+            _bound_truncates(v, depth + 1) for v in list(obj)[:256])
+    if isinstance(obj, int) and not isinstance(obj, bool):
+        return abs(obj) > 10 ** 18
+    return False
+
+
+def _redact_obj(obj):
+    try:
+        from friday.secrets_text import redact_obj
+        return redact_obj(_pre_bound(obj))
+    except Exception as exc:
+        return {"redaction_unavailable": type(exc).__name__}
 
 class CheckpointStore:
+    # Terminal/error rows are history, not resume state: keep
+    # the newest slice so brain.db cannot grow for the whole
+    # life of the install. Running rows are never pruned.
+    MAX_HISTORY_ROWS = 200
+    MAX_BATCH = 50
+
     def __init__(self, profile_dir: Path) -> None:
         self.path = Path(profile_dir) / "brain.db"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         from friday.sqlite_guard import quarantine_if_corrupt
         self.quarantined = quarantine_if_corrupt(self.path)
-        self._conn = sqlite3.connect(str(self.path),
-                                     check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute(
-            "CREATE TABLE IF NOT EXISTS agent_tasks ("
-            " id TEXT PRIMARY KEY, goal TEXT, status TEXT, stage TEXT,"
-            " state TEXT, created_at REAL, updated_at REAL)")
-        self._conn.commit()
+        from friday.sqlite_guard import open_resilient
+        def _init(conn):
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS agent_tasks ("
+                " id TEXT PRIMARY KEY, goal TEXT, status TEXT, stage TEXT,"
+                " state TEXT, created_at REAL, updated_at REAL)")
+            conn.commit()
+        self._conn, _q, _p = open_resilient(self.path, _init)
+        self.quarantined = getattr(self, 'quarantined', None) or _q
 
-    def create(self, goal: str) -> str:
-        ref = uuid.uuid4().hex[:12]
+    def create(self, goal: str, ref: str = "") -> str:
+        if not isinstance(ref, str) or len(ref) > 128 \
+                or any(ord(c) < 0x20 or ord(c) == 0x7f
+                       for c in ref):
+            ref = uuid.uuid4().hex[:12]
+        ref = ref.strip() or uuid.uuid4().hex[:12]
         now = time.time()
         with self._lock:
+            # OR IGNORE: two concurrent run_goal() calls with
+            # the same caller id race get()->create(); the loser
+            # must resume the winner's row, not crash or reset
+            # its checkpointed state.
             self._conn.execute(
-                "INSERT INTO agent_tasks VALUES(?,?,?,?,?,?,?)",
-                (ref, goal, "running", "", "{}", now, now))
+                "INSERT OR IGNORE INTO agent_tasks"
+                " VALUES(?,?,?,?,?,?,?)",
+                (ref, _redact(goal)[:4000], "running", "", "{}",
+                 now, now))
             self._conn.commit()
         return ref
 
+    def _prune_history_locked(self) -> None:
+        # Error rows (retry_failed) and all other non-running
+        # rows (history) each keep their newest slice.
+        for where in ("status='error'",
+                      "status NOT IN ('running','error')"):
+            self._conn.execute(
+                "DELETE FROM agent_tasks WHERE " + where +
+                " AND id NOT IN (SELECT id FROM agent_tasks"
+                " WHERE " + where +
+                " ORDER BY updated_at DESC, rowid DESC"
+                " LIMIT ?)", (self.MAX_HISTORY_ROWS,))
+
     def checkpoint(self, ref: str, stage: str, state: Dict[str, Any],
                    status: str = "running") -> None:
+        if not isinstance(ref, str) or not ref.strip() \
+                or len(ref) > 128:
+            # Silent no-op checkpoint = fabricated durability.
+            raise ValueError("checkpoint ref must be bounded text")
+        if not isinstance(state, dict):
+            state = {"_invalid_state": type(state).__name__}
+        stage = stage if isinstance(stage, str) else ""
+        status = status if isinstance(status, str) and status \
+            else "running"
+        if _bound_truncates(state):
+            state = {**state, "_truncated_state": True}
+        encoded = json.dumps(_redact_obj(state), default=str)
+        if len(encoded) > _MAX_STATE_CHARS:
+            # Honest truncation marker, never an unbounded blob
+            # (or a silently half-written state) in brain.db.
+            encoded = json.dumps({
+                "_truncated_state": True,
+                "original_chars": len(encoded)})
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 "UPDATE agent_tasks SET stage=?, state=?, status=?,"
                 " updated_at=? WHERE id=?",
-                (stage, json.dumps(state, default=str), status,
+                (stage[:64], encoded, status[:64],
                  time.time(), ref))
+            if not cur.rowcount:
+                self._conn.rollback()
+                raise ValueError("checkpoint ref does not exist")
+            if status != "running":
+                self._prune_history_locked()
             self._conn.commit()
 
     def get(self, ref: str) -> Optional[dict]:
-        row = self._conn.execute(
-            "SELECT * FROM agent_tasks WHERE id=?", (ref,)).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM agent_tasks WHERE id=?",
+                (ref,)).fetchone()
         if row is None:
             return None
+        raw_state = row["state"] if isinstance(row["state"], str) \
+            else ""
+        def _no_dupes(pairs):
+            obj = {}
+            for k, v in pairs:
+                if k in obj:
+                    # Duplicate JSON keys: last-wins would let a
+                    # planted second "verified":true overwrite
+                    # the real false. Ambiguous = corrupt.
+                    raise ValueError("duplicate checkpoint key")
+                obj[k] = v
+            return obj
         try:
-            state = json.loads(row["state"] or "{}")
+            state = json.loads(raw_state[:_MAX_STATE_CHARS] or "{}",
+                               object_pairs_hook=_no_dupes)
             if not isinstance(state, dict):
-                state = {"_corrupt_state": str(state)[:200]}
+                state = {"_corrupt_state":
+                         _bounded_text(str(state), 200)}
+            else:
+                # Stored state is untrusted on read too: a legacy
+                # or planted row must not echo secrets verbatim.
+                state = _redact_obj(state)
+                if not isinstance(state, dict):
+                    state = {"_corrupt_state": "unreadable"}
         except ValueError:
-            state = {"_corrupt_state": (row["state"] or "")[:200]}
-        return {"id": row["id"], "goal": row["goal"],
-                "status": row["status"], "stage": row["stage"],
-                "state": state,
-                "created_at": row["created_at"],
-                "updated_at": row["updated_at"]}
+            state = {"_corrupt_state":
+                     _bounded_text(raw_state, 200)}
+        return {"id": _bounded_text(row["id"], 128),
+                "goal": _bounded_text(row["goal"], _MAX_GOAL_CHARS),
+                "status": _bounded_text(row["status"], 64),
+                "stage": _bounded_text(row["stage"], 64),
+                "state": _redact_obj(state),
+                "created_at": _clean_epoch(row["created_at"]),
+                "updated_at": _clean_epoch(row["updated_at"])}
 
-    def incomplete(self) -> List[dict]:
-        rows = self._conn.execute(
-            "SELECT id FROM agent_tasks WHERE status='running'"
-            " ORDER BY created_at").fetchall()
+    def incomplete(self, limit: int = MAX_BATCH) -> List[dict]:
+        # Batched: a crash backlog must not load/resume an
+        # unbounded number of goals in one maintenance tick;
+        # the next tick takes the next oldest batch.
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            limit = self.MAX_BATCH
+        limit = max(1, min(self.MAX_BATCH, limit))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id FROM agent_tasks"
+                " WHERE status='running'"
+                " ORDER BY created_at, rowid LIMIT ?",
+                (limit,)).fetchall()
         return [self.get(r["id"]) for r in rows]  # type: ignore[misc]
+
+
+class _CrossLoopLock:
+    """Async context manager over a threading.Lock.
+
+    Acquisition parks a threadpool thread, never the event loop,
+    and the lock itself has no loop affinity, so concurrent
+    run_goal() calls on different asyncio.run() loops (one per
+    panel task thread) serialise instead of raising
+    "bound to a different event loop".  Cancellation while
+    waiting releases the lock when the parked acquire lands, so
+    a cancelled waiter can never leak the GUI."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    async def __aenter__(self) -> "_CrossLoopLock":
+        acquire = asyncio.ensure_future(
+            asyncio.to_thread(self._lock.acquire))
+        try:
+            await asyncio.shield(acquire)
+        except BaseException:
+            def _release_if_acquired(fut) -> None:
+                if not fut.cancelled() and fut.exception() is None:
+                    self._lock.release()
+            acquire.add_done_callback(_release_if_acquired)
+            raise
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        self._lock.release()
+
+    @property
+    def locked(self) -> bool:
+        return self._lock.locked()
 
 
 class AgentRuntime:
@@ -114,50 +423,153 @@ class AgentRuntime:
         # Without it a failed verification is honestly unverified,
         # never silently retried with the same plan.
         self.replanner = replanner
-        self._gui_lock = asyncio.Lock()   # one pair of hands
+        # One pair of hands, across every event loop: the panel
+        # runs each goal via asyncio.run() on its own worker
+        # thread, so an asyncio.Lock here binds to whichever loop
+        # first waits on it and every later goal on a fresh loop
+        # dies with "bound to a different event loop" (smoke
+        # cleanup "Pause any music").  A threading lock acquired
+        # off-loop serialises GUI work across loops AND threads.
+        self._gui_lock = _CrossLoopLock()
 
     @staticmethod
     def _default_verify(plan: Dict[str, Any],
                         result: Dict[str, Any]) -> bool:
-        """Evidence, not hope: ok flag plus per-step evidence."""
-        if not result.get("ok"):
+        """Evidence, not hope: strict ok flag plus per-step
+        evidence. Corrupt shapes ("false", 1, a string of steps)
+        are unverified, never truthy-coerced into done."""
+        if not isinstance(result, dict) \
+                or not _strict_true(result.get("ok")):
             return False
-        steps = result.get("steps") or []
-        return all(s.get("ok") for s in steps) if steps else True
+        # Explicit failure evidence beats ok=True: a failed/
+        # error status, an error message, or failed/truncated/
+        # landed-unknown flags are never verified done.
+        if _record_failure(result):
+            return False
+        steps = result.get("steps")
+        if steps is None or steps == []:
+            return True
+        if not isinstance(steps, list):
+            return False
+        for step in steps:
+            if not isinstance(step, dict):
+                return False
+            if _strict_true(step.get("optional")):
+                continue  # pinned: optional steps may fail
+            if not _strict_true(step.get("ok")) \
+                    or _record_failure(step):
+                return False
+        return True
 
     async def run_goal(self, goal: str,
                        task_id: Optional[str] = None) -> dict:
+        # A caller-supplied id (the panel task/progress id) is the
+        # one identity for this work everywhere; create its
+        # checkpoint row under that id instead of minting a
+        # second task the UI then shows as a duplicate.
+        goal = goal if isinstance(goal, str) else ""
+        if task_id is not None and (
+                not isinstance(task_id, str) or len(task_id) > 128):
+            task_id = None
+        existing = self.store.get(task_id) if task_id else None
+        if existing is not None and goal.strip() \
+                and existing.get("goal", "").strip() \
+                and _redact(goal)[:4000] != existing["goal"]:
+            # Same id, different goal: the old checkpoint is
+            # not evidence this goal ran.
+            return {"id": task_id, "goal": _redact(goal)[:4000],
+                    "status": "stranded",
+                    "detail": "task id already belongs to a "
+                              "different goal; not reusing it",
+                    "verified": False, "state": {}}
         ref = task_id or self.store.create(goal)
+        if task_id and existing is None:
+            self.store.create(goal, ref=ref)
         state: Dict[str, Any] = {}
-        existing = self.store.get(ref)
         if existing and existing["state"]:
             state = existing["state"]     # resume: keep finished stages
+        if ("_truncated_state" in state
+                and state.get("_truncated_state") is not False) \
+                or "_corrupt_state" in state \
+                or ("_execute_started" in state
+                    and "result" not in state
+                    # A cleanly-checkpointed error is an
+                    # explicit-retry surface, not landed-unknown.
+                    and not (existing
+                             and existing.get("status") == "error")):
+            # Landed-unknown: the checkpoint cannot prove what
+            # already ran, so re-executing could duplicate it.
+            return {"id": ref, "goal": _redact(goal)[:4000], "status": "stranded",
+                    "detail": "checkpoint state incomplete; "
+                              "not blindly re-run",
+                    "verified": False, "state": _redact_obj(state)}
+        # Corrupt resumed flags fail closed: a stored "false"/1
+        # verified/replanned/curated is recomputed, not trusted.
+        if "verified" in state \
+                and not isinstance(state["verified"], bool):
+            del state["verified"]
+        for flag in ("replanned", "curated"):
+            if flag in state and not isinstance(state[flag], bool):
+                # Unknown whether it already happened: assume
+                # it did rather than duplicating side effects.
+                state[flag] = True
+        for key in ("plan", "result"):
+            if key in state and not isinstance(state[key], dict):
+                del state[key]
+                state.pop("verified", None)
+        if state.get("verified") is True \
+                and isinstance(state.get("result"), dict) \
+                and not self._default_verify(
+                    state.get("plan") if isinstance(
+                        state.get("plan"), dict) else {},
+                    state["result"]):
+            # A checkpointed verified=True beside a failed/
+            # unfinished result is contradictory evidence,
+            # not done: recompute, never trust the flag alone.
+            state["verified"] = False
 
         try:
             if "plan" not in state:
                 state["plan"] = await self.planner(goal)
+                if not isinstance(state["plan"], dict):
+                    raise TypeError("planner returned non-dict plan")
                 self.store.checkpoint(ref, "plan", state)
             if "result" not in state:
+                # Intent checkpoint BEFORE side effects: a crash
+                # during execute is landed-unknown, and resume
+                # must strand it rather than duplicate the work.
+                state["_execute_started"] = True
+                self.store.checkpoint(ref, "plan", state)
                 async with self._gui_lock:   # GUI serialised, always
                     state["result"] = await self.executor(state["plan"])
+                if not isinstance(state["result"], dict):
+                    raise TypeError("executor returned non-dict result")
+                state.pop("_execute_started", None)
                 self.store.checkpoint(ref, "execute", state)
             if "verified" not in state:
-                state["verified"] = bool(
+                state["verified"] = _strict_true(
                     self.verifier(state["plan"], state["result"]))
                 self.store.checkpoint(ref, "verify", state)
             if not state["verified"] and self.replanner is not None \
-                    and not state.get("replanned"):
+                    and state.get("replanned") is not True:
                 # One replan with the failure evidence, then
                 # re-execute + re-verify. Bounded: no loop.
                 state["replanned"] = True
                 state["plan"] = await self.replanner(
                     goal, state["plan"], state["result"])
+                if not isinstance(state["plan"], dict):
+                    raise TypeError("replanner returned non-dict plan")
+                state.pop("result", None)
+                state["_execute_started"] = True
                 self.store.checkpoint(ref, "plan", state)
                 async with self._gui_lock:
                     state["result"] = await self.executor(
                         state["plan"])
+                if not isinstance(state["result"], dict):
+                    raise TypeError("executor returned non-dict result")
+                state.pop("_execute_started", None)
                 self.store.checkpoint(ref, "execute", state)
-                state["verified"] = bool(
+                state["verified"] = _strict_true(
                     self.verifier(state["plan"], state["result"]))
                 self.store.checkpoint(ref, "verify", state)
             if "curated" not in state:
@@ -168,13 +580,36 @@ class AgentRuntime:
         except Exception as exc:
             self.store.checkpoint(ref, state.get("_stage", ""),
                                   state, status="error")
-            return {"id": ref, "goal": goal, "status": "error",
-                    "detail": f"{type(exc).__name__}: {exc}",
-                    "state": state}
-        status = "done" if state["verified"] else "unverified"
+            from friday.exc_note import exc_note
+            return {"id": ref, "goal": _redact(goal)[:4000], "status": "error",
+                    "detail": exc_note(exc),
+                    "state": _redact_obj(state)}
+        # A failed execution is a failure, not "unverified": the
+        # text20 smoke showed one progress card "unverified" and
+        # a duplicate "error" for the same empty plan because
+        # every unverified outcome collapsed to one status here.
+        # "unverified" is reserved for work that ran but whose
+        # evidence did not prove the outcome.
+        result = state.get("result")             if isinstance(state.get("result"), dict) else {}
+        result_status = _canon(result.get("status"))
+        if state.get("verified") is True:
+            status = "done"
+        elif result_status in ("failed", "error", "denied",
+                               "killed", "needs_approval",
+                               "needs_choice", "queued"):
+            status = result_status
+        else:
+            status = "unverified"
+        plan_obj = state.get("plan") \
+            if isinstance(state.get("plan"), dict) else {}
+        detail = _bounded_text(
+            result.get("detail") or plan_obj.get("rationale")
+            or status, 1000) or status
         self.store.checkpoint(ref, "curate", state, status=status)
-        return {"id": ref, "goal": goal, "status": status,
-                "verified": state["verified"], "state": state}
+        return {"id": ref, "goal": _redact(goal)[:4000], "status": status,
+                "detail": detail,
+                "verified": state.get("verified") is True,
+                "state": _redact_obj(state)}
 
     async def resume_incomplete(self) -> List[dict]:
         """After a crash/sleep: finish what was started, in order.
@@ -184,8 +619,14 @@ class AgentRuntime:
         side effects, so it is reported stranded, not re-run."""
         results = []
         for task in self.store.incomplete():
-            if task.get("stage") not in STAGES or \
-                    "_corrupt_state" in (task.get("state") or {}):
+            task_state = task.get("state") or {}
+            if (task.get("stage") not in STAGES
+                    or "_corrupt_state" in task_state
+                    or ("_truncated_state" in task_state
+                        and task_state.get("_truncated_state")
+                        is not False)
+                    or ("_execute_started" in task_state
+                        and "result" not in task_state)):
                 results.append({
                     "id": task["id"], "goal": task["goal"],
                     "status": "stranded",
@@ -200,9 +641,11 @@ class AgentRuntime:
         """Explicit opt-in retry of error tasks. resume_incomplete
         deliberately only resumes 'running' (crash/sleep), never
         auto-retries a task that already failed cleanly."""
-        rows = self.store._conn.execute(
-            "SELECT id FROM agent_tasks WHERE status='error'"
-            " ORDER BY created_at").fetchall()
+        with self.store._lock:
+            rows = self.store._conn.execute(
+                "SELECT id FROM agent_tasks WHERE status='error'"
+                " ORDER BY created_at, rowid LIMIT ?",
+                (CheckpointStore.MAX_BATCH,)).fetchall()
         results = []
         for row in rows:
             task = self.store.get(row["id"])
@@ -219,17 +662,63 @@ class AgentRuntime:
         """Reading fans out; only GUI hands are serialised.
         Bounded fan-out + per-query timeout: unbounded gather
         against free-tier quotas is how JARVIS rate-limits
-        itself into silence."""
-        semaphore = asyncio.Semaphore(max(1, max_parallel))
+        itself into silence.
 
-        async def bounded(query: str):
-            async with semaphore:
-                return await asyncio.wait_for(
-                    researcher(query), timeout=timeout_s)
+        A fixed worker pool pulls query indices instead of
+        creating one asyncio task per query behind a semaphore
+        (measured: 5,000 queries = 5,001 live tasks and ~4.8s
+        of scheduler churn for instant researchers). Excess
+        queries beyond the cap get an explicit error entry in
+        place, preserving result order/length."""
+        import math
+        if isinstance(queries, (str, bytes)) or queries is None:
+            raise TypeError("queries must be a list of strings")
+        workers = max_parallel if isinstance(max_parallel, int) \
+            and not isinstance(max_parallel, bool) else 4
+        workers = max(1, min(16, workers))
+        try:
+            timeout = float(timeout_s) if isinstance(
+                timeout_s, (int, float)) and not isinstance(
+                timeout_s, bool) else 60.0
+        except OverflowError:
+            timeout = 60.0
+        if not math.isfinite(timeout) or timeout <= 0:
+            timeout = 60.0
+        timeout = min(timeout, 3600.0)
+        # Cap materialisation: a generator must not be drained
+        # unboundedly just to report per-query budget errors.
+        _src = queries
+        queries = []
+        for _q in _src:
+            queries.append(_q)
+            if len(queries) > 10000:
+                break
+        max_queries = 256
+        results: List[Any] = [None] * len(queries)
+        for i in range(max_queries, len(queries)):
+            results[i] = {
+                "error": "research query budget exceeded "
+                         f"({max_queries} per call); not run"}
+        runnable = min(len(queries), max_queries)
+        if not runnable:
+            return results
+        next_index = 0
 
-        results = await asyncio.gather(
-            *(bounded(q) for q in queries),
-            return_exceptions=True)
-        return [{"error": f"{type(r).__name__}: {r}"}
-                if isinstance(r, BaseException) else r
-                for r in results]
+        async def worker() -> None:
+            nonlocal next_index
+            while next_index < runnable:
+                index = next_index
+                next_index += 1
+                try:
+                    results[index] = await asyncio.wait_for(
+                        researcher(queries[index]),
+                        timeout=timeout)
+                except asyncio.CancelledError:
+                    raise
+                except BaseException as exc:
+                    from friday.exc_note import exc_note
+                    results[index] = {"error": exc_note(exc)}
+
+        await asyncio.gather(*(
+            worker() for _ in range(min(workers, runnable))))
+        return results

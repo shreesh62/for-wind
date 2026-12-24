@@ -22,21 +22,28 @@ quietly billing someone.
 from __future__ import annotations
 
 import asyncio
-import sqlite3
+import math
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Dict, Optional
 
-from friday.models.router import (
-    ModelCapability,
-    ModelInfo,
-    ModelResponse,
-    ModelRouter,
-)
+from friday.models.router import ModelCapability, ModelResponse, ModelRouter
 from friday.profile.model import Profile
+from friday.exc_note import exc_note
+
+
+def _is_finite_number(value) -> bool:
+    """math.isfinite that survives huge ints (10**400 raises
+    OverflowError in float conversion, crashing the caller)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 class PrivacyClass(str, Enum):
@@ -48,25 +55,179 @@ class QuotaExceeded(RuntimeError):
     pass
 
 
+class BrainSlotError(RuntimeError):
+    """A brain.* provider/model pin cannot be honoured.
+
+    Typed so callers can distinguish "your explicit pin is not
+    configured/keyed/allowed" from a generic model failure.
+    ``kind`` is one of provider_refused,
+    provider_not_configured, pinned_route_failed. The pin is
+    never silently substituted with another provider/model.
+    """
+
+    def __init__(self, message: str, *, kind: str,
+                 privacy: str = "", provider: str = "",
+                 model: str = "") -> None:
+        from friday.secrets_text import redact as _redact
+        def _field(v, cap=256):
+            return _redact(v[:20000])[:cap] if isinstance(v, str) else ""
+        super().__init__(_field(message, 1000))
+        self.kind = _field(kind, 64)
+        self.privacy = _field(privacy, 64)
+        self.provider = _field(provider, 128)
+        self.model = _field(model, 256)
+
+
+# Registry defaults for the two slots. A slot still at its
+# default whose provider is not configured/keyed falls back to
+# privacy-gated auto-routing (available free NVIDIA/OpenRouter
+# for public; personal-eligible providers only for personal,
+# data_collection=deny preserved) instead of failing the
+# planner. Any other provider value -- or a pinned model -- is
+# an explicit choice and is honoured strictly or errors typed.
+DEFAULT_SLOT_PROVIDER = {
+    PrivacyClass.PERSONAL: "local",
+    PrivacyClass.PUBLIC: "gemini",
+}
+
+
 _PERSONAL_HINTS = (
     "email", "gmail", "inbox", "password", "whatsapp", "message",
     "my file", "my download", "my document", "my photo", "bank",
     "payment", "pay ", "address", "phone", "calendar", "appointment",
     "my account", "login", "otp", "invoice", "salary", "medical",
 )
+# Public only for clearly public research shapes. A bare "what
+# is" is NOT enough: "what is the deadline / wifi password /
+# salary" is dictated personal content without a possessive.
 _PUBLIC_HINTS = (
-    "research", "what is", "who is", "news", "weather", "translate",
-    "explain", "summarise this article", "summarize this article",
-    "compare", "history of", "meaning of",
+    "research", "news", "weather", "translate", "explain",
+    "summarise this article", "summarize this article",
+    "compare", "history of", "meaning of", "what is a ",
+    "what is an ", "who was ", "when was ", "how does ",
+    "how do ", "why is ", "why does ",
 )
 
 
 def classify_privacy(goal: str) -> PrivacyClass:
-    """Safe default: personal unless clearly public research."""
+    """Safe default: personal unless clearly public research.
+
+    Shares the answer-lane classifier so dictated personal
+    content without a possessive ("exam kab hai", "ghar ka
+    address", "kal meeting hai") can never route public here
+    while routing personal there, or vice versa.
+    """
+    if not isinstance(goal, str) or not goal.strip():
+        return PrivacyClass.PERSONAL
+    if len(goal) > 250000:
+        return PrivacyClass.PERSONAL
+    # Normalise before hint scans: zero-width/fullwidth
+    # spellings ("em\u200bail", fullwidth letters) are the
+    # same personal surface, not a public research shape.
+    import unicodedata as _ud
+    goal = "".join(
+        ch for ch in _ud.normalize("NFKC", goal)
+        if _ud.category(ch) != "Cf")
+    # Prefix for the shared classifier, but secret/personal
+    # scans below see the whole goal: a public hint in the
+    # prefix must not classify a personal tail (pinned:
+    # huge plain research stays public).
+    full_goal = goal
+    goal = goal[:8000]
+    from friday.conversation.answers import is_personal_question
+    if is_personal_question(goal):
+        return PrivacyClass.PERSONAL
+    # Secret/personal CONTENT inside a how-to shape is still
+    # personal: "how do I change my password, it is <value>"
+    # must not ride the generic how-to public path below.
+    import re as _re0
+    try:
+        from friday.secrets_text import contains_secret
+        if contains_secret(goal):
+            return PrivacyClass.PERSONAL
+    except Exception:
+        return PrivacyClass.PERSONAL  # checker failure is not clean
+    if _re0.search(
+            r"\b(password|passwd|otp|pin|secret|token|api[\s_-]?key|"
+            r"verification code)\b[^.]{0,40}?\b(is|hai|:|=)\s*\S{3,}",
+            goal, _re0.I) or _re0.search(
+            r"\b(password|otp|secret|token)\b[^.]{0,60}?"
+            r"\bit is\s+\S{3,}", goal, _re0.I) or _re0.search(
+            r"[\w.+-]+@[\w-]+\.[\w.]+", goal) or _re0.search(
+            r"\b\d{10,}\b", goal) or any(
+            sum(ch.isdigit() for ch in m.group(0)) >= 10
+            for m in _re0.finditer(
+                r"\b\d{2,}(?:[ ./-]\d{2,}){1,}\b|\b(?:\d[ .-]){9,}\d\b", goal)):
+        # Grouped digit runs (phone/Aadhaar/card shapes with
+        # spaces or dashes) are personal content too.
+        return PrivacyClass.PERSONAL
+    # Tail beyond the inspected prefix: substring scan plus
+    # bounded overlapping chunks through the secret checker
+    # and digit-run scan. A phone number or key shape in the
+    # tail is personal content exactly as in the prefix;
+    # chunking keeps secret regexes off one huge word.
+    if len(full_goal) > len(goal):
+        tail = full_goal[len(goal):]
+        tail_low = tail.lower()
+        if any(h in tail_low for h in _PERSONAL_HINTS) or any(
+                w in tail_low for w in ("password", "passwd", "otp",
+                                        "secret", "token", "api key",
+                                        "api_key", "@")):
+            return PrivacyClass.PERSONAL
+        if _re0.search(r"\b\d{10,}\b", tail) or any(
+                sum(ch.isdigit() for ch in m.group(0)) >= 10
+                for m in _re0.finditer(
+                    r"\b\d{2,}(?:[ ./-]\d{2,}){1,}\b|\b(?:\d[ .-]){9,}\d\b", tail)):
+            return PrivacyClass.PERSONAL
+        try:
+            from friday.secrets_text import contains_secret as _cs
+            for _i in range(0, len(tail), 7000):
+                if _cs(tail[_i:_i + 8000]):
+                    return PrivacyClass.PERSONAL
+        except Exception:
+            return PrivacyClass.PERSONAL
     text = " " + goal.strip().lower() + " "
     if any(h in text for h in _PERSONAL_HINTS):
+        # Generic how-to about a personal-domain topic ("how do
+        # I write an email", "how to change a password") carries
+        # no personal content; the classifier above already
+        # cleared it. Anything else mentioning these surfaces is
+        # treated as touching the user's accounts/data.
+        if any(h in text for h in ("how do", "how to", "kaise",
+                                   "kasa", "kashi")):
+            # But "how do I read my inbox / latest message"
+            # asks for the user's own content, not a generic
+            # procedure: possessive + account-content surface
+            # (or latest/recent/unread) stays personal.
+            possessive = any(w in text for w in (
+                " my ", " mera ", " meri ", " maza ", " majha "))
+            content_surface = any(h in text for h in (
+                "email", "gmail", "inbox", "whatsapp", "message",
+                "calendar", "bank", "payment", "invoice",
+                "salary", "medical", "photo", "document",
+                "file", "latest", "recent", "unread", "phone",
+                "address", "account", "password", "otp", "login",
+                "appointment", "download", "home"))
+            if possessive and content_surface:
+                return PrivacyClass.PERSONAL
+            return PrivacyClass.PUBLIC
         return PrivacyClass.PERSONAL
     if any(h in text for h in _PUBLIC_HINTS):
+        return PrivacyClass.PUBLIC
+    # The shared classifier already cleared personal content;
+    # a remaining question/research shape is public factual
+    # routing ("world cup kab hai", "aakash nila ka asta",
+    # "laptop slow hai kya karu"). Non-question goals keep the
+    # personal default ("do the thing", "open chrome").
+    import re as _re
+    if _re.search(
+            r"\b(what|why|how|who|when|where|which|explain|"
+            r"define|translate|research|compare|tell me|joke|"
+            r"news|weather|mausam|score|kya|kaise|kab|kyun|kyu|"
+            r"kasa|kashi|kevha|kay|ka asta|ka ahe|hoti hai|"
+            r"hota hai|mhanje)\b", text) or _re.search(
+            r"(क्या|कैसे|कब|क्यों|केव्हा|काय|कसे|कशी|म्हणजे|"
+            r"चुटकुला|जोक)", text):
         return PrivacyClass.PUBLIC
     return PrivacyClass.PERSONAL
 
@@ -77,23 +238,137 @@ class ProviderSlot:
     provider: str                 # registered provider name
     daily_quota: int = 200        # requests/day, free-tier envelope
     model: str = ""               # empty = router picks best
+    # True when brain.*_provider was present in profile
+    # settings (an explicit choice, even if it equals the
+    # default value): honoured strictly, never auto-fallback.
+    explicit: bool = False
+
+    def __post_init__(self):
+        # Corrupt slot fields fail closed, never truthy-coerce:
+        # explicit="false" is not an explicit pin, a NaN quota
+        # is not an unlimited one, a dict provider is not a name.
+        privacy = self.privacy
+        if isinstance(privacy, str) and not isinstance(
+                privacy, PrivacyClass):
+            try:
+                privacy = PrivacyClass(privacy.strip().lower())
+            except ValueError:
+                privacy = PrivacyClass.PERSONAL
+        elif not isinstance(privacy, PrivacyClass):
+            privacy = PrivacyClass.PERSONAL
+        object.__setattr__(self, "privacy", privacy)
+        import unicodedata as _ud
+        def _fold(v, cap, lower=False):
+            if not isinstance(v, str):
+                return ""
+            text = "".join(
+                ch for ch in _ud.normalize("NFKC", v.strip())
+                if _ud.category(ch) != "Cf")
+            return (text.lower() if lower else text)[:cap]
+        object.__setattr__(self, "provider",
+                           _fold(self.provider, 128, lower=True))
+        object.__setattr__(self, "model",
+                           _fold(self.model, 256))
+        object.__setattr__(self, "daily_quota",
+                           _quota_value(self.daily_quota, 200))
+        object.__setattr__(self, "explicit",
+                           self.explicit is True)
+
+
+    def __repr__(self) -> str:
+        from friday.secrets_text import redact as _redact
+        return (f"ProviderSlot(privacy={self.privacy!r}, "
+                f"provider={_redact(str(self.provider))[:128]!r}, "
+                f"model={_redact(str(self.model))[:256]!r}, "
+                f"daily_quota={self.daily_quota!r}, "
+                f"explicit={self.explicit is True!r})")
+
+
+# Every brain.* registry key, named literally so the settings
+# audit can see the consumer and a renamed registry key breaks
+# loudly here instead of silently unwiring a slot. (Building
+# these keys by f-string is what made brain.personal_daily_quota
+# look like a dead toggle after the brain-wiring commit.)
+SLOT_SETTING_KEYS = {
+    PrivacyClass.PERSONAL: {
+        "provider": "brain.personal_provider",
+        "model": "brain.personal_model",
+        "daily_quota": "brain.personal_daily_quota",
+    },
+    PrivacyClass.PUBLIC: {
+        "provider": "brain.public_provider",
+        "model": "brain.public_model",
+        "daily_quota": "brain.public_daily_quota",
+    },
+}
+_SLOT_QUOTA_DEFAULT = {
+    PrivacyClass.PERSONAL: 200,
+    PrivacyClass.PUBLIC: 500,
+}
+
+
+def _quota_value(raw: Any, default: int) -> int:
+    """Registry-valid quota (int, 1..100000) or the default.
+
+    A corrupt saved value (string, bool, float, out of range)
+    must not crash the planner or silently disable/expand the
+    cap: the settings surface already reports it invalid and
+    shows the default, so the consumer uses that same default.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return default
+    if raw < 1 or raw > 100000:
+        return default
+    return raw
 
 
 def slots_from_profile(profile: Profile) -> Dict[PrivacyClass, ProviderSlot]:
-    s = profile.settings or {}
+    s = getattr(profile, "settings", None)
+    if not isinstance(s, dict):
+        s = {}
+
+    def _lookup(wanted):
+        # Canonical setting-key identity: a camelCase/fullwidth
+        # pin is still an explicit pin, never auto-route past it.
+        import re as _re
+        import unicodedata as _ud
+        def _fold(k):
+            if not isinstance(k, str):
+                return ""
+            text = "".join(
+                ch for ch in _ud.normalize("NFKC", k)
+                if _ud.category(ch) != "Cf")
+            text = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
+            return _re.sub(r"[^a-z0-9]+", "_",
+                           text.lower()).strip("_")
+        target = _fold(wanted)
+        for k, v in s.items():
+            if _fold(k) == target:
+                return True, v
+        return False, None
+
+    def _slot(privacy: PrivacyClass):
+        keys = SLOT_SETTING_KEYS[privacy]
+        present, raw_provider = _lookup(keys["provider"])
+        if not present:
+            raw_provider = DEFAULT_SLOT_PROVIDER[privacy]
+        provider = raw_provider.strip().lower()[:128] \
+            if isinstance(raw_provider, str) else ""
+        _mp, raw_model = _lookup(keys["model"])
+        model = raw_model.strip()[:256] \
+            if isinstance(raw_model, str) else ""
+        _qp, raw_quota = _lookup(keys["daily_quota"])
+        return ProviderSlot(
+            privacy, provider,
+            _quota_value(raw_quota,
+                         _SLOT_QUOTA_DEFAULT[privacy]),
+            model,
+            explicit=present,
+        )
+
     return {
-        PrivacyClass.PERSONAL: ProviderSlot(
-            PrivacyClass.PERSONAL,
-            str(s.get("brain.personal_provider", "local")),
-            int(s.get("brain.personal_daily_quota", 200)),
-            str(s.get("brain.personal_model", "")),
-        ),
-        PrivacyClass.PUBLIC: ProviderSlot(
-            PrivacyClass.PUBLIC,
-            str(s.get("brain.public_provider", "gemini")),
-            int(s.get("brain.public_daily_quota", 500)),
-            str(s.get("brain.public_model", "")),
-        ),
+        PrivacyClass.PERSONAL: _slot(PrivacyClass.PERSONAL),
+        PrivacyClass.PUBLIC: _slot(PrivacyClass.PUBLIC),
     }
 
 
@@ -104,107 +379,151 @@ class QuotaLedger:
         self.path = Path(profile_dir) / "brain.db"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self.path),
-                                     check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute(
-            "CREATE TABLE IF NOT EXISTS quota_usage ("
-            " day TEXT, provider TEXT, requests INTEGER DEFAULT 0,"
-            " tokens INTEGER DEFAULT 0, PRIMARY KEY(day, provider))")
-        self._conn.commit()
+        from friday.sqlite_guard import open_resilient
+        def _init(conn):
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS quota_usage ("
+                " day TEXT, provider TEXT, requests INTEGER DEFAULT 0,"
+                " tokens INTEGER DEFAULT 0, PRIMARY KEY(day, provider))")
+            conn.commit()
+        self._conn, _q, _p = open_resilient(self.path, _init)
+        self.quarantined = getattr(self, 'quarantined', None) or _q
 
     @staticmethod
     def _day(now: Optional[float] = None) -> str:
-        return time.strftime("%Y-%m-%d", time.localtime(now or time.time()))
+        if now is None:
+            now = time.time()
+        if isinstance(now, bool) or not isinstance(now, (int, float)) \
+                or not _is_finite_number(now) \
+                or not 0 <= float(now) <= 4102444800:
+            raise ValueError("now must be a finite epoch time")
+        return time.strftime("%Y-%m-%d", time.localtime(float(now)))
+
+    @staticmethod
+    def _key(provider) -> str:
+        import unicodedata as _ud
+        if not isinstance(provider, str):
+            return ""
+        return "".join(
+            ch for ch in _ud.normalize("NFKC", provider.strip())
+            if _ud.category(ch) != "Cf").lower()[:128]
 
     def used_today(self, provider: str,
                    now: Optional[float] = None) -> int:
+        provider = self._key(provider)
         with self._lock:
             row = self._conn.execute(
                 "SELECT requests FROM quota_usage WHERE day=? AND provider=?",
                 (self._day(now), provider)).fetchone()
-        return int(row[0]) if row else 0
+        if not row:
+            return 0
+        value = row[0]
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or value < 0:
+            # Corrupt count: unknown spend must not mint a
+            # fresh allowance.
+            return 1_000_000
+        return value
+
+    @staticmethod
+    def slot_key(privacy: PrivacyClass) -> str:
+        return f"slot:{privacy.value}"
+
+    def slot_used_today(self, slot: ProviderSlot,
+                        now: Optional[float] = None,
+                        quota_key: Optional[str] = None) -> int:
+        """Requests counted against this slot's daily cap.
+
+        The cap is per slot (brain.personal_daily_quota /
+        brain.public_daily_quota), not per provider: switching
+        the pinned provider, or falling back to auto-routing,
+        must not mint a fresh allowance. New calls record both
+        the provider/auto key and the slot key; taking the max
+        also honours counts recorded before slot keys existed
+        (provider/auto key only) instead of resetting them.
+        """
+        keys = {self.slot_key(slot.privacy), slot.provider,
+                f"auto-{slot.privacy.value}"}
+        if quota_key:
+            keys.add(quota_key)
+        return max((self.used_today(k, now) for k in keys if k),
+                   default=0)
 
     def remaining(self, slot: ProviderSlot,
-                  now: Optional[float] = None) -> int:
-        return max(0, slot.daily_quota
-                   - self.used_today(slot.provider, now))
+                  now: Optional[float] = None,
+                  quota_key: Optional[str] = None) -> int:
+        quota = _quota_value(getattr(slot, "daily_quota", None), 0)
+        return max(0, quota
+                   - self.slot_used_today(slot, now, quota_key))
 
     def check(self, slot: ProviderSlot,
-              now: Optional[float] = None) -> None:
-        if self.remaining(slot, now) <= 0:
+              now: Optional[float] = None,
+              quota_key: Optional[str] = None) -> None:
+        if self.remaining(slot, now, quota_key) <= 0:
             raise QuotaExceeded(
-                f"daily free quota spent for {slot.provider} "
-                f"({slot.daily_quota}/day); resets tomorrow or raise "
-                "the quota in profile settings")
+                f"daily free quota spent for the "
+                f"{slot.privacy.value} slot "
+                f"({slot.daily_quota}/day); resets tomorrow or "
+                "raise the quota in profile settings")
+
+    def _record_keys(self, keys, tokens: int,
+                     now: Optional[float] = None) -> None:
+        if isinstance(tokens, bool) or not isinstance(
+                tokens, (int, float)) or not _is_finite_number(tokens):
+            tokens = 0
+        tokens = max(0, min(int(tokens), 1_000_000))
+        if isinstance(keys, (str, bytes)) or keys is None:
+            keys = [keys] if isinstance(keys, str) else []
+        try:
+            key_list = list(keys)[:8]
+        except TypeError:
+            key_list = []
+        clean_keys = []
+        for key in key_list:
+            cleaned = self._key(key)
+            if cleaned:
+                clean_keys.append(cleaned)
+        with self._lock:
+            for provider in dict.fromkeys(clean_keys):
+                self._conn.execute(
+                    "INSERT INTO quota_usage(day, provider, "
+                    "requests, tokens) VALUES(?,?,1,?) "
+                    "ON CONFLICT(day, provider) DO UPDATE SET "
+                    "requests=requests+1, "
+                    "tokens=tokens+excluded.tokens",
+                    (self._day(now), provider, tokens))
+            self._conn.commit()
 
     def record(self, provider: str, tokens: int = 0,
                now: Optional[float] = None) -> None:
-        with self._lock:
-            self._conn.execute(
-                "INSERT INTO quota_usage(day, provider, requests, tokens)"
-                " VALUES(?,?,1,?) ON CONFLICT(day, provider) DO UPDATE"
-                " SET requests=requests+1, tokens=tokens+excluded.tokens",
-                (self._day(now), provider, int(tokens)))
-            self._conn.commit()
+        self._record_keys([provider], tokens, now)
+
+    def record_slot(self, privacy: PrivacyClass, quota_key: str,
+                    tokens: int = 0,
+                    now: Optional[float] = None) -> None:
+        """Count one served request against its slot and its
+        provider/auto key, atomically under the ledger lock."""
+        keys = {quota_key, self.slot_key(privacy)}
+        self._record_keys(sorted(keys), tokens, now)
 
     def view(self, slots: Dict[PrivacyClass, ProviderSlot]) -> dict:
+        # used_today counts the pinned/default provider key;
+        # auto_used_today counts default-slot auto-routed calls
+        # (provider not configured/keyed); slot_used_today is
+        # what the daily cap actually binds.
         return {p.value: {"provider": s.provider,
+                          "model": s.model,
                           "daily_quota": s.daily_quota,
                           "used_today": self.used_today(s.provider),
+                          "auto_used_today": self.used_today(
+                              f"auto-{p.value}"),
+                          "slot_used_today":
+                              self.slot_used_today(s),
                           "remaining": self.remaining(s)}
                 for p, s in slots.items()}
-
-
-class FakeProvider:
-    """Deterministic provider for tests and offline demos.
-
-    Implements the existing ModelProvider protocol, so planner code
-    cannot tell it apart from cloud/local. Responses may be a
-    list (consumed in order), a callable(prompt)->str, or one string.
-    """
-
-    def __init__(self, name: str = "fake",
-                 responses: Union[str, List[str],
-                                  Callable[[str], str]] = "ok",
-                 *, model_id: str = "fake-1") -> None:
-        self._name = name
-        self._responses = responses
-        self._model_id = model_id
-        self.calls: List[Dict[str, Any]] = []
-
-    @property
-    def name(self) -> str:
-        return self._name
-
-    @property
-    def available(self) -> bool:
-        return True
-
-    @property
-    def models(self) -> List[ModelInfo]:
-        return [ModelInfo(provider=self._name, model_id=self._model_id,
-                          capabilities=list(ModelCapability),
-                          priority=1)]
-
-    async def complete(self, prompt: str, *, model: Optional[str] = None,
-                       max_tokens: int = 1024, temperature: float = 0.7,
-                       system_prompt: Optional[str] = None,
-                       **kwargs: Any) -> ModelResponse:
-        self.calls.append({"prompt": prompt, "model": model,
-                           "system_prompt": system_prompt})
-        if callable(self._responses):
-            text = self._responses(prompt)
-        elif isinstance(self._responses, list):
-            text = (self._responses.pop(0) if self._responses else "ok")
-        else:
-            text = self._responses
-        return ModelResponse(text=text, model_used=model or self._model_id,
-                             provider=self._name,
-                             tokens_used=max(1, len(text) // 4))
-
-    async def check_health(self) -> bool:
-        return True
 
 
 class PrivacyRouter:
@@ -215,6 +534,8 @@ class PrivacyRouter:
         self.router = router
         self.profile = profile
         self.ledger = ledger
+        self._inflight: Dict[str, int] = {}
+        self.last_ledger_error = ""
 
     @property
     def slots(self) -> Dict[PrivacyClass, ProviderSlot]:
@@ -226,26 +547,193 @@ class PrivacyRouter:
                        ModelCapability.REASONING,
                        system_prompt: Optional[str] = None,
                        max_tokens: int = 1024) -> ModelResponse:
+        if not isinstance(privacy, PrivacyClass):
+            raise TypeError("privacy must be a PrivacyClass")
+        if not isinstance(capability, ModelCapability):
+            raise TypeError("capability must be a ModelCapability")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("prompt must be a non-empty string")
+        if len(prompt) > 200_000:
+            raise ValueError("prompt too long (200000 char limit)")
+        if system_prompt is not None and (
+                not isinstance(system_prompt, str)
+                or len(system_prompt) > 20000):
+            raise ValueError("system_prompt must be bounded text")
+        if isinstance(max_tokens, bool) or not isinstance(
+                max_tokens, int) or not 1 <= max_tokens <= 32768:
+            raise ValueError("max_tokens must be 1..32768")
         slot = self.slots[privacy]
-        self.ledger.check(slot)
-        if slot.provider not in self.router.get_available_providers():
-            raise RuntimeError(
-                f"{privacy.value} provider {slot.provider!r} is not "
-                "configured on this machine yet (add its key in "
-                "onboarding or change brain."
-                f"{privacy.value}_provider in profile settings)")
-        response = await self.router.complete(
-            prompt, capability=capability, provider=slot.provider,
-            model=slot.model or None, max_tokens=max_tokens,
-            system_prompt=system_prompt)
-        self.ledger.record(slot.provider, response.tokens_used)
+        provider = (slot.provider or "").strip().lower()
+        model = (slot.model or "").strip()
+        if provider.startswith("groq") or model.lower().startswith(
+                "groq/"):
+            raise BrainSlotError(
+                f"{privacy.value} provider 'groq' is refused: "
+                "groq is not a supported provider (free NVIDIA / "
+                "OpenRouter :free / local only); change brain."
+                f"{privacy.value}_provider in profile settings",
+                kind="provider_refused", privacy=privacy.value,
+                provider=provider, model=model)
+        if slot.explicit and not provider:
+            raise BrainSlotError(
+                f"{privacy.value} provider pin is blank/corrupt; "
+                "not auto-routing a personal/public slot on a "
+                "guess (change brain."
+                f"{privacy.value}_provider in profile settings)",
+                kind="provider_not_configured",
+                privacy=privacy.value, provider=provider,
+                model=model)
+        try:
+            available = self.router.get_available_providers()
+        except Exception:
+            available = []
+        if not isinstance(available, (list, tuple, set)):
+            available = []
+        available = [a for a in available if isinstance(a, str)]
+        is_default = (provider == DEFAULT_SLOT_PROVIDER[privacy]
+                      and not slot.explicit)
+        if provider and provider not in available:
+            if is_default and not model:
+                # Default slot, provider not configured/keyed:
+                # auto-route through the privacy-gated router
+                # (public -> available free NVIDIA/OpenRouter;
+                # personal -> personal-eligible only, NVIDIA
+                # hard-blocked, OpenRouter deny preserved).
+                provider = ""
+            else:
+                raise BrainSlotError(
+                    f"{privacy.value} provider {provider!r} is "
+                    "not configured on this machine yet (add "
+                    "its key in onboarding or change brain."
+                    f"{privacy.value}_provider in profile "
+                    "settings); not substituting another "
+                    "provider",
+                    kind="provider_not_configured",
+                    privacy=privacy.value, provider=provider,
+                    model=model)
+        # Quota binds per slot (brain.personal_daily_quota /
+        # brain.public_daily_quota): the ledger checks the slot
+        # total, so switching provider or auto-routing cannot
+        # mint a fresh daily allowance. The provider/auto key
+        # is recorded alongside for the quota view.
+        quota_key = provider or f"auto-{privacy.value}"
+        self.ledger.check(slot, quota_key=quota_key)
+        inflight_key = QuotaLedger.slot_key(privacy)
+        if self.ledger.remaining(slot, quota_key=quota_key) \
+                <= self._inflight.get(inflight_key, 0):
+            raise QuotaExceeded(
+                f"daily free quota spent for the {privacy.value} "
+                "slot (in-flight calls included)")
+        self._inflight[inflight_key] = \
+            self._inflight.get(inflight_key, 0) + 1
+        try:
+            response = await self.router.complete(
+                prompt, capability=capability,
+                provider=provider or None,
+                model=model or None, max_tokens=max_tokens,
+                system_prompt=system_prompt,
+                sensitivity=privacy.value)
+        except BrainSlotError:
+            self._inflight[inflight_key] -= 1
+            raise
+        except BaseException as exc:
+            self._inflight[inflight_key] -= 1
+            if not isinstance(exc, Exception):
+                raise
+            if provider or model:
+                raise BrainSlotError(
+                    f"pinned {privacy.value} route "
+                    f"{provider or 'auto'}/{model or 'auto'} "
+                    f"failed: {exc_note(exc)}; not substituting another "
+                    "provider/model",
+                    kind="pinned_route_failed",
+                    privacy=privacy.value, provider=provider,
+                    model=model) from exc
+            raise BrainSlotError(
+                f"no eligible {privacy.value} provider "
+                f"configured/keyed for auto-routing: {exc_note(exc)}",
+                kind="no_eligible_provider",
+                privacy=privacy.value, provider=provider,
+                model=model) from exc
+        self._inflight[inflight_key] -= 1
+        text = getattr(response, "text", None)
+        tokens = getattr(response, "tokens_used", 0)
+        if isinstance(tokens, bool) or not isinstance(
+                tokens, (int, float)) or not _is_finite_number(tokens):
+            tokens = 0
+        try:
+            self.ledger.record_slot(
+                privacy, quota_key,
+                max(0, min(int(tokens), 1_000_000)))
+            self.last_ledger_error = ""
+        except Exception as exc:
+            # The call already landed: surfacing a ledger
+            # failure as a call failure invites a duplicate
+            # retry. Record it visibly, return the response.
+            self.last_ledger_error = exc_note(exc)
+        if not isinstance(text, str) or not text.strip():
+            raise BrainSlotError(
+                f"{privacy.value} provider returned an empty "
+                "response; not treating it as success",
+                kind="empty_response", privacy=privacy.value,
+                provider=provider, model=model)
+        # A pin is never silently substituted: a response
+        # naming a different provider/model than pinned, or
+        # carrying an explicit error, is a failed route.
+        resp_provider = getattr(response, "provider", "")
+        resp_model = getattr(response, "model_used", "")
+        metadata = getattr(response, "metadata", None)
+        # Canonical verdict evidence in metadata/attrs, and a
+        # pinned route whose response names no provider/model
+        # is unknown substitution, not proof it served.
+        from friday.brain.agents import _record_failure
+        _meta_failed = _record_failure(metadata) \
+            if isinstance(metadata, dict) else False
+        _attr_record = {}
+        try:
+            _attr_record.update(vars(response))
+        except TypeError:
+            pass
+        for _f in ("error", "failed", "ok", "success", "done",
+                   "verified", "truncated", "landed_unknown",
+                   "needs_approval", "status", "finish_reason"):
+            if hasattr(response, _f):
+                _attr_record.setdefault(_f, getattr(response, _f))
+        explicit_error = _meta_failed or _record_failure(
+            _attr_record)
+        if explicit_error or (
+                provider and not (
+                    isinstance(resp_provider, str)
+                    and resp_provider.strip().lower() == provider)
+                ) or (
+                model and not (
+                    isinstance(resp_model, str)
+                    and resp_model.strip() == model)):
+            raise BrainSlotError(
+                f"pinned {privacy.value} route "
+                f"{provider or 'auto'}/{model or 'auto'} "
+                "returned a substituted or error response; "
+                "not accepting it",
+                kind="pinned_route_failed",
+                privacy=privacy.value, provider=provider,
+                model=model)
         return response
 
-    def complete_sync(self, prompt: str, **kwargs: Any) -> ModelResponse:
+    def complete_sync(self, prompt: str, *,
+                      timeout_s: float = 600.0,
+                      **kwargs: Any) -> ModelResponse:
+        if isinstance(timeout_s, bool) or not isinstance(
+                timeout_s, (int, float)) or not _is_finite_number(timeout_s) or float(timeout_s) <= 0:
+            timeout_s = 600.0
+        timeout_s = min(float(timeout_s), 3600.0)
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(self.complete(prompt, **kwargs))
+            async def _bounded():
+                return await asyncio.wait_for(
+                    self.complete(prompt, **kwargs),
+                    timeout=timeout_s)
+            return asyncio.run(_bounded())
         # Called from inside a loop (panel API): run in a helper thread
         # so we never deadlock the event loop.
         box: Dict[str, Any] = {}
@@ -258,7 +746,11 @@ class PrivacyRouter:
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
-        thread.join()
+        thread.join(timeout=timeout_s)
+        if thread.is_alive():
+            raise TimeoutError(
+                "model call did not finish in time; outcome "
+                "unknown, not retrying blindly")
         if "error" in box:
             raise box["error"]
         return box["value"]

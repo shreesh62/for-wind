@@ -25,68 +25,35 @@ Usage in main.py:
 
 from __future__ import annotations
 
-import concurrent.futures
 import logging
-import os
-import asyncio
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
 
 from friday.core import FridayEngine, EngineConfig
 from friday.router.classifier import ComplexityLevel, RequestMode
-from friday.router.request_router import RequestRouter, RouteResult
+from friday.router.request_router import RequestRouter
 from friday.models.router import ModelCapability, ModelRouter
 from friday.actions.result import ActionResult
+from friday.exc_note import exc_note
 
 logger = logging.getLogger(__name__)
+
+
+def _redacted(value, limit):
+    from friday.planner._constraints import redacted_bounded
+    return redacted_bounded(value, limit)
 
 
 def _run_async_bounded(coro_factory: Callable[[], Any], timeout: float = 45.0):
     """Run a coroutine synchronously under a hard timeout.
 
-    The coroutine is always executed on a dedicated worker thread with its own
-    event loop, so this is safe whether or not the caller is already inside a
-    running loop — and critically it never blocks the caller's loop thread
-    waiting on work scheduled *into* that same loop.
-
-    ``coro_factory`` is a callable rather than a coroutine so nothing is created
-    unless it is actually going to be awaited (an un-awaited coroutine would emit
-    ``RuntimeWarning``). On timeout the task is cancelled and the pool is
-    released without waiting, so ``timeout`` genuinely bounds the call — a plain
-    ``with ThreadPoolExecutor()`` block would re-block on shutdown and make the
-    timeout meaningless.
+    Delegates to friday.bounded_async: dedicated worker loop
+    (safe inside a running loop), factory created only in the
+    worker, timeout genuinely bounds the caller, and a global
+    slot cap stops blocking-timeout orphans piling up threads.
     """
-    _loop: Optional[asyncio.AbstractEventLoop] = None
-    _task: Optional[asyncio.Task] = None
-
-    async def _guarded():
-        nonlocal _task
-        _task = asyncio.current_task()
-        return await asyncio.wait_for(coro_factory(), timeout=timeout)
-
-    def _worker():
-        nonlocal _loop
-        _loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(_loop)
-        try:
-            return _loop.run_until_complete(_guarded())
-        finally:
-            try:
-                _loop.run_until_complete(_loop.shutdown_asyncgens())
-            except Exception as exc:  # noqa: BLE001 — cleanup only, never fatal
-                logger.debug("asyncgen shutdown failed: %s", exc)
-            _loop.close()
-
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    try:
-        future = pool.submit(_worker)
-        return future.result(timeout=timeout)
-    except (concurrent.futures.TimeoutError, TimeoutError):
-        if _loop is not None and _task is not None and not _task.done():
-            _loop.call_soon_threadsafe(_task.cancel)
-        raise
-    finally:
-        pool.shutdown(wait=False)
+    from friday.bounded_async import run_async_bounded
+    return run_async_bounded(coro_factory, timeout=timeout)
 
 
 @dataclass
@@ -104,6 +71,16 @@ class BridgeConfig:
     # change, no redeploy).
     use_kernel_execution: bool = True
 
+    def __post_init__(self):
+        # String/number "booleans" from config files must not
+        # enable consequential lanes: only exact True enables,
+        # and verification defaults back ON when malformed.
+        self.allow_legacy_fallback = self.allow_legacy_fallback is True
+        self.use_nvidia_primary = self.use_nvidia_primary is True
+        self.verify_actions = self.verify_actions is not False
+        self.allow_unverified = self.allow_unverified is True
+        self.use_kernel_execution = self.use_kernel_execution is True
+
 
 @dataclass
 class BridgeResult:
@@ -117,8 +94,23 @@ class BridgeResult:
     metadata: Dict[str, Any] = None
 
     def __post_init__(self):
-        if self.metadata is None:
-            self.metadata = {}
+        # Only exact True is handled; non-string response /
+        # non-dict metadata are malformed, not content.
+        self.handled = self.handled is True
+        self.response = self.response[:200000] \
+            if isinstance(self.response, str) else ""
+        if not isinstance(self.mode, RequestMode):
+            try:
+                self.mode = RequestMode(self.mode)
+            except Exception:  # noqa: BLE001 - corrupt mode
+                self.mode = RequestMode.JARVIS
+        if not isinstance(self.complexity, ComplexityLevel):
+            try:
+                self.complexity = ComplexityLevel(self.complexity)
+            except Exception:  # noqa: BLE001 - corrupt complexity
+                self.complexity = ComplexityLevel.SIMPLE_ACTION
+        self.metadata = dict(list(self.metadata.items())[:50]) \
+            if isinstance(self.metadata, dict) else {}
 
 
 def desktop_fallback_allowed(strategy) -> bool:
@@ -133,8 +125,15 @@ def desktop_fallback_allowed(strategy) -> bool:
     friday.actions.browser_factory; the bridge is the singular
     production caller.)
     """
-    return not (getattr(strategy, "needs_user_session", False)
-                or getattr(strategy, "is_dedicated_fallback", False))
+    if strategy is None:
+        # Unknown strategy is not permission to drive whatever
+        # browser/profile is in the foreground.
+        return False
+    # Only exact False on both flags allows the fallback; a
+    # malformed "false" string is unknown, hence refused.
+    return (getattr(strategy, "needs_user_session", None) is False
+            and getattr(strategy, "is_dedicated_fallback", None)
+            is False)
 
 
 class FridayBridge:
@@ -156,6 +155,8 @@ class FridayBridge:
         config: Optional[BridgeConfig] = None,
         kernel: Optional[Any] = None,
         memory: Optional[Any] = None,
+        settings: Optional[Dict[str, Any]] = None,
+        settings_provider: Optional[Callable] = None,
     ) -> None:
         # Legacy automation fallback is retired: singular
         # operator/conversation paths only.
@@ -171,11 +172,19 @@ class FridayBridge:
         # Optional memory, forwarded to the Operator so multi-step goals recall
         # prior context instead of starting from zero each time.
         self._memory = memory
+        # Profile settings for browser-choice + executor. This
+        # used to be read via getattr(self, "_profile_settings")
+        # which nothing ever set, so the bridge always resolved
+        # the browser with empty settings. Provider = live.
+        self._settings_snapshot = settings
+        self._settings_provider = settings_provider
 
         # Initialize FRIDAY engine
         engine_config = EngineConfig(
-            verify_all_actions=self._config.verify_actions,
-            allow_unverified_success=self._config.allow_unverified,
+            verify_all_actions=getattr(
+                self._config, "verify_actions", True) is not False,
+            allow_unverified_success=getattr(
+                self._config, "allow_unverified", False) is True,
         )
         self._engine = FridayEngine(state_cache=state_cache, config=engine_config)
 
@@ -184,6 +193,26 @@ class FridayBridge:
             jarvis_handler=self._handle_jarvis,
             friday_handler=self._handle_friday,
         )
+
+    @property
+    def _profile_settings(self) -> Optional[Dict[str, Any]]:
+        if self._settings_provider is not None:
+            try:
+                live = self._settings_provider()
+            except Exception as exc:
+                # Stale snapshot could resurrect toggles the
+                # user has since turned off: unknown settings
+                # must not silently revert to boot values.
+                self.last_settings_error = type(exc).__name__
+                return None
+            if isinstance(live, dict):
+                self.last_settings_error = ""
+                return dict(live)
+            self.last_settings_error = "provider_returned_non_dict"
+            return None
+        return (dict(self._settings_snapshot)
+                if isinstance(self._settings_snapshot, dict)
+                else None)
 
     @property
     def engine(self) -> FridayEngine:
@@ -213,23 +242,65 @@ class FridayBridge:
         Returns:
             BridgeResult with response and action data
         """
-        ctx = context or {}
+        # Copy: never mutate the caller's context dict.
+        ctx = dict(context) if isinstance(context, dict) else {}
         ctx["automation"] = self._automation
         ctx["state_cache"] = self._state_cache
+        if not isinstance(command, str) or not command.strip():
+            command = command if isinstance(command, str) else ""
 
         route_result = self._router.route(command, wake_word=wake_word, context=ctx)
 
+        # Extract defensively AFTER execution: a malformed
+        # route result must not raise here and lose an outcome
+        # that may already have landed (caller retry would
+        # duplicate it).
+        response = getattr(route_result, "response", "")
+        if not isinstance(response, str):
+            # A non-string response is malformed, not content to
+            # repr (which can echo secrets/objects).
+            response = ""
+        mode = getattr(route_result, "mode", RequestMode.JARVIS)
+        if not isinstance(mode, RequestMode):
+            try:
+                mode = RequestMode(mode)
+            except Exception:  # noqa: BLE001
+                mode = RequestMode.JARVIS
+        complexity = getattr(route_result, "complexity",
+                             ComplexityLevel.SIMPLE_ACTION)
+        if not isinstance(complexity, ComplexityLevel):
+            try:
+                complexity = ComplexityLevel(complexity)
+            except Exception:  # noqa: BLE001
+                complexity = ComplexityLevel.SIMPLE_ACTION
+        classification = getattr(route_result, "classification", None)
+        _reasoning = getattr(classification, "reasoning", "")
+        try:
+            from friday.planner._constraints import redacted_bounded
+            reasoning = redacted_bounded(_reasoning, 1000)
+        except Exception:  # noqa: BLE001
+            reasoning = ""
+        # An explicit handled=False/unknown from the router is
+        # not overridden by a non-empty response string.
+        _handled = getattr(route_result, "handled", None)
+        from friday.planner._constraints import explicit_failure
+        handled = _handled is True if _handled is not None else (
+            bool(response.strip())
+            and not response.strip().lower().startswith(
+                ("not executed", "could not execute",
+                 "action failed", "partial:", "outcome unknown"))
+            and not explicit_failure(route_result))
         return BridgeResult(
-            response=route_result.response,
-            mode=route_result.mode,
-            complexity=route_result.complexity,
-            handled=bool(route_result.response),
-            action_result=route_result.action_result,
+            response=response,
+            mode=mode,
+            complexity=complexity,
+            handled=handled,
+            action_result=getattr(route_result, "action_result", None),
             metadata={
                 "classification": {
-                    "mode": route_result.mode.value,
-                    "complexity": int(route_result.complexity),
-                    "reasoning": route_result.classification.reasoning if route_result.classification else "",
+                    "mode": mode.value,
+                    "complexity": int(complexity),
+                    "reasoning": reasoning,
                 },
             },
         )
@@ -259,18 +330,35 @@ class FridayBridge:
                     ),
                     timeout=45.0,
                 )
-                return response.text
+                _text = getattr(response, "text", None)
+                _ok = getattr(response, "ok", None)
+                _finish = getattr(response, "finish_reason", None)
+                from friday.planner._constraints import \
+                    explicit_failure
+                if isinstance(_text, str) and _text.strip() \
+                        and (_ok is None or _ok is True) \
+                        and not explicit_failure(
+                            response, ignore=("verified",)) \
+                        and _finish not in ("length", "content_filter",
+                                            "error"):
+                    return _text[:200000]
+                logger.warning("model router returned empty/non-text")
+                # fall through to legacy callable
             except Exception as exc:  # noqa: BLE001 — degrade to the legacy path
                 # Observable degradation: the router failed, so fall through to the
                 # legacy callable below instead of silently swallowing the reason.
-                logger.warning("model router completion failed, using legacy LLM: %r", exc)
+                logger.warning("model router completion failed, using legacy LLM: %s", exc_note(exc))
 
         # Legacy fallback
         if self._llm_callable:
             try:
-                return self._llm_callable(text)
+                _out = self._llm_callable(text)
+                return _out[:200000] if isinstance(_out, str) \
+                    and _out.strip() \
+                    else "I couldn't produce a response."
             except Exception as exc:
-                return f"I encountered an error: {exc}"
+                # Type only: exception text can carry secrets.
+                return f"I encountered an error ({type(exc).__name__})."
 
         return "I'm ready to help, but no language model is configured."
 
@@ -284,12 +372,14 @@ class FridayBridge:
         - Level 2: Mini plan via existing planner
         - Level 3: Full cognitive loop
         """
+        if not isinstance(context, dict):
+            context = {}
         automation = context.get("automation")
 
         # M12: opt-in kernel-backed execution for multi-step / complex goals.
         # Default (flag off or no kernel) keeps the exact legacy Operator path.
         kernel_execution = (
-            getattr(self._config, "use_kernel_execution", False)
+            getattr(self._config, "use_kernel_execution", False) is True
             and self._kernel is not None
         )
 
@@ -304,8 +394,10 @@ class FridayBridge:
                 return self._execute_via_kernel(text)
             return self._execute_complex_goal(text, automation)
 
-        # Fallback
-        return self._execute_simple_action(text, automation)
+        # Unknown complexity is not permission to run a simple
+        # action: refuse honestly instead of executing.
+        return (f"Not executed: unknown complexity "
+                f"{complexity!r} for this request")
 
     def _execute_via_kernel(self, text: str) -> str:
         """M12: run a multi-step goal through the kernel's GoalExecutionRuntime.
@@ -318,36 +410,120 @@ class FridayBridge:
         if self._kernel is None:
             return self._execute_multi_step(text, None)
 
-        outcome_holder: Dict[str, Any] = {}
+        # Buffer every lifecycle event, then select ONLY the
+        # one whose goal_id matches this submission: another
+        # goal's completion must never be claimed as ours.
+        captured: list = []
 
         def _capture(event) -> None:
-            payload = getattr(event, "payload", None) or {}
-            if not outcome_holder:
-                outcome_holder.update(
-                    {"event_type": getattr(event, "event_type", ""), "payload": dict(payload)}
-                )
+            payload = getattr(event, "payload", None)
+            if isinstance(payload, dict) and len(captured) < 50:
+                captured.append({
+                    "event_type": getattr(event, "event_type", ""),
+                    "payload": dict(payload)})
 
+        subscription_ids = []
         try:
-            self._kernel.subscribe("goal.completed", _capture)
-            self._kernel.subscribe("goal.failed", _capture)
-            self._kernel.submit_goal(text)
-        except Exception as exc:  # noqa: BLE001 — degrade to the legacy path on any wiring error
+            for _pattern in ("goal.completed", "goal.failed"):
+                _sid = self._kernel.subscribe(_pattern, _capture)
+                if not _sid:
+                    # Not actually subscribed: submitting would
+                    # execute with no way to learn the outcome.
+                    raise RuntimeError("kernel subscribe failed")
+                subscription_ids.append(_sid)
+        except Exception:  # noqa: BLE001 - nothing submitted yet
+            self._unsubscribe_kernel(subscription_ids)
+            # Wiring failed before submission: legacy path is
+            # safe, the goal cannot have run.
             return self._execute_multi_step(text, None)
-
-        if not outcome_holder:
-            # The runtime executes synchronously on goal.created in-process; if
-            # no lifecycle event was captured, fall back to the legacy path.
-            return self._execute_multi_step(text, None)
+        try:
+            goal_id = self._kernel.submit_goal(text)
+        except Exception as exc:  # noqa: BLE001
+            # Submission may have executed (synchronous runtime)
+            # before raising: re-running via legacy could
+            # duplicate side effects. Outcome unknown.
+            return (f"Partial: kernel goal outcome unknown "
+                    f"({type(exc).__name__}); not "
+                    f"re-running via the legacy path to avoid "
+                    f"duplicate execution")
+        finally:
+            # Subscriptions are per-call: leaving them installed
+            # leaks a closure per goal and replays every future
+            # lifecycle event into stale holders.
+            self._unsubscribe_kernel(subscription_ids)
+        _matching = [c for c in captured
+                     if isinstance(goal_id, str)
+                     and c["payload"].get("goal_id") == goal_id]
+        if len({c["event_type"] for c in _matching}) > 1:
+            # Both completed and failed for one goal: outcome
+            # is contradictory, never claimed either way.
+            return ("Partial: kernel goal outcome was "
+                    "contradictory (completed and failed events); "
+                    "not re-running to avoid duplicate execution")
+        outcome_holder = _matching[0] if _matching else None
+        if outcome_holder is None:
+            # Submitted but no matching lifecycle event: the
+            # goal may have run; legacy re-run could duplicate.
+            return ("Partial: kernel goal submitted but its "
+                    "outcome is unknown (no matching lifecycle "
+                    "event); not re-running via the legacy path "
+                    "to avoid duplicate execution")
 
         payload = outcome_holder.get("payload", {})
+        if not isinstance(payload, dict):
+            payload = {}
         if outcome_holder.get("event_type") == "goal.completed":
-            summary = payload.get("summary", "") or "Done."
+            from friday.planner._constraints import explicit_failure
+            if payload.get("completed") is not True or \
+                    explicit_failure(payload):
+                # Lifecycle event contradicts its own payload:
+                # outcome unknown, never claimed completed.
+                return ("Partial: kernel goal completion was "
+                        "contradictory/unverified; not re-running "
+                        "to avoid duplicate execution")
+            _summary = payload.get("summary", "")
+            summary = _summary[:4000] if isinstance(_summary, str) \
+                and _summary.strip() else "Done."
+            try:
+                from friday.secrets_text import redact as _redact
+                summary = _redact(summary)
+            except Exception:  # noqa: BLE001
+                summary = "Done."
             msg = f"Completed: {summary}"
-            files = payload.get("created_files") or []
+            _files = payload.get("created_files")
+            try:
+                files = [_redacted(f, 1000) for f in _files[:200]
+                         if isinstance(f, str)] \
+                    if isinstance(_files, (list, tuple)) else []
+            except Exception:  # noqa: BLE001
+                files = []
             if files:
-                msg += f"\n\nFiles: {', '.join(files)}"
+                msg += f"\n\nFiles: {', '.join(files[:20])}"
             return msg
-        return f"Partial: {payload.get('error', 'goal did not complete')}"
+        _err = payload.get("error", "")
+        if isinstance(_err, str) and _err:
+            try:
+                from friday.secrets_text import redact as _redact
+                _err = _redacted(_err, 1000)
+            except Exception:  # noqa: BLE001
+                _err = "goal did not complete"
+        else:
+            _err = "goal did not complete"
+        return f"Partial: {_err}"
+
+    def _unsubscribe_kernel(self, subscription_ids) -> None:
+        unsubscribe = getattr(self._kernel, "unsubscribe", None)
+        if not callable(unsubscribe):
+            return
+        for sid in subscription_ids:
+            if sid is None:
+                continue
+            try:
+                _unsub = unsubscribe(sid)
+                if _unsub is not True and _unsub is not None:
+                    logger.warning("kernel unsubscribe failed")
+            except Exception:  # noqa: BLE001
+                logger.warning("kernel unsubscribe failed")
 
     def _execute_simple_action(self, text: str, automation) -> Any:
         """Level 1: Single action with verification.
@@ -365,15 +541,27 @@ class FridayBridge:
             target=text,
         )
 
-        if result.is_success:
-            return result.message or "Done."
-        elif result.needs_repair:
-            # Try legacy fallback if repair fails
-            if self._config.allow_legacy_fallback and automation:
-                return self._legacy_execute(text, automation)
-            return f"Action needs repair: {result.error}"
+        def _safe(value):
+            if not isinstance(value, str) or not value.strip():
+                return ""
+            from friday.planner._constraints import redacted_bounded
+            return redacted_bounded(value, 1000)
+        from friday.planner._constraints import explicit_failure
+        if getattr(result, "is_success", None) is True and \
+                not explicit_failure(
+                    result, ignore=("truncated", "verified")):
+            return _safe(getattr(result, "message", "")) or "Done."
+        elif getattr(result, "needs_repair", None) is True:
+            # The action may have partially landed; re-running
+            # it through a legacy lane could duplicate a
+            # consequential effect. Report, never replay.
+            return ("Action needs repair: "
+                    + (_safe(getattr(result, "error", ""))
+                       or "unverified"))
         else:
-            return f"Action failed: {result.error}"
+            return ("Action failed: "
+                    + (_safe(getattr(result, "error", ""))
+                       or "unverified"))
 
     def _execute_multi_step(self, text: str, automation) -> str:
         """Level 2-3: Closed-loop General Operator (ADR-021).
@@ -389,7 +577,7 @@ class FridayBridge:
         strategy = resolve_browser_strategy(goal_text=text)
 
         controller = None
-        if strategy.uses_cdp:
+        if getattr(strategy, "uses_cdp", False) is True:
             controller = self._get_browser_controller(strategy=strategy)
             if controller is None:
                 if not desktop_fallback_allowed(strategy):
@@ -420,14 +608,26 @@ class FridayBridge:
 
         # DESKTOP_CONTROL: operate the active browser window like a human
         # (keyboard + mouse over the fused perception stack), browser-agnostic.
-        if strategy.uses_desktop:
+        if getattr(strategy, "uses_desktop", False) is True:
             try:
                 from friday.actions.desktop_browser import DesktopBrowserController
                 dctrl = DesktopBrowserController()
-                if dctrl.available and dctrl.start():
+                if getattr(dctrl, "available", False) is True \
+                        and dctrl.start() is True:
                     controller = dctrl
-            except Exception as exc:
-                self._last_browser_error = str(exc)
+                    # Success supersedes any stale browser error;
+                    # a partial start keeps its typed reason.
+                    self._last_browser_error = dctrl.last_error
+                else:
+                    # Desktop controller refused/unavailable: surface
+                    # its typed last_error instead of silently
+                    # running the operator with no browser.
+                    self._last_browser_error = (
+                        dctrl.last_error
+                        or "desktop browser controller unavailable")
+            except Exception as exc:  # noqa: BLE001
+                from friday.browser_unknown import typed
+                self._last_browser_error = typed(exc)
 
         operator = Operator(
             model_router=self._model_router,
@@ -436,15 +636,46 @@ class FridayBridge:
             browser_strategy=strategy,
             state_cache=self._state_cache,
             memory=self._memory,
+            settings_provider=lambda: self._profile_settings,
         )
         outcome = operator.run(text)
 
-        status = "Completed" if outcome.completed else "Partial"
-        msg = f"{status}: {outcome.summary}"
-        if strategy.uses_desktop:
-            msg += f"\n\n(Operated the browser via desktop control: {strategy.reason})"
-        if outcome.created_files:
-            msg += f"\n\nFiles: {', '.join(outcome.created_files)}"
+        from friday.planner._constraints import explicit_failure
+        _total = getattr(outcome, "requirements_total", 0)
+        _met = getattr(outcome, "requirements_met", 0)
+        _counts_ok = isinstance(_total, int) and not isinstance(
+            _total, bool) and isinstance(_met, int) and not isinstance(
+            _met, bool) and (_total == 0 or _met == _total)
+        status = ("Completed"
+                  if getattr(outcome, "completed", None) is True
+                  and _counts_ok
+                  and not explicit_failure(outcome)
+                  else "Partial")
+        _summary = getattr(outcome, "summary", "")
+        try:
+            _summary = _redacted(_summary, 4000) \
+                if isinstance(_summary, str) else ""
+        except Exception:  # noqa: BLE001
+            _summary = ""
+        msg = f"{status}: {_summary}"
+        if getattr(strategy, "uses_desktop", False) is True:
+            _reason = getattr(strategy, "reason", "")
+            try:
+                _reason = _redacted(_reason, 500) \
+                    if isinstance(_reason, str) else ""
+            except Exception:  # noqa: BLE001
+                _reason = ""
+            msg += ("\n\n(Operated the browser via desktop control: "
+                    + _reason + ")")
+        _files = getattr(outcome, "created_files", None)
+        try:
+            files = [_redacted(f, 1000) for f in _files[:200]
+                     if isinstance(f, str)] \
+                if isinstance(_files, (list, tuple)) else []
+        except Exception:  # noqa: BLE001
+            files = []
+        if files:
+            msg += f"\n\nFiles: {', '.join(files[:20])}"
         return msg
 
     def _get_browser_controller(self, strategy=None):
@@ -458,7 +689,16 @@ class FridayBridge:
         labelled in logs/errors.
         """
         if getattr(self, '_browser_controller', None) is not None:
-            if self._browser_controller.available:
+            if getattr(self._browser_controller, "available",
+                       False) is True:
+                # Live settings: a profile-selection change must
+                # reach the persistent controller, not only a
+                # freshly built one.
+                live = self._profile_settings
+                if live is not None:
+                    self._browser_controller._profile_settings = live
+                self._last_browser_error = getattr(
+                    self._browser_controller, "last_error", None)
                 return self._browser_controller
 
         try:
@@ -467,7 +707,15 @@ class FridayBridge:
             from friday.actions.chrome_launcher import ensure_chrome_debug
             from friday.config.browser_config import resolve_browser_choice
 
-            port = int(os.getenv("CHROME_REMOTE_DEBUG_PORT", "9222"))
+            # No fixed CDP port by default: ensure_chrome_debug
+            # auto-connects or launches on an ephemeral loopback
+            # port. CHROME_REMOTE_DEBUG_PORT pins one explicitly.
+            _port_env = os.getenv("CHROME_REMOTE_DEBUG_PORT", "")
+            port = int(_port_env) if _port_env.strip() else None
+            if port is not None and not (1024 <= port <= 65535):
+                raise ValueError(
+                    "CHROME_REMOTE_DEBUG_PORT out of range "
+                    "1024-65535")
             explicit_dedicated = os.getenv(
                 "JARVIS_ALLOW_DEDICATED_CHROME_FALLBACK", "0") == "1"
             settings = getattr(self, "_profile_settings", None)
@@ -483,13 +731,14 @@ class FridayBridge:
                 profile_directory=choice.profile_directory,
                 force_dedicated=choice.is_dedicated_fallback,
                 explicit_dedicated_fallback=explicit_dedicated
-                or choice.is_dedicated_fallback,
+                or choice.is_dedicated_fallback is True,
             )
-            if not launch.ok:
+            if getattr(launch, "ok", None) is not True:
                 # Honest failure — do not fake a session.
                 self._last_browser_error = launch.error
                 return None
-            logger.info("Browser profile: %s", launch.profile_label)
+            logger.info("Browser profile: %s",
+                        str(launch.profile_label)[:200])
             controller = BrowserController(
                 chrome_user_data_dir=choice.user_data_dir,
                 remote_debug_port=launch.port,
@@ -497,15 +746,17 @@ class FridayBridge:
                 profile_directory=choice.profile_directory,
                 profile_settings=settings,
                 dedicated_fallback_explicit=explicit_dedicated
-                or choice.is_dedicated_fallback,
+                or choice.is_dedicated_fallback is True,
                 trusted_cdp_port=launch.port,
             )
-            if controller.start():
+            if controller.start() is True:
                 self._browser_controller = controller
+                self._last_browser_error = controller.last_error
                 return controller
             self._last_browser_error = controller.last_error
-        except Exception as exc:
-            self._last_browser_error = str(exc)
+        except Exception as exc:  # noqa: BLE001
+            from friday.browser_unknown import typed
+            self._last_browser_error = typed(exc)
         return None
 
     def _target_to_url(self, target: str) -> Optional[str]:
@@ -531,68 +782,116 @@ class FridayBridge:
         """Retired legacy automation planner: never resurrect
         the quarantined automation/ tree. Honest failure."""
         if self._llm_callable:
-            return self._llm_callable(text)
+            _out = self._llm_callable(text)
+            # An LLM reply is not execution evidence.
+            if isinstance(_out, str) and _out.strip():
+                try:
+                    _out = _redacted(_out, 1000)
+                except Exception:  # noqa: BLE001
+                    _out = "legacy lane unavailable"
+                return f"Not executed: {_out}"
         return "Could not execute command."
 
     def _dispatch_to_automation(self, text: str, automation) -> str:
-        """Dispatch a simple action to system actions or browser session."""
+        """Dispatch a simple action to system actions or browser session.
+
+        Anchored, word-boundary matching only: a substring
+        ("edge" in "knowledge", "open" in "reopen the
+        discussion") or a negated command ("don't open
+        chrome") must never launch anything.
+        """
+        import re
+
         from friday.actions.system import SystemActions
 
-        text_lower = text.lower().strip()
+        if not isinstance(text, str) or not text.strip() \
+                or len(text) > 2000:
+            return "Not executed: empty/oversized command"
+        text_lower = " ".join(text.lower().strip().split())
+        if re.search(r"\b(?:don'?t|do not|never|no longer|"
+                     r"mat|nahi|nahin)\b", text_lower):
+            return f"Not executed: negated command: {text[:120]}"
         sys_actions = SystemActions()
 
-        # Open/launch app or navigate to URL
-        if "open" in text_lower or "launch" in text_lower or "go to" in text_lower:
-            # Check if target is a known URL/site
+        def _outcome(result) -> str:
+            if getattr(result, "is_success", None) is True:
+                _m = getattr(result, "message", "")
+                return _m[:1000] if isinstance(_m, str) \
+                    and _m.strip() else "Done."
+            _e = getattr(result, "error", "")
+            if isinstance(_e, str) and _e.strip():
+                try:
+                    from friday.secrets_text import redact as _r
+                    _e = _r(_e[:1000])
+                except Exception:  # noqa: BLE001
+                    _e = "unverified"
+            else:
+                _e = "unverified"
+            return f"Failed: {_e}"
+
+        # Open/launch app or navigate to URL (verb first).
+        if re.match(r"^(?:open|launch|start|go to)\b", text_lower):
             url = self._target_to_url(text_lower)
             if url:
-                # Use webbrowser (opens in default browser, always works)
                 import webbrowser
-                webbrowser.open(url)
-                return f"Opened {url}"
-
-            # Extract app name from known apps
-            for app in ["chrome", "spotify", "notepad", "terminal", "explorer",
-                        "edge", "firefox", "calculator", "vscode", "settings", "paint"]:
-                if app in text_lower:
-                    result = sys_actions.launch_app(app)
-                    return result.message if result.is_success else f"Failed: {result.error}"
+                try:
+                    opened = webbrowser.open(url)
+                except Exception as exc:  # noqa: BLE001
+                    return (f"Open outcome unknown for {url}: "
+                            f"{type(exc).__name__} (not retrying)")
+                if opened is not True:
+                    return f"Open unconfirmed for {url}"
+                return f"Opened {url} (unconfirmed)"
+            for app in ["chrome", "spotify", "notepad", "terminal",
+                        "explorer", "edge", "firefox", "calculator",
+                        "vscode", "settings", "paint"]:
+                if re.search(r"\b" + app + r"\b", text_lower):
+                    return _outcome(sys_actions.launch_app(app))
+            return f"Not executed: no known app in: {text[:120]}"
 
         # Screenshot
-        if "screenshot" in text_lower:
+        if re.search(r"\bscreenshot\b", text_lower):
             if automation and hasattr(automation, 'take_screenshot'):
                 try:
-                    return automation.take_screenshot()
-                except Exception:
-                    pass
+                    _shot = automation.take_screenshot()
+                except Exception as exc:  # noqa: BLE001
+                    return (f"Screenshot failed/unknown: "
+                            f"{type(exc).__name__}")
+                return _shot if isinstance(_shot, str) and _shot.strip() \
+                    else "Screenshot outcome unknown"
+            return "Not executed: no screenshot path"
 
         # Focus window
-        if "focus" in text_lower or "switch to" in text_lower:
-            target = text_lower.replace("focus", "").replace("switch to", "").strip()
-            result = sys_actions.focus_window(target)
-            return result.message if result.is_success else f"Failed: {result.error}"
+        _focus = re.match(r"^(?:focus|switch to)\s+(.+)$", text_lower)
+        if _focus:
+            target = _focus.group(1).strip()
+            if not target:
+                return "Not executed: no focus target"
+            return _outcome(sys_actions.focus_window(target))
 
         # Generic: try existing automation execute
         if automation and hasattr(automation, 'execute'):
-            return automation.execute(text)
+            _out = automation.execute(text)
+            return _out if isinstance(_out, str) and _out.strip() \
+                else "Automation outcome unknown"
 
-        return f"Executed: {text}"
+        # Nothing ran: never claim execution (audit fixes11).
+        return f"Not executed: no automation path for: {text[:120]}"
 
     def _infer_action_type(self, text: str) -> str:
         """Infer the action type from command text."""
-        text_lower = text.lower()
-        if "open" in text_lower or "launch" in text_lower:
-            return "open_app"
-        if "click" in text_lower:
-            return "click"
-        if "type" in text_lower or "enter" in text_lower:
-            return "type"
-        if "scroll" in text_lower:
-            return "scroll"
-        if "focus" in text_lower or "switch" in text_lower:
-            return "focus"
-        if "search" in text_lower or "navigate" in text_lower:
-            return "navigate"
-        if "screenshot" in text_lower:
-            return "screenshot"
+        import re
+
+        text_lower = text.lower() if isinstance(text, str) else ""
+        for action, words in (
+                ("open_app", ("open", "launch")),
+                ("click", ("click",)),
+                ("type", ("type", "enter")),
+                ("scroll", ("scroll",)),
+                ("focus", ("focus", "switch")),
+                ("navigate", ("search", "navigate")),
+                ("screenshot", ("screenshot",))):
+            if any(re.search(r"\b" + w + r"\b", text_lower)
+                   for w in words):
+                return action
         return "generic"

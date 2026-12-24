@@ -24,8 +24,10 @@ connectors.
 | Local llama.cpp / Ollama | Local | Personal and secret data default here. No key. |
 
 Personal data (screen, files, mail, memory) defaults to local or
-Cloudflare. NVIDIA/Gemini get personal data only if you explicitly
-turn on `router.allow_personal_nvidia` /
+Cloudflare. Personal data **never** goes to NVIDIA: that is a
+hard block with no toggle (`router.allow_personal_nvidia` is
+stripped/ignored if present in an old profile). Gemini gets
+personal data only if you explicitly turn on
 `router.allow_personal_gemini` after seeing the warning. Secret
 data (passwords, OTPs, keys) never leaves the machine.
 
@@ -119,10 +121,10 @@ are external programs the user installs, spoken to over localhost
 HTTP; model weights carry their own licences and must be checked
 per model before community distribution.
 
-Flagged for the community release: the repository currently has
-no root `LICENSE`/`NOTICE` file. That must be added (project
-licence choice is the maintainer's) before public distribution;
-this slice does not invent one.
+Licence: the repository root now has `LICENSE` (Apache-2.0) and
+`NOTICE.md` (third-party licences, including the GPL warning for
+bundled installers). The Apache-2.0 choice is reversible until
+merged to `master` or a release is published; see `NOTICE.md`.
 
 ## Panel API
 

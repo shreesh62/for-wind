@@ -1,6 +1,6 @@
 """Ch 67 — CognitiveStateManager: explicit model of the operator's own mind.
 
-Distinct from the WorldModel (Ch 9), which models external reality, this module
+Distinct from the world belief store, which models external reality, this module
 tracks FRIDAY's own mind-state — current focus, attention, interruptibility,
 thinking depth, reasoning budget, urgency, active goal, cognitive load,
 background-cognition state, and mode (idle / exploration / execution /
@@ -17,10 +17,23 @@ loop (Req 5.5), and ``reasoning_budget`` is always clamped to ``[0, 1]``
 
 from __future__ import annotations
 
+import logging
+
 import dataclasses
+import math
+
+def _is_finite(value) -> bool:
+    """math.isfinite without OverflowError on huge ints."""
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, Optional
+
+logger = logging.getLogger(__name__)
 
 
 class CognitiveMode(str, Enum):
@@ -38,6 +51,41 @@ class ThinkingDepth(str, Enum):
     SHALLOW = "shallow"
     NORMAL = "normal"
     DEEP = "deep"
+
+
+def _strict_number(value: Any) -> Optional[float]:
+    """Finite int/float only; bool/str/None/NaN/inf are unknown, not numbers."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:  # huge int is corrupt, not a crash
+        return None
+    return number if _is_finite(number) else None
+
+
+def _clamp01(value: Any) -> float:
+    """Clamp into [0, 1]; non-finite/non-numeric is 0, never 1."""
+    number = _strict_number(value)
+    return max(0.0, min(1.0, number)) if number is not None else 0.0
+
+
+def _clean_id(value: Any) -> Optional[str]:
+    # Overlong ids are unknown, never truncated into an alias of
+    # another goal; whitespace is not an identity. Secret-shaped
+    # ids hash so repr/to_dict never leak them.
+    if not isinstance(value, str) or not value.strip() \
+            or len(value) > 512:
+        return None
+    try:
+        from friday.secrets_text import redact
+        if redact(value) != value:
+            import hashlib
+            return "id-sha256:" + hashlib.sha256(
+                value.encode("utf-8")).hexdigest()[:32]
+    except Exception:  # noqa: BLE001
+        return None
+    return value
 
 
 @dataclass
@@ -58,6 +106,20 @@ class CognitiveState:
     cognitive_load: float = 0.0            # 0..1 how heavily loaded the operator is
     background_active: bool = False        # background (non-foreground) cognition running
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.mode, CognitiveMode):
+            self.mode = CognitiveMode.IDLE
+        if not isinstance(self.thinking_depth, ThinkingDepth):
+            self.thinking_depth = ThinkingDepth.NORMAL
+        self.focus = _clean_id(self.focus)
+        self.active_goal = _clean_id(self.active_goal)
+        self.attention = _clamp01(self.attention)
+        self.interruptible = self.interruptible is True
+        self.reasoning_budget = _clamp01(self.reasoning_budget)
+        self.urgency = _clamp01(self.urgency)
+        self.cognitive_load = _clamp01(self.cognitive_load)
+        self.background_active = self.background_active is True
+
     def to_dict(self) -> Dict[str, Any]:
         """Return a JSON-safe projection of the state (Req 1.2).
 
@@ -65,23 +127,25 @@ class CognitiveState:
         and optionals as ``None`` or ``str``. The result contains only
         JSON-serializable primitives so it can be attached to events / logs.
         """
+        # Re-sanitise: fields are mutable and may have been corrupted
+        # after construction; never emit NaN or a truthy "false".
+        mode = self.mode if isinstance(self.mode, CognitiveMode) \
+            else CognitiveMode.IDLE
+        depth = self.thinking_depth \
+            if isinstance(self.thinking_depth, ThinkingDepth) \
+            else ThinkingDepth.NORMAL
         return {
-            "mode": self.mode.value,
-            "focus": self.focus,
-            "attention": float(self.attention),
-            "interruptible": bool(self.interruptible),
-            "thinking_depth": self.thinking_depth.value,
-            "reasoning_budget": float(self.reasoning_budget),
-            "urgency": float(self.urgency),
-            "active_goal": self.active_goal,
-            "cognitive_load": float(self.cognitive_load),
-            "background_active": bool(self.background_active),
+            "mode": mode.value,
+            "focus": _clean_id(self.focus),
+            "attention": _clamp01(self.attention),
+            "interruptible": self.interruptible is True,
+            "thinking_depth": depth.value,
+            "reasoning_budget": _clamp01(self.reasoning_budget),
+            "urgency": _clamp01(self.urgency),
+            "active_goal": _clean_id(self.active_goal),
+            "cognitive_load": _clamp01(self.cognitive_load),
+            "background_active": self.background_active is True,
         }
-
-
-def _clamp01(value: float) -> float:
-    """Clamp a float into the closed interval [0, 1]."""
-    return max(0.0, min(1.0, float(value)))
 
 
 # Documented terminal goal states that return the operator to IDLE (Req 3.3).
@@ -96,13 +160,19 @@ class CognitiveStateManager:
     def __init__(self) -> None:
         self._state = CognitiveState()
         self._kernel: Any = None
+        self.last_error: str = ""
+        self._last_tick: int = 0
 
     def snapshot(self) -> CognitiveState:
         """Return a copy of the current state so callers can't mutate internals."""
         return dataclasses.replace(self._state)
 
     def enter_mode(self, mode: CognitiveMode) -> None:
-        """Set the current cognitive mode."""
+        """Set the current cognitive mode; unknown modes keep current."""
+        if not isinstance(mode, CognitiveMode):
+            self.last_error = f"unknown cognitive mode ignored: {type(mode).__name__}"
+            logger.warning("cognition_state %s", self.last_error)
+            return
         self._state.mode = mode
 
     def set_focus(self, goal_id: Optional[str], *, attention: float = 1.0) -> None:
@@ -112,6 +182,7 @@ class CognitiveStateManager:
         raises ``cognitive_load`` — higher committed attention ⇒ higher load.
         The existing focus / active_goal / attention behavior is unchanged.
         """
+        goal_id = _clean_id(goal_id)
         self._state.focus = goal_id
         self._state.active_goal = goal_id
         self._state.attention = _clamp01(attention)
@@ -124,14 +195,22 @@ class CognitiveStateManager:
 
     def adjust_load(self, delta: float) -> None:
         """Adjust cognitive_load by delta, always clamped to [0, 1] (Req 2.1 / 2.3)."""
-        self._state.cognitive_load = _clamp01(self._state.cognitive_load + float(delta))
+        number = _strict_number(delta)
+        if number is None:
+            return  # unknown delta must not zero or saturate the load
+        self._state.cognitive_load = _clamp01(
+            _clamp01(self._state.cognitive_load) + number)
 
     def set_interruptible(self, value: bool) -> None:
         """Set whether the operator may currently be interrupted."""
-        self._state.interruptible = bool(value)
+        self._state.interruptible = value is True
 
     def set_thinking_depth(self, depth: ThinkingDepth) -> None:
-        """Set the current thinking depth."""
+        """Set the current thinking depth; unknown depths keep current."""
+        if not isinstance(depth, ThinkingDepth):
+            self.last_error = f"unknown thinking depth ignored: {type(depth).__name__}"
+            logger.warning("cognition_state %s", self.last_error)
+            return
         self._state.thinking_depth = depth
 
     def consume_budget(self, amount: float) -> float:
@@ -139,7 +218,12 @@ class CognitiveStateManager:
 
         Never returns negative and never exceeds 1 (Req 5.4 / Property 9).
         """
-        self._state.reasoning_budget = _clamp01(self._state.reasoning_budget - float(amount))
+        number = _strict_number(amount)
+        if number is None or number < 0:
+            # Unknown/negative consumption neither drains nor refills.
+            return _clamp01(self._state.reasoning_budget)
+        self._state.reasoning_budget = _clamp01(
+            _clamp01(self._state.reasoning_budget) - number)
         return self._state.reasoning_budget
 
     def reset_budget(self) -> None:
@@ -157,9 +241,12 @@ class CognitiveStateManager:
         So at zero load the bar is ``0.5`` and at full load it is ``1.0``
         (higher load ⇒ harder to interrupt).
         """
-        if self._state.interruptible:
+        urgency_number = _strict_number(urgency)
+        if urgency_number is None or urgency_number < 0.0:
+            return False  # unknown/negative urgency never interrupts
+        if self._state.interruptible is True:
             return True
-        threshold = _clamp01(0.5 + 0.5 * self._state.cognitive_load)
+        threshold = _clamp01(0.5 + 0.5 * _clamp01(self._state.cognitive_load))
         return _clamp01(urgency) >= threshold
 
     def suggested_thinking_depth(self) -> ThinkingDepth:
@@ -170,8 +257,8 @@ class CognitiveStateManager:
         * ``NORMAL`` otherwise.
         Deterministic for a given state; performs no mutation.
         """
-        budget = self._state.reasoning_budget
-        load = self._state.cognitive_load
+        budget = _clamp01(self._state.reasoning_budget)
+        load = _clamp01(self._state.cognitive_load)
         if budget < 0.3 or load > 0.7:
             return ThinkingDepth.SHALLOW
         if budget > 0.7 and load < 0.3:
@@ -211,12 +298,20 @@ class CognitiveStateManager:
           (published by ``cognition/reflection.py``); while IDLE it marks
           ``background_active`` (Req 3.3). Foreground work clears it.
         """
+        if kernel is None:
+            return
         self._kernel = kernel
-        kernel.subscribe("goal.state_changed", self._on_goal_state_changed)
-        kernel.subscribe("action.executed", self._on_action_executed)
-        kernel.subscribe("goal.created", self._on_conversation_signal)
-        kernel.subscribe("observation.received", self._on_exploration_signal)
-        kernel.subscribe("reflection.completed", self._on_background_signal)
+        for topic, handler in (
+                ("goal.state_changed", self._on_goal_state_changed),
+                ("action.executed", self._on_action_executed),
+                ("goal.created", self._on_conversation_signal),
+                ("observation.received", self._on_exploration_signal),
+                ("reflection.completed", self._on_background_signal)):
+            try:
+                kernel.subscribe(topic, handler)
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = f"subscribe {topic} failed: {type(exc).__name__} (message withheld)"
+                logger.warning("cognition_state %s", self.last_error)
 
     # --- event handlers: defensive, never raise into the tick loop ---------
     def _on_action_executed(self, event: Any) -> None:
@@ -225,7 +320,10 @@ class CognitiveStateManager:
             self.enter_mode(CognitiveMode.EXECUTION)
             # foreground work resumed → background cognition no longer active.
             self._state.background_active = False
-        except Exception:  # noqa: BLE001 — never raise into the tick loop
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"handler failed: "
+                               f"{type(exc).__name__} (message withheld)")
+            logger.warning("cognition_state %s", self.last_error)
             return
 
     def _on_exploration_signal(self, event: Any) -> None:
@@ -233,7 +331,10 @@ class CognitiveStateManager:
         try:
             self.enter_mode(CognitiveMode.EXPLORATION)
             self._state.background_active = False
-        except Exception:  # noqa: BLE001 — never raise into the tick loop
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"handler failed: "
+                               f"{type(exc).__name__} (message withheld)")
+            logger.warning("cognition_state %s", self.last_error)
             return
 
     def _on_conversation_signal(self, event: Any) -> None:
@@ -241,7 +342,10 @@ class CognitiveStateManager:
         try:
             self.enter_mode(CognitiveMode.CONVERSATION)
             self._state.background_active = False
-        except Exception:  # noqa: BLE001 — never raise into the tick loop
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"handler failed: "
+                               f"{type(exc).__name__} (message withheld)")
+            logger.warning("cognition_state %s", self.last_error)
             return
 
     def _on_background_signal(self, event: Any) -> None:
@@ -249,7 +353,10 @@ class CognitiveStateManager:
         try:
             if self._state.mode is CognitiveMode.IDLE:
                 self._state.background_active = True
-        except Exception:  # noqa: BLE001 — never raise into the tick loop
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"handler failed: "
+                               f"{type(exc).__name__} (message withheld)")
+            logger.warning("cognition_state %s", self.last_error)
             return
 
     def _on_goal_state_changed(self, event: Any) -> None:
@@ -262,20 +369,46 @@ class CognitiveStateManager:
         is active, the state is left untouched. Never raises.
         """
         try:
-            payload = getattr(event, "payload", {}) or {}
-            state = payload.get("state")
-            goal_id = payload.get("goal_id")
+            payload = getattr(event, "payload", None)
+            if not isinstance(payload, dict):
+                return
+            raw_state = payload.get("state")
+            state = raw_state.strip().lower() \
+                if isinstance(raw_state, str) else raw_state
+            goal_id = _clean_id(payload.get("goal_id"))
             if state == "active":
+                # Explicit failure beside "active" is not focus.
+                if payload.get("error") not in (None, "", False, [], {}) \
+                        or payload.get("errors") not in (
+                            None, "", False, [], {}) \
+                        or any(payload.get(k) not in
+                               (None, "", False, [], {})
+                               for k in ("failed", "failure", "blocked",
+                                         "partial", "truncated",
+                                         "timed_out", "timeout",
+                                         "cancelled", "canceled",
+                                         "denied", "incomplete")) \
+                        or str(payload.get("status") or "").strip().lower(
+                            ).replace("-", "_").replace(" ", "_") \
+                        in ("failed", "failure", "error", "timeout",
+                            "timed_out", "partial", "unknown",
+                            "incomplete", "blocked", "denied",
+                            "cancelled", "canceled"):
+                    return
                 if not goal_id:
                     return
                 self.set_focus(goal_id)
                 return
             if state in _TERMINAL_GOAL_STATES:
                 # Only reset if the terminating goal is the one we are focused on
-                # / holding active. A different active goal must not reset us.
+                # / holding active. A different (or unknown) goal
+                # must not reset us.
                 current = self._state.focus or self._state.active_goal
-                if goal_id and current is not None and goal_id != current:
+                if not goal_id or current is None or goal_id != current:
                     return
                 self.return_to_idle()
-        except Exception:  # noqa: BLE001 — never raise into the tick loop
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"handler failed: "
+                               f"{type(exc).__name__} (message withheld)")
+            logger.warning("cognition_state %s", self.last_error)
             return

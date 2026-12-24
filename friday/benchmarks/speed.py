@@ -14,6 +14,14 @@ from __future__ import annotations
 
 import json
 import math
+
+def _is_finite(value) -> bool:
+    """math.isfinite without OverflowError on huge ints."""
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
 import statistics
 import struct
 import tempfile
@@ -41,8 +49,24 @@ TARGETS_MS = {
 }
 
 
+def _clean_samples(samples):
+    if not isinstance(samples, (list, tuple)) or len(samples) > 100000:
+        # Truncating could drop only the slowest samples.
+        return []
+    out = []
+    for v in list(samples)[:100000]:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                or not _is_finite(v) or v < 0 or v > 10 ** 12:
+            return []  # corrupt sample set is unmeasured, not partial
+        out.append(float(v))
+    return out
+
+
 def percentile(samples: List[float], q: float) -> float:
-    if not samples:
+    samples = _clean_samples(samples)
+    if not samples or isinstance(q, bool) or not isinstance(
+            q, (int, float)) or not _is_finite(q) \
+            or not (0.0 <= q <= 100.0):
         return 0.0
     ordered = sorted(samples)
     if len(ordered) == 1:
@@ -55,6 +79,7 @@ def percentile(samples: List[float], q: float) -> float:
 
 
 def summarise(samples_ms: List[float]) -> dict:
+    samples_ms = _clean_samples(samples_ms)
     return {
         "n": len(samples_ms),
         "p50_ms": round(percentile(samples_ms, 50), 3),
@@ -65,8 +90,15 @@ def summarise(samples_ms: List[float]) -> dict:
     }
 
 
+def _reps(value, default=40):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return max(1, min(value, 1000))
+
+
 def _timeit(fn: Callable[[], object], reps: int) -> List[float]:
-    fn()  # warm-up: imports/caches are not steady-state latency
+    reps = _reps(reps)
+    fn()
     out = []
     for _ in range(reps):
         t0 = time.perf_counter()
@@ -76,6 +108,10 @@ def _timeit(fn: Callable[[], object], reps: int) -> List[float]:
 
 
 def _frame(amplitude: int = 8000, samples: int = 512) -> bytes:
+    if isinstance(amplitude, bool) or not isinstance(amplitude, int) \
+            or not (0 <= amplitude <= 32767) or isinstance(samples, bool) \
+            or not isinstance(samples, int) or not (0 < samples <= 100000):
+        raise ValueError("invalid frame spec")
     return struct.pack("<%dh" % samples,
                        *([amplitude, -amplitude] * (samples // 2)))
 
@@ -87,7 +123,7 @@ def bench_voice_frontend(reps: int) -> Dict[str, dict]:
                                        VoicePipeline)
     from friday.voice.streaming import BargeInGate, frame_energy
 
-    speech, silence = _frame(8000), _frame(0)
+    speech = _frame(8000)
     results = {}
     results["wake_frame_cpu"] = summarise(_timeit(
         lambda: frame_energy(speech), reps * 4))
@@ -119,6 +155,9 @@ def bench_voice_frontend(reps: int) -> Dict[str, dict]:
 
     def one_utterance():
         profile = Profile(user_name="Bench", autonomy_preset="limitless")
+        # Stub pipeline bench: voice opt-in is explicit, as
+        # on a real install (default off never hears).
+        profile.set_enabled("voice_listening", True)
         vad = _Vad()
         pipe = VoicePipeline(profile, wake=_Wake(), vad=vad, stt=_Stt())
         vad.probs = [0.9] * 12 + [0.0] * (HANGOVER_FRAMES + 2)
@@ -189,14 +228,19 @@ def bench_brain_stream(reps: int) -> Dict[str, dict]:
     from friday.router.providers import SEED_PROVIDERS as PROVIDERS
 
     out = {}
+    overhead_samples = []
     for provider_id, model in (
             ("nvidia", None), ("openrouter", None)):
         spec = next((p for p in PROVIDERS if p.id == provider_id), None)
         if spec is None:
             continue
-        model = model or (spec.models[0].id if spec.models else "x")
-        if provider_id == "openrouter" and not model.endswith(":free"):
-            model = "nvidia/nemotron-3.5-lightning:free"
+        if not model:
+            pool = spec.models
+            if "data_collection_deny" in spec.quirks:
+                pool = [m for m in pool
+                        if m.deny_compatible is True
+                        and not m.tools_required] or pool
+            model = pool[0].id if pool else "x"
         for ttft_ms in (0, 300):
             def transport(url, headers, payload, timeout,
                           _ttft=ttft_ms):
@@ -206,9 +250,13 @@ def bench_brain_stream(reps: int) -> Dict[str, dict]:
                 yield " there."
             adapter = OpenAIAdapter(
                 spec, spec.base_url, transport=None,
-                stream_transport=transport)
+                stream_transport=transport,
+                # Synthetic transport only; the adapter
+                # fail-closes unauthenticated payloads.
+                headers_fn=lambda: {
+                    "Authorization": "Bearer bench"})
 
-            def first_token():
+            def first_token(adapter=adapter, model=model):
                 stream = adapter.chat_stream(
                     model, [{"role": "user", "content": "hi"}])
                 return next(stream)
@@ -219,6 +267,13 @@ def bench_brain_stream(reps: int) -> Dict[str, dict]:
             entry["model"] = model
             entry["synthetic_ttft_ms"] = ttft_ms
             out[f"brain_first_token_{provider_id}_{ttft_ms}ms"] = entry
+            overhead_samples.extend(
+                max(0.0, sample - ttft_ms) for sample in samples)
+    if overhead_samples:
+        # The target stage: adapter overhead above synthetic
+        # TTFT, pooled across providers.
+        out["brain_stream_overhead"] = summarise(
+            overhead_samples)
     return out
 
 
@@ -231,7 +286,7 @@ def bench_tts_first_audio(reps: int) -> Dict[str, dict]:
         t0 = time.perf_counter()
 
         def synth(text):
-            time.sleep(0.005)
+            time.sleep(0.005)  # simulated synth latency (benchmark)
             return b"\x00\x00" * 160
 
         def play(audio, stop):
@@ -316,7 +371,7 @@ def bench_operator_dm(reps: int) -> Dict[str, dict]:
     for pace in (0.0, 0.15):
         observes = []
 
-        def one():
+        def one(pace=pace, observes=observes):
             with tempfile.TemporaryDirectory() as tmp:
                 site = _FakeDmSite()
                 profile = Profile(user_name="Bench",
@@ -383,8 +438,7 @@ def bench_terminal(reps: int) -> Dict[str, dict]:
             out["terminal_echo_run"] = summarise(_timeit(
                 lambda: runner.run_string("echo jarvis-bench"),
                 max(3, reps // 4)))
-            out["terminal_echo_run"]["ok"] = bool(
-                getattr(result, "ok", False))
+            out["terminal_echo_run"]["ok"] = getattr(result, "ok", False) is True
         except Exception as exc:  # policy refusal is data, not a crash
             out["terminal_echo_run"] = {"error": f"{type(exc).__name__}"}
         return out
@@ -415,14 +469,16 @@ def bench_panel(reps: int) -> Dict[str, dict]:
         from friday.api.routes.panel import PanelState
     except Exception as exc:
         return {"panel_profile_api": {
-            "skipped": f"{type(exc).__name__}: {exc}"}}
+            "skipped": type(exc).__name__}}
     with tempfile.TemporaryDirectory() as tmp:
         try:
             panel = PanelState(profile_dir=Path(tmp))
         except TypeError:
             panel = PanelState()
-        app = create_jarvis_api(api_key="bench-key", panel=panel)
-        hdr = {"X-API-Key": "bench-key"}
+        import secrets as _secrets
+        _bench_key = _secrets.token_urlsafe(32)
+        app = create_jarvis_api(api_key=_bench_key, panel=panel)
+        hdr = {"X-API-Key": _bench_key}
         with TestClient(app, raise_server_exceptions=False) as client:
             resp = client.get("/api/panel/profile", headers=hdr)
             entry = summarise(_timeit(
@@ -433,7 +489,7 @@ def bench_panel(reps: int) -> Dict[str, dict]:
                               json={"text": "what time is it"})
             entry_cmd = summarise(_timeit(
                 lambda: client.post(
-                    "/api/panel/command",
+                    "/api/panel/command", headers=hdr,
                     json={"text": "what time is it"}),
                 max(5, reps // 2)))
             entry_cmd["status"] = cmd.status_code
@@ -441,7 +497,16 @@ def bench_panel(reps: int) -> Dict[str, dict]:
                     "panel_command_fastpath_api": entry_cmd}
 
 
+def _all_targets_ok(verdicts) -> bool:
+    # Missing/unmeasured targets are not a pass (all([]) trap).
+    if not isinstance(verdicts, dict) or set(verdicts) != set(TARGETS_MS):
+        return False
+    return all(isinstance(v, dict) and v.get("ok") is True
+               for v in verdicts.values())
+
+
 def run_benchmarks(reps: int = 40) -> dict:
+    reps = _reps(reps)
     stages: Dict[str, dict] = {}
     stages.update(bench_voice_frontend(reps))
     stages.update(bench_parser_fastpath(reps))
@@ -455,14 +520,16 @@ def run_benchmarks(reps: int = 40) -> dict:
     verdicts = {}
     for name, target in TARGETS_MS.items():
         entry = stages.get(name)
-        if entry and "p95_ms" in entry:
+        if entry and "p95_ms" in entry and entry.get("n", 0):
+            p95 = entry["p95_ms"]
+            ok = isinstance(p95, (int, float)) and not isinstance(
+                p95, bool) and _is_finite(p95) \
+                and 0 <= p95 <= target
             verdicts[name] = {
-                "target_p95_ms": target,
-                "p95_ms": entry["p95_ms"],
-                "ok": entry["p95_ms"] <= target}
+                "target_p95_ms": target, "p95_ms": p95, "ok": ok}
     return {"stages": stages, "stt_tiers": bench_stt_tiers(),
             "targets": verdicts,
-            "all_targets_ok": all(v["ok"] for v in verdicts.values())}
+            "all_targets_ok": _all_targets_ok(verdicts)}
 
 
 def main(argv=None) -> int:
@@ -471,7 +538,7 @@ def main(argv=None) -> int:
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--reps", type=int, default=40)
     args = parser.parse_args(argv)
-    report = run_benchmarks(reps=max(4, args.reps))
+    report = run_benchmarks(reps=max(4, _reps(args.reps)))
     if args.json:
         print(json.dumps(report, indent=1, default=str))
     else:
@@ -482,7 +549,7 @@ def main(argv=None) -> int:
             else:
                 print(f"{name:42s} {entry}")
         print("targets ok:", report["all_targets_ok"])
-    return 0 if report["all_targets_ok"] else 1
+    return 0 if report["all_targets_ok"] is True else 1
 
 
 if __name__ == "__main__":

@@ -1,5 +1,17 @@
 # FRIDAY — Authoritative Roadmap (v2)
 
+> **Historical / superseded — do not follow as current instructions.**
+> This document is a dated snapshot from before the singular-JARVIS
+> consolidation (2026-12-20). FRIDAY branding, Groq as a provider,
+> voice-on behaviour, old commands/paths/ports/env vars, test counts
+> and feature claims in it are **not** current: the product is one
+> JARVIS, Groq is banned/removed, voice is OFF by default (explicit
+> opt-in toggle only), and acting is GUI-first under nine broad
+> toggles. Current truth: `README.md`, `docs/QUICKSTART.md`,
+> `docs/spec-compliance.md`, `docs/legacy-quarantine.md`.
+> Kept for history; not rewritten.
+
+
 > Supersedes all previous roadmaps (CURRENT_PHASE.md "Next", NEXT_TASK.md priorities).
 > Written after a full reality-check audit against live code on 2026-06-18.
 > Governing question for every item: **"Does this make FRIDAY better at completing arbitrary real-world goals?"**

@@ -20,6 +20,14 @@ jarvis_ai/
 # Runtime state (memory tiers, event logs)
 friday_data/
 .friday/
+# Runtime SQLite stores (quota/memory/queue DBs are per-profile
+# state, never shipped; overlay60 accidentally committed router.db)
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
 
 # Stray git metadata copies
 .git - Copy*/

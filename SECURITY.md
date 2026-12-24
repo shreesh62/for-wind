@@ -46,7 +46,8 @@ Rotation checklist (owner action, not done by contributors):
 
 Current rules that keep this from recurring: auth fails closed
 without `REMOTE_API_KEY` (explicit
-`FRIDAY_ALLOW_UNAUTHENTICATED_LOCAL=1` opt-in only), `.env*` and
+`JARVIS_ALLOW_UNAUTHENTICATED_LOCAL=1` opt-in only; the legacy
+`FRIDAY_` spelling is still accepted as an alias), `.env*` and
 credential stores are gitignored, provider keys live in the OS
 keychain via panel Settings and are write-only, and no secret
 value may be committed, logged, or printed in reports.

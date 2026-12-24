@@ -12,7 +12,6 @@ Subsystems:
 
 from friday.actions.result import ActionResult, ActionStatus, ActionEvidence, ActionTimer
 from friday.actions.system import SystemActions
-from friday.actions.browser import BrowserActions
 
 __all__ = [
     "ActionResult",
@@ -20,5 +19,5 @@ __all__ = [
     "ActionEvidence",
     "ActionTimer",
     "SystemActions",
-    "BrowserActions",
+
 ]

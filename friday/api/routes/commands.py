@@ -9,13 +9,22 @@ health and orb status stay reachable during long work.
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import math
 import time
 
 from fastapi import APIRouter, Depends
 from starlette.concurrency import run_in_threadpool
 
+from friday.api.dependencies import (
+    clean_str, redact_text_bounded, result_is_ok,
+    strict_bool, strict_int)
 from friday.api.schemas.commands import CommandRequest, CommandResponse
 from friday.api.singular import execute_text, legacy_command_refusal
+from friday.exc_note import exc_note
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["build_router", "legacy_command_refusal"]
 
@@ -35,25 +44,46 @@ def build_router(ctx, auth) -> APIRouter:
                 wake_word=request.wake_word,
                 metadata=request.metadata)
         except Exception as exc:
+            # Redacted/bounded: raw str(exc) carried secrets.
             return CommandResponse(
-                ok=False, text="", error=str(exc),
+                ok=False, text="", error=exc_note(exc),
+                status="error",
                 duration_ms=(time.perf_counter() - start) * 1000)
         duration = (time.perf_counter() - start) * 1000
+        if not isinstance(result, dict):
+            result = {}
+        # Strict: "false" is not ok, "yes" is not verified,
+        # NaN/inf complexity is unknown, not a 500.
         response = CommandResponse(
-            ok=bool(result.get("ok")),
-            text=result.get("text", ""),
-            mode=result.get("mode", "jarvis"),
-            complexity=int(result.get("complexity", 0)),
-            handled=bool(result.get("handled", True)),
-            verified=result.get("verified"),
-            duration_ms=duration,
-            error=result.get("error"),
+            ok=result_is_ok(result),
+            text=redact_text_bounded(result.get("text"),
+                                     limit=20000),
+            mode=clean_str(result.get("mode"), limit=64,
+                           default="jarvis") or "jarvis",
+            complexity=strict_int(result.get("complexity"),
+                                  lo=0, hi=3) or 0,
+            handled=result.get("handled") is True,
+            verified=strict_bool(result.get("verified")),
+            duration_ms=duration if math.isfinite(duration)
+            and duration >= 0 else 0.0,
+            error=redact_text_bounded(result.get("error"),
+                                      limit=2000) or None,
+            status=clean_str(result.get("status"), limit=64)
+            or None,
         )
+        if request.speak:
+            # Voice is off/last and this lane never speaks:
+            # say so instead of silently pretending TTS ran,
+            # whatever the command outcome was.
+            note = ("speak requested; voice output "
+                    "not performed by legacy API lane")
+            response.error = f"{response.error}; {note}" \
+                if response.error else note
         # Compatibility lane only: singular conversation already
         # records the turn in profile memory; recording again
         # would duplicate it. Bridge-only wiring keeps the old
         # record_turn behaviour, off the event loop.
-        if not getattr(ctx, "panel_injected", False) \
+        if getattr(ctx, "panel_injected", False) is not True \
                 and ctx.memory and response.ok:
             try:
                 await run_in_threadpool(
@@ -63,8 +93,8 @@ def build_router(ctx, auth) -> APIRouter:
                     mode=response.mode,
                     complexity=response.complexity,
                     duration_ms=duration)
-            except Exception:
-                pass
+            except Exception as exc:
+                ctx.last_record_error = type(exc).__name__
         await _broadcast(ctx, {"type": "command_completed",
                                "data": response.model_dump()})
         return response
@@ -73,13 +103,24 @@ def build_router(ctx, auth) -> APIRouter:
 
 
 async def _broadcast(ctx, message: dict) -> None:
-    """Broadcast a message to all WebSocket clients."""
+    """Broadcast to all WebSocket clients, bounded per client.
+
+    One hung client previously stalled the command response
+    (and every later broadcast) forever: each send times out
+    and the client is dropped.
+    """
+    clients = getattr(ctx, "ws_clients", None)
+    if not isinstance(clients, list):
+        return  # corrupt client registry: command already ran
     disconnected = []
-    for ws in list(ctx.ws_clients):
+    for ws in clients[:64]:
         try:
-            await ws.send_json(message)
-        except Exception:
+            await asyncio.wait_for(ws.send_json(message),
+                                   timeout=2.0)
+        except Exception as exc:  # noqa: BLE001 - drop dead client
+            logger.warning("websocket broadcast send failed: %s",
+                           exc_note(exc))
             disconnected.append(ws)
     for ws in disconnected:
-        if ws in ctx.ws_clients:
-            ctx.ws_clients.remove(ws)
+        if ws in clients:
+            clients.remove(ws)

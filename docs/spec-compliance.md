@@ -26,7 +26,7 @@ mirror legacy FRIDAY_* names.
 | Groq removed | no seed/UI/server registration; legacy groq config ignored | test_groq_removed | works |
 | Smart model-per-task routing, privacy (secret local only), quota/breaker, deadlines | friday/router routing/quota | deadline/probe/unknown-routine regressions | works |
 | Lightweight, fast, no lag; fast path bypasses planning | fastpath, human lanes, buddy budgets | routing <5ms test; panel load | works |
-| Best memory: personal/friends/knowledge/IG/WA/Gmail domains, consent, relevant recall, never stale | friday/memory_brain, brain/memory, memory_import, people | domain-filter regression; memory tests | partial: consent/recall/forget verified on VM; hashing embeddings only (no real embedder injected), observer live-read stub, legacy FridayMemory removed from production wiring (profile-scoped singular memory, stream B); live IG/WA/Gmail reading needs PC sign-in + toggles |
+| Best memory: personal/friends/knowledge/IG/WA/Gmail domains, consent, relevant recall, never stale | friday/memory_brain, brain/memory, memory_import, people | domain-filter regression; memory tests | partial: consent/recall/forget verified on VM; real local embedder attached on local-model detection/refresh/daemon maintenance when a local embedding model is detected (hashing labelled fallback otherwise, stale models detached), llama.cpp reranker attached the same way and re-orders top-50 recall after RRF (Ollama has no rerank endpoint; RRF stands without it), observer live-read stub, legacy FridayMemory removed from production wiring (profile-scoped singular memory, stream B); live IG/WA/Gmail reading needs PC sign-in + toggles |
 | Memory import ChatGPT/Gemini/Claude/Muse + WhatsApp/Instagram exports | friday/memory_import, POST /api/panel/memory-import/import (consent-gated) + candidates + GET /people/told-whom | slice8 import tests + production-gate integration tests | works (export-first; candidate approval before long-term memory) |
 | Background work, own Task View desktop, zero focus/cursor theft | friday/human background/lanes, FocusGuard, friday/windows/operator | unverified-without-snapshot regression; foreground rung reports foreground_disturbed honestly; UIA Window pattern requires announced foreground lane | partial: VirtualDesktopManager IID corrected + interface requested explicitly, placement PC-verify pending; creating desktops has no stable documented API, owner creates once |
 | Scheduled/proactive work, notifications in panel | friday/brain/scheduler | denied-job-not-lost regression | works |
@@ -39,7 +39,7 @@ mirror legacy FRIDAY_* names.
 | Auth fail-closed, panel key entry (no devtools dead end) | dependencies + panel auth box, sessionStorage only | UI retest with REMOTE_API_KEY | works |
 | Onboarding wizard completes only at end, provider key step | panel wizard + /onboarding/complete | onboarding regression + UI retest | works |
 | Installer per-user, profile kept; community open-source later | packaging/installer.nsi, NOTICE | packaging tests | partial: NSIS build/signing + licence decision on PC/owner |
-| Verified repos only, pinned | NOTICE.md regenerated from requirements files; abilities registry version/licence verification | docs review + registry tests: present-but-unverified binaries/modules are not 'ready', GPL FFmpeg not ready | partial: NOTICE current but no lockfile/hashes yet, 4/6 default models unpinned, licence choice is owner's |
+| Verified repos only, pinned | NOTICE.md regenerated from requirements files; abilities registry version/licence verification | docs review + registry tests: present-but-unverified binaries/modules are not 'ready', GPL FFmpeg not ready | partial: Apache-2.0 LICENSE + NOTICE.md in place (reversible until master merge/release), Python lockfiles with hashes committed, all 10 onboarding model downloads pinned/hash-verified; Cargo.lock and updater pubkey still missing, GPL bundled-installer decision open |
 | No CAPTCHA/2FA/passkey bypass, human-in-loop | operator human lane, friday/capabilities/verification_wall (pause/poll only, no solver), sign-in human lane | lanes/escalation/signin tests | works by design |
 | Desktop files untouched until owner approves | process boundary | all work in VM clone | honoured |
 
@@ -69,4 +69,6 @@ degraded without surface/voice/scheduler). Legacy API routes
 execute through conversation/profile memory in production.
 Module matrix + quarantine enforcement: docs/legacy-quarantine.md
 (288 modules, 276 reachable, 12 explicit CLI/packaging-only,
-zero quarantined; legacy top-level tree deleted).
+zero quarantined — counts as of 2026-12-20; the guard test
+`tests/friday/test_nonvoice_wiring_guard.py` is the live source;
+legacy top-level tree deleted).

@@ -14,8 +14,27 @@ stays a pure declarative catalog; the scorer resolves them against
 
 from __future__ import annotations
 
+import math
+
+def _is_finite(value) -> bool:
+    """math.isfinite without OverflowError on huge ints."""
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
 from dataclasses import dataclass
-from typing import Dict, Tuple
+from typing import Any, Dict, Tuple
+
+
+def _clean(value: Any, limit: int = 512) -> str:
+    if not isinstance(value, str):
+        return ""
+    try:
+        from friday.secrets_text import redact
+        return redact(value)[:limit]
+    except Exception:  # noqa: BLE001
+        return "[withheld]"
 
 
 @dataclass(frozen=True)
@@ -29,6 +48,38 @@ class CapabilityBenchmark:
     weight: float = 1.0
     requires_live: bool = True
     acceptance: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "id", _clean(self.id))
+        object.__setattr__(self, "domain", _clean(self.domain, 128))
+        object.__setattr__(self, "goal_text", _clean(self.goal_text, 2000))
+        required = self.required_evidence
+        if isinstance(required, (list, tuple)):
+            kinds = tuple(v[:128] for v in required[:100]
+                          if isinstance(v, str) and v)
+            if any(not isinstance(v, str) or not v
+                   for v in required[:100]):
+                # A dropped corrupt entry must not shrink the
+                # checklist into an easier (or empty) pass.
+                kinds = kinds[:99] + ("\x00invalid-required",)
+            if len(required) > 100:
+                # Truncating the checklist could drop the one
+                # unmet kind and fabricate a pass: keep an
+                # unsatisfiable sentinel instead.
+                kinds = kinds[:99] + ("\x00truncated-required",)
+        else:
+            kinds = ()
+        object.__setattr__(self, "required_evidence", kinds)
+        weight = self.weight
+        object.__setattr__(
+            self, "weight",
+            float(weight) if isinstance(weight, (int, float))
+            and not isinstance(weight, bool) and _is_finite(weight)
+            and 0 < weight <= 10 ** 12 else 0.0)
+        object.__setattr__(self, "requires_live",
+                           self.requires_live is True)
+        object.__setattr__(self, "acceptance",
+                           _clean(self.acceptance, 2000))
 
 
 # --- Domain suites ---------------------------------------------------------

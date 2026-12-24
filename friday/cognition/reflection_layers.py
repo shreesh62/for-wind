@@ -31,11 +31,25 @@ never assume they exist.
 
 from __future__ import annotations
 
-from collections import deque
+import hashlib
+import logging
+import math
+
+def _is_finite(value) -> bool:
+    """math.isfinite without OverflowError on huge ints."""
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Any, Deque, Dict, Optional, Tuple
 
 from friday.events.event import make_event
+from friday.exc_note import exc_note
+
+logger = logging.getLogger(__name__)
 
 # Default tuning knobs (all overridable via constructor / wiring kwargs).
 _DEFAULT_WINDOW = 50          # bounded samples retained per aggregation key
@@ -54,29 +68,138 @@ def _payload_of(event: Any) -> Dict[str, Any]:
         return payload
     try:
         return dict(payload) if payload else {}
-    except Exception:  # noqa: BLE001 — malformed payload → treat as empty
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("reflection_layers malformed payload: %s",
+                       type(exc).__name__)
         return {}
 
 
 def _as_float(value: Any, default: float = 0.0) -> float:
-    """Coerce ``value`` to a clamped [0, 1] float; fall back on any error."""
-    try:
-        return max(0.0, min(1.0, float(value)))
-    except Exception:  # noqa: BLE001 — non-numeric → documented fallback
+    """Clamped [0, 1] float; bool/str/NaN/inf -> caller-chosen fallback."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
+    try:
+        number = float(value)
+    except OverflowError:  # huge int is corrupt, not a crash
+        return default
+    return number if _is_finite(number) and 0.0 <= number <= 1.0 \
+        else default
+
+
+def _window_entries(window) -> list:
+    """Corrupt window entries read as maximal error, never perfect."""
+    if isinstance(window, (str, bytes, dict)) or window is None:
+        return []
+    try:
+        from itertools import islice
+        raw = list(islice(iter(window), 10000))
+    except TypeError:
+        return []
+    entries = []
+    for entry in raw:
+        if isinstance(entry, (list, tuple)) and len(entry) == 2:
+            entries.append((_as_float(entry[0], 1.0), entry[1]))
+        else:
+            entries.append((1.0, None))
+    return entries
+
+
+def _mean_error(window) -> float:
+    entries = _window_entries(window)
+    return sum(e for e, _ in entries) / len(entries) if entries else 1.0
+
+
+def _mean_second(window) -> float:
+    entries = _window_entries(window)
+    return (sum(_as_float(c, 1.0) for _, c in entries) / len(entries)
+            if entries else 1.0)
+
+
+def _verified_rate(window) -> float:
+    entries = _window_entries(window)
+    return (sum(1 for _, v in entries if v is True) / len(entries)
+            if entries else 0.0)
+
+
+def _bounded_int(value: Any, default: int, high: int = 10000) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or value < 1:
+        return default  # invalid size is not a 1-sample maturity bar
+    return min(high, value)
+
+
+def _clean_label(value: Any) -> str:
+    # Overlong labels are unknown, never truncated aliases that
+    # merge distinct capabilities into one aggregate. Secret-shaped
+    # labels hash so summaries/emissions never leak them.
+    if not isinstance(value, str) or len(value) > 256:
+        return ""
+    try:
+        from friday.secrets_text import redact
+        if redact(value) != value:
+            return "id-sha256:" + hashlib.sha256(
+                value.encode("utf-8")).hexdigest()[:32]
+    except Exception:  # noqa: BLE001
+        return "id-sha256:" + hashlib.sha256(
+            value.encode("utf-8")).hexdigest()[:32]
+    return value
+
+
+def _is_duplicate_event(owner: Any, event: Any) -> bool:
+    """True when this exact event id was already aggregated."""
+    event_id = getattr(event, "id", None)
+    if not isinstance(event_id, str) or not event_id:
+        return False
+    event_id = hashlib.sha256(event_id.encode("utf-8")).hexdigest()
+    seen = getattr(owner, "_seen_events", None)
+    if not isinstance(seen, OrderedDict):
+        seen = OrderedDict()
+        owner._seen_events = seen
+    if event_id in seen:
+        return True
+    seen[event_id] = None
+    while len(seen) > 4096:
+        seen.popitem(last=False)
+    return False
+
+
+_FAILED_STATUSES = frozenset({
+    "failed", "failure", "error", "timeout", "timed_out", "partial",
+    "unknown", "incomplete", "blocked", "denied", "cancelled", "canceled"})
+
+
+def _explicit_failure(payload, *, verdicts: bool = True) -> bool:
+    if not isinstance(payload, dict):
+        return True
+    for key in ("status", "state", "result", "outcome"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip().lower().replace(
+                "-", "_").replace(" ", "_") in _FAILED_STATUSES:
+            return True
+    for key in ("error", "errors"):
+        if payload.get(key) not in (None, "", False, [], {}):
+            return True
+    # Boolean failure flags beside a success verdict are explicit
+    # failure too (failed=True/truncated=True beside ok=True).
+    for key in ("failed", "failure", "blocked", "partial",
+                "truncated", "timed_out", "timeout", "cancelled",
+                "canceled", "denied", "incomplete"):
+        if payload.get(key) not in (None, "", False, [], {}):
+            return True
+    keys = ("ok", "success", "completed", "succeeded", "done", "approved")
+    if verdicts:
+        keys = ("verified", "satisfied") + keys
+    return any(key in payload and payload[key] is not True for key in keys)
 
 
 def _read_verified(payload: Dict[str, Any], prediction_error: float) -> bool:
-    """Read the ``verified`` flag defensively with a documented proxy fallback.
+    """Verified only when the payload says exactly ``True``.
 
-    The ``reflection.completed`` payload does not currently carry ``verified``;
-    when absent we use ``prediction_error < 0.5`` as a proxy for a low-error /
-    likely-verified experience.
+    Low prediction error is not verification; absent/"false"/1 must
+    never fabricate a verified rate (the engine now emits ``verified``).
     """
-    raw = payload.get("verified")
-    if raw is None:
-        return prediction_error < 0.5
-    return bool(raw)
+    return payload.get("verified") is True \
+        and not _explicit_failure(payload)
 
 
 def _next_tick(kernel: Any) -> int:
@@ -85,9 +208,33 @@ def _next_tick(kernel: Any) -> int:
     Mirrors ``ReflectionEngine._next_tick`` so emissions stay ordered on the bus.
     """
     try:
-        return int(kernel.health().get("tick", 0)) + 1
-    except Exception:  # noqa: BLE001 — health must never break emission
+        tick = kernel.health().get("tick", 0)
+        return tick + 1 if isinstance(tick, int) \
+            and not isinstance(tick, bool) and tick >= 0 else 1
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("reflection_layers kernel health failed: %s",
+                       type(exc).__name__)
         return 1
+
+
+_MAX_KEYS = 512  # aggregation keys retained per reflector (LRU evict)
+
+
+def _window_for(samples, key, window_size):
+    """Bounded deque for ``key``; evict least-recently-used keys.
+
+    Per-key windows were already bounded, but the key dict itself
+    grew forever on distinct capability/environment strings.
+    """
+    window = samples.get(key)
+    if window is not None:
+        samples.move_to_end(key)
+        return window
+    while len(samples) >= _MAX_KEYS:
+        samples.popitem(last=False)
+    window = deque(maxlen=window_size)
+    samples[key] = window
+    return window
 
 
 # ---------------------------------------------------------------------------
@@ -110,12 +257,14 @@ class LongTermReflector:
         min_samples: int = _DEFAULT_MIN_SAMPLES,
         error_threshold: float = _DEFAULT_ERROR_THRESHOLD,
     ) -> None:
-        self._window = max(1, int(window))
-        self._min_samples = max(1, int(min_samples))
-        self._error_threshold = float(error_threshold)
+        self._window = _bounded_int(window, _DEFAULT_WINDOW)
+        self._min_samples = _bounded_int(min_samples, _DEFAULT_MIN_SAMPLES)
+        _et = _as_float(error_threshold, _DEFAULT_ERROR_THRESHOLD)
+        self._error_threshold = _et if _et > 0 else _DEFAULT_ERROR_THRESHOLD
         self._kernel: Any = None
+        self.last_error: str = ""
         # key=(capability, environment) → bounded deque of (error, calibration).
-        self._samples: Dict[Tuple[str, str], Deque[Tuple[float, float]]] = {}
+        self._samples: "OrderedDict[Tuple[str, str], Deque[Tuple[float, float]]]" = OrderedDict()
 
     def attach(self, kernel: Any) -> None:
         """Subscribe to ``reflection.completed`` (no-op without a kernel)."""
@@ -128,25 +277,31 @@ class LongTermReflector:
         """Append the sample; emit a trend proposal when the threshold is crossed."""
         try:
             payload = _payload_of(event)
-            prediction_error = _as_float(payload.get("prediction_error"))
-            calibration = _as_float(payload.get("calibration"))
-            capability = str(payload.get("capability", "") or "")
-            environment = str(payload.get("environment", "") or "")
+            prediction_error = 1.0 if _explicit_failure(payload, verdicts=False) else \
+                _as_float(payload.get("prediction_error"), 1.0)
+            # Missing/corrupt calibration is maximally uncertain.
+            calibration = _as_float(payload.get("calibration"), 1.0)
+            capability = _clean_label(payload.get("capability", ""))
+            if not capability.strip():
+                return  # no identity: never aggregate under ""
+            raw_env = payload.get("environment", "")
+            if isinstance(raw_env, str) and len(raw_env) > 256:
+                return
+            environment = _clean_label(raw_env)
             key = (capability, environment)
 
-            window = self._samples.get(key)
-            if window is None:
-                window = deque(maxlen=self._window)
-                self._samples[key] = window
+            if _is_duplicate_event(self, event):
+                return
+            window = _window_for(self._samples, key, self._window)
             window.append((prediction_error, calibration))
 
             if len(window) < self._min_samples:
                 return
-            mean_error = sum(e for e, _ in window) / len(window)
+            mean_error = _mean_error(window)
             if mean_error < self._error_threshold:
                 return
 
-            mean_calibration = sum(c for _, c in window) / len(window)
+            mean_calibration = _mean_second(window)
             self._emit(
                 capability=capability,
                 environment=environment,
@@ -154,7 +309,10 @@ class LongTermReflector:
                 mean_error=mean_error,
                 mean_calibration=mean_calibration,
             )
-        except Exception:  # noqa: BLE001 — never raise into the tick loop
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"handler failed: "
+                               f"{exc_note(exc)}")
+            logger.warning("reflection_layers %s", self.last_error)
             return
 
     def _emit(
@@ -168,7 +326,7 @@ class LongTermReflector:
     ) -> None:
         """Publish a JSON-safe ``reflection.longterm`` proposal (never memory)."""
         if self._kernel is None:
-            return
+            return False
         event = make_event(
             event_type="reflection.longterm",
             source="reflection",
@@ -181,27 +339,35 @@ class LongTermReflector:
                 "mean_calibration": float(mean_calibration),
             },
         )
-        self._kernel.publish_event(event)
+        try:
+            self._kernel.publish_event(event)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"emit failed: "
+                               f"{exc_note(exc)}")
+            logger.warning("reflection_layers %s", self.last_error)
+            return False
 
     def trend(self, capability: str, environment: str) -> Dict[str, Any]:
         """Return the current aggregate for a ``(capability, environment)`` key."""
-        key = (str(capability or ""), str(environment or ""))
-        window = self._samples.get(key)
-        if not window:
+        key = (_clean_label(capability), _clean_label(environment))
+        samples = self._samples if isinstance(self._samples, dict) else {}
+        window = samples.get(key)
+        if not _window_entries(window):
             return {
                 "capability": key[0],
                 "environment": key[1],
                 "sample_count": 0,
-                "mean_error": 0.0,
-                "mean_calibration": 0.0,
+                "mean_error": 1.0,
+                "mean_calibration": 1.0,
             }
-        count = len(window)
+        count = len(_window_entries(window))
         return {
             "capability": key[0],
             "environment": key[1],
             "sample_count": count,
-            "mean_error": sum(e for e, _ in window) / count,
-            "mean_calibration": sum(c for _, c in window) / count,
+            "mean_error": _mean_error(window),
+            "mean_calibration": _mean_second(window),
         }
 
 
@@ -227,13 +393,15 @@ class SkillReflector:
         verified_threshold: float = _DEFAULT_VERIFIED_THRESHOLD,
         error_threshold: float = _DEFAULT_SKILL_ERROR_THRESHOLD,
     ) -> None:
-        self._window = max(1, int(window))
-        self._min_samples = max(1, int(min_samples))
-        self._verified_threshold = float(verified_threshold)
-        self._error_threshold = float(error_threshold)
+        self._window = _bounded_int(window, _DEFAULT_WINDOW)
+        self._min_samples = _bounded_int(min_samples, _DEFAULT_MIN_SAMPLES)
+        _vt = _as_float(verified_threshold, _DEFAULT_VERIFIED_THRESHOLD)
+        self._verified_threshold = _vt if _vt > 0 else _DEFAULT_VERIFIED_THRESHOLD
+        self._error_threshold = _as_float(error_threshold, _DEFAULT_SKILL_ERROR_THRESHOLD)
         self._kernel: Any = None
+        self.last_error: str = ""
         # capability → bounded deque of (prediction_error, verified_bool).
-        self._samples: Dict[str, Deque[Tuple[float, bool]]] = {}
+        self._samples: "OrderedDict[str, Deque[Tuple[float, bool]]]" = OrderedDict()
 
     def attach(self, kernel: Any) -> None:
         """Subscribe to ``reflection.completed`` (no-op without a kernel)."""
@@ -246,21 +414,24 @@ class SkillReflector:
         """Aggregate per capability; emit a candidate proposal when mature."""
         try:
             payload = _payload_of(event)
-            prediction_error = _as_float(payload.get("prediction_error"))
-            capability = str(payload.get("capability", "") or "")
+            prediction_error = 1.0 if _explicit_failure(payload, verdicts=False) else \
+                _as_float(payload.get("prediction_error"), 1.0)
+            capability = _clean_label(payload.get("capability", ""))
+            if not capability.strip():
+                return
             verified = _read_verified(payload, prediction_error)
 
-            window = self._samples.get(capability)
-            if window is None:
-                window = deque(maxlen=self._window)
-                self._samples[capability] = window
+            if _is_duplicate_event(self, event):
+                return
+            window = _window_for(
+                self._samples, capability, self._window)
             window.append((prediction_error, verified))
 
             if len(window) < self._min_samples:
                 return
             count = len(window)
-            mean_error = sum(e for e, _ in window) / count
-            verified_rate = sum(1 for _, v in window if v) / count
+            mean_error = _mean_error(window)
+            verified_rate = _verified_rate(window)
             if verified_rate < self._verified_threshold:
                 return
             if mean_error > self._error_threshold:
@@ -272,7 +443,10 @@ class SkillReflector:
                 mean_error=mean_error,
                 verified_rate=verified_rate,
             )
-        except Exception:  # noqa: BLE001 — never raise into the tick loop
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"handler failed: "
+                               f"{exc_note(exc)}")
+            logger.warning("reflection_layers %s", self.last_error)
             return
 
     def _emit(
@@ -285,7 +459,7 @@ class SkillReflector:
     ) -> None:
         """Publish a JSON-safe ``reflection.skill`` candidate proposal."""
         if self._kernel is None:
-            return
+            return False
         event = make_event(
             event_type="reflection.skill",
             source="reflection",
@@ -298,24 +472,34 @@ class SkillReflector:
                 "candidate": True,
             },
         )
-        self._kernel.publish_event(event)
+        try:
+            self._kernel.publish_event(event)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"emit failed: "
+                               f"{exc_note(exc)}")
+            logger.warning("reflection_layers %s", self.last_error)
+            return False
 
     def summaries(self) -> Dict[str, Dict[str, Any]]:
         """Return the current per-capability summary (count, mean error, rate)."""
         result: Dict[str, Dict[str, Any]] = {}
-        for capability, window in self._samples.items():
-            count = len(window)
+        samples = self._samples if isinstance(self._samples, dict) else {}
+        for capability, window in list(samples.items())[:512]:
+            if not isinstance(capability, str):
+                continue
+            count = len(_window_entries(window))
             if count == 0:
                 result[capability] = {
                     "sample_count": 0,
-                    "mean_error": 0.0,
+                    "mean_error": 1.0,
                     "verified_rate": 0.0,
                 }
                 continue
             result[capability] = {
                 "sample_count": count,
-                "mean_error": sum(e for e, _ in window) / count,
-                "verified_rate": sum(1 for _, v in window if v) / count,
+                "mean_error": _mean_error(window),
+                "verified_rate": _verified_rate(window),
             }
         return result
 
@@ -343,13 +527,15 @@ class ArchitecturalReflector:
         error_threshold: float = _DEFAULT_ARCH_ERROR_THRESHOLD,
         min_capabilities: int = _DEFAULT_ARCH_MIN_CAPABILITIES,
     ) -> None:
-        self._window = max(1, int(window))
-        self._min_samples = max(1, int(min_samples))
-        self._error_threshold = float(error_threshold)
-        self._min_capabilities = max(1, int(min_capabilities))
+        self._window = _bounded_int(window, _DEFAULT_WINDOW)
+        self._min_samples = _bounded_int(min_samples, _DEFAULT_MIN_SAMPLES)
+        _et = _as_float(error_threshold, _DEFAULT_ARCH_ERROR_THRESHOLD)
+        self._error_threshold = _et if _et > 0 else _DEFAULT_ARCH_ERROR_THRESHOLD
+        self._min_capabilities = _bounded_int(min_capabilities, _DEFAULT_ARCH_MIN_CAPABILITIES, 512)
         self._kernel: Any = None
+        self.last_error: str = ""
         # capability → bounded deque of prediction_error.
-        self._samples: Dict[str, Deque[float]] = {}
+        self._samples: "OrderedDict[str, Deque[float]]" = OrderedDict()
         # Latch: True once a proposal was emitted; cleared when condition clears.
         self._latched = False
 
@@ -363,10 +549,21 @@ class ArchitecturalReflector:
     def _hot_capabilities(self) -> Tuple[str, ...]:
         """Capabilities whose running mean error is high over enough samples."""
         hot = []
-        for capability, window in self._samples.items():
-            if len(window) < self._min_samples:
+        samples = self._samples if isinstance(self._samples, dict) else {}
+        for capability, window in list(samples.items())[:512]:
+            if not isinstance(capability, str) \
+                    or isinstance(window, (str, bytes, dict)) \
+                    or window is None:
                 continue
-            mean_error = sum(window) / len(window)
+            try:
+                from itertools import islice
+                values = list(islice(iter(window), 10000))
+            except TypeError:
+                continue
+            if len(values) < self._min_samples:
+                continue
+            mean_error = sum(_as_float(v, 1.0) for v in values) \
+                / len(values)
             if mean_error >= self._error_threshold:
                 hot.append(capability)
         return tuple(sorted(hot))
@@ -375,13 +572,16 @@ class ArchitecturalReflector:
         """Update the meta-signal; emit one deduplicated advisory proposal."""
         try:
             payload = _payload_of(event)
-            prediction_error = _as_float(payload.get("prediction_error"))
-            capability = str(payload.get("capability", "") or "")
+            prediction_error = 1.0 if _explicit_failure(payload, verdicts=False) else \
+                _as_float(payload.get("prediction_error"), 1.0)
+            capability = _clean_label(payload.get("capability", ""))
+            if not capability.strip():
+                return
 
-            window = self._samples.get(capability)
-            if window is None:
-                window = deque(maxlen=self._window)
-                self._samples[capability] = window
+            if _is_duplicate_event(self, event):
+                return
+            window = _window_for(
+                self._samples, capability, self._window)
             window.append(prediction_error)
 
             hot = self._hot_capabilities()
@@ -395,15 +595,19 @@ class ArchitecturalReflector:
                 # Already advised for this crossing; do not spam the bus.
                 return
 
-            self._latched = True
-            self._emit(capabilities_affected=hot, metric=len(hot))
-        except Exception:  # noqa: BLE001 — never raise into the tick loop
+            if self._emit(capabilities_affected=hot,
+                          metric=len(hot)):
+                self._latched = True
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"handler failed: "
+                               f"{exc_note(exc)}")
+            logger.warning("reflection_layers %s", self.last_error)
             return
 
     def _emit(self, *, capabilities_affected: Tuple[str, ...], metric: int) -> None:
         """Publish a JSON-safe advisory ``reflection.architectural`` proposal."""
         if self._kernel is None:
-            return
+            return False
         event = make_event(
             event_type="reflection.architectural",
             source="reflection",
@@ -414,7 +618,14 @@ class ArchitecturalReflector:
                 "metric": int(metric),
             },
         )
-        self._kernel.publish_event(event)
+        try:
+            self._kernel.publish_event(event)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"emit failed: "
+                               f"{exc_note(exc)}")
+            logger.warning("reflection_layers %s", self.last_error)
+            return False
 
 
 # ---------------------------------------------------------------------------
@@ -463,7 +674,10 @@ def attach_reflection_layers(
     for layer in (lt, sk, arch):
         try:
             layer.attach(kernel)
-        except Exception:  # noqa: BLE001 — one layer failing must not crash wiring
+        except Exception as exc:  # noqa: BLE001
+            layer.last_error = (f"attach failed: "
+                                f"{exc_note(exc)}")
+            logger.warning("reflection_layers %s", layer.last_error)
             continue
 
     return ReflectionLayers(longterm=lt, skill=sk, architectural=arch)
@@ -477,5 +691,9 @@ def _make(cls: Any, thresholds: Dict[str, Any]) -> Any:
         accepted = set(inspect.signature(cls.__init__).parameters) - {"self"}
         kwargs = {k: v for k, v in thresholds.items() if k in accepted}
         return cls(**kwargs)
-    except Exception:  # noqa: BLE001 — defensive: fall back to defaults
-        return cls()
+    except Exception as exc:  # noqa: BLE001
+        layer = cls()
+        layer.last_error = (f"construction failed, defaults "
+                            f"used: {exc_note(exc)}")
+        logger.warning("reflection_layers %s", layer.last_error)
+        return layer

@@ -15,69 +15,535 @@ blurbs, personal false-positives blocking every free route).
 from __future__ import annotations
 
 import re
-from typing import List, Optional, Tuple
+from typing import List, Tuple
+
+# Glued/compound secret shapes: no word boundary for the
+# label ("label<sk-...>", "xtoken=...", "token<value>",
+# "mypassword <value>"), so boundary-anchored detection
+# missed them and a direct caller routed/embedded them raw.
+# The engine gate covers the chat path; answers called
+# directly must classify and mask them itself.  Masking is
+# gated on detection, so benign input is byte-identical.
+_GLUED_BARE_RE = re.compile(
+    r"(sk-or|github_pat|nvapi|gsk|xai|AIza|sk|pk|ghp|gho|ghu|"
+    r"ghs|ghr|xox[baprs]|glpat|dop_v1|pypi|npm|hf|whsec|"
+    r"rk_live|sk_live|pplx|r8)([-_])[A-Za-z0-9_\-]{8,}"
+    r"|(AKIA|ASIA)[A-Z0-9]{16}"
+    r"|SG\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"
+    r"|ya29\.[A-Za-z0-9_\-]{8,}")
+_GLUED_JWT_RE = re.compile(
+    r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}"
+    r"\.[A-Za-z0-9_\-]{4,}")
+_COMPOUND_ASSIGN_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(['\"]?)([A-Za-z0-9_-]{1,80})\1"
+    r"(\s*(?::=|=>|[:=])\s*)"
+    r"('[^']*'|\"[^\"]*\"|[^\s,;&]+)")
+_GLUED_LABEL_RE = re.compile(
+    r"(?i)(password|passwd|passphrase|secret|token|session|"
+    r"cookie|auth|bearer|credential|"
+    r"api[_-]?key|apikey)([A-Za-z0-9][A-Za-z0-9!@#$%^&*_\-]{2,})")
+_COMPOUND_PROSE_RE = re.compile(
+    r"(?i)(password|passwd|passphrase|secret|token|session|"
+    r"cookie)\s+(?:is\s+|hai\s+)?([^\s'\"]{3,})")
+_METADATA_SEGMENTS = {
+    "count", "length", "limit", "policy", "manager", "field",
+    "reset", "required", "status", "settings", "enabled",
+    "disabled", "rotation", "management", "generation", "type",
+    "name", "expiry", "expires", "attempts", "budget", "usage",
+    "window", "age", "days"}
+_SECRET_LABELS = (
+    "password", "passwd", "passphrase", "secret", "token",
+    "authorization", "credential", "cookie", "session",
+    "apikey", "privatekey", "accesskey", "clientsecret",
+    "authkey", "signingkey", "encryptionkey")
+_LABEL_TAILS = {
+    "", "value", "hash", "key", "code", "id", "header", "s",
+    "data", "text", "string", "material"}
+_PROSE_BENIGN = {
+    "field", "fields", "manager", "reset", "page", "screen",
+    "box", "input", "required", "policy", "forgot", "change",
+    "the", "a", "my", "your", "is", "hai", "correct", "wrong",
+    "empty", "saved", "set", "configured", "status", "plan",
+    "plans", "mission", "project", "recipe", "count", "limit",
+    "budget", "usage", "expired", "invalid", "settings",
+    "consent", "important", "missing", "option", "options",
+    "[redacted]"}
+
+
+def _is_secret_key(key: str) -> bool:
+    """Compound/glued assignment name carrying a credential
+    (xtoken, token2, my_token_value, accessToken); metadata
+    names and ordinary label-containing words stay usable."""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key)
+    spaced = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", spaced)
+    segments = [s for s in re.split(
+        r"[^a-z0-9]+", spaced.lower()) if s]
+    if not segments:
+        return False
+    if len(segments) > 1 and segments[-1] in _METADATA_SEGMENTS:
+        return False
+    if any(re.fullmatch(r"(?:pin|otp|cvv|cvc|sid|totp)\d*",
+                        seg) for seg in segments):
+        return True
+    compact = "".join(segments)
+    if compact in ("auth", "bearer", "jwt", "signature", "sig"):
+        return True
+    for label in ("auth", "bearer"):
+        idx = compact.find(label)
+        while idx >= 0:
+            tail = compact[idx + len(label):]
+            if tail in _LABEL_TAILS or tail.isdigit():
+                return True
+            idx = compact.find(label, idx + 1)
+    for label in _SECRET_LABELS:
+        idx = compact.find(label)
+        while idx >= 0:
+            tail = compact[idx + len(label):]
+            if tail in _LABEL_TAILS or tail.isdigit():
+                return True
+            idx = compact.find(label, idx + 1)
+    return False
+
+
+def _glued_label_is_credential(label: str, value: str) -> bool:
+    if value.lower() in (
+            "s", "less", "manager", "field", "fields", "reset",
+            "policy", "screen", "page", "box", "input",
+            "required", "forgot", "change", "status", "length",
+            "strength", "ization", "ary", "izer", "ize",
+            "ised", "ized"):
+        return False
+    if value.lower().startswith((
+            "less", "ization", "isation", "ary", "arial",
+            "entic", "oriz", "oris", "iveness", "izer",
+            "iser", "ized", "ised", "izing", "ising")):
+        return False  # ordinary word suffix, not a value
+    has_digit = any(c.isdigit() for c in value)
+    has_alpha = any(c.isalpha() for c in value)
+    mixed = any(c.islower() for c in value) and \
+        any(c.isupper() for c in value)
+    return bool(
+        (len(value) >= 6 and has_digit and has_alpha)
+        or (len(value) >= 8 and mixed)
+        # Alpha-only glued credential ("password<word>"):
+        # a long tail is a value, not morphology.
+        or (len(value) >= 8 and has_alpha
+            and value.isalpha())
+        or (label.lower() in ("password", "passwd")
+            and len(value) >= 3 and has_digit))
+
+
+def _compound_prose_is_secret(match: re.Match) -> bool:
+    label, value = match.groups()
+    prefix = re.search(
+        r"[A-Za-z0-9_-]*$",
+        match.string[max(0, match.start() - 32):match.start()])
+    if not prefix or not prefix.group(0):
+        return False  # standalone label: strong lane owns it
+    if value.lower().strip(",.;:") in _PROSE_BENIGN:
+        return False
+    if label.lower() in ("token", "session", "cookie"):
+        return bool(any(c.isdigit() for c in value)
+                    or len(value) >= 10
+                    or (len(value) >= 8 and any(
+                        c in value for c in "._-")))
+    return True
+
+
+def _contains_glued_secret(text: str) -> bool:
+    if _GLUED_BARE_RE.search(text) or _GLUED_JWT_RE.search(text):
+        return True
+    for match in _COMPOUND_ASSIGN_RE.finditer(text):
+        if _is_secret_key(match.group(2)) and \
+                match.group(4).strip("'\"") != "[redacted]":
+            return True
+    if any(_glued_label_is_credential(m.group(1), m.group(2))
+           for m in _GLUED_LABEL_RE.finditer(text)):
+        return True
+    return any(_compound_prose_is_secret(m)
+               for m in _COMPOUND_PROSE_RE.finditer(text))
+
+
+def _has_secret(text: str) -> bool:
+    try:
+        from friday.secrets_text import contains_secret
+        return bool(contains_secret(text)
+                    or _contains_glued_secret(text))
+    except Exception:  # noqa: BLE001 - fail personal/withheld
+        return True
+
+
+def _mask_secrets(value: str) -> str:
+    """Mask secret shapes; caller gates on _has_secret so
+    benign text never reaches the strong redactor."""
+    try:
+        def _bare(match: re.Match) -> str:
+            if match.group(1):
+                return f"{match.group(1)}{match.group(2)}[redacted]"
+            if match.group(3):
+                return f"{match.group(3)}[redacted]"
+            return "[redacted]"
+
+        def _assign(match: re.Match) -> str:
+            if _is_secret_key(match.group(2)) and \
+                    match.group(4).strip("'\"") != "[redacted]":
+                return (f"{match.group(1)}{match.group(2)}"
+                        f"{match.group(1)}{match.group(3)}"
+                        "[redacted]")
+            return match.group(0)
+
+        def _glued(match: re.Match) -> str:
+            if _glued_label_is_credential(
+                    match.group(1), match.group(2)):
+                return match.group(1) + "[redacted]"
+            return match.group(0)
+
+        def _prose(match: re.Match) -> str:
+            if _compound_prose_is_secret(match):
+                return match.group(0)[
+                    :len(match.group(0)) - len(match.group(2))] \
+                    + "[redacted]"
+            return match.group(0)
+
+        out = _GLUED_BARE_RE.sub(_bare, value)
+        out = _GLUED_JWT_RE.sub("[redacted-jwt]", out)
+        out = _COMPOUND_ASSIGN_RE.sub(_assign, out)
+        out = _GLUED_LABEL_RE.sub(_glued, out)
+        out = _COMPOUND_PROSE_RE.sub(_prose, out)
+        # Sibling parser helper (humanconvo45): glued shapes
+        # plus the strong redactor.  Lazy import follows the
+        # existing parser imports in this module; importing
+        # friday.human.perception would pull the whole human
+        # package into the conversation layer.
+        from friday.conversation.parser import redact_secret_shapes
+        return redact_secret_shapes(out)
+    except Exception:  # noqa: BLE001 - never embed raw on error
+        return "[withheld]"
+
+
+def _masked_cap(value: str, cap: int) -> str:
+    """Redact before truncating, with a window past the cap
+    so a secret straddling the cap is seen whole and masked,
+    never sliced into a leaking prefix (redacted_cap
+    approach).  Benign values slice exactly as before."""
+    window = value[:cap + 4096]
+    if _has_secret(window):
+        return _mask_secrets(window)[:cap]
+    return value[:cap]
+
 
 # Generic how-to with a possessive is public ("how do I prepare
 # for my exam", "मुझे एक चुटकुला सुनाओ"). Personal needs a
-# stored-fact / relationship reference, not a pronoun alone.
+# stored-fact / relationship / dictated-content reference, not a
+# pronoun alone -- but it does NOT need a possessive: dictated
+# speech routinely drops it ("exam kab hai", "ghar ka address
+# batao", "kal meeting hai, kya pehnu", "inbox check karo").
+# Those must never route to a public-only provider: the prompt
+# itself carries the personal content. The rules below are
+# ordered: strong personal signals first, generic public guards
+# (definition / how-to / public-event qualifier) next, then the
+# broader stored-fact shapes. A labelled EN/Hinglish/Hindi/
+# Marathi corpus in the tests measures the false-positive rate
+# on public questions; keep it inside its budget when editing.
 _PERSONAL_NOUNS = (
     r"girlfriend|boyfriend|mom|mumma|mummy|mother|father|family|"
-    r"password|address|phone|whatsapp|instagram|deadline|birthday|"
-    r"anniversary|favourite|favorite|budget|email|inbox|schedule|"
-    r"reminder|dost|friend|exam|interview|flight|booking|"
-    r"appointment|meeting|salary|bank|account")
+    r"password|otp|address|phone|whatsapp|instagram|deadline|"
+    r"birthday|anniversary|favourite|favorite|budget|email|inbox|"
+    r"schedule|reminder|dost|friend|exam|interview|flight|"
+    r"booking|appointment|meeting|salary|bank|account|balance|"
+    r"pariksha|vadhadivas|patta|ghar|aai|vadil|bhau|bahin|mitra|"
+    r"pagar|naukri|nokri|bhai|behen|parivar|kutumb|maa|papa|"
+    r"result|passport|visa|rent|doctor|dawai|medicine|report|"
+    r"home|house|school|college")
 _PERSONAL_NOUNS_DEV = (
-    r"परीक्षा|जन्मदिन|पता|फ़ोन|फोन|परिवार|माँ|मम्मी|पिता|दोस्त|"
-    r"बजट|ईमेल|परीक्षा|वाढदिवस|पत्ता|कुटुंब|आई|वडील|मित्र")
+    r"परीक्षा|जन्मदिन|वाढदिवस|पता|पत्ता|फ़ोन|फोन|परिवार|कुटुंब|"
+    r"माँ|मम्मी|पिता|आई|वडील|दोस्त|मित्र|बजट|ईमेल|पगार|नोकरी|"
+    r"घर|बैठक|मीटिंग|निकाल|भाऊ|बहीण|बँक|खाते|पासवर्ड|शाळा|"
+    r"कॉलेज|दवाई|औषध|रिपोर्ट|डॉक्टर")
+# Nouns whose bare wh-question is a stored fact about the user
+# ("exam kab hai", "salary kitni hai"), as opposed to a public
+# event ("world cup kab hai" -- noun not in this set).
+_STORED_NOUNS = (
+    r"exam|pariksha|deadline|birthday|vadhadivas|anniversary|"
+    r"salary|pagar|balance|budget|address|patta|password|otp|"
+    r"meeting|baithak|interview|appointment|flight|booking|"
+    r"schedule|result|nikal|passport|rent|phone|email|inbox|"
+    r"favourite|favorite")
+_STORED_NOUNS_DEV = (
+    r"परीक्षा|जन्मदिन|वाढदिवस|पता|पत्ता|पगार|बजट|बैठक|मीटिंग|"
+    r"निकाल|फोन|ईमेल|पासवर्ड|घर")
+_RELATIONSHIP = (
+    r"girlfriend|boyfriend|mom|mumma|mummy|mother|father|family|"
+    r"dost|friend|mitra|bhau|bahin|bhai|behen|aai|vadil|parivar|"
+    r"kutumb|maa|papa|brother|sister|wife|husband")
+_RELATIONSHIP_DEV = (
+    r"माँ|मम्मी|पिता|आई|वडील|दोस्त|मित्र|भाऊ|बहीण|परिवार|कुटुंब")
 _POSSESSIVE = r"(?:my|mine|mera|meri|mere|our|majha|majhi|majhe|maza|mazi)"
 _POSSESSIVE_DEV = r"(?:मेरा|मेरी|मेरे|माझा|माझी|माझे|आमचा|आमची)"
-_WH = r"(?:what|when|where|who|kab|kya|kaun|kitna|kitni|kevha|kay|kon|kiti)"
-_WH_DEV = r"(?:कब|क्या|कौन|कहाँ|कहां|कितना|केव्हा|काय|कोण|किती)"
+_GENITIVE = r"(?:ka|ki|ke|cha|chi|che|chya)"
+_GENITIVE_DEV = r"(?:का|की|के|चा|ची|चे|च्या|चं)"
+_WH = (r"(?:what|when|where|who|how much|how many|kab|kya|kaun|"
+       r"kitna|kitni|kitne|kevha|kay|kon|kiti|kuthe|kahan|kidhar)")
+_WH_DEV = r"(?:कब|क्या|कौन|कहाँ|कहां|कितना|कितनी|केव्हा|काय|कोण|किती|कुठे)"
+_TIME_ANCHOR = (
+    r"(?:today|tomorrow|yesterday|tonight|aaj|kal|parso|udya|"
+    r"parva|subah|shaam|sham|sakali|sandhyakali|ratri|raat ko)")
+_TIME_ANCHOR_DEV = r"(?:आज|कल|उद्या|परवा|सकाळी|संध्याकाळी|रात्री|शाम|सुबह)"
+_HOWTO = (
+    r"(?:how (?:do|can|to|should)|kaise|kese|kasa|kashi|kase|"
+    r"kya karu|kya karun|kay karu|prepare|study|abhyas|taiyari|"
+    r"tayari|write|fix|repair|theek kar|slow|banau|banavu|"
+    r"karu|karun|shiku|learn)")
+_HOWTO_DEV = r"(?:कैसे|कसे|कशी|कसा|तैयारी|अभ्यास|दुरुस्त|क्या करूँ|क्या करूं|काय करू|धीमा|मंद|बनाऊ|बनवू)"
+# Public-event / institution qualifiers: "board exam kab hai" and
+# "university ki deadline kya hai" are public facts, not the
+# user's stored schedule (a possessive overrides this guard).
+_PUBLIC_QUALIFIER = (
+    r"(?:board|cbse|icse|ssc|hsc|jee|neet|upsc|gate|cat exam|"
+    r"university|college admission|admission|scholarship|"
+    r"world cup|election|olympics|ipl|movie|film|match)")
+_GENERIC_ADVICE = (
+    r"(?:gift|ideas?|suggestions?|tips|wish|wishes|surprise|"
+    r"party ideas|kya dun|kay deu|kya du|kya pehnu|kay ghalu|"
+    r"what should i wear|kya padhu|kay abhyas karu)")
 
 
 def is_personal_question(text: str) -> bool:
-    """True only for stored-fact / relationship questions.
+    """True for stored-fact / relationship / dictated content.
 
     Quoted content (translate: "...") never marks a question
-    personal. A bare pronoun ("mujhe joke sunao", "मुझे चुटकुला
-    सुनाओ", "mala joke sang") is a request form, not personal
-    data, and must stay public so free routes can answer it.
+    personal -- except dictation verbs on the original text
+    ("message bhejo 'main late hun'"), where the quote IS the
+    personal content. A bare pronoun ("mujhe joke sunao",
+    "मुझे चुटकुला सुनाओ", "mala joke sang") is a request form,
+    not personal data, and must stay public so free routes can
+    answer it. No possessive is required: "exam kab hai",
+    "ghar ka address batao" and "kal meeting hai" are personal.
     """
-    low = re.sub(r"'[^']*'|\"[^\"]*\"", " ", (text or "").lower())
+    if not isinstance(text, str):
+        return True  # corrupt content is personal until proven
+    original = text.lower()
+    if _has_secret(text):
+        return True
+    low = re.sub(r"'[^']*'|\"[^\"]*\"", " ", original)
+    if "[personal context]" in low:
+        return True
+
+    # -- strong signals (beat every public guard) ----------------
+    # Dictated content: note/remind/send-saying. The content being
+    # stored or sent is personal whatever it says.
+    if re.search(
+            r"\b(remind (me|us)|yaad (rakho|dila|kar)|note (karo|kar|"
+            r"down)|likho|lihun thev|message (bhejo|bhej|pathav|kar)|"
+            r"bhejo ki|bol do ki|keh do|tell (him|her|them) that|"
+            r"send (a )?(message|text|mail|email) (saying|that|ki)|"
+            r"dictate|draft (a )?(message|mail|email|reply))\b",
+            original):
+        return True
+    if re.search(r"(याद रखो|लिखो|लिहून ठेव|मैसेज भेजो|संदेश पाठव|"
+                 r"बोल दो कि|नोट करो)", original):
+        return True
+    # Account surfaces as an imperative: "inbox check karo",
+    # "whatsapp kholo", "email padho", "messages dikhao".
+    if re.search(
+            r"\b(check|padho|padh|dikhao|dikhau|kholo|open|read|"
+            r"show|batao|sang|bagh|paha)\b[^.?!]{0,30}\b(inbox|"
+            r"emails?|whatsapp|instagram|messages?|calendar|"
+            r"schedule|photos?|files?|downloads?|chats?|dms?)\b",
+            low) or re.search(
+            r"\b(inbox|emails?|whatsapp|instagram|messages?|"
+            r"calendar|schedule|chats?)\b[^.?!]{0,20}\b(check|"
+            r"padho|dikhao|kholo|open|read|show|batao|sang|bagh)\b",
+            low):
+        # ...but "how do I check my email" is a public how-to.
+        if not re.search(rf"\b{_HOWTO}\b", low):
+            return True
+    # Credentials with a value or a wh: "wifi password kya hai",
+    # "otp 482913 hai", "password hunter2".
+    if re.search(r"\b(password|otp|passcode)\b", low) and (
+            re.search(rf"\b{_WH}\b", low)
+            or re.search(r"\b(hai|is|ahe)\b|\d{3,}|[:=]", low)):
+        if not re.search(r"\b(how|kaise|kasa|strong|secure|"
+                         r"banau|change|reset|forgot)\b", low):
+            return True
+    # Identifier / health-record categories outside the noun
+    # lists: "upi id kya hai", "pin kya hai", "card number kya
+    # hai", "janamdin kab hai", "blood report kya aaya", "my
+    # diagnosis". A definition/how-to about the category stays
+    # public ("what is a upi id", "pin kaise badlu").
+    if re.search(
+            r"\b(upi id|pin|cvv|card number|account number|"
+            r"aadhaar|aadhar|pan card|ifsc|janamdin|janmadin|"
+            r"blood report|diagnosis|prescription|medical report|"
+            r"health report|salary slip|bank statement|"
+            r"credit score|cibil)\b", low) and not re.search(
+            r"\b(what is (a|an)|meaning of|define|kaise|kasa|"
+            r"how (do|to|can)|badlu|change|reset|forgot|"
+            r"improve|badhao)\b", low):
+        return True
+    # First-person state/location: the content is about the
+    # user even with no stored noun ("I feel anxious and cannot
+    # sleep", "main bimar hun", "where am I right now").
+    if re.search(
+            r"\b(i feel|i am feeling|i'm feeling|i cannot sleep|"
+            r"i can't sleep|main bimar|mai bimar|mujhe bukhar|"
+            r"mala taap|where am i|main kahan hun|mai kahan hu|"
+            r"mi kuthe ahe|my (diagnosis|prescription|symptoms?))\b",
+            low):
+        return True
+    # Content-bearing transform: supplied text IS the data.
+    # "translate this note: <...>", "explain this letter ...",
+    # a colon with a sentence after it. A short quoted phrase
+    # ("translate 'good morning'") stays public.
+    if re.search(
+            r"\b(translate|rewrite|summarise|summarize|explain|"
+            r"polish|proofread|forward|anuvad|bhashantar)\b",
+            low) and (
+            re.search(r"\b(this|following|yeh|ye|is|ya|ha)\s+"
+                      r"(note|letter|message|email|text|paragraph|"
+                      r"document|chat|msg)\b", low)
+            or re.search(r":\s*\S+(?:\s+\S+){5,}", original)):
+        return True
+    # Relationship genitive: "mom ka number", "dost ka naam kya
+    # hai", "aai cha patta", "आई चा पत्ता" -- a fact about a
+    # specific person in the user's life.
+    if re.search(rf"\b(?:{_RELATIONSHIP})\s+{_GENITIVE}\b", low) \
+            and not re.search(rf"\b{_GENERIC_ADVICE}\b", low):
+        return True
+    if re.search(rf"(?:{_RELATIONSHIP_DEV})\s*{_GENITIVE_DEV}", low) \
+            and not re.search(r"(गिफ्ट|भेट|कल्पना)", low):
+        return True
+    # Personal event anchored in the user's time: "kal meeting
+    # hai kya pehnu", "aaj doctor ke paas jana hai", "tomorrow is
+    # the interview, what should I wear" -- advice questions that
+    # still carry dictated personal content.
+    if re.search(rf"\b{_TIME_ANCHOR}\b", low) and re.search(
+            rf"\b(?:{_PERSONAL_NOUNS})\b", low):
+        return True
+    if re.search(_TIME_ANCHOR_DEV, low) and re.search(
+            _PERSONAL_NOUNS_DEV, low):
+        return True
+    # Finance/health amount stated: "salary 50000 hai tax kitna",
+    # "balance 2000 hai".
+    if re.search(r"\b(salary|pagar|balance|budget|rent|fees)\b"
+                 r"[^.?!]{0,20}\d", low):
+        return True
+
+    # -- public guards -------------------------------------------
+    # A definition clause must not whitewash a personal clause
+    # in the same message ("what is a deadline, and what is
+    # my deadline?").
+    if re.search(r"\b(what is (a|an)|meaning of|define|"
+                 r"definition)\b", low) and re.search(
+            rf"\b{_POSSESSIVE}\b[^.?!]{{0,40}}"
+            rf"\b(?:{_PERSONAL_NOUNS})\b", low) and re.search(
+            r"\b(what|when|where)\b[^.?!]{0,30}\b(is|are|was)\b"
+            r"|\b(kab|kya|kitna|kitni|kevha|kay)\s+(hai|hain|ahe)\b",
+            low):
+        return True
+    # Definitions and generic how-tos stay public even with a
+    # possessive ("how do I prepare for my exam", "what is a
+    # deadline", "password kaise banau", "mom ke liye gift").
+    if re.search(r"\b(what is (a|an)|meaning of|define|definition|"
+                 r"kya hota hai|kya hoti hai|kya matlab|matlab kya|"
+                 r"mhanje kay|arth kay)\b", low) \
+            or re.search(r"(क्या होता है|क्या होती है|म्हणजे काय|"
+                         r"अर्थ काय)", low):
+        return False
+    public_qualified = bool(
+        re.search(rf"\b{_PUBLIC_QUALIFIER}\b", low)
+        and not re.search(rf"\b{_POSSESSIVE}\b", low))
+
     # Possessive + personal noun, either script.
-    if re.search(rf"\b{_POSSESSIVE}\b[^.?!]{{0,40}}\b(?:{_PERSONAL_NOUNS})\b", low):
-        # ...unless it is a generic how-to ("how do I prepare for
-        # my exam", "my cycle chain kaise theek karun" style repair
-        # how-tos are public knowledge, not stored facts).
-        if re.search(r"\b(how (do|can|to)|kaise|kese|kasa|kashi|"
-                     r"kya karu|kya karun|kay karu|prepare|study|"
-                     r"write|fix|repair|theek kar|slow)\b", low) \
-                and not re.search(rf"\b{_WH}\b[^.?!]{{0,30}}\b(?:hai|hain|ahe)\b", low):
+    if re.search(rf"\b{_POSSESSIVE}\b[^.?!]{{0,40}}"
+                 rf"\b(?:{_PERSONAL_NOUNS})\b", low):
+        if re.search(rf"\b{_HOWTO}\b", low) and not re.search(
+                rf"\b{_WH}\b[^.?!]{{0,30}}\b(?:hai|hain|ahe)\b",
+                low):
             return False
         return True
-    if re.search(rf"{_POSSESSIVE_DEV}[^.?!]{{0,40}}(?:{_PERSONAL_NOUNS_DEV})", low):
-        if re.search(r"(कैसे|कसे|कशी|कसा|तैयारी|दुरुस्त|"
-                     r"क्या करूँ|क्या करूं|काय करू|धीमा|मंद)", low):
+    if re.search(rf"{_POSSESSIVE_DEV}[^.?!]{{0,40}}"
+                 rf"(?:{_PERSONAL_NOUNS_DEV})", low):
+        if re.search(_HOWTO_DEV, low):
             return False
         return True
-    # Possessive + wh-question about a stored fact: "mera exam kab
-    # hai", "what is my deadline", "माझी परीक्षा केव्हा आहे".
+    # Possessive + wh about a stored fact: "mera exam kab hai",
+    # "what is my deadline", "माझी परीक्षा केव्हा आहे".
     if re.search(rf"\b{_POSSESSIVE}\b", low) and \
             re.search(rf"\b{_WH}\b", low) and \
             re.search(r"\b(hai|hain|is|are|was|ahe|aahe)\b", low):
         return True
     if re.search(_POSSESSIVE_DEV, low) and re.search(_WH_DEV, low):
         return True
-    # Stored-fact nouns in a wh-question without possessive.
-    if re.search(r"\b(deadline|birthday|anniversary)\b", low) and \
-            re.search(r"\b(what|when|kab|kya hai)\b", low):
+
+    if public_qualified:
+        return False
+    if re.search(rf"\b{_GENERIC_ADVICE}\b", low):
+        return False
+
+    # -- stored-fact shapes without a possessive -----------------
+    # Wh + stored noun either order: "exam kab hai", "deadline
+    # kya hai", "salary kitni hai", "address kya hai". This beats
+    # a trailing how-to ("exam kab hai, abhyas karu?") because the
+    # stored-fact half still carries personal content.
+    if re.search(rf"\b(?:{_STORED_NOUNS})\b", low) and \
+            re.search(rf"\b{_WH}\b", low):
         return True
+    if re.search(_STORED_NOUNS_DEV, low) and re.search(_WH_DEV, low):
+        return True
+    # Genitive + stored noun: "ghar ka address", "exam ki date",
+    # "bank ka balance", "घर चा पत्ता".
+    if re.search(rf"\b{_GENITIVE}\s+(?:{_STORED_NOUNS})\b", low):
+        return True
+    if re.search(rf"{_GENITIVE_DEV}\s*(?:{_STORED_NOUNS_DEV})", low):
+        return True
+    if re.search(rf"\b{_HOWTO}\b", low) or re.search(_HOWTO_DEV, low):
+        # Generic how-to with no stored-fact shape above: public,
+        # even when a personal noun is the topic ("exam ki
+        # taiyari kaise karun", "email kaise likhun").
+        return False
+    # Bare relationship reference in a question/statement about
+    # that person (generic advice already returned public above).
     if re.search(r"\b(girlfriend|boyfriend|mumma)\b", low):
         return True
-    # Follow-up context injected by the engine carries its own
-    # marker; personal-ness was decided on the original turn and
-    # is encoded there, never re-guessed from the combined text.
-    if "[personal context]" in low:
+    return False
+
+
+_PII_SHAPE = re.compile(
+    r"[\w.+-]+@[\w-]+\.[\w.-]+"                 # email
+    r"|\b(?:\+?91[\s-]?)?[6-9]\d{9}\b"          # Indian mobile
+    r"|\b\d{4}[\s-]\d{4}[\s-]\d{4}(?:[\s-]\d{4})?\b"  # card/aadhaar
+    r"|\b[\w.+-]+@(?:ok|paytm|ybl|upi|axl|ibl|sbi|hdfc|icici)"
+    r"[\w.-]*\b",                                # UPI handle
+    re.IGNORECASE)
+
+
+def contains_personal_content(text: str) -> bool:
+    """True when arbitrary content (a prior answer, memory,
+    observation) carries personal data, declarative shapes
+    included: "your exam is on 15 March", "address ... hai".
+    Sensitivity must be the max over everything actually sent
+    to a model, not just the current question."""
+    if not isinstance(text, str):
+        return True
+    low = text.lower()
+    if not low.strip():
+        return False
+    if _has_secret(text):
+        return True
+    if _PII_SHAPE.search(low) or "[personal context]" in low:
+        return True
+    if is_personal_question(low):
+        return True
+    # Declarative stored fact: possessive/second-person +
+    # personal noun, or personal noun + date/amount.
+    if re.search(rf"\b(?:{_POSSESSIVE}|your|tumhara|tumhari|"
+                 rf"tujha|tujhi)\b[^.?!]{{0,40}}"
+                 rf"\b(?:{_PERSONAL_NOUNS})\b", low):
+        return True
+    if re.search(rf"\b(?:{_STORED_NOUNS})\b[^.?!]{{0,30}}"
+                 r"(?:\b\d{1,2}[-/ ]\d{1,2}|\b\d{3,}\b|"
+                 r"\b(?:hai|hain|is|are|ahe|aahe)\b)", low):
         return True
     return False
 
@@ -135,7 +601,63 @@ _DETAIL = re.compile(
 
 
 def wants_detail(text: str) -> bool:
-    return bool(_DETAIL.search(text or "")) or len(text or "") > 400
+    return isinstance(text, str) and (
+        bool(_DETAIL.search(text)) or len(text) > 400)
+
+
+# Exact-short shape: the user asked for only the name /
+# word / number ("fakt nav sang", "sirf naam batao",
+# "फक्त नाव सांग", "only the name", "ekach shabdat").
+# Small models ignore that inside a sentence-shaped
+# prompt and answer with a full (sometimes wrong)
+# sentence; the system prompt must say exactly-that,
+# nothing else, in the brevity slot.
+# The emphatic -ch suffix is the same only-frame:
+# "fakt navach sang", "फक्त नावच सांगा", "नावच फक्त
+# सांगा", "sirf naamch batao" ask for only the name
+# exactly like "fakt nav sang"; the emphatic noun with
+# a tell-verb alone ("navach sang", "नावच सांगा") too.
+_EXACT_SHORT = re.compile(
+    r"\b(?:only|just|sirf|fakt|keval|kewal|bas|फक्त|केवळ|"
+    r"केवल|सिर्फ़|सिर्फ)(?:च|ch)?\s+"
+    r"(?:the\s+)?(?:name|naam|nav|नाव|नाम|word|shabd|शब्द|"
+    r"number|ank|अंक|city|shahar|शहर)(?:च|ach|ch)?\b"
+    r"|\b(?:ekach|eka|ek)\s+(?:shabdat|shabd|word)\b"
+    r"|एकाच\s+शब्दात|\bone\s+word\b"
+    r"|\b(?:name|naam|nav|नाव|नाम)(?:च|ach|ch)?\s+"
+    r"(?:only|fakt|keval|फक्त|केवळ|केवल)(?:च|ch)?\b"
+    r"|\b(?:navach|naamch|नावच|नामच)\s+"
+    r"(?:sang|sanga|batao|bata|tell|सांगा|सांग|बताओ)\b"
+    # Emphatic hi is the same only-frame: "naam hi
+    # batao", "nav hi sang", "नाव ही सांगा", and the
+    # want-verb form "naam hi chahiye bas" / "nav hi
+    # pahije" asks for only the name exactly the same.
+    r"|\b(?:name|naam|nav|नाव|नाम)\s+(?:hi|ही)\s+"
+    r"(?:batao|bata\s+do|bata|sang|sanga|tell|"
+    r"chahiye|chahie|pahije|pahijey|"
+    r"सांगा|सांग|बताओ|चाहिए|पाहिजे)\b",
+    re.IGNORECASE)
+
+
+# Negation + detail cancels the only-frame: "फक्त नाव
+# नाही माहिती पण सांगा" / "sirf naam nahi detail bhi
+# batao" asks for more than the name, however the
+# only-word is spelled.
+_EXACT_NEGATED = re.compile(
+    r"(?:नाही|नको|nahi|nahin|not|no)\b[^.]*"
+    r"(?:माहिती|पण|आणि|mahiti|detail|jankari|jaankari|"
+    r"poori|puri|poora|pura|bhi|aur|and|also|"
+    r"vistaar|विस्तार|सविस्तर)\b"
+    r"|(?:माहिती|mahiti|detail|jankari|jaankari)[^.]*"
+    r"(?:पण|bhi|also)\b",
+    re.IGNORECASE)
+
+
+def wants_exact_short(text: str) -> bool:
+    t = text if isinstance(text, str) else ""
+    if _EXACT_NEGATED.search(t):
+        return False
+    return bool(_EXACT_SHORT.search(t))
 
 
 def answer_language_for(text: str, *, prev=None) -> str:
@@ -148,10 +670,16 @@ def answer_language_for(text: str, *, prev=None) -> str:
     """
     from friday.conversation.parser import (
         detect_language, explicit_language_request, language_scores)
+    if not isinstance(text, str):
+        text = ""
     explicit = explicit_language_request(text or "")
     if explicit:
         return explicit
     lang = detect_language(text or "")
+    if prev and not (isinstance(prev, (list, tuple))
+                     and len(prev) >= 1
+                     and isinstance(prev[0], str)):
+        prev = None
     if prev:
         scores = language_scores(text or "")
         families = ("hinglish", "mr-roman", "hi-devanagari",
@@ -171,11 +699,27 @@ def answer_language_for(text: str, *, prev=None) -> str:
 
 def answer_system_prompt(language: str = "en", *,
                          detail: bool = False,
+                         exact_short: bool = False,
                          assistant_name: str = "JARVIS") -> str:
+    detail = detail is True
+    exact_short = exact_short is True
+    if not isinstance(language, str):
+        language = "en"
+    if not isinstance(assistant_name, str) \
+            or not re.fullmatch(r"[A-Za-z][A-Za-z0-9 ]{0,31}",
+                                assistant_name.strip()):
+        assistant_name = "JARVIS"
+    else:
+        assistant_name = assistant_name.strip()
     label = _LANGUAGE_LABELS.get(language or "en",
                                  "the user's language")
     anchor = _LANGUAGE_ANCHORS.get(language or "en", "")
     brevity = (
+        "The user asked for only the name/word/number: reply "
+        "with exactly that and nothing else -- no sentence, "
+        "no explanation, no punctuation beyond the answer "
+        "itself."
+        if exact_short else
         "Give a thorough, well-structured answer; short headings "
         "or a list are fine when they help. Still no filler."
         if detail else
@@ -214,25 +758,67 @@ def build_answer_messages(text: str, *, prev=None,
     structured turns, so language detection runs on the
     follow-up itself, never on an English instruction blob.
     """
+    # Corrupt embedded fields fail personal, never public.
+    _fields_corrupt = not all(isinstance(v, str) for v in (
+        text, memory_context, correction, previous_answer))
+    if not isinstance(text, str):
+        text = ""
+    if not isinstance(memory_context, str):
+        memory_context = ""
+    if not isinstance(correction, str):
+        correction = ""
+    if not isinstance(previous_answer, str):
+        previous_answer = ""
+    _prev_corrupt = prev is not None and not (
+        isinstance(prev, (list, tuple)) and len(prev) >= 2
+        and isinstance(prev[0], str) and isinstance(prev[1], str))
+    if _prev_corrupt:
+        prev = None
     language = answer_language_for(text, prev=prev)
-    personal = is_personal_question(text) or bool(
-        prev and is_personal_question(prev[0]))
+    # Sensitivity is the max over everything actually sent:
+    # current text, prior Q AND A, the correction retry's
+    # previous answer, and any memory context attached. A
+    # public follow-up must not smuggle a personal prior
+    # answer to a training provider. prev may carry stored
+    # provenance as a third element ("personal"/"public").
+    _provenance_corrupt = bool(
+        prev and len(prev) > 2
+        and prev[2] not in ("personal", "public"))
+    personal = (
+        _fields_corrupt or _prev_corrupt or _provenance_corrupt
+        or contains_personal_content(text)
+        or bool(memory_context and memory_context.strip())
+        or contains_personal_content(previous_answer)
+        or contains_personal_content(correction)
+        or bool(prev and (
+            (len(prev) > 2 and prev[2] == "personal")
+            or contains_personal_content(prev[0])
+            or (len(prev) > 1
+                and contains_personal_content(prev[1])))))
     system = answer_system_prompt(
         language, detail=wants_detail(text),
+        exact_short=wants_exact_short(text),
         assistant_name=assistant_name)
     messages = [{"role": "system", "content": system}]
     if prev:
-        messages.append({"role": "user", "content": prev[0]})
+        messages.append({"role": "user",
+                         "content": _masked_cap(prev[0], 8000)})
         messages.append({"role": "assistant",
-                         "content": prev[1]})
-    user = text
+                         "content": _masked_cap(prev[1], 8000)})
+    # User text caps like every other embedded field: an
+    # uncapped turn could carry a glued secret (or a huge
+    # payload) straight to a provider when called directly.
+    user = _masked_cap(text, 8000)
     if personal and memory_context:
-        user = f"Memory:\n{memory_context}\n\nUser: {text}"
+        user = (f"Memory:\n{_masked_cap(memory_context, 8000)}"
+                f"\n\nUser: {user}")
     messages.append({"role": "user", "content": user})
     if correction and previous_answer:
-        messages.append({"role": "assistant",
-                         "content": previous_answer})
-        messages.append({"role": "user", "content": correction})
+        messages.append(
+            {"role": "assistant",
+             "content": _masked_cap(previous_answer, 8000)})
+        messages.append({"role": "user",
+                         "content": _masked_cap(correction, 4000)})
     return messages, ("personal" if personal else "public"), language
 
 
@@ -243,13 +829,23 @@ def build_answer_prompt(text: str, *, language: str = "en",
     """Legacy (prompt, sensitivity) shape for older callers."""
     system = answer_system_prompt(
         language, detail=wants_detail(text),
+        exact_short=wants_exact_short(text),
         assistant_name=assistant_name)
-    if is_personal_question(text):
+    _fields_corrupt = not isinstance(text, str) or \
+        not isinstance(memory_context, str)
+    if not isinstance(text, str):
+        text = ""
+    if not isinstance(memory_context, str):
+        memory_context = ""
+    if _fields_corrupt or is_personal_question(text):
         prompt = system + "\n\n" + (
-            f"Memory:\n{memory_context}\n\nUser: {text}"
-            if memory_context else f"User: {text}")
+            f"Memory:\n{_masked_cap(memory_context, 8000)}"
+            f"\n\nUser: {_masked_cap(text, 8000)}"
+            if memory_context
+            else f"User: {_masked_cap(text, 8000)}")
         return prompt, "personal"
-    return system + f"\n\nUser: {text}", "public"
+    return system + f"\n\nUser: {_masked_cap(text, 8000)}", \
+        "public"
 
 
 _IDENTITY_CLAIM = re.compile(
@@ -273,7 +869,8 @@ def is_identity_claim(answer: str) -> bool:
     generally so the caller can retry once with a correction,
     never by hardcoding the real answer. Merely mentioning a
     company in a topical answer is not a claim."""
-    return bool(_IDENTITY_CLAIM.search(answer or ""))
+    return bool(isinstance(answer, str)
+                and _IDENTITY_CLAIM.search(answer))
 
 
 # ------------------------------------------------------------------
@@ -291,7 +888,8 @@ _MARKDOWN = re.compile(r"(?m)^\s*(#{1,6}\s|[-*]\s|\d+[.)]\s)"
 
 
 def check_answer_quality(answer: str, language: str, *,
-                         detail: bool = False) -> List[str]:
+                         detail: bool = False,
+                         question: str = "") -> List[str]:
     """Problem labels for one answer; [] means ship it.
 
     Catches the measured live failures: identity claims, wrong
@@ -302,10 +900,17 @@ def check_answer_quality(answer: str, language: str, *,
     language's marker score clearly dominates, so normal
     code-switching and English technical terms pass.
     """
-    text = (answer or "").strip()
+    detail = detail is True
+    if not isinstance(language, str):
+        language = "en"
+    if not isinstance(question, str):
+        question = ""
+    text = answer.strip() if isinstance(answer, str) else ""
     if not text:
         return ["empty"]
     problems = []
+    if _has_secret(text):
+        problems.append("secret")
     if is_identity_claim(text):
         problems.append("identity_claim")
     if _REFUSAL_LANGUAGE.search(text):
@@ -339,19 +944,35 @@ def check_answer_quality(answer: str, language: str, *,
     if family == "en" and max(scores["hinglish"],
                               scores["mr-roman"]) >= 6:
         problems.append("wrong_language")
-    words = re.findall(r"\S+", text.lower())
+    if len(text) > 20000:
+        problems.append("too_long")
+    words = re.findall(r"\S+", text[:20000].lower())
     if len(words) >= 12:
-        tri = [" ".join(words[i:i + 3])
-               for i in range(len(words) - 2)]
-        if max((tri.count(x) for x in set(tri)), default=0) >= 3:
+        from collections import Counter
+        tri = Counter(" ".join(words[i:i + 3])
+                      for i in range(len(words) - 2))
+        if tri and max(tri.values()) >= 3:
             problems.append("repeat_loop")
     if not detail:
         if _MARKDOWN.search(text):
             problems.append("markdown")
-        if len(text) > 650:
+        if len(text) > 650 and "too_long" not in problems:
             problems.append("too_long")
     if len(text) > 40 and text[-1] not in ".!?।\"')":
         problems.append("truncated")
+    # Explanation questions need an explanation: a restatement
+    # ("आकाश निळं आहे. (Sky is blue.)" for "why is the sky
+    # blue?", measured live on a free model) is a non-answer.
+    # Short factual answers to short factual questions pass.
+    _why = re.search(
+        r"\b(why|how|kyun|kyu|kaise|kasa|kashi|kase)\b|"
+        r"(क्यों|कैसे|कसा|कशी|कसं)", question.lower()) or (
+        language.startswith("mr") and re.search(
+            r"(^|\s)का(\s|\?)", question))
+    if question and _why:
+        body = re.sub(r"\([^)]*\)", " ", text)
+        if len(re.findall(r"\S+", body)) < 8:
+            problems.append("non_answer")
     return problems
 
 
@@ -359,6 +980,8 @@ def correction_instruction(problems: List[str],
                            language: str) -> str:
     """One corrective user turn for the retry. Names the failure
     generally and restates the target-language anchor."""
+    if not isinstance(language, str):
+        language = ""
     label = _LANGUAGE_LABELS.get(language, "the user's language")
     anchor = _LANGUAGE_ANCHORS.get(language, "")
     reasons = {
@@ -375,8 +998,15 @@ def correction_instruction(problems: List[str],
         "too_long": "your answer was too long",
         "truncated": "your answer was cut off",
         "empty": "you gave no answer",
+        "non_answer": "you only restated the question instead of "
+                      "explaining the reason",
+        "secret": "you included a secret value",
     }
-    why = "; ".join(reasons.get(p, p) for p in problems)
+    _problems = problems if isinstance(
+        problems, (list, tuple)) else []
+    why = "; ".join(reasons[p] for p in _problems
+                    if isinstance(p, str) and p in reasons) \
+        or "the answer was not usable"
     return (f"That answer was not usable: {why}. Answer my "
             f"question again, only in {label}, in at most three "
             f"short plain sentences with simple everyday words. "
@@ -409,7 +1039,7 @@ _DEV_CONSONANTS = {
 
 def transliterate_devanagari_to_roman(text: str) -> str:
     out = []
-    chars = list(text or "")
+    chars = list(text if isinstance(text, str) else "")
     i = 0
     while i < len(chars):
         ch = chars[i]
@@ -469,8 +1099,10 @@ def clean_display_text(answer: str, *, detail: bool = False) -> str:
     markdown scaffolding. Detail answers keep their structure.
     Spoken form is rendered separately by the voice layer
     (verbalize_for_speech); display text stays readable."""
-    text = (answer or "").strip()
-    if detail or not text:
+    text = answer.strip() if isinstance(answer, str) else ""
+    if text and _has_secret(text):
+        text = _mask_secrets(text)
+    if detail is True or not text:
         return text
     text = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", text)
     text = re.sub(r"(?m)^\s*[-*+]\s+", "", text)

@@ -4,23 +4,34 @@
 // work is NEVER executed here; it is marked ready_gui and the
 // desktop executes it on wake through the same operator pipeline
 // and broad toggles. This Worker never holds passwords, browser
-// sessions or master keys — only task descriptions and a per-device
-// HMAC queue secret (Worker secret, set with `wrangler secret put`,
-// never in wrangler.toml or git).
+// sessions or master keys — only task descriptions and an HMAC
+// queue secret (Worker secret, set with `wrangler secret put`,
+// never in wrangler.toml or git). Optionally pin allowed devices
+// with JARVIS_ALLOWED_DEVICES="device-1,device-2".
 //
-// Auth: HMAC-SHA256 over method\npath\ntimestamp\nnonce\nsha256(body),
-// 5-minute window, nonce replay table. Idempotency: primary key is
-// the client idempotency key; same key + same payload hash returns
-// the existing row, same key + different hash is a 409 conflict.
+// Auth v2: HMAC-SHA256 over
+// v2\ndevice\nmethod\npath\ntimestamp\nnonce\nsha256(body),
+// 5-minute window, atomic nonce claim. The device id is inside
+// the signature (v1 left it unsigned and impersonable).
+// payload_hash is recomputed server-side from the canonical form
+// shared with friday/cloudqueue/core.py; a supplied hash that is
+// empty or mismatched is rejected, never trusted. Idempotency is
+// scoped per device; duplicates return no other device's row.
+// List returns actionable statuses only, cursor-paginated, so
+// terminal rows can never starve newer work.
 
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_GOAL_CHARS = 2000; // matches local queue + panel cap
 const WINDOW_SECONDS = 300;
 const KINDS = ["prepare", "research", "gui"];
+const PAGE = 100;
 
 function json(obj, status = 200) {
   return new Response(JSON.stringify(obj), {
     status,
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff" },
   });
 }
 
@@ -31,38 +42,97 @@ async function sha256Hex(text) {
     .map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+// Canonical JSON mirrored in friday/cloudqueue/core.py
+// _canonical_json: sorted keys, compact, integral numbers bare.
+function canonicalJson(value, depth = 0) {
+  if (depth > 32) throw new Error("payload too deeply nested");
+  if (value === null || typeof value !== "object") {
+    if (typeof value === "number" && !Number.isFinite(value)) {
+      throw new Error("non-finite number in payload");
+    }
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return "[" + value.map(
+      (v) => canonicalJson(v, depth + 1)).join(",") + "]";
+  }
+  const keys = Object.keys(value).sort();
+  return "{" + keys.map(
+    (k) => JSON.stringify(k) + ":" +
+      canonicalJson(value[k], depth + 1),
+  ).join(",") + "}";
+}
+
+async function payloadHash(goal, kind, payload) {
+  return sha256Hex(canonicalJson({ goal, kind, payload }));
+}
+
 async function verifySignature(request, env, bodyText, url) {
   const device = request.headers.get("x-jarvis-device") || "";
   const ts = request.headers.get("x-jarvis-timestamp") || "";
   const nonce = request.headers.get("x-jarvis-nonce") || "";
   const sig = request.headers.get("x-jarvis-signature") || "";
-  if (!device || !ts || !nonce || !sig) return null;
-  if (Math.abs(Date.now() / 1000 - Number(ts)) > WINDOW_SECONDS) {
+  // Device/nonce enter the newline-joined canonical string, so
+  // they are restricted to a charset with no separators/control
+  // characters; the timestamp is canonical decimal seconds.
+  if (!/^[A-Za-z0-9._-]{1,128}$/.test(device) ||
+      !/^[A-Za-z0-9._-]{16,128}$/.test(nonce) ||
+      !/^[0-9]{1,12}$/.test(ts) ||
+      !/^[0-9a-f]{64}$/.test(sig)) return null;
+  const tsNum = Number(ts);
+  if (!Number.isFinite(tsNum) ||
+      Math.abs(Date.now() / 1000 - tsNum) > WINDOW_SECONDS) {
     return null;
   }
-  if (!env.JARVIS_QUEUE_SECRET) return null;
-  const canonical = [request.method, url.pathname + url.search, ts,
-    nonce, await sha256Hex(bodyText)].join("\n");
+  const secret = env.JARVIS_QUEUE_SECRET;
+  const secretLow = typeof secret === "string"
+    ? secret.toLowerCase() : "";
+  if (typeof secret !== "string" || secret.length < 32 ||
+      /[\u0000-\u0020\u007f]/.test(secret) ||
+      new Set(secret).size < 8 ||
+      ["REPLACE", "change-me", "change_me", "changeme",
+       "placeholder", "example", "your-secret", "your_secret",
+       "todo", "password", "letmein", "qwerty"].some(
+        (m) => secretLow.includes(m.toLowerCase()))) return null;
+  // Repeated/sequential secrets are guessable at any length.
+  for (let period = 1; period <= 8; period++) {
+    const unit = secret.slice(0, period);
+    if (unit.repeat(Math.ceil(secret.length / period))
+        .slice(0, secret.length) === secret) return null;
+  }
+  let run = 1;
+  for (let i = 1; i < secret.length; i++) {
+    run = secret.charCodeAt(i) - secret.charCodeAt(i - 1) === 1
+      ? run + 1 : 1;
+    if (run >= 10) return null;
+  }
+  const allowed = String(env.JARVIS_ALLOWED_DEVICES || "")
+    .split(",").map((s) => s.trim()).filter(Boolean);
+  if (allowed.length && !allowed.includes(device)) return null;
+  const canonical = ["v2", device, request.method,
+    url.pathname + url.search, ts, nonce,
+    await sha256Hex(bodyText)].join("\n");
   const key = await crypto.subtle.importKey(
-    "raw", new TextEncoder().encode(env.JARVIS_QUEUE_SECRET),
+    "raw", new TextEncoder().encode(secret),
     { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const mac = await crypto.subtle.sign(
     "HMAC", key, new TextEncoder().encode(canonical));
   const expected = [...new Uint8Array(mac)]
     .map((b) => b.toString(16).padStart(2, "0")).join("");
-  // constant-time-ish compare
-  if (expected.length !== sig.length) return null;
-  let diff = 0;
-  for (let i = 0; i < expected.length; i++) {
+  let diff = expected.length ^ sig.length;
+  for (let i = 0; i < Math.min(expected.length, sig.length); i++) {
     diff |= expected.charCodeAt(i) ^ sig.charCodeAt(i);
   }
   if (diff !== 0) return null;
-  const seen = await env.DB.prepare(
-    "SELECT nonce FROM nonces WHERE nonce = ?").bind(nonce).first();
-  if (seen) return null; // replay
-  await env.DB.prepare(
-    "INSERT INTO nonces (nonce, seen_at) VALUES (?, ?)")
+  // Atomic nonce claim: check-then-insert raced and the loser
+  // 500'd on the primary key; ON CONFLICT DO NOTHING + changes
+  // makes exactly one claimant win and replays a clean 401.
+  const claim = await env.DB.prepare(
+    "INSERT INTO nonces (nonce, seen_at) VALUES (?, ?) " +
+    "ON CONFLICT(nonce) DO NOTHING")
     .bind(nonce, Math.floor(Date.now() / 1000)).run();
+  const changes = claim && claim.meta ? claim.meta.changes : 0;
+  if (changes !== 1) return null; // replay/corrupt claim
   return device;
 }
 
@@ -73,63 +143,209 @@ async function createTask(request, env, device, bodyText) {
   } catch {
     return json({ error: "invalid json" }, 400);
   }
-  const key = String(body.idempotency_key || "");
-  const goal = String(body.goal || "").trim();
-  const kind = String(body.kind || "gui");
-  if (!key || key.length > 128 || !goal || !KINDS.includes(kind)) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
     return json({ error: "bad task" }, 422);
   }
-  const expiresAt = Number(body.expires_at || 0);
+  // Strict JSON types: coercing 123/true/{} into strings/numbers
+  // accepted tasks the client never actually sent.
+  if (typeof body.idempotency_key !== "string" ||
+      typeof body.goal !== "string" ||
+      typeof body.kind !== "string" ||
+      typeof body.payload_hash !== "string" ||
+      typeof body.expires_at !== "number" ||
+      (body.version !== undefined &&
+        (!Number.isInteger(body.version) ||
+         body.version < 1 || body.version > 1000)) ||
+      (body.payload !== undefined &&
+        (typeof body.payload !== "object" ||
+         body.payload === null || Array.isArray(body.payload)))) {
+    return json({ error: "bad task" }, 422);
+  }
+  const key = body.idempotency_key;
+  const goal = body.goal.trim();
+  const kind = body.kind;
+  const payloadObj = body.payload || {};
+  // Key charset excludes the cursor separator '|' and any
+  // whitespace/control that would break pagination or logs.
+  if (!/^[A-Za-z0-9._-]{1,128}$/.test(key) || !goal ||
+      /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(goal) ||
+      goal.length > MAX_GOAL_CHARS || !KINDS.includes(kind)) {
+    return json({ error: "bad task" }, 422);
+  }
+  const expiresAt = body.expires_at;
   const now = Date.now() / 1000;
-  if (!expiresAt || expiresAt < now ||
-      expiresAt > now + 30 * 86400) {
+  if (!Number.isFinite(expiresAt) || !expiresAt ||
+      expiresAt < now || expiresAt > now + 30 * 86400) {
     return json({ error: "bad expiry" }, 422);
   }
-  const payload = JSON.stringify(body.payload || {});
-  const payloadHash = String(body.payload_hash || "");
+  // Recompute, never trust: a supplied hash that disagrees with
+  // the actual goal/kind/payload is a client bug or tampering.
+  let hash;
+  try {
+    hash = await payloadHash(goal, kind, payloadObj);
+  } catch {
+    return json({ error: "bad payload" }, 422);
+  }
+  const supplied = body.payload_hash;
+  if (supplied !== hash) {
+    return json({ error: "payload_hash mismatch" }, 422);
+  }
+  const payload = JSON.stringify(payloadObj);
   const existing = await env.DB.prepare(
-    "SELECT * FROM tasks WHERE idempotency_key = ?").bind(key).first();
+    "SELECT device_id, payload_hash, status FROM tasks " +
+    "WHERE idempotency_key = ?").bind(key).first();
   if (existing) {
-    if (existing.payload_hash !== payloadHash) {
+    if (existing.device_id !== device ||
+        existing.payload_hash !== hash) {
       return json({ error: "idempotency conflict" }, 409);
     }
-    return json({ task: existing, duplicate: true }, 200);
+    // A terminal duplicate is not a fresh queued success: the
+    // caller must not read it as work that will run.
+    const known = ["queued_cloud", "prepared", "ready_gui",
+      "done", "expired", "failed", "conflict"]
+      .includes(existing.status);
+    const terminal = !known || ["done", "expired", "failed",
+      "conflict"].includes(existing.status);
+    return json({ task: { idempotency_key: key,
+      status: existing.status }, duplicate: true,
+      terminal }, terminal ? 409 : 200);
   }
-  await env.DB.prepare(
-    "INSERT INTO tasks (idempotency_key, device_id, goal, kind, " +
-    "payload, payload_hash, status, created_at, expires_at, " +
-    "version, prepared_result) VALUES (?, ?, ?, ?, ?, ?, " +
-    "'queued_cloud', ?, ?, ?, '')")
-    .bind(key, device, goal, kind, payload, payloadHash, now,
-      expiresAt, Number(body.version || 1)).run();
+  try {
+    const inserted = await env.DB.prepare(
+      "INSERT INTO tasks (idempotency_key, device_id, goal, kind, " +
+      "payload, payload_hash, status, created_at, expires_at, " +
+      "version, prepared_result) VALUES (?, ?, ?, ?, ?, ?, " +
+      "'queued_cloud', ?, ?, ?, '')")
+      .bind(key, device, goal, kind, payload, hash, now,
+        expiresAt, body.version === undefined ? 1 : body.version).run();
+    if (!inserted || !inserted.meta ||
+        inserted.meta.changes !== 1) {
+      return json({ error: "task was not stored" }, 500);
+    }
+  } catch (err) {
+    // Concurrent duplicate insert: resolve as duplicate/conflict,
+    // not an unhandled 500.
+    const raced = await env.DB.prepare(
+      "SELECT device_id, payload_hash, status FROM tasks " +
+      "WHERE idempotency_key = ?").bind(key).first();
+    if (raced && raced.device_id === device &&
+        raced.payload_hash === hash) {
+      const racedTerminal = !["queued_cloud", "prepared",
+        "ready_gui"].includes(raced.status);
+      return json({ task: { idempotency_key: key,
+        status: raced.status }, duplicate: true,
+        terminal: racedTerminal }, racedTerminal ? 409 : 200);
+    }
+    return json({ error: "idempotency conflict" }, 409);
+  }
   return json({ task: { idempotency_key: key, status: "queued_cloud" } },
     201);
 }
 
-async function listTasks(env, device) {
+async function listTasks(env, device, url) {
   const now = Date.now() / 1000;
   await env.DB.prepare(
     "UPDATE tasks SET status = 'expired' WHERE expires_at < ? " +
     "AND status IN ('queued_cloud', 'prepared', 'ready_gui')")
     .bind(now).run();
-  const { results } = await env.DB.prepare(
+  // Cursor: "<created_at>|<idempotency_key>" of the last row of
+  // the previous page. Actionable statuses only.
+  let afterCreated = 0;
+  let afterKey = "";
+  const cursor = url.searchParams.get("cursor") || "";
+  if (cursor) {
+    const sep = cursor.indexOf("|");
+    const createdText = sep < 0 ? "" : cursor.slice(0, sep);
+    afterCreated = Number(createdText);
+    afterKey = sep < 0 ? "" : cursor.slice(sep + 1);
+    // Canonical cursor only: decimal seconds (optional
+    // fraction) + a key in the idempotency charset. "1e9|k",
+    // "123|" and "|k" are not cursors this worker issued.
+    if (!/^[0-9]{1,12}(\.[0-9]{1,6})?$/.test(createdText) ||
+        !Number.isFinite(afterCreated) ||
+        !/^[A-Za-z0-9._-]{1,128}$/.test(afterKey)) {
+      return json({ error: "bad cursor" }, 422);
+    }
+  }
+  const listed = await env.DB.prepare(
     "SELECT idempotency_key, goal, kind, payload, payload_hash, " +
-    "status, expires_at, version, prepared_result FROM tasks " +
-    "WHERE device_id = ? ORDER BY created_at LIMIT 100")
-    .bind(device).all();
-  const tasks = results.map((row) => ({
-    ...row,
-    payload: JSON.parse(row.payload || "{}"),
-  }));
-  return json({ tasks });
+    "status, created_at, expires_at, version, prepared_result " +
+    "FROM tasks WHERE device_id = ? AND status IN " +
+    "('queued_cloud', 'prepared', 'ready_gui') AND " +
+    "(created_at > ? OR (created_at = ? AND idempotency_key > ?)) " +
+    "ORDER BY created_at, idempotency_key LIMIT ?")
+    .bind(device, afterCreated, afterCreated, afterKey,
+      PAGE + 1).all();
+  const results = listed ? listed.results : null;
+  if (!Array.isArray(results)) {
+    return json({ error: "task list unavailable" }, 500);
+  }
+  const page = results.slice(0, PAGE);
+  const tasks = page.map((row) => {
+    let payload = {};
+    let payload_corrupt = false;
+    try { payload = JSON.parse(row.payload || "{}"); }
+    catch { payload = {}; payload_corrupt = true; }
+    if (!payload || typeof payload !== "object" ||
+        Array.isArray(payload)) {
+      payload = {};
+      payload_corrupt = true;
+    }
+    // Corrupt stored payload is marked, never silently
+    // presented as an actionable empty-payload task.
+    return { ...row, payload, payload_corrupt };
+  });
+  let nextCursor = "";
+  if (results.length > PAGE && page.length) {
+    const last = page[page.length - 1];
+    const candidate = String(last.created_at) + "|" +
+      last.idempotency_key;
+    if (!/^[0-9]{1,12}(\.[0-9]{1,6})?\|[A-Za-z0-9._-]{1,128}$/
+        .test(candidate)) {
+      return json({ error: "task list cursor corrupt" }, 500);
+    }
+    nextCursor = candidate;
+  }
+  return json({ tasks, next_cursor: nextCursor });
+}
+
+async function readBodyBounded(request) {
+  // Cap while streaming: reading the whole body first and
+  // measuring afterwards is an unbounded download.
+  const declared = Number(
+    request.headers.get("content-length") || 0);
+  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+    return null;
+  }
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_BODY_BYTES) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
 }
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const bodyText = request.method === "GET"
-      ? "{}" : await request.text();
-    if (bodyText.length > MAX_BODY_BYTES) {
+      ? "{}" : await readBodyBounded(request);
+    if (bodyText === null) {
       return json({ error: "payload too large" }, 413);
     }
     // The local client signs GET with an empty-object body; mirror it.
@@ -139,7 +355,11 @@ export default {
       return createTask(request, env, device, bodyText);
     }
     if (request.method === "GET" && url.pathname === "/v1/tasks") {
-      return listTasks(env, device);
+      const asked = url.searchParams.get("device") || "";
+      if (asked && asked !== device) {
+        return json({ error: "device mismatch" }, 403);
+      }
+      return listTasks(env, device, url);
     }
     return json({ error: "not found" }, 404);
   },
@@ -157,13 +377,19 @@ export default {
     await env.DB.prepare(
       "DELETE FROM nonces WHERE seen_at < ?")
       .bind(now - WINDOW_SECONDS * 2).run();
+    // Prune long-terminal rows so the table (and any list scan)
+    // stays bounded; 30 days past creation is beyond every TTL.
+    await env.DB.prepare(
+      "DELETE FROM tasks WHERE status IN " +
+      "('done', 'expired', 'failed', 'conflict') AND created_at < ?")
+      .bind(now - 30 * 86400).run();
     await env.DB.prepare(
       "UPDATE tasks SET status = 'ready_gui', prepared_result = " +
       "'queued while laptop was off; desktop will execute on wake' " +
       "WHERE kind = 'gui' AND status = 'queued_cloud'").run();
     await env.DB.prepare(
       "UPDATE tasks SET status = 'prepared', prepared_result = " +
-      "'prepared in cloud; desktop reviews and finishes on wake' " +
+      "'queued for desktop review; no cloud preparation was performed' " +
       "WHERE kind IN ('prepare', 'research') " +
       "AND status = 'queued_cloud'").run();
   },

@@ -68,9 +68,16 @@ keychain and are never shown again. Routing is privacy-first:
   and paid-billing frontier models are blocklisted.
 - Local models run through llama.cpp v1.2 or Ollama on loopback
   only. Tiers by RAM: 8GB Qwen3.5 4B, 16GB Qwen3.5 9B, 24GB
-  Gemma4 26B, 32GB Qwen3.8 27B. Embeddings use
-  EmbeddingGemma2 or Qwen3-Embedding with a Qwen3-Reranker;
-  hashing embeddings are only a labelled fallback.
+  Gemma4 26B, 32GB Qwen3.8 27B. Memory embeddings use a detected
+  local EmbeddingGemma2/Qwen3-Embedding/BGE-M3 model when one is
+  present, attached as soon as local-model detection finishes
+  (and re-checked on refresh and in daemon maintenance, which
+  also migrates stored vectors); otherwise hashing embeddings
+  run as an explicitly labelled fallback. A detected llama.cpp
+  reranker (Qwen3-Reranker family) is attached the same way and
+  re-orders the top recall candidates after RRF; Ollama has no
+  rerank endpoint, so without llama.cpp RRF order stands.
+  Personal memory text only ever goes to loopback endpoints.
 - There is no Groq anywhere in the product. Legacy Groq config is
   ignored and stripped.
 
@@ -82,8 +89,9 @@ of those services is not the escalation lane.
 
 Nine broad toggles, an approvals inbox with exact-action binding,
 standing rules, and a kill switch that stops queued and running
-work. Payments need exact approval. CAPTCHA, 2FA and UAC pause for
-the human. Credential values are write-only and injected straight
+work. Payments need exact approval, unless an explicit standing
+rule with a finite cap covers a known amount. CAPTCHA, 2FA
+and UAC pause for the human. Credential values are write-only and injected straight
 into login fields; the model never sees them.
 
 ## Memory
@@ -99,10 +107,17 @@ and excluded from factual recall.
 
 ## Voice
 
+Voice is **off by default** in every autonomy preset. The
+microphone opens only after you explicitly turn on the Voice
+listening toggle (that opt-in is persisted per profile;
+`JARVIS_DISABLE_VOICE_AUTOSTART=1` overrides autostart). Chat and
+text commands work fully without it.
+
 LiveKit WakeWord 2.1.2, Silero VAD v6.3 ONNX (64-sample context +
 512 window, probability-hysteresis endpointing), whisper.cpp v1.9.6
 (Windows binary b5907, pinned sha256, consent download in voice
-setup) with STT tier auto-picked by specs (quantized small-q5_1 /
+setup) with STT tier auto-picked by specs (quantized
+base-q5_1 / small-q5_1 /
 large-v3-turbo-q5_0 pinned-hash tiers on CPU; full large-v3-turbo
 is an explicit quality choice, ~50s/utterance on a Ryzen 7520U),
 silence gated before decoding, and Kokoro-82M via
@@ -129,7 +144,7 @@ python scripts/build_installer.py --dry-run
 The dry run validates the entrypoint, PyInstaller spec, NSIS
 script, Tauri config and pins, lockfiles, forbidden
 dependencies, and the Apache-2.0 licence, and warns honestly
-about what is not ready (updater signing key, Cargo.lock, icon,
+about what is not ready (updater signing key, Cargo.lock,
 Authenticode signing, GPL components in the bundled sidecar).
 The real build runs PyInstaller, Tauri and NSIS on Windows.
 Installers are currently unsigned; see

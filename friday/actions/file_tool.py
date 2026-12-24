@@ -1,41 +1,295 @@
 """File Tool — real file operations returning ActionResult.
 
-Creates, reads, writes, moves, deletes files. Supports plain text and
-basic document formats. This is a reusable capability, not a task pipeline.
+Creates, reads, writes, appends and recycles files. Supports plain
+text and basic document formats. This is a reusable capability, not
+a task pipeline.
+
+Confinement (audit P1): every path must resolve inside an allowed
+root -- the output directory plus any workspace/profile roots the
+caller explicitly configures. Absolute paths are honoured only
+inside those roots; ``..`` and symlink escapes are refused, secret
+and startup names keep their denylist, reads and writes are
+bounded, and overwriting a pre-existing file or recycling any file
+needs an explicit ``approved=True`` from the approval lane. Creating
+a new file, reading a bounded ordinary file, appending, and
+revising a file this tool instance just created stay autonomous so
+legitimate JARVIS file tasks inside the roots keep working.
 """
 
 from __future__ import annotations
 
 import os
-import time
+import re
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional, Union
 
 from friday.actions.result import ActionResult, ActionEvidence, ActionTimer
+from friday.exc_note import exc_note
+
+# Secret-bearing filenames, aligned with the terminal runner's
+# denylist (friday/terminal/runner.py:_SECRET_NAME) and widened:
+# this tool is driven by model-influenced filenames, so an
+# absolute path is not proof the user asked for that exact file.
+# Component-wise token/auth/key matching keeps ordinary names
+# where those words are part of a longer word usable, while
+# names where they stand alone as a component are refused.
+_SECRET_NAME = re.compile(
+    r"(^\.env($|\.|rc$)|^\.npmrc$|^\.netrc$|^\.pypirc$|"
+    # Benign concept compounds name a document, not a
+    # credential: secret-recipe.txt, secret-sauce.md,
+    # password-manager-guide.txt, password-policy.pdf
+    # stay readable; secret-key / password-vault do not.
+    r"^\.git-credentials$|credentials?(?![a-z])|"
+    r"secret(?![-_](?:recipe|sauce|ingredient|"
+    r"ingredients|plan|mission|project|level|room|"
+    r"weapon)(?:[-_.]|$))|"
+    r"password(?![-_](?:manager|guide|policy|reset|"
+    r"field|fields)(?:[-_.]|$))|passwd|"
+    r"\.(pem|key|pfx|p12|keystore|jks|kdbx)$|"
+    r"^id_(rsa|ed25519|ecdsa|dsa)($|\.)|"
+    r"(^|[._-])(tokens?|auth|apikey|api-key)([._-]|$)|"
+    # Bare key file, *.env anywhere, browser credential
+    # stores, magic/reset/login links, id_* under a prefix.
+    r"^key(\.|$)|\.env(\.|rc$|$)|"
+    r"^(local state|login data|web data)$|"
+    r"(^|[._-])(magic|reset|login)[-_]link([._-]|$)|"
+    r"(^|[._-])id_(rsa|ed25519|ecdsa|dsa)($|\.)|"
+    # Crypto wallet / keystore / seed material under any
+    # extension (wallet.dat, keystore.json, seed.txt,
+    # mnemonic-backup.md, recovery-codes.txt).
+    r"(^|[._-])(wallet|keystore|mnemonic|seed)([._-]|$)|"
+    r"(recovery|backup)[._-]codes?(?![a-z])|"
+    r"\.(wallet|keystore)$|"
+    # Cloud service-account / private-key / keyfile
+    # shapes under any name (service-account.json,
+    # my-service_account-prod.json, private_key.pem
+    # content aside, firebase-adminsdk-*.json): the
+    # component boundary keeps service-accounting.json
+    # and private-keyboard.txt ordinary.
+    r"(^|[._-])(service[-_]?account|private[-_]?key|"
+    r"keyfile|key[-_]?file|adminsdk)([._-]|$)|"
+    # Credential key filenames under any name
+    # (signing-key.json, encryption_key.pem content
+    # aside, master-key.txt, license-key.dat, keypair /
+    # keyring stores): the adjective+key component is
+    # the credential, whatever the extension.  Ordinary
+    # key words (keyboard-layout.txt, monkey-business.md,
+    # key-points.txt) have no such component.
+    r"(^|[._-])((?:signing|encryption|decryption|"
+    r"master|license|licence|activation|session|"
+    r"access|auth|api|ssh|gpg|pgp|recovery|backup|"
+    r"deploy|github|gitlab|aws|azure|gcp|google|"
+    r"reset|private)[-_]?key|"
+    r"keypair|key[-_]?pair|keyring|key[-_]?ring)"
+    r"([._-]|$)|"
+    r"^auth\.json$|::\$DATA|"
+    r"(^|[._-])(pwd|cookie|cookies|session|otp|jwt|bearer|"
+    r"keychain|passcode|totp)([._-]|$)|"
+    # Passphrase / recovery-phrase / verification-code /
+    # security-answer labels, Kerberos keytabs, pgpass,
+    # ssh authorized_keys, kubeconfig, and browser credential
+    # stores under their real filenames (Firefox logins.json
+    # + key4.db, sessionstore, places; Chrome History /
+    # Secure Preferences / Top Sites / tab-session files).
+    r"passphrase|(recovery|backup)[._-]phrase|"
+    r"(verification|security|auth)[._-]code|"
+    r"security[._-]answer|\.keytab$|(^|[._-])keytab([._-]|$)|"
+    r"^\.?pgpass$|^authorized_keys$|^kubeconfig$|"
+    r"^logins\.json$|^(key4|cert9)\.db$|"
+    r"^sessionstore\.|^places\.sqlite$|"
+    r"^formhistory\.sqlite$|^history$|"
+    r"^secure preferences$|^top sites$|"
+    r"^(current|last) (tabs|session)$|"
+    r"^\.?my\.cnf$|(^|[._-])privkey([._-]|$)|"
+    r"^(netrc|npmrc|pypirc)(\.|$))", re.IGNORECASE)
+# Windows reserved device names: creating one reaches a
+# device, not a file, whatever the extension.
+_RESERVED_NAMES = (
+    {"con", "prn", "aux", "nul", "conin$", "conout$",
+     "clock$"}
+    | {f"com{i}" for i in range(0, 10)}
+    | {f"lpt{i}" for i in range(0, 10)})
+# Directories that hold credentials wherever they appear.
+_SECRET_PARTS = {".ssh", ".aws", ".gnupg", ".azure", ".kube",
+                 ".hg", ".svn",
+                 ".docker", "system32", "syswow64"}
+# (parent, child) pairs that are credential/code-exec locations
+# even though each part alone is ordinary.
+_SECRET_PAIRS = {(".config", "gcloud"), (".config", "gh"),
+                 (".config", "autostart"), (".git", "hooks"),
+                 (".git", "config"), ("start menu", "programs")}
+# Shell/editor startup files: writing one is code execution at
+# next login/shell, reading one leaks aliases/keys. Only refused
+# outside the output dir -- a copy inside FRIDAY's own folder is
+# inert text the user may legitimately be drafting.
+_STARTUP_NAMES = {
+    ".bashrc", ".bash_profile", ".bash_login", ".bash_logout",
+    ".profile", ".zshrc", ".zprofile", ".zlogin", ".zshenv",
+    ".zlogout", "config.fish", ".vimrc", ".gvimrc", ".exrc",
+    "microsoft.powershell_profile.ps1", "profile.ps1",
+    "crontab", ".crontab",
+}
+_STARTUP_PARTS = {"startup", "launchagents", "launchdaemons",
+                  "cron.d", "cron.daily", "cron.hourly"}
 
 
 # Default output directory for FRIDAY-created files
 DEFAULT_OUTPUT_DIR = Path(os.path.expanduser("~")) / "Documents" / "FRIDAY"
 
+# Bounded I/O: a model-influenced filename must never pull a whole
+# huge file into memory/context or write an unbounded blob. Reads
+# return at most this many bytes (truncation is reported in the
+# evidence); writes over the cap are refused outright.
+MAX_READ_BYTES = 1_000_000
+MAX_WRITE_BYTES = 16_000_000
+
 
 class FileTool:
-    """Real file operations. Reusable across any goal that needs files."""
+    """Real file operations, confined to explicit allowed roots.
 
-    def __init__(self, output_dir: Optional[str] = None) -> None:
-        self._output_dir = Path(output_dir) if output_dir else DEFAULT_OUTPUT_DIR
+    ``output_dir`` is the primary root (relative names land there).
+    ``allowed_roots`` adds workspace/profile roots the caller owns --
+    absolute paths inside any root work, everything outside is
+    refused. Roots come from the caller/profile, never hard-coded
+    personal paths.
+    """
 
-    def create_file(self, filename: str, content: str = "") -> ActionResult:
+    def __init__(self, output_dir: Optional[Union[str, Path]] = None,
+                 allowed_roots: Optional[
+                     Iterable[Union[str, Path]]] = None) -> None:
+        if output_dir is not None and not isinstance(
+                output_dir, (str, Path)):
+            raise ValueError("output_dir must be a path")
+        if isinstance(output_dir, str) and not output_dir.strip():
+            raise ValueError("output_dir must be a non-empty path")
+        if isinstance(output_dir, Path) and str(
+                output_dir) in ("", "."):
+            # Path("") is Path("."): an empty root silently
+            # becoming the cwd widens confinement to wherever
+            # the process happens to run.
+            raise ValueError("output_dir must be a non-empty path")
+        self._output_dir = Path(output_dir) if output_dir \
+            else DEFAULT_OUTPUT_DIR
+        roots = [self._output_dir]
+        if isinstance(allowed_roots, (str, Path)):
+            allowed_roots = [allowed_roots]
+        from itertools import islice
+        try:
+            _roots_iter = iter(allowed_roots) \
+                if allowed_roots is not None else iter(())
+        except TypeError:
+            raise ValueError(
+                "allowed_roots must be paths") from None
+        for root in islice(_roots_iter, 32):
+            if isinstance(root, (str, Path)) and str(root) \
+                    and str(root).strip() not in ("", "."):
+                roots.append(Path(root))
+        # Resolve once (symlinked roots compare equal to resolved
+        # candidates); dedupe preserving order.
+        seen = set()
+        self._roots = []
+        for root in roots:
+            resolved = root.expanduser().resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                self._roots.append(resolved)
+        # Files this instance created: revising its own fresh
+        # output is part of creating it, not clobbering a
+        # pre-existing user file. In-memory only; a new process
+        # treats every existing file as pre-existing again.
+        self._created = {}  # path -> (st_dev, st_ino)
+
+    def _is_created(self, path: Path) -> bool:
+        """Own fresh output only while it is still the same file:
+        a deleted-then-recreated path is a pre-existing user file."""
+        ident = self._created.get(path)
+        if ident is None:
+            return False
+        try:
+            st = path.stat()
+        except OSError:
+            return False
+        return (st.st_dev, st.st_ino) == ident
+
+    def _mark_created(self, path: Path) -> None:
+        try:
+            st = path.stat()
+            self._created[path] = (st.st_dev, st.st_ino)
+        except OSError:
+            self._created.pop(path, None)
+        while len(self._created) > 1000:
+            self._created.pop(next(iter(self._created)))
+
+    @property
+    def allowed_roots(self) -> tuple:
+        return tuple(self._roots)
+
+    def _inside_roots(self, candidate: Path) -> bool:
+        return any(candidate == root or root in candidate.parents
+                   for root in self._roots)
+
+    @staticmethod
+    def _check_write_size(content: str) -> None:
+        if not isinstance(content, str):
+            raise ValueError("content must be text")
+        if len(content) > MAX_WRITE_BYTES or any(
+                0xD800 <= ord(c) <= 0xDFFF for c in content):
+            # Surrogates cannot encode: refusing here keeps a
+            # failed write from truncating the existing file
+            # on its way to the encode error.
+            raise ValueError(
+                "content must be encodable text within "
+                f"{MAX_WRITE_BYTES} bytes")
+        if len(content.encode("utf-8")) \
+                > MAX_WRITE_BYTES:
+            raise ValueError(
+                f"refusing write over {MAX_WRITE_BYTES} bytes")
+
+    @staticmethod
+    def _refuse_hardlink(path: Path, what: str) -> None:
+        if path.is_file() and path.stat().st_nlink > 1:
+            raise ValueError(
+                f"refusing to {what} a hardlinked file: writing "
+                "through one name rewrites every other name")
+
+    def create_file(self, filename: str, content: str = "",
+                    approved: bool = False) -> ActionResult:
         """Create a file with content. Infers format from extension.
 
         Args:
-            filename: Name or path. If bare name, goes to FRIDAY output dir.
+            filename: Name or path inside an allowed root. A bare
+                name goes to the output directory.
             content: Text content to write.
+            approved: Exact approval to overwrite a pre-existing
+                file. Without it, an existing target is left
+                untouched and the result asks for approval.
         """
         with ActionTimer() as timer:
             try:
-                path = self._resolve_path(filename)
+                self._check_write_size(content)
+                path = self._resolve_path(
+                    filename, refuse_final_symlink=True)
+                if path.is_dir():
+                    raise ValueError(
+                        f"refusing to overwrite a directory: "
+                        f"{filename!r}")
+                if os.path.lexists(path) and approved is not True \
+                        and not self._is_created(path):
+                    return ActionResult.failed(
+                        action="create_file",
+                        error=(f"{path.name} already exists; "
+                               "overwriting it needs exact "
+                               "approval"),
+                        target=str(path),
+                        error_category="needs_approval",
+                        started_at=timer.started_at,
+                        duration_ms=timer.duration_ms,
+                    )
+                self._refuse_hardlink(path, "overwrite")
+                existed = os.path.lexists(path)
                 path.parent.mkdir(parents=True, exist_ok=True)
 
+                self._format_note = ""
                 ext = path.suffix.lower()
                 if ext == ".docx":
                     self._write_docx(path, content)
@@ -50,7 +304,11 @@ class FileTool:
                     path.write_text(content, encoding="utf-8")
 
                 exists = path.exists()
+                if not exists:
+                    raise OSError("write did not produce the file")
                 size = path.stat().st_size if exists else 0
+                if exists and not existed:
+                    self._mark_created(path)
 
                 return ActionResult.success(
                     action="create_file",
@@ -58,7 +316,7 @@ class FileTool:
                     message=f"Created {path.name} ({size} bytes) at {path}",
                     evidence=ActionEvidence(
                         state_changed=True,
-                        raw={"path": str(path), "size": size, "exists": exists},
+                        raw={"path": str(path), "size": size, "exists": exists, "format_note": getattr(self, "_format_note", "")},
                     ),
                     started_at=timer.started_at,
                     duration_ms=timer.duration_ms,
@@ -66,7 +324,7 @@ class FileTool:
             except Exception as exc:
                 return ActionResult.failed(
                     action="create_file",
-                    error=str(exc),
+                    error=exc_note(exc),
                     target=filename,
                     error_category="file_error",
                     started_at=timer.started_at,
@@ -74,11 +332,26 @@ class FileTool:
                 )
 
     def read_file(self, filename: str) -> ActionResult:
-        """Read a file's contents."""
+        """Read a file's contents, bounded to MAX_READ_BYTES.
+
+        A larger file returns its first bounded chunk with
+        ``truncated`` evidence -- never the whole file in memory.
+        """
         with ActionTimer() as timer:
             try:
                 path = self._resolve_path(filename)
-                if not path.exists():
+                if path.is_file() and path.stat().st_nlink > 1:
+                    # A hardlink's other name may be a secret
+                    # file; the name check cannot see it.
+                    return ActionResult.failed(
+                        action="read_file",
+                        error="refusing to read a hardlinked file",
+                        target=filename,
+                        error_category="invalid_input",
+                        started_at=timer.started_at,
+                        duration_ms=timer.duration_ms,
+                    )
+                if not path.is_file():
                     return ActionResult.failed(
                         action="read_file",
                         error=f"File not found: {path}",
@@ -87,33 +360,81 @@ class FileTool:
                         started_at=timer.started_at,
                         duration_ms=timer.duration_ms,
                     )
-                content = path.read_text(encoding="utf-8", errors="replace")
+                size = path.stat().st_size
+                with path.open("rb") as handle:
+                    raw = handle.read(MAX_READ_BYTES + 1)
+                truncated = len(raw) > MAX_READ_BYTES
+                try:
+                    content = raw[:MAX_READ_BYTES].decode("utf-8")
+                    lossy = False
+                except UnicodeDecodeError:
+                    content = raw[:MAX_READ_BYTES].decode(
+                        "utf-8", errors="replace")
+                    lossy = True
+                message = content[:3000]
+                if len(content) > 3000 and not truncated:
+                    message += (f"\n[truncated: showing first 3000 of "
+                                f"{len(content)} chars]")
+                if truncated:
+                    message += (f"\n[truncated: showing first "
+                                f"{MAX_READ_BYTES} of {size} bytes]")
+                if lossy:
+                    message += ("\n[lossy: invalid UTF-8 replaced; "
+                                "content is not byte-exact]")
                 return ActionResult.success(
                     action="read_file",
                     target=str(path),
-                    message=content[:3000],
-                    evidence=ActionEvidence(raw={"path": str(path), "length": len(content)}),
+                    message=message,
+                    evidence=ActionEvidence(raw={
+                        "path": str(path), "length": len(content),
+                        "size": size, "truncated": truncated,
+                        "lossy": lossy}),
                     started_at=timer.started_at,
                     duration_ms=timer.duration_ms,
                 )
             except Exception as exc:
                 return ActionResult.failed(
-                    action="read_file", error=str(exc), target=filename,
+                    action="read_file", error=exc_note(exc), target=filename,
                     started_at=timer.started_at, duration_ms=timer.duration_ms,
                 )
 
-    def write_file(self, filename: str, content: str) -> ActionResult:
-        """Overwrite a file with content (alias for create)."""
-        return self.create_file(filename, content)
+    def write_file(self, filename: str, content: str,
+                   approved: bool = False) -> ActionResult:
+        """Write a file; overwriting a pre-existing file needs
+        exact approval (``approved=True``), creating a new one or
+        revising this tool's own fresh output does not."""
+        return self.create_file(filename, content,
+                                approved=approved)
 
     def append_file(self, filename: str, content: str) -> ActionResult:
-        """Append content to a file."""
+        """Append content to a file inside an allowed root."""
         with ActionTimer() as timer:
             try:
-                path = self._resolve_path(filename)
+                self._check_write_size(content)
+                path = self._resolve_path(
+                    filename, refuse_final_symlink=True)
+                if path.is_dir():
+                    raise ValueError(
+                        f"refusing to append to a directory: "
+                        f"{filename!r}")
+                if not content:
+                    raise ValueError("append content is empty")
+                if path.is_file() and path.stat().st_nlink > 1:
+                    # Appending writes through every hardlink
+                    # name; the other name may be a secret file
+                    # (the read lane already refuses hardlinks).
+                    raise ValueError(
+                        "refusing to append to a hardlinked file")
+                existed = os.path.lexists(path)
+                if existed and path.is_file() and \
+                        path.stat().st_size + len(
+                            content.encode("utf-8")) > MAX_WRITE_BYTES:
+                    raise ValueError("append would exceed write cap")
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with open(path, "a", encoding="utf-8") as f:
                     f.write(content)
+                if not existed:
+                    self._mark_created(path)
                 return ActionResult.success(
                     action="append_file", target=str(path),
                     message=f"Appended to {path.name}",
@@ -122,17 +443,60 @@ class FileTool:
                 )
             except Exception as exc:
                 return ActionResult.failed(
-                    action="append_file", error=str(exc), target=filename,
+                    action="append_file", error=exc_note(exc), target=filename,
                     started_at=timer.started_at, duration_ms=timer.duration_ms,
                 )
 
-    def delete_file(self, filename: str) -> ActionResult:
-        """Delete a file."""
+    def delete_file(self, filename: str,
+                    approved: bool = False) -> ActionResult:
+        """Recycle a file -- exact approval required, always.
+
+        Delete sits on the autonomy hard floor; this tool enforces
+        it at the point of effect too, so no caller can recycle a
+        file (even one this tool created) without the approval
+        lane's explicit yes. Never a permanent delete.
+        """
         with ActionTimer() as timer:
             try:
-                path = self._resolve_path(filename)
+                path = self._resolve_path(
+                    filename, refuse_final_symlink=True)
+                if path.is_dir():
+                    raise ValueError(
+                        f"refusing to recycle a directory: "
+                        f"{filename!r}")
                 if path.exists():
-                    path.unlink()
+                    if approved is not True:
+                        return ActionResult.failed(
+                            action="delete_file",
+                            error=(f"recycling {path.name} needs "
+                                   "exact approval"),
+                            target=str(path),
+                            error_category="needs_approval",
+                            started_at=timer.started_at,
+                            duration_ms=timer.duration_ms,
+                        )
+                    # Recycle, never permanent delete.  The
+                    # recycle dir itself must not be a link
+                    # out of the output root: recycling
+                    # through it would move the file outside
+                    # confinement under a success claim.
+                    _recycle = self._output_dir / ".recycle"
+                    if _recycle.is_symlink() or (
+                            _recycle.exists()
+                            and self._roots[0] not in
+                            _recycle.resolve().parents
+                            and _recycle.resolve()
+                            != self._roots[0]):
+                        raise ValueError(
+                            "refusing to recycle through a "
+                            "linked recycle directory")
+                    from friday.windows.shell import FileOperator
+                    FileOperator(
+                        recycle_dir=_recycle
+                    ).recycle(path)
+                    if path.exists():
+                        raise OSError("recycle did not remove the file")
+                    self._created.pop(path, None)
                     return ActionResult.success(
                         action="delete_file", target=str(path),
                         message=f"Deleted {path.name}",
@@ -146,17 +510,185 @@ class FileTool:
                 )
             except Exception as exc:
                 return ActionResult.failed(
-                    action="delete_file", error=str(exc), target=filename,
+                    action="delete_file", error=exc_note(exc), target=filename,
                     started_at=timer.started_at, duration_ms=timer.duration_ms,
                 )
 
-    def _resolve_path(self, filename: str) -> Path:
-        """Resolve a filename to a full path."""
-        p = Path(filename)
-        if p.is_absolute():
-            return p
-        # Bare name → FRIDAY output dir
-        return self._output_dir / filename
+    def _resolve_path(self, filename: str,
+                      refuse_final_symlink: bool = False) -> Path:
+        """Resolve inside an allowed root only.
+
+        Relative names land in the output directory; absolute
+        paths are honoured only when they resolve (symlinks
+        followed) inside the output directory or a configured
+        workspace/profile root. ``..``, symlink and absolute
+        escapes are refused: this tool is driven by
+        model-influenced filenames and must never read/write
+        secrets or arbitrary user files."""
+        # Windows spellings that reach a different object than
+        # the name suggests, checked on the raw spelling
+        # before resolve() can normalise them away: NTFS
+        # alternate data streams ("notes.txt:evil",
+        # "file.txt::$DATA"), trailing dots/spaces Windows
+        # strips ("notes.txt ", "notes.txt."), and reserved
+        # device names (CON, NUL, COM1, ...).
+        # UNC / device / rooted spellings ("//host/share",
+        # "\\\\host\\share", mixed "/\\host", "\\windows\\x",
+        # drive-relative "C:notes.txt") reach a network share,
+        # a device, or another drive's cwd -- never the output
+        # dir the name suggests.  Refuse on the raw spelling:
+        # resolve() normalises "//host/share" to a plain
+        # absolute path and the escape becomes invisible.
+        if not isinstance(filename, (str, Path)) or not str(filename).strip() \
+                or len(str(filename)) > 4096:
+            raise ValueError("filename must be a non-empty path")
+        raw_name = str(filename).strip()
+        if re.match(r"[/\\]{2}", raw_name) or \
+                raw_name.startswith("\\") or \
+                re.match(r"[A-Za-z]:(?![/\\])", raw_name):
+            raise ValueError(
+                f"refusing UNC/rooted path: {filename!r}")
+        # Drive-absolute spelling ("C:\Windows\win.ini",
+        # "C:/Users/.../notes.txt") only names that path on
+        # Windows.  Elsewhere Path treats it as a relative
+        # name, so creating it would fake success with a
+        # literal backslash file inside the output dir --
+        # refuse the spelling instead of pretending.  On
+        # Windows the allowed-root confinement below decides.
+        if re.match(r"[A-Za-z]:[/\\]", raw_name) \
+                and os.name != "nt":
+            raise ValueError(
+                f"refusing Windows drive path on this "
+                f"platform: {filename!r}")
+        raw_parts = re.split(r"[/\\]+", str(filename))
+        for index, part in enumerate(raw_parts):
+            if not part or part in (".", ".."):
+                continue
+            if index == 0 and re.fullmatch(r"[A-Za-z]:", part):
+                continue  # drive letter
+            if ":" in part:
+                raise ValueError(
+                    f"refusing alternate-data-stream path: "
+                    f"{filename!r}")
+            # Windows-invalid filename characters, checked on
+            # every component on every platform: wildcards and
+            # shell/redirection punctuation ("file?.txt",
+            # "a*b.txt", 'x"y.txt') can never be the file the
+            # name claims to be on the target PC.
+            if any(c in part for c in '<>"|?*') or \
+                    any(ord(c) < 32 for c in part):
+                raise ValueError(
+                    f"refusing Windows-invalid filename: "
+                    f"{filename!r}")
+            if part != part.rstrip(". "):
+                raise ValueError(
+                    f"refusing trailing dot/space filename: "
+                    f"{filename!r}")
+            # Leading space/tab: Windows strips/mangles it, so
+            # " notes.txt" is not the name it looks like (the
+            # trailing case above was already refused).
+            if part != part.lstrip(" \t"):
+                raise ValueError(
+                    f"refusing leading space filename: "
+                    f"{filename!r}")
+            # NTFS 8.3 short-name spelling ("PASSWO~1.txt",
+            # "CREDEN~1.json") aliases a long name the secret/
+            # reserved checks cannot see; the named object is
+            # not provably the object reached.  Refuse it.
+            if re.fullmatch(r"[^.~]{1,6}~\d+(\..*)?", part):
+                raise ValueError(
+                    f"refusing 8.3 short-name path: "
+                    f"{filename!r}")
+            # "aux .txt": Windows strips the space before the
+            # dot, so the stem is the reserved device name
+            # even though the raw stem carries a trailing space.
+            # Superscript digits fold too: COM\u00b9/LPT\u00b2
+            # are reserved device spellings on Windows.
+            _stem = part.split(".")[0].strip().lower().translate(
+                {0xB9: "1", 0xB2: "2", 0xB3: "3"})
+            if _stem in _RESERVED_NAMES:
+                raise ValueError(
+                    f"refusing reserved device filename: "
+                    f"{filename!r}")
+        root = self._roots[0]
+        # Backslash is a separator on the target (Windows)
+        # whatever this host is: "..\\escape.txt" must resolve
+        # as an escape and be refused, and "sub\\note.txt"
+        # must land in sub/, not as one literal-backslash file
+        # faking success inside the output dir.
+        _name = str(filename).replace("\\", "/")
+        p = Path(_name).expanduser()
+        if refuse_final_symlink:
+            # Writing/recycling through a final-component link
+            # mutates its target, not the named (approved)
+            # object.  Name the target explicitly instead.
+            _named = p if p.is_absolute() else self._roots[0] / p
+            if _named.is_symlink():
+                raise ValueError(
+                    "refusing to write/recycle through a "
+                    f"symlink: {filename!r}; name its target "
+                    "explicitly")
+        # resolve() follows symlinks, so a link inside a root
+        # pointing outside resolves outside and is refused --
+        # the check is on the real target, never the spelling.
+        candidate = p.resolve() if p.is_absolute() \
+            else (root / p).resolve()
+        if not self._inside_roots(candidate):
+            raise ValueError(
+                f"path outside the allowed JARVIS roots: "
+                f"{filename!r}")
+        inside_output = candidate == root or \
+            root in candidate.parents
+        lowered = [part.lower() for part in candidate.parts]
+        parts = set(lowered)
+        pairs = set(zip(lowered, lowered[1:]))
+        if parts & _SECRET_PARTS or pairs & _SECRET_PAIRS or \
+                str(candidate).replace("\\", "/").startswith(
+                    ("/etc/", "/proc/", "/sys/", "/dev/")):
+            raise ValueError(
+                f"refusing system/credential path: {filename!r}")
+        # Windows spellings that reach the same file: trailing
+        # dots/spaces and NTFS alternate-data-stream suffixes.
+        name = candidate.name.lower().split(":")[0].rstrip(". ")
+        # Secret-bearing parent directory inside the root
+        # ("credentials/notes.txt") is refused too; ancestors
+        # above the configured root are the caller's choice.
+        _rel_parts = []
+        for _root in self._roots:
+            try:
+                _rel = candidate.relative_to(_root)
+            except ValueError:
+                continue
+            if not _rel_parts or len(_rel.parts) < len(_rel_parts):
+                _rel_parts = list(_rel.parts)
+        if any(_SECRET_NAME.search(part.lower())
+               for part in _rel_parts[:-1]):
+            raise ValueError(
+                f"refusing secret-bearing directory: {filename!r}")
+        if _SECRET_NAME.search(name):
+            raise ValueError(
+                f"refusing secret-bearing filename: {filename!r}")
+        # Repository internals are never FileTool territory,
+        # even inside a configured workspace root: git state
+        # goes through the terminal git lane.
+        if ".git" in parts:
+            raise ValueError(
+                f"refusing repository-internal path: "
+                f"{filename!r}")
+        # .gitmodules/.gitattributes in a workspace root are
+        # repo config (submodule URLs / filter drivers), not
+        # ordinary documents.  A startup-file draft inside
+        # the output directory is
+        # inert text; the same name in a workspace/profile root
+        # may be the real thing, so it stays refused there.
+        if not inside_output and (
+                name in _STARTUP_NAMES
+                or name in (".gitmodules", ".gitattributes")
+                or parts & _STARTUP_PARTS):
+            raise ValueError(
+                f"refusing startup path outside the JARVIS "
+                f"output directory: {filename!r}")
+        return candidate
 
     def _write_docx(self, path: Path, content: str) -> None:
         """Write a .docx file. Uses python-docx if available, else plain text."""
@@ -167,18 +699,28 @@ class FileTool:
                 doc.add_paragraph(line)
             doc.save(str(path))
         except ImportError:
-            # No python-docx — write as .txt alongside
+            # No python-docx — write as .txt alongside, unless
+            # that sibling pre-exists: a fallback must never
+            # clobber a file the overwrite gate did not clear.
             txt_path = path.with_suffix(".txt")
-            txt_path.write_text(content, encoding="utf-8")
-            # Also create the .docx as plain text so the path exists
+            if txt_path.is_symlink():
+                raise ValueError(
+                    "refusing fallback write through a symlink")
+            self._refuse_hardlink(txt_path, "overwrite")
+            if not os.path.lexists(txt_path) \
+                    or self._is_created(txt_path):
+                txt_path.write_text(content, encoding="utf-8")
+                self._mark_created(txt_path)
+            self._format_note = "docx library unavailable: plain text, not a real .docx"
             path.write_text(content, encoding="utf-8")
 
     def _write_html(self, path: Path, content: str) -> None:
         """Write an HTML file."""
-        html = f"<!doctype html><html><head><meta charset='utf-8'></head><body>"
+        import html as _html
+        html = "<!doctype html><html><head><meta charset='utf-8'></head><body>"
         for para in content.split("\n"):
             if para.strip():
-                html += f"<p>{para}</p>"
+                html += f"<p>{_html.escape(para)}</p>"
         html += "</body></html>"
         path.write_text(html, encoding="utf-8")
 
@@ -204,6 +746,8 @@ class FileTool:
                 cells = [c.strip() for c in line.split(",")]
             else:
                 cells = [line]
+            cells = [("'" + c) if c[:1] in ("=", "+", "-", "@", "\t", "\r")
+                     else c for c in cells]
             rows.append(cells)
         return rows or [[content]]
 
@@ -227,7 +771,16 @@ class FileTool:
             wb.save(str(path))
         except ImportError:
             # No openpyxl — write CSV content under the .xlsx path so a real,
-            # openable tabular file still exists (and a .csv sibling).
+            # openable tabular file still exists (and a .csv sibling,
+            # unless that sibling pre-exists uncleared).
             csv_path = path.with_suffix(".csv")
-            self._write_csv(csv_path, content)
+            if csv_path.is_symlink():
+                raise ValueError(
+                    "refusing fallback write through a symlink")
+            self._refuse_hardlink(csv_path, "overwrite")
+            if not os.path.lexists(csv_path) \
+                    or self._is_created(csv_path):
+                self._write_csv(csv_path, content)
+                self._mark_created(csv_path)
+            self._format_note = "xlsx library unavailable: CSV text, not a real .xlsx"
             self._write_csv(path, content)

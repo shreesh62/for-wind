@@ -16,12 +16,7 @@ from friday.benchmarks.capability.domains import (
     research_suite,
 )
 from friday.benchmarks.capability.scoring import score_benchmark, score_domain
-from friday.benchmarks.capability.ratchet import (
-    CompetenceRatchet,
-    CompetenceScorecard,
-    DomainScore,
-    RatchetVerdict,
-)
+from friday.benchmarks.capability.ratchet import CompetenceRatchet, DomainScore, RatchetVerdict
 
 __all__ = [
     "CapabilityBenchmark",
@@ -34,7 +29,7 @@ __all__ = [
     "score_benchmark",
     "score_domain",
     "CompetenceRatchet",
-    "CompetenceScorecard",
+
     "DomainScore",
     "RatchetVerdict",
 ]

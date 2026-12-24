@@ -15,6 +15,7 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from typing import Callable, List, Optional
 
@@ -23,10 +24,159 @@ from friday.actions.adapters.browser import BrowserAdapter
 from friday.actions.adapters.desktop import DesktopAdapter
 from friday.actions.adapters.desktop_actions import DesktopActionsAdapter
 from friday.actions.adapters.vision import VisionAdapter
-from friday.actions.result import ActionResult, ActionEvidence, ActionTimer
+from friday.actions.result import (
+    ActionResult, ActionEvidence, ActionStatus, ActionTimer,
+    metadata_safety_flag)
 from friday.actions.target import Target
-from friday.perception.priority import ResolvedElement
 from friday.perception.world_state import WorldState
+
+
+# Moved from the retired friday.actions.browser module
+# (dead-kernel retirement 2026-12-23); semantics unchanged.
+def _explicit_failure(result) -> Optional[str]:
+    """Error text if an automation call explicitly reported failure.
+
+    The wrapped services commonly return {"ok": False, "error": ...}
+    (the BrowserController contract) or False instead of raising.
+    Ignoring that and claiming success is illusion success. Legacy
+    None/str returns carry no verdict and are not treated as failure.
+    """
+    if result is False or (isinstance(result, (int, float))
+                           and result == 0) or result in ([], {}):
+        # 0 / empty container is a failure shape, not the
+        # legacy None/str no-verdict return (pinned).
+        return "automation returned an empty/failure shape"
+    if isinstance(result, dict):
+        # A verdict key that is not exactly True ("false"/0/1/None)
+        # is a failed/unknown verdict, never success. Dicts with
+        # no verdict key keep the legacy no-verdict contract.
+        for key in ("ok", "success", "succeeded", "is_success",
+                    "successful"):
+            if key in result and result.get(key) is not True:
+                err = result.get("error") or result.get("message") or ""
+                from friday.browser_unknown import _bounded_note
+                return _bounded_note(err, 300) or \
+                    f"automation reported {key} not true"
+        # ok:True beside an error / failed status is contradictory:
+        # never dress it as clean success.
+        for key in ("error", "exception", "error_message"):
+            if result.get(key) not in (None, "", False):
+                from friday.browser_unknown import _bounded_note
+                return _bounded_note(result.get(key), 300) or \
+                    "automation reported an error"
+        errors = result.get("errors")
+        if isinstance(errors, (list, tuple, dict)) and errors:
+            return "automation reported errors"
+        if isinstance(errors, str) and errors.strip():
+            from friday.browser_unknown import _bounded_note
+            return _bounded_note(errors, 300) or \
+                "automation reported errors"
+        # Action-verb verdicts explicitly false beside ok: the
+        # click/submit/landing did not happen, however ok reads.
+        # (verified/settled False stays pinned landed-unknown.)
+        for key in ("landed", "clicked", "submitted", "sent",
+                    "handled", "navigated", "typed", "uploaded",
+                    "downloaded", "pressed"):
+            if key in result and result.get(key) in (
+                    False, "false", "no", "0"):
+                return f"automation reported {key} false"
+        for key in ("error_code", "exit_code", "returncode",
+                    "return_code"):
+            code = result.get(key)
+            if code is True or (
+                    isinstance(code, (int, float))
+                    and not isinstance(code, bool) and code != 0) or (
+                    isinstance(code, str)
+                    and code.strip() not in ("", "0")):
+                return f"automation reported {key} not zero"
+        status = result.get("status")
+        if isinstance(status, str):
+            norm = status.strip().lower().replace(
+                "-", "_").replace(" ", "_")
+            if norm in (
+                    "failed", "failure", "error", "errored",
+                    "timeout", "timed_out", "cancelled", "canceled",
+                    "refused", "blocked", "unknown", "partial",
+                    "landed_unknown", "captcha", "needs_human",
+                    "human_required", "ambiguous", "denied",
+                    "not_ok", "unsuccessful", "incomplete",
+                    "aborted", "rejected", "expired", "invalid",
+                    "not_found", "unavailable", "offline",
+                    "disconnected", "missing", "stale", "empty",
+                    "no_match", "not_started", "unhandled"):
+                return f"automation reported status {norm}"
+        elif status is not None and isinstance(
+                status, (bool, int, float, list, dict)):
+            # A corrupt status beside ok is not a clean verdict.
+            return "automation reported corrupt status"
+        # verified/settled False beside ok is the pinned
+        # landed-unknown success shape (metadata carries
+        # do-not-retry), not an explicit failure.
+        for key in ("complete", "completed", "done"):
+            if key in result and result.get(key) is not True:
+                return f"automation reported {key} not true"
+        for key in ("failed", "failure", "errored", "captcha",
+                    "human_required", "needs_human", "ambiguous",
+                    "blocked"):
+            if key in result and result.get(key) not in (
+                    False, "false", "no", "0", "", None):
+                return f"automation reported {key}"
+        # truncated/partial beside ok is likewise landed-
+        # unknown success via result_notes metadata.
+        return None
+    # No ok attribute is not a free pass: a scalar success/
+    # status/error verdict on the object still counts (legacy
+    # handles/mocks carry non-scalar attributes, ignored below).
+    ok = getattr(result, "ok", None)
+    # A scalar/container verdict that is not exactly True
+    # (including ["false"]) is failure/unknown, never
+    # success.  An arbitrary object attribute (legacy
+    # service handle / mock) carries no verdict.
+    if isinstance(ok, (bool, str, int, float, list, tuple,
+                       dict, set)) and ok is not True:
+        err = getattr(result, "error", "") or ""
+        from friday.browser_unknown import _bounded_note
+        return _bounded_note(err, 300) or "automation reported ok not true"
+    for key in ("success", "succeeded", "is_success",
+                "complete", "completed", "done"):
+        value = getattr(result, key, None)
+        if isinstance(value, (bool, str, int, float, list,
+                              tuple, dict, set)) and \
+                value is not True:
+            return f"automation reported {key} not true"
+    _status = getattr(result, "status", None)
+    if isinstance(_status, str) and _status.strip().lower() \
+            .replace("-", "_").replace(" ", "_") in (
+                "failed", "failure", "error", "errored",
+                "timeout", "timed_out", "cancelled", "canceled",
+                "refused", "blocked", "unknown", "partial",
+                "landed_unknown", "denied", "not_ok",
+                "unsuccessful", "incomplete", "aborted",
+                "rejected", "expired", "invalid"):
+        return "automation reported failed status"
+    for key in ("landed", "clicked", "submitted", "sent",
+                "handled", "navigated", "typed"):
+        value = getattr(result, key, None)
+        if isinstance(value, (bool, str, int, float)) and \
+                value in (False, "false", "no", "0"):
+            return f"automation reported {key} false"
+    _errors = getattr(result, "errors", None)
+    if (isinstance(_errors, str) and _errors.strip()) or (
+            isinstance(_errors, (list, tuple, dict)) and _errors):
+        return "automation reported errors"
+    for key in ("failed", "failure"):
+        value = getattr(result, key, None)
+        if isinstance(value, (bool, str, int, float)) and \
+                value not in (False, "false", "no", "0", ""):
+            return f"automation reported {key}"
+    _err = getattr(result, "error", None)
+    if isinstance(_err, (str, int, float, list, dict)) and \
+            _err not in (None, ""):
+        from friday.browser_unknown import _bounded_note
+        return _bounded_note(
+            getattr(result, "error"), 300) or \
+            "automation reported an error"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -34,6 +184,55 @@ from friday.perception.world_state import WorldState
 # ---------------------------------------------------------------------------
 
 _resolver: Optional[AdapterResolver] = None
+
+
+def _timeout_ms(value, default=10000.0):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or (isinstance(value, float)
+                and not math.isfinite(value)):
+        return default
+    if value > 300_000:
+        return 300_000.0
+    if value < 0:
+        return 0.0
+    return float(value)
+
+
+def _measured_cursor(world_state):
+    cursor = getattr(world_state, "cursor_position", None)
+    if isinstance(cursor, (tuple, list)) and len(cursor) == 2 \
+            and tuple(cursor) != (0, 0) and all(
+                isinstance(v, int) and not isinstance(v, bool)
+                and abs(v) <= 100_000 for v in cursor):
+        return tuple(cursor)
+    return None
+
+
+def _invalid(action, target, what):
+    return ActionResult.failed(
+        action=action, target=target if isinstance(target, str) else "",
+        error=f"invalid {what}: refusing to dispatch",
+        error_category="invalid_input",
+        repair_hints=["re_observe", "re_resolve_target"])
+
+
+def _label(result, adapter, element, timer, excluded=None):
+    """Stamp timing/source/adapter without crashing after the
+    action may have landed (a corrupt element/adapter shape
+    must not turn a landed outcome into an exception)."""
+    timer.__exit__(None, None, None)
+    result.started_at = timer.started_at
+    result.completed_at = timer.completed_at
+    result.duration_ms = timer.duration_ms
+    if isinstance(result.metadata, dict):
+        result.metadata["source"] = getattr(
+            getattr(element, "source", None), "value", "unknown")
+        name = getattr(adapter, "name", None)
+        result.metadata["adapter"] = (
+            name if isinstance(name, str) else "unknown")
+        if excluded is not None:
+            result.metadata["adapters_attempted"] = list(excluded)
+    return result
 
 
 def init_primitives(browser_controller=None) -> None:
@@ -45,7 +244,7 @@ def init_primitives(browser_controller=None) -> None:
     """
     global _resolver
     adapters = []
-    if browser_controller:
+    if browser_controller is not None:
         adapters.append(BrowserAdapter(browser_controller))
     adapters.append(DesktopAdapter())
     adapters.append(DesktopActionsAdapter())
@@ -75,6 +274,8 @@ async def _execute_with_fallback(
     2. Loop: check elapsed time → resolve adapter → execute → on failure re-route
     3. Return ActionResult with timing and metadata
     """
+    if not isinstance(target, Target):
+        return _invalid(action_name, "", "target")
     if _resolver is None:
         return ActionResult.failed(
             action=action_name,
@@ -84,6 +285,7 @@ async def _execute_with_fallback(
             repair_hints=["call_init_primitives"],
         )
 
+    timeout_ms = _timeout_ms(timeout_ms)
     timer = ActionTimer()
     timer.__enter__()
     excluded: List[str] = []
@@ -119,26 +321,90 @@ async def _execute_with_fallback(
 
         adapter, element = resolution
 
-        # Execute the action via the selected adapter
+        # Execute via the selected adapter, deadline enforced
+        # during execution (not only between attempts).
         try:
-            result = await execute_fn(adapter, element)
-        except Exception as exc:
+            remaining = timeout_ms - (
+                time.perf_counter() - timer._perf_start) * 1000
+            if remaining <= 0:
+                raise asyncio.TimeoutError()
+            result = await asyncio.wait_for(
+                execute_fn(adapter, element),
+                timeout=remaining / 1000.0)
+        except asyncio.TimeoutError:
+            timer.__exit__(None, None, None)
+            return ActionResult.timeout(
+                action=action_name, target=target.text,
+                duration_ms=(time.perf_counter()
+                             - timer._perf_start) * 1000,
+                started_at=timer.started_at,
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True,
+                          "adapters_attempted": list(excluded)})
+        except Exception as exc:  # noqa: BLE001 - may have landed
+            from friday.browser_unknown import typed
             result = ActionResult.failed(
                 action=action_name,
                 target=target.text,
-                error=str(exc),
+                error=f"outcome unknown: {typed(exc)}",
                 error_category="adapter_failed",
-                repair_hints=["retry", "re_resolve_target", "try_alternative_adapter"],
+                repair_hints=["re_observe", "re_resolve_target"],
+                metadata={"landed_unknown": True, "do_not_retry": True},
             )
 
+        if not isinstance(result, ActionResult):
+            result = ActionResult.failed(
+                action=action_name, target=target.text,
+                error=f"outcome unknown: adapter returned "
+                      f"{type(result).__name__}, not ActionResult",
+                error_category="adapter_failed",
+                repair_hints=["re_observe"],
+                metadata={"landed_unknown": True, "do_not_retry": True})
+        if result.is_success and (
+                getattr(result, "error", None)
+                or not isinstance(result.metadata, dict)
+                or result.metadata.get("landed_unknown")
+                is not None and result.metadata.get(
+                    "landed_unknown") is not False):
+            # Contradictory success (error / landed-unknown
+            # beside SUCCESS) is unknown, never clean success,
+            # and must not cascade into a duplicate.
+            result = ActionResult.failed(
+                action=action_name, target=target.text,
+                error="outcome unknown: adapter reported "
+                      "contradictory success",
+                error_category="adapter_failed",
+                repair_hints=["re_observe"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True})
         if result.is_success:
-            timer.__exit__(None, None, None)
-            result.started_at = timer.started_at
-            result.completed_at = timer.completed_at
-            result.duration_ms = timer.duration_ms
-            result.metadata["source"] = element.source.value
-            result.metadata["adapter"] = adapter.name
-            return result
+            return _label(result, adapter, element, timer)
+
+        if not isinstance(result.metadata, dict):
+            # Corrupt metadata on a failure: landed state is
+            # unknown, so cascading could duplicate it.  Stop.
+            result = ActionResult.failed(
+                action=action_name, target=target.text,
+                error="outcome unknown: adapter returned "
+                      "corrupt metadata",
+                error_category="adapter_failed",
+                repair_hints=["re_observe"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True})
+        # A landed-but-unknown outcome must never cascade to
+        # the next adapter: that would duplicate a click/
+        # type/send.  Safety flags count under any spelling
+        # or nesting, and a PARTIAL / TIMEOUT / BLOCKED /
+        # NEEDS_REPAIR outcome may already have landed in
+        # part -- only FAILED (clean) and SKIPPED (nothing
+        # dispatched) may cascade.
+        if metadata_safety_flag(result.metadata) or \
+                result.status in (
+                    ActionStatus.PARTIAL, ActionStatus.TIMEOUT,
+                    ActionStatus.BLOCKED,
+                    ActionStatus.NEEDS_REPAIR):
+            return _label(result, adapter, element, timer,
+                          excluded)
 
         # Failed — exclude this adapter and try the next one
         excluded.append(adapter.name)
@@ -227,9 +493,21 @@ async def scroll(
                 screen center.
         timeout_ms: Maximum execution time in milliseconds
     """
-    # If no target provided, create a dummy target with screen-center coordinates
+    from friday.actions.adapters._validate import valid_scroll
+    if valid_scroll(direction, amount) is None:
+        return _invalid("scroll", f"{direction} {amount}", "scroll")
     if target is None:
-        scroll_target = Target(text="scroll_viewport", coordinates=(960, 540))
+        if getattr(world_state, "browser_connected", False) is True:
+            # Browser wheel needs no coordinates; route semantically
+            # to the focused page instead of fabricated screen-center.
+            scroll_target = Target(text="scroll_viewport",
+                                   selector="*:focus")
+        else:
+            measured = _measured_cursor(world_state)
+            # No measured position: coordinates stay None (unknown),
+            # never a fabricated (960, 540) real scroll location.
+            scroll_target = Target(text="scroll_viewport",
+                                   coordinates=measured)
     else:
         scroll_target = target
 
@@ -240,89 +518,6 @@ async def scroll(
         lambda adapter, element: adapter.scroll(direction, amount, element),
         timeout_ms,
     )
-
-
-async def drag(
-    source: Target,
-    dest: Target,
-    world_state: WorldState,
-    *,
-    timeout_ms: float = 15000,
-) -> ActionResult:
-    """Drag from source target to destination target.
-
-    Resolves both source and destination targets, then executes the drag
-    through whichever adapter handles the source.
-    """
-    if _resolver is None:
-        return ActionResult.failed(
-            action="drag",
-            target=f"{source.text} -> {dest.text}",
-            error="Primitive layer not initialized. Call init_primitives() first.",
-            error_category="not_initialized",
-            repair_hints=["call_init_primitives"],
-        )
-
-    timer = ActionTimer()
-    timer.__enter__()
-
-    # Resolve source target
-    src_resolution = _resolver.resolve(source, world_state)
-    if src_resolution is None:
-        timer.__exit__(None, None, None)
-        return ActionResult.failed(
-            action="drag",
-            target=source.text,
-            error=f"Cannot resolve drag source: {source.text}",
-            error_category="target_not_found",
-            repair_hints=["re_observe", "scroll_to_element", "wait_for_element"],
-            started_at=timer.started_at,
-            duration_ms=timer.duration_ms,
-        )
-
-    src_adapter, src_element = src_resolution
-
-    # Resolve destination target
-    dest_resolution = _resolver.resolve(dest, world_state)
-    if dest_resolution is None:
-        timer.__exit__(None, None, None)
-        return ActionResult.failed(
-            action="drag",
-            target=dest.text,
-            error=f"Cannot resolve drag destination: {dest.text}",
-            error_category="target_not_found",
-            repair_hints=["re_observe", "scroll_to_element", "wait_for_element"],
-            started_at=timer.started_at,
-            duration_ms=timer.duration_ms,
-        )
-
-    _, dest_element = dest_resolution
-
-    # Execute drag through the source adapter
-    try:
-        result = await src_adapter.drag(src_element, dest_element)
-    except Exception as exc:
-        timer.__exit__(None, None, None)
-        return ActionResult.failed(
-            action="drag",
-            target=f"{source.text} -> {dest.text}",
-            error=str(exc),
-            error_category="adapter_failed",
-            repair_hints=["retry", "re_resolve_target", "try_alternative_adapter"],
-            started_at=timer.started_at,
-            duration_ms=timer.duration_ms,
-        )
-
-    timer.__exit__(None, None, None)
-
-    if result.is_success:
-        result.started_at = timer.started_at
-        result.completed_at = timer.completed_at
-        result.duration_ms = timer.duration_ms
-        result.metadata["source"] = src_element.source.value
-        result.metadata["adapter"] = src_adapter.name
-
-    return result
 
 
 # ===========================================================================
@@ -341,29 +536,30 @@ async def type_text(
     If no target is provided and no element is focused, returns FAILED
     with repair hints to establish focus first.
     """
-    # Check focus: either we have a target to resolve, or something is focused
+    if not isinstance(text, str) or not text or len(text) > 100_000:
+        return _invalid("type_text", "focused element", "text")
     if target is None:
         # No explicit target — require an existing focus
         has_focus = (
-            world_state.focused_element is not None
-            or world_state.browser_connected
+            getattr(world_state, "focused_element", None) is not None
+            or getattr(world_state, 'browser_connected', False) is True
         )
         if not has_focus:
             return ActionResult.failed(
                 action="type_text",
-                target=text[:50],
+                target="focused element",
                 error="No element is focused and no target specified",
                 error_category="no_focus",
                 repair_hints=["click_target_first", "focus_input", "tab_to_element"],
             )
 
         # Use a dummy target to route to the right adapter
-        if world_state.browser_connected:
+        if getattr(world_state, 'browser_connected', False) is True:
             type_target = Target(text="focused_input", selector="*:focus")
         else:
             type_target = Target(
                 text="focused_element",
-                coordinates=world_state.cursor_position or (960, 540),
+                coordinates=_measured_cursor(world_state),
             )
     else:
         type_target = target
@@ -373,72 +569,6 @@ async def type_text(
         type_target,
         world_state,
         lambda adapter, element: adapter.type_text(text, element),
-        timeout_ms,
-    )
-
-
-async def press_key(
-    key: str,
-    world_state: WorldState,
-    *,
-    timeout_ms: float = 5000,
-) -> ActionResult:
-    """Press a single key (e.g. 'Enter', 'Tab', 'Escape').
-
-    Requires that an element is focused or browser is connected.
-    """
-    # Focus check — same as type_text
-    has_focus = (
-        world_state.focused_element is not None
-        or world_state.browser_connected
-    )
-    if not has_focus:
-        return ActionResult.failed(
-            action="press_key",
-            target=key,
-            error="No element is focused for key press",
-            error_category="no_focus",
-            repair_hints=["click_target_first", "focus_input", "tab_to_element"],
-        )
-
-    # Route to appropriate adapter
-    if world_state.browser_connected:
-        key_target = Target(text="focused_input", selector="*:focus")
-    else:
-        key_target = Target(
-            text="focused_element",
-            coordinates=world_state.cursor_position or (960, 540),
-        )
-
-    return await _execute_with_fallback(
-        "press_key",
-        key_target,
-        world_state,
-        lambda adapter, element: adapter.press_key(key),
-        timeout_ms,
-    )
-
-
-async def press_hotkey(
-    keys: List[str],
-    world_state: WorldState,
-    *,
-    timeout_ms: float = 5000,
-) -> ActionResult:
-    """Press a key combination (e.g. ['ctrl', 's']).
-
-    OS-level hotkeys do NOT require focus on a specific element.
-    Uses DesktopActionsAdapter as the default handler.
-    """
-    # Hotkeys are OS-level — no focus check required.
-    # Create a target that routes to DesktopActionsAdapter (no semantic hint).
-    hotkey_target = Target(text="+".join(keys), coordinates=(0, 0))
-
-    return await _execute_with_fallback(
-        "press_hotkey",
-        hotkey_target,
-        world_state,
-        lambda adapter, element: adapter.press_hotkey(keys),
         timeout_ms,
     )
 
@@ -460,40 +590,108 @@ async def navigate(
     navigate via the omnibox as keyboard input).
     """
     from friday.actions.target import Target as _T
-    nav_target = _T(text=url, selector=url)  # selector doubles as URL hint
+    from friday.actions.url_resolve import resolve_target_url
+    from friday.safety.web_fetch import literal_ssrf_refusal
+    resolved_url = resolve_target_url(url) \
+        if isinstance(url, str) else None
+    if resolved_url is None or literal_ssrf_refusal(resolved_url):
+        return _invalid("navigate", "", "url")
+    url = resolved_url
+    nav_target = _T(text=url[:2000], selector=url[:2000])
 
     async def _do_navigate(adapter, element):
+        from friday.browser_unknown import result_notes, typed
         # If the adapter is a BrowserAdapter with a real controller, use navigate.
         controller = getattr(adapter, "_controller", None)
         if controller and hasattr(controller, "navigate"):
-            result = controller.navigate(url)
-            if result.get("ok"):
+            try:
+                result = controller.navigate(url)
+            except Exception as exc:  # noqa: BLE001 - may have landed
+                return ActionResult.failed(
+                    action="navigate", target=url,
+                    error=f"navigation outcome unknown: {typed(exc)}",
+                    error_category="adapter_failed",
+                    repair_hints=["re_observe", "check_url"],
+                    metadata={"landed_unknown": True,
+                              "do_not_retry": True},
+                )
+            if isinstance(result, dict) \
+                    and result.get("ok") is True \
+                    and _explicit_failure(result) is None:
+                landed = result.get("url") or url
+                notes = result_notes(result)
                 return ActionResult.success(
                     action="navigate", target=url,
-                    message=f"Navigated to {result.get('url', url)}",
+                    message=(f"Navigated to {landed}"
+                             + (f" ({'; '.join(notes)})" if notes else "")),
                     evidence=ActionEvidence(
-                        state_changed=True, url_changed=True,
-                        raw={"url": result.get("url", url)},
+                        state_changed=False, url_changed=False,
+                        raw={"url": landed, "unknown_notes": notes},
                     ),
+                    metadata=({"landed": True, "do_not_retry": True,
+                               "unknown_notes": notes} if notes else {}),
                 )
+            err = (result.get("error") if isinstance(result, dict)
+                   else f"{type(result).__name__}, not dict")
             return ActionResult.failed(
                 action="navigate", target=url,
-                error=result.get("error", "navigation failed"),
+                error=err or "navigation failed: unknown",
                 error_category="adapter_failed",
-                repair_hints=["retry", "check_url"],
+                repair_hints=["re_observe", "check_url"],
+                metadata={"do_not_retry": True},
             )
-        # Desktop fallback — type into the address bar.
+        # Desktop fallback — type into the address bar.  Each step's
+        # result is checked; a failed focus/type/Return is not a
+        # navigation, and keyboard dispatch alone does not measure
+        # a URL change.
         if hasattr(adapter, "type_text") and hasattr(adapter, "press_key"):
-            await adapter.press_key("F6")  # focus omnibox (works in Chrome)
             import asyncio as _aio
-            await _aio.sleep(0.2)
-            await adapter.type_text(url, element)
-            await adapter.press_key("Return")
-            await _aio.sleep(2.0)
+            steps = (
+                    ("focus address bar",
+                     lambda: adapter.press_key("F6")),
+                    ("type URL", lambda: adapter.type_text(url, element)),
+                    ("press Return",
+                     lambda: adapter.press_key("Return")))
+            for step_index, (step_name, coro_factory) in enumerate(steps):
+                try:
+                    step_result = await coro_factory()
+                except Exception as exc:  # noqa: BLE001 - may have landed
+                    return ActionResult.failed(
+                        action="navigate", target=url,
+                        error=(f"navigate {step_name} outcome "
+                               f"unknown: {typed(exc)}"),
+                        error_category="adapter_failed",
+                        repair_hints=["re_observe"],
+                        metadata={"landed_unknown": True,
+                                  "do_not_retry": True},
+                    )
+                if not isinstance(step_result, ActionResult) \
+                        or step_result.is_success is not True:
+                    return ActionResult.failed(
+                        action="navigate", target=url,
+                        error=(f"navigate {step_name} failed: "
+                               f"{getattr(step_result, 'error', None) or 'unknown'}"),
+                        error_category="adapter_failed",
+                        repair_hints=["re_observe"],
+                        metadata={"do_not_retry": True},
+                    )
+                # Pacing between keyboard steps only (focus must
+                # land before typing); no sleep after Return --
+                # this layer has no observable landing condition,
+                # so a fixed 2s hope-sleep only delayed the
+                # caller's re-observe/verify, which polls.
+                if step_index + 1 < len(steps):
+                    await _aio.sleep(0.2)
             return ActionResult.success(
                 action="navigate", target=url,
-                message=f"Navigated to {url} (desktop keyboard)",
-                evidence=ActionEvidence(state_changed=True, url_changed=True),
+                message=(f"Navigated to {url} (desktop keyboard, "
+                         "landing not measured)"),
+                evidence=ActionEvidence(
+                    state_changed=False, url_changed=False,
+                    raw={"url": url, "landing_measured": False,
+                         "settle_waited": False}),
+                metadata={"landed": True, "do_not_retry": True,
+                          "unknown_notes": ["landing not measured"]},
             )
         return ActionResult.failed(
             action="navigate", target=url,
@@ -530,7 +728,12 @@ async def observe(world_state: WorldState) -> ActionResult:
     sources are active, FAILED otherwise.
     """
     # Check that perception sources are active
-    if not world_state.sources_used:
+    sources = getattr(world_state, "sources_used", None)
+    if not isinstance(sources, (list, tuple)) or not sources \
+            or len(sources) > 500 or not all(
+                isinstance(getattr(src, "value", src), str)
+                and getattr(src, "value", src).strip()
+                for src in sources):
         return ActionResult.failed(
             action="observe",
             error="No perception sources active",
@@ -539,8 +742,12 @@ async def observe(world_state: WorldState) -> ActionResult:
         )
 
     # Check that we have meaningful data (semantic or OCR)
-    has_semantic = len(world_state.browser_elements) > 0 or len(world_state.ui_elements) > 0
-    has_ocr = len(world_state.ocr_regions) > 0
+    def _count(field):
+        v = getattr(world_state, field, None)
+        return len(v) if isinstance(v, (list, tuple)) else 0
+    has_semantic = _count("browser_elements") > 0 \
+        or _count("ui_elements") > 0
+    has_ocr = _count("ocr_regions") > 0
 
     if not has_semantic and not has_ocr:
         return ActionResult.failed(
@@ -550,17 +757,28 @@ async def observe(world_state: WorldState) -> ActionResult:
             repair_hints=["wait_for_page_load", "re_observe", "check_screen_visibility"],
         )
 
-    # Build summary
-    summary = world_state.to_summary()
+    # Build summary; a corrupt summary shape is unknown,
+    # never a fabricated observation.
+    try:
+        summary = world_state.to_summary()
+    except Exception:
+        summary = None
+    if not isinstance(summary, str):
+        return ActionResult.failed(
+            action="observe",
+            error="Perception summary unavailable",
+            error_category="perception_unavailable",
+            repair_hints=["re_observe"])
 
     return ActionResult.success(
         action="observe",
         message="Environment observed successfully",
         evidence=ActionEvidence(
             state_changed=False,
-            raw={"sources_used": [s.value for s in world_state.sources_used]},
+            raw={"sources_used": [getattr(s, "value", s) for s in sources[:50]]},
         ),
-        metadata={"world_state": summary},
+        metadata={"world_state": summary,
+                  "browser_connected": getattr(world_state, "browser_connected", False) is True},
     )
 
 
@@ -577,7 +795,16 @@ async def verify(condition: str, world_state: WorldState) -> ActionResult:
     Returns:
         SUCCESS if condition is found, FAILED otherwise
     """
-    if world_state.contains_text(condition):
+    if not isinstance(condition, str) or not condition.strip() \
+            or len(condition) > 2000:
+        return _invalid("verify", "", "condition")
+    contains = getattr(world_state, "contains_text", None)
+    try:
+        found = contains(condition) is True \
+            if callable(contains) else False
+    except Exception:
+        found = False
+    if found:
         return ActionResult.success(
             action="verify",
             target=condition,
@@ -595,61 +822,6 @@ async def verify(condition: str, world_state: WorldState) -> ActionResult:
             error_category="verification_failed",
             repair_hints=["wait_for_condition", "re_observe", "scroll_to_element"],
         )
-
-
-async def wait_for(
-    condition: str,
-    world_state_fn: Callable[[], WorldState],
-    *,
-    timeout_ms: float = 30000,
-    poll_interval_ms: float = 500,
-) -> ActionResult:
-    """Wait until a condition is met in the world state, polling periodically.
-
-    Args:
-        condition: Text condition to wait for
-        world_state_fn: Callable that returns a fresh WorldState on each call
-        timeout_ms: Maximum time to wait in milliseconds
-        poll_interval_ms: Interval between polls in milliseconds
-
-    Returns:
-        SUCCESS if condition met before timeout, TIMEOUT otherwise
-    """
-    timer = ActionTimer()
-    timer.__enter__()
-
-    while True:
-        # Get fresh world state
-        current_ws = world_state_fn()
-
-        # Check the condition
-        if current_ws.contains_text(condition):
-            timer.__exit__(None, None, None)
-            return ActionResult.success(
-                action="wait_for",
-                target=condition,
-                message=f"Condition met: '{condition}'",
-                evidence=ActionEvidence(
-                    state_changed=True,
-                    text_appeared=condition,
-                ),
-                started_at=timer.started_at,
-                duration_ms=timer.duration_ms,
-            )
-
-        # Check timeout
-        elapsed = (time.perf_counter() - timer._perf_start) * 1000
-        if elapsed >= timeout_ms:
-            timer.__exit__(None, None, None)
-            return ActionResult.timeout(
-                action="wait_for",
-                target=condition,
-                duration_ms=elapsed,
-                started_at=timer.started_at,
-            )
-
-        # Poll interval
-        await asyncio.sleep(poll_interval_ms / 1000.0)
 
 
 # ===========================================================================

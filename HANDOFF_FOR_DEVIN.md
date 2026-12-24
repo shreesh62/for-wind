@@ -1,5 +1,17 @@
 # FRIDAY Project — Complete Engineering Handoff for Devin
 
+> **Historical / superseded — do not follow as current instructions.**
+> This document is a dated snapshot from before the singular-JARVIS
+> consolidation (2026-12-20). FRIDAY branding, Groq as a provider,
+> voice-on behaviour, old commands/paths/ports/env vars, test counts
+> and feature claims in it are **not** current: the product is one
+> JARVIS, Groq is banned/removed, voice is OFF by default (explicit
+> opt-in toggle only), and acting is GUI-first under nine broad
+> toggles. Current truth: `README.md`, `docs/QUICKSTART.md`,
+> `docs/spec-compliance.md`, `docs/legacy-quarantine.md`.
+> Kept for history; not rewritten.
+
+
 **Owner:** Shreesh (Windows, personal agent)
 **Project root:** `c:\Projects\JARVIS\for wind\`
 **Python:** 3.14 dev installed, target 3.12, Windows-only v1
@@ -498,7 +510,7 @@ CHROME_REMOTE_DEBUG_PORT=9222
 // ~/.friday/config.json
 {"chrome_profile": "Shreesh"}
 ```
-This resolves to: `C:\Users\Shreesh\AppData\Local\Google\Chrome\User Data` / `Profile 1`
+This resolves to: `C:\Users\<user>\AppData\Local\Google\Chrome\User Data` / `Profile 1`
 **CDP is blocked on this profile by Google Sync.** The workaround is:
 1. CDP on dedicated profile (works perfectly, no logins)
 2. Desktop OCR control on the signed-in profile (works, built)

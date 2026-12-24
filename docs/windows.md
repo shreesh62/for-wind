@@ -93,13 +93,15 @@ and fake adapters exercise identical routing logic.
 
 The nine broad toggles govern every route. Consequential actions
 (install, power, permanent changes) need exact approval or a
-standing rule. Payments always exact-approve. Delete means
+standing rule. Payments exact-approve unless an explicit capped
+standing rule covers a known amount. Delete means
 recycle with undo. Registry writes are HKCU-only, backed up and
 journaled; HKLM is a human lane.
 
 ## On the PC (when approved)
 
-1. `pip install -r requirements-windows.txt`
+1. Canonical install (see `docs/QUICKSTART.md`):
+   `pip install -c constraints.txt -r requirements.txt -r requirements-windows.txt`
 2. Chrome: open `chrome://inspect/#remote-debugging`, click
    Allow once for real-profile work.
 3. Task Scheduler registers the daemon at logon (interactive

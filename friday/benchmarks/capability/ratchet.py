@@ -10,9 +10,34 @@ recorded.
 from __future__ import annotations
 
 import json
+import math
+
+def _is_finite(value) -> bool:
+    """math.isfinite without OverflowError on huge ints."""
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Optional, Tuple
+
+
+def _clean(value, limit=512):
+    if not isinstance(value, str):
+        return ""
+    try:
+        from friday.secrets_text import redact
+        return redact(value)[:limit]
+    except Exception:
+        return "[withheld]"
+
+
+def _valid_score(value):
+    return isinstance(value, (int, float)) and not isinstance(
+        value, bool) and _is_finite(value) \
+        and 0.0 <= value <= 1.0
 
 
 @dataclass(frozen=True)
@@ -22,6 +47,16 @@ class DomainScore:
     domain: str
     score: float
     measured: bool
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "domain", _clean(self.domain, 128))
+        valid = _valid_score(self.score)
+        object.__setattr__(self, "score", float(self.score)
+                           if valid else 0.0)
+        # A corrupt score is unmeasured, never a measured 0.0
+        # that blocks / anchors the ratchet.
+        object.__setattr__(self, "measured",
+                           self.measured is True and valid)
 
 
 @dataclass(frozen=True)
@@ -33,31 +68,27 @@ class RatchetVerdict:
     improvements: Tuple[str, ...] = ()
     detail: str = ""
 
-
-@dataclass(frozen=True)
-class CompetenceScorecard:
-    """Human-facing aggregate: per-domain scores + verdict + overall."""
-
-    domain_scores: Tuple[DomainScore, ...]
-    verdict: RatchetVerdict
-    overall: float
-
-    def to_markdown(self) -> str:
-        lines = ["# Competence Scorecard", ""]
-        lines.append(f"- Overall (mean of measured domains): {self.overall:.4f}")
-        lines.append(f"- Ratchet: {'PASS' if self.verdict.passed else 'FAIL'}")
-        if self.verdict.regressions:
-            lines.append(f"- Regressions: {', '.join(self.verdict.regressions)}")
-        if self.verdict.improvements:
-            lines.append(f"- Improvements: {', '.join(self.verdict.improvements)}")
-        lines.append("")
-        lines.append("| Domain | Score | Measured |")
-        lines.append("|---|---|---|")
-        for ds in self.domain_scores:
-            score_txt = f"{ds.score:.4f}" if ds.measured else "—"
-            lines.append(f"| {ds.domain} | {score_txt} | {'yes' if ds.measured else 'no'} |")
-        lines.append("")
-        return "\n".join(lines)
+    def __post_init__(self) -> None:
+        # A verdict carrying regressions cannot also pass.
+        has_regressions = isinstance(
+            self.regressions, (tuple, list)) and any(
+            isinstance(v, str) and v
+            for v in list(self.regressions)[:10000])
+        object.__setattr__(self, "passed",
+                           self.passed is True and not has_regressions)
+        for name in ("regressions", "improvements"):
+            value = getattr(self, name)
+            items = value if isinstance(value, (tuple, list)) else ()
+            # Collect the first 64 *valid* entries scanning past an
+            # empty prefix; truncating first hid real regressions.
+            cleaned = []
+            for v in list(items)[:10000]:
+                if isinstance(v, str) and v:
+                    cleaned.append(_clean(v, 128))
+                    if len(cleaned) >= 64:
+                        break
+            object.__setattr__(self, name, tuple(cleaned))
+        object.__setattr__(self, "detail", _clean(self.detail, 512))
 
 
 class CompetenceRatchet:
@@ -78,6 +109,7 @@ class CompetenceRatchet:
         )
         # Back-compat alias (some callers referenced ._path as the seed location).
         self._path = self._seed_path
+        self.last_overlay_error = ""
 
     def _overlay(self, path: Path, result: Dict[str, DomainScore]) -> None:
         """Overlay per-domain scores from ``path`` onto ``result`` (in place).
@@ -87,18 +119,27 @@ class CompetenceRatchet:
         if not path.exists():
             return
         try:
+            if path.stat().st_size > 1_000_000:
+                raise ValueError("baseline file too large")
             data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001 — corrupt baseline never blocks / never raises
+            if not isinstance(data, dict):
+                raise ValueError("baseline root is not an object")
+        except Exception as exc:  # noqa: BLE001 - never blocks
+            # Corrupt baseline stays unmeasured (never fabricated
+            # competence), but the loss is typed, not silent.
+            self.last_overlay_error = (
+                f"baseline overlay {path.name} failed: "
+                f"{type(exc).__name__}")
             return
         for d in self._DOMAINS:
             entry = data.get(d)
             if isinstance(entry, dict) and "score" in entry:
-                try:
-                    result[d] = DomainScore(
-                        d, float(entry["score"]), bool(entry.get("measured", False))
-                    )
-                except (TypeError, ValueError):
-                    continue
+                score = entry["score"]
+                if isinstance(score, bool) or not isinstance(
+                        score, (int, float)) or not _is_finite(score) or not (0.0 <= score <= 1.0):
+                    continue  # corrupt score stays unmeasured
+                result[d] = DomainScore(
+                    d, float(score), entry.get("measured") is True)
 
     def load(self) -> Dict[str, DomainScore]:
         """Load baselines: all-unmeasured defaults, then the committed seed, then
@@ -117,14 +158,31 @@ class CompetenceRatchet:
 
         Unmeasured baselines never block (the new score establishes them).
         """
+        if not isinstance(new_scores, dict):
+            return RatchetVerdict(passed=False, detail="scores unknown: not a mapping")
+        if isinstance(tolerance, bool) or not isinstance(
+                tolerance, (int, float)) or not _is_finite(tolerance) or not (0.0 <= tolerance <= 1.0):
+            return RatchetVerdict(passed=False, detail="tolerance corrupt")
+        tolerance = float(tolerance)
         baselines = self.load()
         regressions = []
         improvements = []
+        # A measured domain absent from a supplied scorecard is
+        # unmeasured now, not silently still passing at its old
+        # baseline. (An empty mapping is the inventory no-op: no
+        # scores were supplied to gate at all.)
+        if new_scores:
+            for domain, base in baselines.items():
+                if base.measured is True and domain not in new_scores:
+                    regressions.append(domain)
         for domain, new_score in new_scores.items():
             base = baselines.get(domain)
-            if base is None or not base.measured:
-                continue  # no baseline to regress against
-            if new_score < base.score - tolerance:
+            if base is None or base.measured is not True:
+                continue
+            if isinstance(new_score, bool) or not isinstance(
+                    new_score, (int, float)) or not _is_finite(new_score) or not (0.0 <= new_score <= 1.0):
+                regressions.append(domain)
+            elif new_score < base.score - tolerance:
                 regressions.append(domain)
             elif new_score > base.score:
                 improvements.append(domain)
@@ -143,20 +201,26 @@ class CompetenceRatchet:
     def record(self, new_scores: Dict[str, float]) -> None:
         """Persist new baselines. A domain is marked measured=True only when a
         real score is supplied here; existing higher baselines are not lowered."""
+        if not isinstance(new_scores, dict):
+            return  # corrupt input records nothing, fabricates nothing
         current = self.load()
         out: Dict[str, Dict] = {}
         for domain in self._DOMAINS:
             base = current.get(domain, DomainScore(domain, 0.0, False))
-            if domain in new_scores:
+            if domain in new_scores and isinstance(
+                    new_scores[domain], (int, float)) and not isinstance(
+                    new_scores[domain], bool) \
+                    and _is_finite(new_scores[domain]) \
+                    and 0.0 <= new_scores[domain] <= 1.0:
                 new_score = float(new_scores[domain])
                 # Ratchet upward: never record a lower baseline than an existing
                 # measured one (the gate protects the high-water mark).
-                if base.measured and new_score < base.score:
+                if base.measured is True and new_score < base.score:
                     out[domain] = {"score": base.score, "measured": True}
                 else:
                     out[domain] = {"score": new_score, "measured": True}
             else:
-                out[domain] = {"score": base.score, "measured": base.measured}
+                out[domain] = {"score": float(base.score) if _valid_score(base.score) else 0.0, "measured": base.measured is True}
         # Write to the LOCAL file only — the committed seed stays pristine.
         self._local_path.parent.mkdir(parents=True, exist_ok=True)
         self._local_path.write_text(json.dumps(out, indent=2), encoding="utf-8")

@@ -54,7 +54,9 @@ secrets in Windows Credential Manager. Layout and build order in
 ## Voice model onboarding (`friday/onboarding/`)
 
 One voice path: LiveKit `hey_jarvis` wake (Apache-2.0), Silero VAD
-(MIT), faster-whisper STT (MIT), Kokoro TTS (Apache-2.0). Models
+(MIT), whisper.cpp STT (MIT; faster-whisper is only an optional
+fallback adapter), Kokoro TTS (Apache-2.0). Voice is off by
+default; the Voice listening toggle is the explicit opt-in. Models
 download once, only after explicit consent, with disk-space check,
 resume, size cap, and checksum verification when a verified hash
 is pinned. Hashes not yet verifiable are flagged in the manifest
@@ -63,13 +65,15 @@ Panel: `GET /api/panel/onboarding/models`.
 
 ## New requirements: interfaces now, full build slice 8/9
 
-- Memory import (ChatGPT/Gemini/Muse/Claude exports):
-  `friday/brain/memory_import.py` contract + generic parser,
-  consent-gated, source-attributed (`import:<provider>`), deduped
-  into active profile memory, local only. Per-provider parsers +
-  review-before-import panel UI: slice 8.
+- Memory import (ChatGPT/Gemini/Muse/Claude exports): shipped
+  in slice 8 as `friday/memory_import/` (the slice-7 contract
+  under friday/brain was a duplicate and was deleted;
+  see `docs/legacy-quarantine.md`), consent-gated,
+  source-attributed (`import:<provider>`), deduped into active
+  profile memory, local only, with per-provider parsers and
+  review-before-import panel UI.
 - Personal knowledge / people graph:
-  `friday/brain/people.py` local store (who, which app, what was
+  `friday/memory_import/knowledge.py` local store (who, which app, what was
   told whom, when, how JARVIS saw it), governed by broad Messaging
   toggle + `people.learning_enabled` (default off), forget-person
   supported. Frequent human-like GUI reading of WhatsApp Web /

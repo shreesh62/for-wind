@@ -10,22 +10,14 @@ serialised, research parallel. One coherent JARVIS on the surface.
 from friday.brain.agents import AgentRuntime, CheckpointStore
 from friday.brain.memory import ProfileMemory
 from friday.brain.planner import GoalPlanner, Plan, infer_toggle
-from friday.brain.providers import (
-    FakeProvider,
-    PrivacyClass,
-    PrivacyRouter,
-    ProviderSlot,
-    QuotaExceeded,
-    QuotaLedger,
-    classify_privacy,
-    slots_from_profile,
-)
+from friday.brain.providers import BrainSlotError, PrivacyClass, PrivacyRouter, ProviderSlot, QuotaExceeded, QuotaLedger, classify_privacy, slots_from_profile
 from friday.brain.scheduler import Job, Scheduler
 
 __all__ = [
     "AgentRuntime", "CheckpointStore", "ProfileMemory",
     "GoalPlanner", "Plan", "infer_toggle",
-    "FakeProvider", "PrivacyClass", "PrivacyRouter", "ProviderSlot",
+    "BrainSlotError", "PrivacyClass",
+    "PrivacyRouter", "ProviderSlot",
     "QuotaExceeded", "QuotaLedger", "classify_privacy",
     "slots_from_profile", "Job", "Scheduler",
 ]

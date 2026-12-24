@@ -18,8 +18,6 @@ from friday.api.schemas.memory import (
 from friday.api.schemas.models import ModelInfoSchema, ModelsResponse
 from friday.api.schemas.worldstate import WorldStateSchema
 from friday.api.schemas.tasks import TaskStatusSchema, TaskMonitorResponse
-from friday.api.schemas.events import WebSocketEvent, EventType
-from friday.api.schemas.errors import ErrorResponse
 
 __all__ = [
     "CommandRequest",
@@ -37,7 +35,6 @@ __all__ = [
     "WorldStateSchema",
     "TaskStatusSchema",
     "TaskMonitorResponse",
-    "WebSocketEvent",
-    "EventType",
-    "ErrorResponse",
+
+
 ]

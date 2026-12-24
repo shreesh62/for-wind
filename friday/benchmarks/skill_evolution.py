@@ -24,7 +24,8 @@ M19 retrieval-router and M20 reflection-layers benchmark policy).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+
+from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 from friday.events.event import make_event
@@ -62,6 +63,14 @@ class SkillEvent:
     capability: str
     environment: str
 
+    def __post_init__(self) -> None:
+        for name in ("event_type", "capability", "environment"):
+            value = getattr(self, name)
+            object.__setattr__(
+                self, name,
+                value[:256] if isinstance(value, str)
+                and len(value) <= 256 else "")
+
 
 @dataclass(frozen=True)
 class SkillScenario:
@@ -78,6 +87,16 @@ class SkillScenario:
     events: Tuple[SkillEvent, ...]
     expected_candidates: FrozenSet[Tuple[str, str]]
 
+
+
+def _count(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 10 ** 9 else None
+
+def _ratio(num, den):
+    n, d = _count(num), _count(den)
+    if n is None or d is None or d <= 0 or n > d:
+        return 0.0
+    return n / d
 
 # ----------------------------------------------------------------------- metrics
 
@@ -108,12 +127,13 @@ class SkillMetrics:
         With no scenarios there is nothing to score (0.0). With scenarios but no
         emitted candidates there are no false positives, so precision is perfect.
         """
-        if self.total_scenarios <= 0:
+        # No emitted labels = unmeasured, never perfect.
+        if _count(self.total_scenarios) in (None, 0):
             return 0.0
-        denom = self.true_positives + self.false_positives
-        if denom <= 0:
-            return 1.0
-        return max(0.0, min(1.0, self.true_positives / denom))
+        tp, fp = _count(self.true_positives), _count(self.false_positives)
+        if tp is None or fp is None:
+            return 0.0
+        return _ratio(tp, tp + fp)
 
     @property
     def recall(self) -> float:
@@ -122,28 +142,26 @@ class SkillMetrics:
         With no scenarios there is nothing to score (0.0). With scenarios but no
         expected candidates there are no false negatives, so recall is perfect.
         """
-        if self.total_scenarios <= 0:
+        if _count(self.total_scenarios) in (None, 0):
             return 0.0
-        denom = self.true_positives + self.false_negatives
-        if denom <= 0:
-            return 1.0
-        return max(0.0, min(1.0, self.true_positives / denom))
+        tp, fn = _count(self.true_positives), _count(self.false_negatives)
+        if tp is None or fn is None:
+            return 0.0
+        return _ratio(tp, tp + fn)
 
     @property
     def exact_match_rate(self) -> float:
         """Fraction of scenarios whose emitted set matched expectations, in [0,1]."""
-        if self.total_scenarios <= 0:
-            return 0.0
-        return max(0.0, min(1.0, self.exact_match / self.total_scenarios))
+        return _ratio(self.exact_match, self.total_scenarios)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "total_scenarios": self.total_scenarios,
-            "true_positives": self.true_positives,
-            "false_positives": self.false_positives,
-            "false_negatives": self.false_negatives,
-            "exact_match": self.exact_match,
-            "total_emissions": self.total_emissions,
+            "total_scenarios": _count(self.total_scenarios) or 0,
+            "true_positives": _count(self.true_positives) or 0,
+            "false_positives": _count(self.false_positives) or 0,
+            "false_negatives": _count(self.false_negatives) or 0,
+            "exact_match": min(_count(self.exact_match) or 0, _count(self.total_scenarios) or 0),
+            "total_emissions": _count(self.total_emissions) or 0,
             "precision": round(self.precision, 4),
             "recall": round(self.recall, 4),
             "exact_match_rate": round(self.exact_match_rate, 4),

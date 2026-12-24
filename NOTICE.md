@@ -239,3 +239,29 @@ copied from any of these projects:
 Electron (Opensky) and Rust/Tauri overlay stacks were explicitly
 not adopted; the Windows shell is stdlib ctypes + GDI layered
 windows, adding no new dependency.
+
+The motor-skill layer (`friday/motor/`, `docs/motor-skill.md`)
+is likewise original. Additional mechanisms studied from the
+2026-12-20 hands audit and reimplemented, no code copied:
+Cua/cua-driver (MIT, Copyright (c) 2025 Cua AI, Inc.) --
+delivery honesty (background drags silently dropped by
+Chromium/WebView2/WPF, so drag/draw is foreground-labelled or
+refused), presentation-only agent cursor decoupled from input
+policy, snapshot-before/after outcome discipline;
+agent-desktop (Apache-2.0, vercel-labs) -- release guard on
+abort (button/key sweep), snapshot-bound identity with
+stale/ambiguous refusal, delivery evidence tri-state;
+Jiwa/Opensky (MIT, dual copyright above) -- minimum-jerk glide
+timing for button-up travel, abort-per-frame, skip-late-frames
+(travel only; held-button samples are never skipped).
+Overlay79 activation ladder (friday/human/surfaces.py) likewise
+reimplements, no code copied: Freefall (MIT) pattern-availability
+row ladder, Cua/cua-driver (MIT) per-pattern outcome recording,
+agent-desktop (Apache-2.0) delivery dispositions
+(not_delivered/delivered_unverified/delivered_verified/
+delivery_uncertain, retry only not_delivered), localdive
+(Apache-2.0) per-element failure isolation and named
+pointer-only refusal.
+Open Interface (GPL-3.0) was mechanism awareness only: no code,
+no assets, nothing derived. No CAPTCHA/anti-bot mechanism is
+used anywhere in the motor layer.

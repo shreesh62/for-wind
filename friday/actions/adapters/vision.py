@@ -13,13 +13,20 @@ from __future__ import annotations
 import asyncio
 from typing import List, Optional
 
-from friday._lazy_pyautogui import pyautogui  # lazy: headless-safe
+from friday._lazy_pyautogui import pyautogui
+from friday.human.pointer_layout import (
+    pyautogui_pointer_return)  # lazy: headless-safe
 
 from friday.actions.result import ActionEvidence, ActionResult
 from friday.actions.target import Target
 from friday.perception.priority import ResolvedElement
-from friday.perception.types import BoundingBox, OCRRegion, PerceptionSource
+from friday.perception.types import OCRRegion, PerceptionSource
 from friday.perception.world_state import WorldState
+from friday.exc_note import exc_note
+from friday.actions.adapters._validate import (
+    bounded_items, geometry_invalid, invalid, safe_text, target_text, valid_coordinates,
+    valid_index, valid_key, valid_keys, valid_point,
+    valid_scroll, valid_typed_text)
 
 
 class VisionAdapter:
@@ -47,38 +54,70 @@ class VisionAdapter:
     # ------------------------------------------------------------------
 
     def can_handle(self, target: Target, world_state: WorldState) -> bool:
-        """Return True when OCR regions contain a text match or target has coordinates."""
-        if target.text:
-            for region in world_state.ocr_regions:
-                if target.text.lower() in region.text.lower():
+        text = target_text(target, "text")
+        if text:
+            for region in bounded_items(
+                    getattr(world_state, "ocr_regions", [])):
+                rt = getattr(region, "text", "")
+                if isinstance(rt, str) and text.lower() in rt.lower():
                     return True
-        if target.coordinates is not None:
-            return True
-        return False
+            # Named text not seen: coordinates are not evidence
+            # the named element is there.
+            return False
+        return valid_coordinates(
+            getattr(target, "coordinates", None)) is not None
 
     def resolve_element(
         self, target: Target, world_state: WorldState
     ) -> Optional[ResolvedElement]:
         """Resolve target to a ResolvedElement from OCR or raw coordinates."""
-        # Try OCR text match first
-        if target.text:
-            for region in world_state.ocr_regions:
-                if target.text.lower() in region.text.lower():
-                    return ResolvedElement(
-                        text=region.text,
-                        source=PerceptionSource.OCR,
-                        priority=30,
-                        confidence=region.confidence,
-                        clickable=False,
-                        bbox=(region.bbox.x, region.bbox.y, region.bbox.width, region.bbox.height),
-                        raw_element=region,
-                    )
+        text = target_text(target, "text")
+        if text:
+            matches = []
+            for region in bounded_items(
+                    getattr(world_state, "ocr_regions", [])):
+                rt = getattr(region, "text", "")
+                if isinstance(rt, str) and text.lower() in rt.lower():
+                    matches.append(region)
+            if matches:
+                exact = [r for r in matches
+                         if isinstance(getattr(r, "text", None), str)
+                         and r.text.strip().lower()
+                         == text.strip().lower()]
+                if exact:
+                    matches = exact
+                index = valid_index(
+                    getattr(target, "index", None), len(matches))
+                if index is None:
+                    return None
+                region = matches[index]
+                bb = getattr(region, "bbox", None)
+                bbox = (getattr(bb, "x", None),
+                        getattr(bb, "y", None),
+                        getattr(bb, "width", None),
+                        getattr(bb, "height", None)) if bb else None
+                if valid_point(bbox) is None:
+                    return None
+                conf = region.confidence
+                conf = float(conf) if isinstance(conf, (int, float)) \
+                    and not isinstance(conf, bool) \
+                    and abs(conf) <= 1 else 0.0
+                return ResolvedElement(
+                    text=(region.text[:500]
+                          if isinstance(region.text, str) else ""),
+                    source=PerceptionSource.OCR,
+                    priority=30, confidence=max(0.0, min(1.0, conf)),
+                    clickable=False, bbox=bbox, raw_element=region)
 
-        # Fallback to explicit coordinates
-        if target.coordinates is not None:
-            x, y = target.coordinates
+        if text:
+            return None
+        # Explicit coordinates only for an unnamed target.
+        coords = valid_coordinates(
+            getattr(target, "coordinates", None))
+        if coords is not None:
+            x, y = coords
             return ResolvedElement(
-                text=target.text or f"({x}, {y})",
+                text=f"({x}, {y})",
                 source=PerceptionSource.SCREEN,
                 priority=10,
                 confidence=1.0,
@@ -94,14 +133,15 @@ class VisionAdapter:
     # ------------------------------------------------------------------
 
     def _get_click_point(self, element: ResolvedElement) -> tuple[int, int]:
-        """Extract the center click point from a resolved element."""
-        if element.raw_element is not None and isinstance(element.raw_element, OCRRegion):
-            return element.raw_element.bbox.center
-        # For coordinate-based elements, bbox is (x, y, w, h)
-        if element.bbox:
-            bx, by, bw, bh = element.bbox
-            return (bx + bw // 2, by + bh // 2)
-        raise ValueError("Element has no positional information")
+        raw = getattr(element, "raw_element", None)
+        if isinstance(raw, OCRRegion):
+            bb = raw.bbox
+            pt = valid_point((bb.x, bb.y, bb.width, bb.height))
+        else:
+            pt = valid_point(getattr(element, "bbox", None))
+        if pt is None:
+            raise ValueError("Element has no measured positional information")
+        return pt
 
     # ------------------------------------------------------------------
     # Async action methods
@@ -111,113 +151,156 @@ class VisionAdapter:
         """Execute a single click at the resolved element's center."""
         try:
             x, y = self._get_click_point(element)
-            await asyncio.to_thread(pyautogui.click, x, y)
+        except Exception:
+            return geometry_invalid("click", safe_text(element))
+        try:
+            # Real pointer returns to the user after
+            # this foreground action (even on failure).
+            with pyautogui_pointer_return(
+                    pyautogui) as _guard:
+                _guard.expect((x, y))
+                await asyncio.to_thread(pyautogui.click, x, y)
             return ActionResult.success(
                 action="click",
-                target=element.text,
-                evidence=ActionEvidence(state_changed=True, screenshot_changed=True),
+                target=safe_text(element),
+                evidence=ActionEvidence(), metadata={"landed": True, "do_not_retry": True, "unknown_notes": ["effect not measured"]},
             )
         except Exception as exc:
             return ActionResult.failed(
                 action="click",
-                target=element.text,
-                error=str(exc),
+                target=safe_text(element),
+                error=exc_note(exc),
                 error_category="adapter_failed",
-                repair_hints=["retry", "re_resolve_target"],
+                repair_hints=["re_observe", "re_resolve_target"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True},
             )
 
     async def double_click(self, element: ResolvedElement) -> ActionResult:
         """Execute a double click at the resolved element's center."""
         try:
             x, y = self._get_click_point(element)
-            await asyncio.to_thread(pyautogui.doubleClick, x, y)
+        except Exception:
+            return geometry_invalid("double_click",
+                                    safe_text(element))
+        try:
+            # Real pointer returns to the user after
+            # this foreground action (even on failure).
+            with pyautogui_pointer_return(
+                    pyautogui) as _guard:
+                _guard.expect((x, y))
+                await asyncio.to_thread(pyautogui.doubleClick, x, y)
             return ActionResult.success(
                 action="double_click",
-                target=element.text,
-                evidence=ActionEvidence(state_changed=True, screenshot_changed=True),
+                target=safe_text(element),
+                evidence=ActionEvidence(), metadata={"landed": True, "do_not_retry": True, "unknown_notes": ["effect not measured"]},
             )
         except Exception as exc:
             return ActionResult.failed(
                 action="double_click",
-                target=element.text,
-                error=str(exc),
+                target=safe_text(element),
+                error=exc_note(exc),
                 error_category="adapter_failed",
-                repair_hints=["retry", "re_resolve_target"],
+                repair_hints=["re_observe", "re_resolve_target"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True},
             )
 
     async def right_click(self, element: ResolvedElement) -> ActionResult:
         """Execute a right click at the resolved element's center."""
         try:
             x, y = self._get_click_point(element)
-            await asyncio.to_thread(pyautogui.rightClick, x, y)
+        except Exception:
+            return geometry_invalid("right_click",
+                                    safe_text(element))
+        try:
+            # Real pointer returns to the user after
+            # this foreground action (even on failure).
+            with pyautogui_pointer_return(
+                    pyautogui) as _guard:
+                _guard.expect((x, y))
+                await asyncio.to_thread(pyautogui.rightClick, x, y)
             return ActionResult.success(
                 action="right_click",
-                target=element.text,
-                evidence=ActionEvidence(state_changed=True, screenshot_changed=True),
+                target=safe_text(element),
+                evidence=ActionEvidence(), metadata={"landed": True, "do_not_retry": True, "unknown_notes": ["effect not measured"]},
             )
         except Exception as exc:
             return ActionResult.failed(
                 action="right_click",
-                target=element.text,
-                error=str(exc),
+                target=safe_text(element),
+                error=exc_note(exc),
                 error_category="adapter_failed",
-                repair_hints=["retry", "re_resolve_target"],
+                repair_hints=["re_observe", "re_resolve_target"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True},
             )
 
     async def type_text(
         self, text: str, element: Optional[ResolvedElement] = None
     ) -> ActionResult:
-        """Type text into the currently focused element."""
+        if not valid_typed_text(text, ascii_only=True):
+            return invalid("type_text", "focused element", "text")
         try:
             await asyncio.to_thread(pyautogui.write, text)
             return ActionResult.success(
                 action="type_text",
-                target=text,
-                evidence=ActionEvidence(state_changed=True, screenshot_changed=True),
+                target="focused element",
+                evidence=ActionEvidence(), metadata={"landed": True, "do_not_retry": True, "unknown_notes": ["effect not measured"]},
             )
         except Exception as exc:
             return ActionResult.failed(
                 action="type_text",
-                target=text,
-                error=str(exc),
+                target="focused element",
+                error=exc_note(exc),
                 error_category="adapter_failed",
-                repair_hints=["retry", "click_target_first"],
+                repair_hints=["re_observe", "click_target_first"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True},
             )
 
     async def press_key(self, key: str) -> ActionResult:
-        """Press a single key."""
+        key = valid_key(key)
+        if key is None:
+            return invalid("press_key", "", "key")
         try:
             await asyncio.to_thread(pyautogui.press, key)
             return ActionResult.success(
                 action="press_key",
                 target=key,
-                evidence=ActionEvidence(state_changed=True, screenshot_changed=True),
+                evidence=ActionEvidence(), metadata={"landed": True, "do_not_retry": True, "unknown_notes": ["effect not measured"]},
             )
         except Exception as exc:
             return ActionResult.failed(
                 action="press_key",
                 target=key,
-                error=str(exc),
+                error=exc_note(exc),
                 error_category="adapter_failed",
-                repair_hints=["retry"],
+                repair_hints=["re_observe"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True},
             )
 
     async def press_hotkey(self, keys: List[str]) -> ActionResult:
-        """Press a key combination (e.g. ['ctrl', 's'])."""
+        keys = valid_keys(keys)
+        if keys is None:
+            return invalid("press_hotkey", "", "keys")
         try:
             await asyncio.to_thread(pyautogui.hotkey, *keys)
             return ActionResult.success(
                 action="press_hotkey",
                 target="+".join(keys),
-                evidence=ActionEvidence(state_changed=True, screenshot_changed=True),
+                evidence=ActionEvidence(), metadata={"landed": True, "do_not_retry": True, "unknown_notes": ["effect not measured"]},
             )
         except Exception as exc:
             return ActionResult.failed(
                 action="press_hotkey",
                 target="+".join(keys),
-                error=str(exc),
+                error=exc_note(exc),
                 error_category="adapter_failed",
-                repair_hints=["retry"],
+                repair_hints=["re_observe"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True},
             )
 
     async def scroll(
@@ -226,29 +309,38 @@ class VisionAdapter:
         amount: int,
         element: Optional[ResolvedElement] = None,
     ) -> ActionResult:
-        """Scroll at the OCR region center (or screen center if no element)."""
+        spec = valid_scroll(direction, amount)
+        if spec is None or spec[0] in ("left", "right", "l", "r"):
+            return invalid("scroll", f"{direction} {amount}", "scroll")
+        direction, amount = spec
         try:
-            # Determine scroll amount sign based on direction
-            scroll_amount = amount if direction == "up" else -amount
+            scroll_amount = amount if direction in ("up", "u") else -amount
 
             if element is not None:
                 x, y = self._get_click_point(element)
-                await asyncio.to_thread(pyautogui.scroll, scroll_amount, x, y)
+                # Real pointer returns to the user after
+                # this foreground action (even on failure).
+                with pyautogui_pointer_return(
+                        pyautogui) as _guard:
+                    _guard.expect((x, y))
+                    await asyncio.to_thread(pyautogui.scroll, scroll_amount, x, y)
             else:
                 await asyncio.to_thread(pyautogui.scroll, scroll_amount)
 
             return ActionResult.success(
                 action="scroll",
                 target=f"{direction} {amount}",
-                evidence=ActionEvidence(state_changed=True, screenshot_changed=True),
+                evidence=ActionEvidence(), metadata={"landed": True, "do_not_retry": True, "unknown_notes": ["effect not measured"]},
             )
         except Exception as exc:
             return ActionResult.failed(
                 action="scroll",
                 target=f"{direction} {amount}",
-                error=str(exc),
+                error=exc_note(exc),
                 error_category="adapter_failed",
-                repair_hints=["retry"],
+                repair_hints=["re_observe"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True},
             )
 
     async def drag(
@@ -258,27 +350,40 @@ class VisionAdapter:
         try:
             sx, sy = self._get_click_point(source)
             dx, dy = self._get_click_point(dest)
-            await asyncio.to_thread(pyautogui.moveTo, sx, sy)
-            await asyncio.to_thread(pyautogui.drag, dx - sx, dy - sy, duration=0.5)
+        except Exception:
+            return geometry_invalid(
+                "drag",
+                f"{safe_text(source)} -> {safe_text(dest)}")
+        try:
+            # Real pointer returns to the user after
+            # this foreground action (even on failure).
+            with pyautogui_pointer_return(
+                    pyautogui) as _guard:
+                _guard.expect((dx, dy))
+                await asyncio.to_thread(pyautogui.moveTo, sx, sy)
+                await asyncio.to_thread(pyautogui.drag, dx - sx, dy - sy, duration=0.5)
             return ActionResult.success(
                 action="drag",
-                target=f"{source.text} -> {dest.text}",
-                evidence=ActionEvidence(state_changed=True, screenshot_changed=True),
+                target=f"{safe_text(source)} -> {safe_text(dest)}",
+                evidence=ActionEvidence(), metadata={"landed": True, "do_not_retry": True, "unknown_notes": ["effect not measured"]},
             )
         except Exception as exc:
             return ActionResult.failed(
                 action="drag",
-                target=f"{source.text} -> {dest.text}",
-                error=str(exc),
+                target=f"{safe_text(source)} -> {safe_text(dest)}",
+                error=exc_note(exc),
                 error_category="adapter_failed",
-                repair_hints=["retry", "re_resolve_target"],
+                repair_hints=["re_observe", "re_resolve_target"],
+                metadata={"landed_unknown": True,
+                          "do_not_retry": True},
             )
 
     async def focus_window(self, target: Target) -> ActionResult:
         """Vision adapter cannot switch windows semantically — always fails."""
         return ActionResult.failed(
             action="focus_window",
-            target=target.text or target.window_title or "",
+            target=target_text(target, "text")
+            or target_text(target, "window_title"),
             error="Vision adapter cannot switch windows semantically",
             error_category="adapter_failed",
             repair_hints=["try_alternative_adapter", "use_desktop_adapter"],

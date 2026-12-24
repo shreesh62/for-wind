@@ -83,7 +83,7 @@ def _capability(baseline_path=None) -> dict:
         "web_independence_benchmarks":
             len(web_independence_suite()),
         "baselines": baselines,
-        "ratchet_passed": verdict.passed,
+        "ratchet_passed": verdict.passed is True,
         "note": "unmeasured until a real-machine run records "
                 "evidence; see scripts/kernel_validation/"
                 "run_capability_benchmarks.py",
@@ -115,9 +115,12 @@ def run(name: str = "all", reps: int = 40,
             return _RUNNERS[n](reps, baseline_path)
         return _RUNNERS[n](reps)
 
+    if isinstance(reps, bool) or not isinstance(reps, int) \
+            or not (1 <= reps <= 1000):
+        raise ValueError("reps must be an int in [1, 1000]")
     if name == "all":
         return {n: _one(n) for n in NAMES}
-    if name not in _RUNNERS:
+    if not isinstance(name, str) or name not in _RUNNERS:
         raise ValueError(
             f"unknown benchmark {name!r}; choose from "
             f"{', '.join(NAMES + ('all',))}")

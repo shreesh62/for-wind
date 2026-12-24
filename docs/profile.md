@@ -69,13 +69,15 @@ The panel is one page, no build step, no CDN: animated orb
 (idle/listening/thinking/acting/waiting/error/offline), command box
 (fast path first, operator task otherwise), approvals inbox
 (approve once / always allow / deny), the nine broad toggles, preset
-selector, profile essentials, and a 5-step onboarding wizard that
+selector, profile essentials, and a first-run onboarding wizard that
 stores everything into the profile. Approvals granted with "always"
 become standing rules, so Jarvis asks less over time.
 
 Voice (`friday/voice/`): wake word (LiveKit `hey_jarvis`) -> Silero
-VAD -> faster-whisper final decode (language forced from profile) ->
-Kokoro TTS with Piper fallback, half-duplex with barge-in. All
+VAD -> whisper.cpp final decode (language forced from profile;
+faster-whisper is only an optional fallback adapter, not a pinned
+dependency) -> Kokoro TTS (Piper is dropped, GPL), half-duplex
+with barge-in. All
 lazy-loaded, off unless the Voice listening toggle is on, models
 download once during onboarding (free, on-device). Credential API
 returns handles and audit events only; values never leave the broker.

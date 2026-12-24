@@ -23,9 +23,12 @@ Privacy routing: personal goals (email, files, messages) go to the
 personal provider slot (local model or no-train free tier); public
 research goes to the public slot (Gemini-class free tier). Slots and
 daily quotas are profile settings (`brain.personal_provider`,
-`brain.public_provider`, `brain.*_daily_quota`); keys live in the
-credential broker, never in the profile. A quota ledger in the
-profile folder keeps free tiers honest.
+`brain.public_provider`, `brain.personal_model`,
+`brain.public_model`, `brain.personal_daily_quota`,
+`brain.public_daily_quota`); keys live in the credential broker,
+never in the profile. A quota ledger in the profile folder keeps
+free tiers honest: each daily quota binds its whole slot, so
+switching provider or auto-routing does not reset the allowance.
 
 ## Scheduler and watchers
 
@@ -59,11 +62,12 @@ Panel API: `GET /api/panel/memory?q=...`, `POST/PUT/DELETE
 ## Agents
 
 Planner, executor, verifier and memory-curator roles as internal
-async tasks. Research fans out in parallel; GUI hands are
-serialised behind one lock, because two agents fighting over one
-cursor breaks tasks. Every stage checkpoints to SQLite, so a
-crash, reboot or laptop sleep mid-task resumes from the last
-completed stage.
+async tasks. GUI hands are serialised behind one lock, because
+two agents fighting over one cursor breaks tasks. Stage
+checkpointing to SQLite exists in the agents layer, but operator
+replan, agent resume and parallel research are **not yet wired
+into the production path** (see `docs/spec-compliance.md`); do
+not rely on mid-task resume after a crash today.
 
 ## Windows-first, desktop-on primary
 

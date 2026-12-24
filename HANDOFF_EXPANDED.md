@@ -1,5 +1,17 @@
 # FRIDAY — Complete Engineering Handoff v2 (Expanded)
 
+> **Historical / superseded — do not follow as current instructions.**
+> This document is a dated snapshot from before the singular-JARVIS
+> consolidation (2026-12-20). FRIDAY branding, Groq as a provider,
+> voice-on behaviour, old commands/paths/ports/env vars, test counts
+> and feature claims in it are **not** current: the product is one
+> JARVIS, Groq is banned/removed, voice is OFF by default (explicit
+> opt-in toggle only), and acting is GUI-first under nine broad
+> toggles. Current truth: `README.md`, `docs/QUICKSTART.md`,
+> `docs/spec-compliance.md`, `docs/legacy-quarantine.md`.
+> Kept for history; not rewritten.
+
+
 > This document supersedes HANDOFF_FOR_DEVIN.md with full implementation detail.
 > Audience: An independent senior engineer (Devin) who has zero prior context.
 > Nothing is omitted. Nothing requires guessing.
@@ -601,10 +613,10 @@ FRIDAY_SEARCH_ENGINE=duckduckgo
 
 ### Chrome profile for Shreesh's device
 ```json
-// C:\Users\Shreesh\.friday\config.json
+// C:\Users\<user>\.friday\config.json
 {"chrome_profile": "Shreesh"}
 ```
-Resolves to: `C:\Users\Shreesh\AppData\Local\Google\Chrome\User Data` + `Profile 1`
+Resolves to: `C:\Users\<user>\AppData\Local\Google\Chrome\User Data` + `Profile 1`
 
 **IMPORTANT:** CDP is blocked on this profile by Google Sync. You cannot use `BrowserController` with `require_real_chrome=True` on this profile. Two workarounds:
 1. Use `force_dedicated=True` in `ensure_chrome_debug()` → clean profile, no logins
@@ -1666,7 +1678,7 @@ Resolution chain:
 2. `~/.friday/config.json` → `chrome_profile` key
 3. Fallback: dedicated debug profile (`%LOCALAPPDATA%\friday_chrome_debug`)
 
-`chrome_profiles.py::resolve_profile("Shreesh")` → `Profile 1` in `C:\Users\Shreesh\AppData\Local\Google\Chrome\User Data`
+`chrome_profiles.py::resolve_profile("<name>")` → `Profile 1` in `C:\Users\<user>\AppData\Local\Google\Chrome\User Data`
 
 ### CDP access tiers
 

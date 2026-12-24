@@ -14,9 +14,11 @@ production wiring.
 
 Entrypoints: main.py, start_jarvis.py, python -m friday.api.server,
 python -m jarvis.api.server, python -m friday.daemon.
-288 production modules (friday/ + jarvis/): 276 reachable from
-production entrypoints, 12 explicit-CLI/packaging-only,
-**zero quarantined-unreachable**. Guard:
+288 production modules (friday/ + jarvis/) **as of 2026-12-20**:
+276 reachable from production entrypoints, 12
+explicit-CLI/packaging-only, **zero quarantined-unreachable**.
+Counts grow as modules are added; the guard test below is the
+live source, not this number. Guard:
 tests/friday/test_nonvoice_wiring_guard.py fails on any new dead
 module, on CLI-only drift, and if a retired path resurrects.
 

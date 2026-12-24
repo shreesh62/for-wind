@@ -19,6 +19,7 @@ M23 web-independence / M24 recovery-rate suite policy).
 
 from __future__ import annotations
 
+
 import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -37,7 +38,9 @@ _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 def _tokens(text: str) -> frozenset:
     """Deterministic lowercase alphanumeric tokenization (no locale/time)."""
-    return frozenset(_TOKEN_RE.findall(text.lower()))
+    if not isinstance(text, str):
+        return frozenset()
+    return frozenset(_TOKEN_RE.findall(text[:100000].lower()))
 
 
 # --------------------------------------------------------------------------- specs
@@ -98,16 +101,21 @@ class _SyntheticSource:
         self._entries = entries
 
     def retrieve(self, query: str, top_k: int = 5) -> List[MemoryEntry]:
+        if not isinstance(self._entries, (list, tuple)) or len(
+                self._entries) > 10000:
+            return []
         q = _tokens(query)
         scored: List[Tuple[int, int, PlantedEntry]] = []
-        for idx, e in enumerate(self._entries):
+        for idx, e in enumerate(list(self._entries)[:10000]):
             overlap = len(q & _tokens(e.content))
             if overlap > 0:
                 scored.append((overlap, idx, e))
         # Higher overlap first; stable tie-break by planted order (deterministic).
         scored.sort(key=lambda t: (-t[0], t[1]))
         out: List[MemoryEntry] = []
-        for overlap, _idx, e in scored[: max(0, top_k)]:
+        limit = top_k if isinstance(top_k, int) and not isinstance(
+            top_k, bool) and top_k > 0 else 0
+        for overlap, _idx, e in scored[:limit]:
             out.append(
                 MemoryEntry(
                     content=e.content,
@@ -119,6 +127,29 @@ class _SyntheticSource:
             )
         return out
 
+
+def _count(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) \
+        and 0 <= v <= 10 ** 9 else None
+
+
+def _clean_counts(value):
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for key, count in list(value.items())[:64]:
+        if isinstance(key, str) and _count(count) is not None:
+            try:
+                from friday.secrets_text import redact
+                clean_key = redact(key)[:64] or "unknown"
+            except Exception:  # noqa: BLE001
+                clean_key = "[withheld]"
+            out[clean_key] = out.get(clean_key, 0) + count
+    return out
+
+def _ratio(num, den):
+    n, d = _count(num), _count(den)
+    return n / d if n is not None and d and n <= d else 0.0
 
 # ----------------------------------------------------------------------- metrics
 
@@ -137,23 +168,17 @@ class RetrievalMetrics:
     @property
     def coverage(self) -> float:
         """Fraction of scenarios where the relevant item was retrieved, in [0,1]."""
-        if self.total_scenarios <= 0:
-            return 0.0
-        return max(0.0, min(1.0, self.covered / self.total_scenarios))
+        return _ratio(self.covered, self.total_scenarios)
 
     @property
     def correct_tier_rate(self) -> float:
         """Fraction of scenarios where the relevant item had the right tier, in [0,1]."""
-        if self.total_scenarios <= 0:
-            return 0.0
-        return max(0.0, min(1.0, self.correct_tier / self.total_scenarios))
+        return _ratio(self.correct_tier, self.total_scenarios)
 
     @property
     def dedup_rate(self) -> float:
         """Fraction of scenarios whose routed output had no duplicate keys, in [0,1]."""
-        if self.total_scenarios <= 0:
-            return 0.0
-        return max(0.0, min(1.0, self.dedup_clean / self.total_scenarios))
+        return _ratio(self.dedup_clean, self.total_scenarios)
 
     @property
     def mean_rank(self) -> float:
@@ -162,23 +187,35 @@ class RetrievalMetrics:
         Scenarios where the relevant item is missing contribute ``MISSING_RANK``
         (a large sentinel), so a lower mean reflects better routing.
         """
-        if not self.ranks:
-            return 0.0
-        return sum(self.ranks) / len(self.ranks)
+        ranks = self.ranks if isinstance(self.ranks, (list, tuple)) else []
+        if len(ranks) > 10000:
+            # Truncating could drop only missing-rank sentinels.
+            return float(MISSING_RANK)
+        ranks = list(ranks)[:10000]
+        total = _count(self.total_scenarios)
+        if total and len(ranks) != total:
+            # Missing rank evidence is missing, never a perfect 0.
+            return float(MISSING_RANK)
+        if not ranks or any(_count(r) is None or r == 0 for r in ranks):
+            return float(MISSING_RANK) if total else 0.0
+        return sum(ranks) / len(ranks)
 
     def to_dict(self) -> Dict[str, Any]:
+        total = _count(self.total_scenarios) or 0
+        ranks = self.ranks if isinstance(self.ranks, (list, tuple)) else []
         return {
-            "total_scenarios": self.total_scenarios,
-            "covered": self.covered,
-            "correct_tier": self.correct_tier,
-            "dedup_clean": self.dedup_clean,
+            "total_scenarios": total,
+            "covered": min(_count(self.covered) or 0, total),
+            "correct_tier": min(_count(self.correct_tier) or 0, total),
+            "dedup_clean": min(_count(self.dedup_clean) or 0, total),
             "coverage": round(self.coverage, 4),
             "correct_tier_rate": round(self.correct_tier_rate, 4),
             "dedup_rate": round(self.dedup_rate, 4),
             "mean_rank": round(self.mean_rank, 4),
             "missing_rank_sentinel": MISSING_RANK,
-            "ranks": list(self.ranks),
-            "by_tier": dict(self.by_tier),
+            "ranks": [r if _count(r) is not None else MISSING_RANK
+                      for r in list(ranks)[:10000]],
+            "by_tier": _clean_counts(self.by_tier),
         }
 
     def to_markdown(self) -> str:
@@ -201,7 +238,7 @@ class RetrievalMetrics:
             "| Relevant-item tier | count |",
             "|---|---|",
         ]
-        for tier, count in sorted(self.by_tier.items()):
+        for tier, count in sorted(_clean_counts(self.by_tier).items()):
             lines.append(f"| {tier} | {count} |")
         return "\n".join(lines)
 
