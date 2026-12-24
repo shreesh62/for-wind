@@ -15,41 +15,324 @@ than spawning more tabs.
 
 from __future__ import annotations
 
+import hashlib
+import logging
+import math
+
+def _is_finite(value) -> bool:
+    """math.isfinite without OverflowError on huge ints."""
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
 import os
+import re
+import secrets
+import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 
-# Signals that a page is a verification/captcha/block wall, not real content.
+# Signals that a page is a verification/captcha/block wall, not real
+# content. Challenge-shaped PHRASES only: bare "captcha"/"cloudflare"
+# substrings false-positive on articles/docs ABOUT those things, which
+# then trap the operator in a human-lane pause on real content. A bare
+# marker word still counts when the whole visible text is tiny (a real
+# wall page has almost no other text), and an exact challenge URL
+# path segment counts on its own.
 _BLOCK_SIGNALS = (
-    "captcha",
     "unusual traffic",
     "verify you are human",
+    "verify you're human",
     "are you a robot",
     "i'm not a robot",
-    "recaptcha",
-    "hcaptcha",
-    "cloudflare",
+    "i am not a robot",
     "checking your browser",
-    "before you continue",
     "detected unusual",
     "complete the security check",
+    "complete the captcha",
+    "complete the recaptcha",
+    "solve the captcha",
+    "captcha verification",
+    "verification required",
+    "security check required",
     "verify it's you",
     "confirm you're not a robot",
+    "automated queries",
 )
+_BLOCK_BARE_MARKERS = ("captcha", "recaptcha", "hcaptcha")
+_BLOCK_URL_SEGMENTS = frozenset(
+    {"captcha", "recaptcha", "hcaptcha", "challenge", "verify",
+     "verification", "security-check", "bot-check"})
+_BLOCK_SHORT_TEXT_MAX = 60
+
+
+_MARKER = ".jarvis-evidence"
+
+
+def _designated_evidence_dir() -> Path:
+    base = os.environ.get("FRIDAY_EVIDENCE_DIR")
+    if base:
+        return Path(base)
+    return Path.home() / ".friday" / "evidence"
+
+
+def _claim_evidence_dir(d: Path) -> None:
+    """Mark a designated evidence dir as JARVIS-owned so the
+    retention sweep can tell it from a user folder."""
+    try:
+        fd = os.open(d / _MARKER,
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return  # already claimed
+    except OSError as exc:
+        logger.warning("evidence dir claim failed (%s); "
+                       "retention will skip it",
+                       type(exc).__name__)
+        return
+    try:
+        os.write(fd, b"jarvis evidence\n")
+    except OSError as exc:
+        logger.warning("evidence marker write failed (%s)",
+                       type(exc).__name__)
+    finally:
+        os.close(fd)
 
 
 def _evidence_dir() -> Path:
     """Directory where screenshot evidence is stored."""
-    base = os.environ.get("FRIDAY_EVIDENCE_DIR")
-    if base:
-        d = Path(base)
-    else:
-        d = Path.home() / ".friday" / "evidence"
+    d = _designated_evidence_dir()
     d.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)   # screenshots are personal data
+    except OSError as exc:
+        logger.warning("evidence dir chmod failed (%s); "
+                       "screenshots may be exposed",
+                       type(exc).__name__)
+    _claim_evidence_dir(d)
     return d
+
+
+# ------------------------------------------------------------ retention
+# Evidence screenshots are personal data and were kept
+# forever.  The sweep is bounded and ownership-scoped: it
+# only ever deletes regular, non-symlink files directly in
+# a JARVIS-designated/claimed evidence dir whose names match
+# the evidence naming scheme, plus stale JARVIS-named temp
+# captures.  User files, subdirectories and symlinks are
+# never touched.  Config (env): JARVIS_EVIDENCE_RETENTION=0
+# disables; JARVIS_EVIDENCE_MAX_AGE_DAYS (default 30) and
+# JARVIS_EVIDENCE_MAX_FILES (default 500) cap the evidence
+# dir; JARVIS_TEMP_CAPTURE_MAX_AGE_HOURS (default 24) caps
+# temp captures.  Invalid/non-positive values fall back to
+# the safe defaults rather than deleting aggressively.
+_EVIDENCE_NAME = re.compile(
+    r"^\d{10,}_(?:[0-9a-f]{16}_)?[A-Za-z0-9_-]{1,40}\.png$")
+_TEMP_CAPTURE_NAME = re.compile(
+    r"^jarvis-(?:browser|desktop|vision|capture)-"
+    r"[A-Za-z0-9_-]+\.png$")
+_MAX_DELETE_PER_SWEEP = 1000
+
+
+def retention_enabled(environ=None) -> bool:
+    env = os.environ if environ is None else environ
+    value = str(env.get("JARVIS_EVIDENCE_RETENTION", "")
+                ).strip().lower()
+    # Unknown values keep retention on (bounded store); only an
+    # explicit off disables it.
+    return value not in ("0", "off", "false", "no")
+
+
+def _env_positive(env, key, default, cast, maximum=None):
+    raw = env.get(key, "")
+    if isinstance(raw, bool):
+        return default
+    try:
+        value = cast(raw.strip() if isinstance(raw, str) else raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    # inf passes "> 0" and later crashes int() / disables
+    # the cap entirely; corrupt config falls back or clamps.
+    if value != value or value in (float("inf"), float("-inf")):
+        return default
+    if value <= 0:
+        return default
+    return min(value, maximum) if maximum is not None else value
+
+
+def _sweep(directory, name_re, *, cutoff, max_files,
+           dry_run, owned, skipped_reason="", protect=None):
+    # Only a real True is owned; only a real False deletes.
+    owned = owned is True
+    dry_run = dry_run is not False
+    report = {"dir": str(directory)[:500], "owned": owned,
+              "dry_run": dry_run, "scanned": 0,
+              "matched": 0, "deleted": 0, "would_delete": 0,
+              "kept": 0, "remaining": 0, "errors": 0,
+              "skipped_reason": skipped_reason}
+    if not owned:
+        return report
+    matched = []
+    try:
+        entries = list(os.scandir(directory))[:20000]
+    except OSError:
+        report["errors"] += 1
+        report["skipped_reason"] = "unreadable"
+        return report
+    for entry in entries:
+        report["scanned"] += 1
+        if not name_re.match(entry.name):
+            continue
+        try:
+            if entry.is_symlink() or \
+                    not entry.is_file(follow_symlinks=False):
+                continue
+            matched.append((entry.stat(
+                follow_symlinks=False).st_mtime, entry.name,
+                entry.path))
+        except OSError:
+            report["errors"] += 1
+    report["matched"] = len(matched)
+    matched.sort(reverse=True)   # newest first
+    protected = str(protect) if protect else ""
+    doomed = [m for rank, m in enumerate(matched)
+              if m[2] != protected and (m[0] < cutoff
+              or (max_files is not None and rank >= max_files))]
+    report["kept"] = len(matched) - len(doomed)
+    report["would_delete"] = len(doomed)
+    if dry_run:
+        return report
+    for _mtime, _name, path in doomed[:_MAX_DELETE_PER_SWEEP]:
+        try:
+            os.unlink(path)
+            report["deleted"] += 1
+        except OSError:
+            report["errors"] += 1
+    report["remaining"] = len(doomed) - report["deleted"]
+    return report
+
+
+def sweep_evidence(directory=None, *, max_age_days=None,
+                   max_files=None, dry_run=False, now=None,
+                   environ=None, protect=None) -> dict:
+    """Age+count retention for the evidence dir.  An explicit
+    directory is swept only when JARVIS-owned (claimed marker
+    or the designated evidence dir); anything else is
+    reported skipped and left completely alone."""
+    env = os.environ if environ is None else environ
+    if max_age_days is None:
+        max_age_days = _env_positive(
+            env, "JARVIS_EVIDENCE_MAX_AGE_DAYS", 30.0, float,
+            maximum=3650.0)
+    else:
+        max_age_days = _env_positive(
+            {"v": max_age_days}, "v", 30.0, float, maximum=3650.0)
+    if max_files is None:
+        max_files = _env_positive(
+            env, "JARVIS_EVIDENCE_MAX_FILES", 500, int,
+            maximum=100000)
+    else:
+        max_files = _env_positive(
+            {"v": max_files}, "v", 500, int, maximum=100000)
+    designated = _designated_evidence_dir()
+    if directory is None:
+        directory = _evidence_dir() if not dry_run else designated
+        owned = True
+    else:
+        directory = Path(directory)
+        try:
+            owned = (directory / _MARKER).is_file() or \
+                directory.resolve() == designated.resolve()
+        except OSError:
+            owned = False
+        if owned and not dry_run:
+            _claim_evidence_dir(directory)
+    stamp = now if isinstance(now, (int, float)) and not isinstance(
+        now, bool) and _is_finite(now) and 0 < now <= 253402300800 \
+        else time.time()
+    return _sweep(
+        directory, _EVIDENCE_NAME,
+        cutoff=stamp - float(max_age_days) * 86400,
+        max_files=max(1, int(max_files)), dry_run=dry_run,
+        owned=owned, protect=protect,
+        skipped_reason="" if owned else "not_jarvis_owned")
+
+
+def sweep_stale_temp_captures(directory=None, *,
+                              max_age_hours=None,
+                              dry_run=False, now=None,
+                              environ=None) -> dict:
+    """Delete JARVIS-named temp captures older than the cap
+    (crash orphans).  Name-scoped only: no other temp file,
+    however old, is ever touched."""
+    env = os.environ if environ is None else environ
+    if max_age_hours is None:
+        max_age_hours = _env_positive(
+            env, "JARVIS_TEMP_CAPTURE_MAX_AGE_HOURS", 24.0, float,
+            maximum=87600.0)
+    else:
+        max_age_hours = _env_positive(
+            {"v": max_age_hours}, "v", 24.0, float,
+            maximum=87600.0)
+    if directory is None:
+        directory = Path(env.get("JARVIS_TEMP_CAPTURE_DIR")
+                         or tempfile.gettempdir())
+    stamp = now if isinstance(now, (int, float)) and not isinstance(
+        now, bool) and _is_finite(now) and 0 < now <= 253402300800 \
+        else time.time()
+    return _sweep(
+        Path(directory), _TEMP_CAPTURE_NAME,
+        cutoff=stamp - float(max_age_hours) * 3600,
+        max_files=None, dry_run=dry_run, owned=True)
+
+
+# Retention used to scan the evidence dir AND the whole temp
+# dir on every capture (measured ~3.8ms p50 with 500 evidence
+# + 5,000 temp entries, worse on a cluttered Windows temp).
+# Sweeps are throttled per directory: evidence every 10s,
+# stale temp captures (24h age cap) every 300s. A new
+# directory always sweeps immediately.
+_RETENTION_LAST: dict = {}
+_RETENTION_LOCK = threading.Lock()
+
+
+def _retention_due(key: str, interval_s: float) -> bool:
+    now = time.monotonic()
+    with _RETENTION_LOCK:
+        last = _RETENTION_LAST.get(key)
+        if last is not None and now - last < interval_s:
+            return False
+        _RETENTION_LAST[key] = now
+        while len(_RETENTION_LAST) > 128:
+            _RETENTION_LAST.pop(next(iter(_RETENTION_LAST)))
+        return True
+
+
+def _run_retention_quietly(protect=None) -> None:
+    if not retention_enabled():
+        return
+    if _retention_due(
+            "evidence:" + str(_designated_evidence_dir()), 10.0):
+        try:
+            sweep_evidence(protect=protect)
+        except Exception as exc:  # noqa: BLE001
+            # Retention never fails a capture, but a silently
+            # growing personal-screenshot store is recorded.
+            logger.warning("evidence retention failed: %s",
+                           type(exc).__name__)
+    temp_dir = os.environ.get("JARVIS_TEMP_CAPTURE_DIR") \
+        or tempfile.gettempdir()
+    if _retention_due("temp:" + str(temp_dir), 300.0):
+        try:
+            sweep_stale_temp_captures()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("temp capture retention failed: %s",
+                           type(exc).__name__)
 
 
 @dataclass
@@ -60,13 +343,73 @@ class ScreenshotResult:
     size: int = 0
     captured: bool = False
     label: str = ""
+    sha256: str = ""
+    captured_at: float = 0.0
+    # Byte-identical to an earlier, differently-labelled
+    # capture: a stale surface / reused frame, not evidence
+    # of the current moment however non-blank it is.
+    stale_duplicate: bool = False
+    error: str = ""
 
     @property
     def is_real(self) -> bool:
-        return self.captured and self.size > 0
+        # A capture whose hash could not be read is unverified
+        # evidence, however non-empty the file looks.
+        return self.captured is True and isinstance(self.size, int) \
+            and not isinstance(self.size, bool) \
+            and 0 < self.size <= 50_000_000 \
+            and isinstance(self.path, str) and bool(self.path) \
+            and not (isinstance(self.error, str) and self.error) \
+            and isinstance(self.captured_at, (int, float)) \
+            and not isinstance(self.captured_at, bool) \
+            and _is_finite(self.captured_at) and self.captured_at > 0 \
+            and isinstance(self.sha256, str) \
+            and len(self.sha256) == 64 \
+            and all(c in "0123456789abcdef" for c in self.sha256) \
+            and self.stale_duplicate is False
 
 
-def capture_screenshot(label: str = "", screen_capture=None) -> ScreenshotResult:
+def file_sha256(path) -> str:
+    """Content hash of a capture file, "" when unreadable."""
+    try:
+        digest = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("evidence hash failed (%s)",
+                       type(exc).__name__)
+        return ""
+
+
+def is_stale_duplicate(digest: str, previous) -> bool:
+    """True when ``digest`` matches an earlier capture.
+
+    ``previous`` holds digests (or ScreenshotResults) from
+    earlier captures of a *different* moment/task; the
+    caller scopes it, because identical frames inside one
+    deliberate frame pair (paused video) are legitimate.
+    An empty digest proves nothing and is never stale by
+    this rule alone -- it is unverified, judged elsewhere."""
+    if not isinstance(digest, str) or not digest:
+        return False
+    if isinstance(previous, (str, bytes, dict)) or previous is None:
+        return False
+    try:
+        from itertools import islice
+        items = list(islice(iter(previous), 1000))
+    except TypeError:
+        return False
+    for item in items:
+        other = getattr(item, "sha256", item)
+        if other and other == digest:
+            return True
+    return False
+
+
+def capture_screenshot(label: str = "", screen_capture=None,
+                       previous_digests=()) -> ScreenshotResult:
     """Capture the screen to a timestamped file and return proof.
 
     Args:
@@ -76,6 +419,8 @@ def capture_screenshot(label: str = "", screen_capture=None) -> ScreenshotResult
     Returns:
         ScreenshotResult with the saved path and byte size (0 if it failed).
     """
+    path = None
+    label = label[:100] if isinstance(label, str) else ""
     try:
         if screen_capture is None:
             from friday.perception.screen import ScreenCapture
@@ -83,19 +428,69 @@ def capture_screenshot(label: str = "", screen_capture=None) -> ScreenshotResult
 
         shot = screen_capture.grab()
         if shot is None:
-            return ScreenshotResult(captured=False, label=label)
+            return ScreenshotResult(
+                captured=False, label=label,
+                error=str(getattr(screen_capture, "last_error", "")
+                          or "screen capture returned no frame")[:300])
 
         safe_label = "".join(c for c in label if c.isalnum() or c in ("_", "-"))[:40]
-        fname = f"{int(time.time()*1000)}_{safe_label or 'screen'}.png"
-        path = _evidence_dir() / fname
+        # Unguessable name: timestamp-only names let another
+        # local process predict/plant the next evidence file.
+        fname = (f"{int(time.time()*1000)}_{secrets.token_hex(8)}_"
+                 f"{safe_label or 'screen'}.png")
+        claimed = _evidence_dir() / fname
+        # Claim the name O_EXCL 0600 first: save() then
+        # overwrites our file, never a planted symlink.
+        # ``path`` is set only after the claim succeeds, so
+        # failure cleanup can never delete another's file.
+        fd = os.open(claimed, os.O_WRONLY | os.O_CREAT
+                     | os.O_EXCL, 0o600)
+        os.close(fd)
+        path = claimed
         shot.save(str(path))
+        chmod_error = ""
+        try:
+            os.chmod(path, 0o600)
+        except OSError as exc:
+            chmod_error = f"chmod failed: {type(exc).__name__}"
+            logger.warning("evidence %s", chmod_error)
 
         size = path.stat().st_size if path.exists() else 0
-        return ScreenshotResult(
-            path=str(path), size=size, captured=size > 0, label=label,
+        if size > 50_000_000:
+            path.unlink(missing_ok=True)
+            return ScreenshotResult(
+                captured=False, label=label,
+                error="capture exceeded evidence size cap")
+        if size == 0:
+            path.unlink(missing_ok=True)
+            return ScreenshotResult(
+                captured=False, label=label,
+                error="capture produced an empty file")
+        digest = file_sha256(path)
+        result = ScreenshotResult(
+            path=str(path), size=size, captured=size > 0,
+            label=label, sha256=digest,
+            captured_at=time.time(),
+            stale_duplicate=is_stale_duplicate(
+                digest, previous_digests),
+            error=chmod_error or (
+                "" if digest else
+                "capture hash unreadable; unverified"),
         )
-    except Exception:
-        return ScreenshotResult(captured=False, label=label)
+        _run_retention_quietly(protect=path)
+        return result
+    except Exception as exc:  # noqa: BLE001
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as unlink_exc:
+                logger.warning(
+                    "failed capture cleanup failed (%s); "
+                    "partial screenshot may remain at %s",
+                    type(unlink_exc).__name__, path)
+        return ScreenshotResult(
+            captured=False, label=label,
+            error=f"capture failed: {type(exc).__name__}")
 
 
 def is_blocked_page(page_text: str, url: str = "", title: str = "") -> bool:
@@ -105,16 +500,46 @@ def is_blocked_page(page_text: str, url: str = "", title: str = "") -> bool:
     real content the operator was trying to reach. This is the signal to STOP
     re-trying the same path (which previously caused the captcha tab-spam loop).
     """
-    haystack = " ".join([page_text or "", url or "", title or ""]).lower()
-    if not haystack.strip():
-        return False
-    return any(sig in haystack for sig in _BLOCK_SIGNALS)
+    return bool(blocked_reason(page_text, url, title))
 
 
 def blocked_reason(page_text: str, url: str = "", title: str = "") -> str:
     """Return the specific block signal matched, for honest reporting."""
-    haystack = " ".join([page_text or "", url or "", title or ""]).lower()
+    # Scan head AND tail: a wall signal past a prefix cap must
+    # not read as a clean page.
+    _page = page_text if isinstance(page_text, str) else ""
+    if len(_page) > 40000:
+        _page = _page[:20000] + " " + _page[-20000:]
+    text = " ".join([
+        _page,
+        title[:1000] if isinstance(title, str) else ""]).lower()
     for sig in _BLOCK_SIGNALS:
-        if sig in haystack:
+        if sig in text:
             return f"verification/captcha wall detected ('{sig}')"
+    # Bare marker on a near-empty page is a wall; in a long article
+    # it is just the topic.
+    if len(text.strip()) <= _BLOCK_SHORT_TEXT_MAX:
+        for marker in _BLOCK_BARE_MARKERS:
+            if marker in text:
+                return f"verification/captcha wall detected ('{marker}')"
+    # Exact challenge path segment ("/captcha"), not a substring of
+    # a slug ("/captcha-history") or host.
+    from urllib.parse import unquote, urlsplit
+    try:
+        def _decode(seg):
+            for _ in range(3):
+                decoded = unquote(seg)
+                if decoded == seg:
+                    break
+                seg = decoded
+            return seg.lower()
+        segments = [_decode(s) for s in
+                    urlsplit(url[:8192] if isinstance(url, str)
+                             else "").path.split("/") if s]
+    except ValueError:
+        # Malformed URL is not a clean page.
+        return "malformed URL; treating as blocked"
+    for seg in segments:
+        if seg in _BLOCK_URL_SEGMENTS:
+            return f"verification/captcha wall detected ('/{seg}')"
     return ""

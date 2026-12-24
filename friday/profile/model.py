@@ -9,11 +9,30 @@ A friend installs the identical software, runs onboarding, and gets
 
 from __future__ import annotations
 
+import math
 import re
 import uuid
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any, Dict, List, Optional
+
+
+def _strict_int(value: Any, what: str) -> int:
+    """Profile numbers must already be numbers: a float 2.9 must
+    not truncate to a toggle level, "2"/True must not coerce."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{what} must be an integer, got "
+                         f"{type(value).__name__}")
+    return value
+
+
+def _strict_str(value: Any, what: str, default: str = "") -> str:
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise ValueError(f"{what} must be a string, got "
+                         f"{type(value).__name__}")
+    return value
 
 
 class AutonomyLevel(IntEnum):
@@ -40,8 +59,11 @@ TOGGLES: Dict[str, str] = {
 }
 
 # Presets map each toggle to a level. Every cell is overridable in the UI;
-# presets are just a sane starting point. Payments stay ASK in every
-# preset: that is a hard floor, not a preference.
+# presets are just a sane starting point. Two hard floors, not
+# preferences: payments stay ASK in every preset, and voice_listening
+# stays OFF in every preset -- a preset (or a fresh profile) must never
+# open the microphone. Listening starts only after the user explicitly
+# turns the voice toggle on; that opt-in is persisted per profile.
 PRESETS: Dict[str, Dict[str, AutonomyLevel]] = {
     "cautious": {
         "browser": AutonomyLevel.NOTIFY,
@@ -50,7 +72,7 @@ PRESETS: Dict[str, Dict[str, AutonomyLevel]] = {
         "messaging": AutonomyLevel.ASK,
         "coding": AutonomyLevel.ASK,
         "shopping_payments": AutonomyLevel.ASK,
-        "voice_listening": AutonomyLevel.NOTIFY,
+        "voice_listening": AutonomyLevel.OFF,
         "proactive_scheduled": AutonomyLevel.ASK,
         "system_control": AutonomyLevel.ASK,
     },
@@ -61,7 +83,7 @@ PRESETS: Dict[str, Dict[str, AutonomyLevel]] = {
         "messaging": AutonomyLevel.NOTIFY,
         "coding": AutonomyLevel.FREE,
         "shopping_payments": AutonomyLevel.ASK,
-        "voice_listening": AutonomyLevel.FREE,
+        "voice_listening": AutonomyLevel.OFF,
         "proactive_scheduled": AutonomyLevel.NOTIFY,
         "system_control": AutonomyLevel.ASK,
     },
@@ -72,23 +94,65 @@ PRESETS: Dict[str, Dict[str, AutonomyLevel]] = {
         "messaging": AutonomyLevel.FREE,
         "coding": AutonomyLevel.FREE,
         "shopping_payments": AutonomyLevel.ASK,
-        "voice_listening": AutonomyLevel.FREE,
+        "voice_listening": AutonomyLevel.OFF,
         "proactive_scheduled": AutonomyLevel.FREE,
         "system_control": AutonomyLevel.NOTIFY,
     },
 }
 
 DEFAULT_PRESET = "balanced"
+# Highest profile schema this build understands. A newer file
+# must refuse loudly instead of loading partially and then
+# being re-saved with its unknown fields silently dropped.
+CURRENT_SCHEMA_VERSION = 1
+
+
+def _migrated_settings(raw: Any) -> Dict[str, Any]:
+    # Local import: registry imports nothing from model, but keep
+    # the dependency one-way and lazy regardless.
+    from friday.profile.registry import migrate_settings
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        # Silently treating a corrupt settings value as "no
+        # settings" resets every preference without a trace.
+        raise ValueError("profile settings must be an object")
+    migrated, _notes = migrate_settings(dict(raw))
+    return migrated
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
+_RESERVED_SLUGS = frozenset(
+    ("con", "prn", "aux", "nul")
+    + tuple(f"com{i}" for i in range(1, 10))
+    + tuple(f"lpt{i}" for i in range(1, 10)))
+
+
 def slugify(name: str) -> str:
+    if not isinstance(name, str):
+        name = ""
     slug = _SLUG_RE.sub("-", name.strip().lower()).strip("-")
-    if slug:
+    if len(slug) > 64:
+        # Bounded folder name; hash suffix keeps long names
+        # that share a prefix in distinct folders.
+        import hashlib
+        digest = hashlib.sha256(
+            name.strip().encode()).hexdigest()[:8]
+        slug = slug[:55].strip("-") + "-" + digest
+    if slug and slug not in _RESERVED_SLUGS:
         return slug
     import hashlib
     digest = hashlib.sha256(name.strip().encode()).hexdigest()[:8]
     return f"profile-{digest}"
+
+
+def _expiry_problem(value: str) -> bool:
+    from datetime import datetime
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    return False
 
 
 @dataclass
@@ -108,29 +172,121 @@ class StandingRule:
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
     def to_dict(self) -> Dict[str, Any]:
+        # Re-typed vs post-construction mutation: a corrupt
+        # cap/expiry/note must not serialise as a live rule.
+        def _text(value, limit):
+            return value[:limit] if isinstance(value, str) else ""
         d: Dict[str, Any] = {
-            "id": self.id,
-            "toggle": self.toggle,
-            "action_pattern": self.action_pattern,
+            "id": _text(self.id, 128),
+            "toggle": _text(self.toggle, 64),
+            "action_pattern": _text(self.action_pattern, 2000),
         }
-        if self.cap is not None:
-            d["cap"] = self.cap
-        if self.expires_at:
+        cap = self.cap
+        if isinstance(cap, (int, float)) \
+                and not isinstance(cap, bool):
+            try:
+                cap = float(cap)
+            except OverflowError:
+                cap = None
+            if cap is not None and math.isfinite(cap) and cap > 0:
+                d["cap"] = cap
+        if isinstance(self.expires_at, str) \
+                and len(self.expires_at) <= 64 \
+                and not _expiry_problem(self.expires_at):
             d["expires_at"] = self.expires_at
-        if self.note:
-            d["note"] = self.note
+        if isinstance(self.note, str) and self.note:
+            d["note"] = self.note[:500]
         return d
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "StandingRule":
+        if not isinstance(d, dict):
+            raise ValueError("standing rule must be an object")
+        cap = d.get("cap")
+        if cap is not None:
+            # A cap is a money bound: "nan"/"5"/True must never
+            # coerce into one (NaN compares false against every
+            # amount, i.e. an unlimited rule).
+            if isinstance(cap, bool) or not isinstance(
+                    cap, (int, float)):
+                raise ValueError("standing rule cap must be a number")
+            try:
+                cap = float(cap)
+            except OverflowError:
+                raise ValueError(
+                    "standing rule cap out of range") from None
+            if not math.isfinite(cap) or cap <= 0:
+                raise ValueError(
+                    "standing rule cap must be finite and positive")
+        expires = d.get("expires_at")
+        if expires is not None and (
+                not isinstance(expires, str)
+                or len(expires) > 64
+                or _expiry_problem(expires)):
+            raise ValueError("standing rule expires_at must be "
+                             "an ISO string or null")
+        toggle = _strict_str(d.get("toggle"),
+                             "standing rule toggle")
+        if toggle not in TOGGLES:
+            raise ValueError("standing rule for unknown toggle")
+        pattern = _strict_str(
+            d.get("action_pattern", "*"), "action_pattern", "*")
+        if not pattern.strip() or len(pattern) > 2000:
+            raise ValueError(
+                "standing rule action_pattern must be "
+                "1..2000 chars")
+        note = _strict_str(d.get("note", ""),
+                           "standing rule note")
+        rule_id = _strict_str(d.get("id"), "standing rule id")
+        if len(note) > 500 or len(rule_id) > 128:
+            raise ValueError("standing rule text field too long")
         return cls(
-            toggle=str(d["toggle"]),
-            action_pattern=str(d.get("action_pattern", "*")),
-            cap=(float(d["cap"]) if d.get("cap") is not None else None),
-            expires_at=d.get("expires_at"),
-            note=str(d.get("note", "")),
-            id=str(d.get("id") or uuid.uuid4().hex[:12]),
+            toggle=toggle,
+            action_pattern=pattern,
+            cap=cap,
+            expires_at=expires,
+            note=note,
+            id=rule_id or uuid.uuid4().hex[:12],
         )
+
+
+def _settings_value_problem(value: Any, *, depth: int) -> str:
+    """Settings round-trip through TOML: only finite, plainly
+    typed values may be saved. NaN/inf defeat registry bounds,
+    and arbitrary objects crash the TOML writer mid-save."""
+    if depth > 8:
+        return "settings nested too deeply"
+    if isinstance(value, dict):
+        if len(value) > 512:
+            return "settings has too many keys"
+        for k, v in value.items():
+            if not isinstance(k, str) or len(k) > 200:
+                return "settings keys must be short strings"
+            bad = _settings_value_problem(v, depth=depth + 1)
+            if bad:
+                return bad
+        return ""
+    if isinstance(value, (list, tuple)):
+        if len(value) > 512:
+            return "settings list too long"
+        for v in value:
+            bad = _settings_value_problem(v, depth=depth + 1)
+            if bad:
+                return bad
+        return ""
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, str):
+        return "" if len(value) <= 20000 else \
+            "settings string too long"
+    if isinstance(value, int):
+        return "" if abs(value) <= 2 ** 63 - 1 else \
+            "settings integer out of TOML 64-bit range"
+    if isinstance(value, float):
+        return "" if math.isfinite(value) else \
+            "settings numbers must be finite (no NaN/inf)"
+    return f"settings value of type {type(value).__name__} " \
+        "cannot be stored in a profile"
 
 
 @dataclass
@@ -155,40 +311,105 @@ class Profile:
     schema_version: int = 1
 
     # -- toggles ---------------------------------------------------------
+    def _preset(self) -> Dict[str, AutonomyLevel]:
+        # A corrupt preset (unhashable, non-string, unknown) must
+        # not crash every gate check: fall back to the default
+        # preset, whose voice_listening is OFF like every preset.
+        preset = self.autonomy_preset
+        if isinstance(preset, str) and preset in PRESETS:
+            return PRESETS[preset]
+        return PRESETS[DEFAULT_PRESET]
+
     def level(self, toggle: str) -> AutonomyLevel:
-        if toggle not in TOGGLES:
+        if not isinstance(toggle, str) or toggle not in TOGGLES:
             raise KeyError(f"unknown toggle: {toggle!r}")
-        if toggle in self.toggle_levels:
-            return AutonomyLevel(int(self.toggle_levels[toggle]))
-        preset = PRESETS.get(self.autonomy_preset, PRESETS[DEFAULT_PRESET])
-        return preset[toggle]
+        levels = self.toggle_levels
+        if isinstance(levels, dict) and toggle in levels:
+            raw = levels[toggle]
+            # A present-but-corrupt override ("false"/True/2.9/
+            # 99/NaN/...) is not consent and must not crash the
+            # gate: fail safe to OFF. Only a real int level in
+            # range (AutonomyLevel included) counts.
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                return AutonomyLevel.OFF
+            try:
+                return AutonomyLevel(raw)
+            except ValueError:
+                return AutonomyLevel.OFF
+        return self._preset()[toggle]
 
     def is_enabled(self, toggle: str) -> bool:
         return self.level(toggle) > AutonomyLevel.OFF
 
-    def set_level(self, toggle: str, level: AutonomyLevel) -> None:
-        if toggle not in TOGGLES:
+    def explicitly_enabled(self, toggle: str) -> bool:
+        """True only when the user personally turned this toggle on.
+
+        The persisted per-toggle override is the opt-in record: a
+        preset value alone never counts. Voice autostart gates on
+        this, so a fresh profile (any preset) cannot open the mic
+        before the user opts in through the panel/chat toggle.
+        """
+        if not isinstance(toggle, str) or toggle not in TOGGLES:
             raise KeyError(f"unknown toggle: {toggle!r}")
+        levels = self.toggle_levels
+        return isinstance(levels, dict) and toggle in levels and \
+            self.level(toggle) > AutonomyLevel.OFF
+
+    def set_level(self, toggle: str, level: AutonomyLevel) -> None:
+        if not isinstance(toggle, str) or toggle not in TOGGLES:
+            raise KeyError(f"unknown toggle: {toggle!r}")
+        # bool is an int subclass: True must not become ASK, and
+        # a float 2.9 must not truncate to NOTIFY.
+        if isinstance(level, bool) or not isinstance(level, int):
+            raise ValueError("toggle level must be an integer")
+        if not isinstance(self.toggle_levels, dict):
+            self.toggle_levels = {}
         self.toggle_levels[toggle] = int(AutonomyLevel(level))
 
     def set_enabled(self, toggle: str, enabled: bool) -> None:
-        """The simple on/off the UI shows; on = preset level (or NOTIFY)."""
+        """The simple on/off the UI shows; on = preset level (or NOTIFY).
+
+        Either way the choice is written as an explicit per-toggle
+        override, so it persists across restarts -- for
+        voice_listening that override is the mic opt-in record."""
+        if not isinstance(enabled, bool):
+            # "false"/1 must never read as consent/opt-in.
+            raise ValueError("enabled must be a boolean")
         if enabled:
-            preset = PRESETS.get(self.autonomy_preset, PRESETS[DEFAULT_PRESET])
-            lvl = preset[toggle]
+            if not isinstance(toggle, str) or toggle not in TOGGLES:
+                raise KeyError(f"unknown toggle: {toggle!r}")
+            if not isinstance(self.toggle_levels, dict):
+                self.toggle_levels = {}
+            lvl = self._preset()[toggle]
             self.set_level(toggle, lvl if lvl > AutonomyLevel.OFF
                            else AutonomyLevel.NOTIFY)
         else:
             self.set_level(toggle, AutonomyLevel.OFF)
 
     def apply_preset(self, preset: str) -> None:
-        if preset not in PRESETS:
+        if not isinstance(preset, str) or preset not in PRESETS:
             raise ValueError(f"unknown preset: {preset!r}")
         self.autonomy_preset = preset
-        self.toggle_levels = {}
+        # A preset neither grants nor revokes mic consent: an
+        # explicit voice_listening choice (on or off) survives a
+        # preset switch; every other toggle resets to the preset.
+        voice = self.toggle_levels.get("voice_listening") \
+            if isinstance(self.toggle_levels, dict) else None
+        # Corrupt voice value ("false"/True) is not an explicit
+        # choice; dropping it fails closed to preset OFF.
+        if isinstance(voice, bool) or not isinstance(voice, int) \
+                or not (0 <= voice <= 3):
+            voice = None
+        self.toggle_levels = ({} if voice is None else
+                              {"voice_listening": voice})
 
     # -- serialisation ---------------------------------------------------
     def to_dict(self) -> Dict[str, Any]:
+        problems = self.validate()
+        if problems:
+            # Never serialise corrupt consent (True -> ASK) or
+            # crash on a non-dict section: refuse like save().
+            raise ValueError("; ".join(problems[:5]))
         return {
             "schema_version": self.schema_version,
             "identity": {
@@ -201,63 +422,196 @@ class Profile:
                 "preset": self.autonomy_preset,
                 "toggles": {k: int(v) for k, v in self.toggle_levels.items()},
             },
-            "settings": dict(self.settings),
+            # Deep copy: mutating the exported dict must not
+            # rewrite the live profile's nested settings.
+            "settings": __import__("copy").deepcopy(self.settings),
             "standing_rules": [r.to_dict() for r in self.standing_rules],
         }
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "Profile":
-        identity = d.get("identity", {}) or {}
-        autonomy = d.get("autonomy", {}) or {}
-        preset = str(autonomy.get("preset", DEFAULT_PRESET))
+        if not isinstance(d, dict):
+            raise ValueError("profile must be an object")
+        identity = d.get("identity")
+        autonomy = d.get("autonomy")
+        # Corrupt falsy sections (0/"") are not "absent": only a
+        # missing/null section defaults, anything else must be
+        # an object or the profile is refused as corrupt.
+        identity = {} if identity is None else identity
+        autonomy = {} if autonomy is None else autonomy
+        if not isinstance(identity, dict) or not isinstance(
+                autonomy, dict):
+            raise ValueError("profile identity/autonomy must be "
+                             "objects")
+        if not identity and any(k in d for k in (
+                "user_name", "assistant_name", "wake_phrase",
+                "language")):
+            # Legacy flat shape (identity fields at top level):
+            # migrate it instead of silently importing an
+            # anonymous profile that load() then refuses.
+            identity = {k: d[k] for k in (
+                "user_name", "assistant_name", "wake_phrase",
+                "language") if k in d}
+        schema_version = _strict_int(
+            d.get("schema_version", 1), "schema_version")
+        if schema_version < 1 or \
+                schema_version > CURRENT_SCHEMA_VERSION:
+            raise ValueError(
+                f"unsupported profile schema_version "
+                f"{schema_version} (this build understands "
+                f"1..{CURRENT_SCHEMA_VERSION}); refusing to load "
+                "and silently drop unknown fields on re-save")
+        preset = _strict_str(autonomy.get("preset", DEFAULT_PRESET),
+                             "autonomy preset", DEFAULT_PRESET)
         if preset not in PRESETS:
             raise ValueError(f"unknown autonomy preset in profile: {preset!r}")
+        raw_toggles = autonomy.get("toggles")
+        raw_toggles = {} if raw_toggles is None else raw_toggles
+        if not isinstance(raw_toggles, dict):
+            raise ValueError("profile autonomy.toggles must be "
+                             "an object")
         toggles = {}
-        for k, v in (autonomy.get("toggles", {}) or {}).items():
-            if k not in TOGGLES:
-                raise ValueError(f"unknown toggle in profile: {k!r}")
-            toggles[k] = int(AutonomyLevel(int(v)))  # validates range
+        for k, v in raw_toggles.items():
+            if not isinstance(k, str) or k not in TOGGLES:
+                raise ValueError("unknown toggle in profile")
+            toggles[k] = int(AutonomyLevel(
+                _strict_int(v, f"toggle {k} level")))
+        raw_rules = d.get("standing_rules")
+        raw_rules = [] if raw_rules is None else raw_rules
+        if isinstance(raw_rules, list) and len(raw_rules) > 256:
+            raise ValueError("too many standing rules in profile")
+        if not isinstance(raw_rules, list):
+            raise ValueError("profile standing_rules must be a list")
+        rules = [StandingRule.from_dict(r) for r in raw_rules]
+        rule_ids = [r.id for r in rules]
+        if len(set(rule_ids)) != len(rule_ids):
+            raise ValueError("duplicate standing rule id")
         return cls(
-            user_name=str(identity.get("user_name", "")),
-            assistant_name=str(identity.get("assistant_name", "Jarvis")),
-            wake_phrase=str(identity.get("wake_phrase", "Hey Jarvis")),
-            language=str(identity.get("language", "en")),
+            user_name=_strict_str(identity.get("user_name", ""),
+                                  "user_name"),
+            assistant_name=_strict_str(
+                identity.get("assistant_name", "Jarvis"),
+                "assistant_name", "Jarvis"),
+            wake_phrase=_strict_str(
+                identity.get("wake_phrase", "Hey Jarvis"),
+                "wake_phrase", "Hey Jarvis"),
+            language=_strict_str(identity.get("language", "en"),
+                                 "language", "en"),
             autonomy_preset=preset,
             toggle_levels=toggles,
-            settings=dict(d.get("settings", {}) or {}),
-            standing_rules=[StandingRule.from_dict(r)
-                            for r in d.get("standing_rules", []) or []],
-            schema_version=int(d.get("schema_version", 1)),
+            settings=_migrated_settings(d.get("settings", {})),
+            standing_rules=rules,
+            schema_version=schema_version,
         )
 
     def validate(self) -> List[str]:
-        """Human-readable problems; empty list means valid."""
+        """Human-readable problems; empty list means valid.
+
+        Everything save() writes must load() back: a profile
+        that validates here but is refused on next boot (empty
+        identity, out-of-range toggle, NaN setting) is a
+        self-inflicted corrupt profile."""
         problems: List[str] = []
+        for field_name in ("user_name", "assistant_name",
+                           "wake_phrase", "language",
+                           "autonomy_preset"):
+            if not isinstance(getattr(self, field_name), str):
+                problems.append(f"{field_name} must be a string")
+        if problems:
+            return problems
+        if not self.user_name.strip():
+            problems.append("user_name must not be empty")
         if self.user_name != self.user_name.strip() or \
                 any(c in self.user_name for c in "<>\\/") or \
-                ".." in self.user_name:
+                ".." in self.user_name or \
+                any(ord(c) < 32 for c in self.user_name):
             problems.append("user_name contains invalid characters")
         if len(self.user_name) > 80 or len(self.assistant_name) > 80 \
                 or len(self.wake_phrase) > 80:
             problems.append("names and wake phrase must be <= 80 chars")
         if self.language not in ("en", "hi", "mr", "hinglish"):
-            problems.append(f"unknown language: {self.language}")
+            problems.append("unknown language")
         if not self.assistant_name.strip():
             problems.append("assistant_name must not be empty")
         if not self.wake_phrase.strip():
             problems.append("wake_phrase must not be empty")
         if self.autonomy_preset not in PRESETS:
-            problems.append(f"unknown autonomy preset: {self.autonomy_preset}")
-        for toggle in self.toggle_levels:
-            if toggle not in TOGGLES:
-                problems.append(f"unknown toggle: {toggle}")
-        for rule in self.standing_rules:
-            if rule.toggle not in TOGGLES:
-                problems.append(f"standing rule for unknown toggle: {rule.toggle}")
-            if rule.cap is not None and rule.cap <= 0:
-                problems.append("standing rule cap must be positive")
-            if rule.toggle == "shopping_payments" and \
-                    (rule.cap is None or rule.cap <= 0):
+            problems.append("unknown autonomy preset")
+        if isinstance(self.schema_version, bool) or not isinstance(
+                self.schema_version, int) or not (
+                1 <= self.schema_version <= CURRENT_SCHEMA_VERSION):
+            problems.append("unsupported schema_version")
+        if not isinstance(self.toggle_levels, dict):
+            problems.append("toggle_levels must be an object")
+        else:
+            for toggle, level in self.toggle_levels.items():
+                if toggle not in TOGGLES:
+                    problems.append("unknown toggle")
+                elif isinstance(level, bool) or not isinstance(
+                        level, int) or not (
+                        int(AutonomyLevel.OFF) <= level
+                        <= int(AutonomyLevel.FREE)):
+                    problems.append(
+                        f"toggle {toggle} level must be an "
+                        "integer 0..3")
+        if not isinstance(self.settings, dict):
+            problems.append("settings must be an object")
+        else:
+            bad = _settings_value_problem(self.settings, depth=0)
+            if bad:
+                problems.append(bad)
+        if not isinstance(self.standing_rules, list):
+            problems.append("standing_rules must be a list")
+            return problems
+        if len(self.standing_rules) > 256:
+            problems.append("too many standing rules")
+        seen_ids = set()
+        for rule in self.standing_rules[:256]:
+            if not isinstance(rule, StandingRule):
+                problems.append(
+                    "standing rule must be a StandingRule")
+                continue
+            if not isinstance(rule.toggle, str) \
+                    or rule.toggle not in TOGGLES:
+                problems.append(
+                    "standing rule for unknown toggle")
+            if not isinstance(rule.action_pattern, str) or \
+                    not rule.action_pattern.strip() \
+                    or len(rule.action_pattern) > 2000:
+                problems.append(
+                    "standing rule action_pattern must be "
+                    "1..2000 chars")
+            for text in (rule.id, rule.note, rule.expires_at):
+                if text is not None and (
+                        not isinstance(text, str)
+                        or len(text) > 500):
+                    problems.append(
+                        "standing rule text field too long")
+                    break
+            if isinstance(rule.expires_at, str) and (
+                    len(rule.expires_at) > 64
+                    or _expiry_problem(rule.expires_at)):
+                problems.append(
+                    "standing rule expires_at must be an "
+                    "ISO time")
+            if isinstance(rule.id, str) and rule.id:
+                if rule.id in seen_ids:
+                    problems.append(
+                        "duplicate standing rule id")
+                seen_ids.add(rule.id)
+            cap_ok = False
+            if isinstance(rule.cap, (int, float)) \
+                    and not isinstance(rule.cap, bool):
+                try:
+                    cap_value = float(rule.cap)
+                except (OverflowError, ValueError):
+                    cap_value = math.nan
+                cap_ok = math.isfinite(cap_value) \
+                    and cap_value > 0
+            if rule.cap is not None and not cap_ok:
+                problems.append(
+                    "standing rule cap must be finite and positive")
+            if rule.toggle == "shopping_payments" and not cap_ok:
                 problems.append(
                     "payment standing rule needs a positive cap")
         return problems

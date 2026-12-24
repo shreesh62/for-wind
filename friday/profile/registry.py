@@ -9,10 +9,86 @@ stays minimal: broad toggles plus profile essentials.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 _TYPES = {"bool", "int", "float", "str", "choice"}
+
+# Settings that used to be registered but duplicated a real, more
+# specific mechanism. They are no longer offered in the UI; saved
+# values are migrated (see migrate_settings) instead of breaking
+# profile load or silently doing nothing.
+REMOVED_SETTINGS = frozenset({
+    # Duplicated browser.chrome_profile_mode +
+    # browser.allow_dedicated_fallback, the explicit selector that
+    # every Chrome consumer actually reads.
+    "background.dedicated_chrome_enabled",
+    # Download consent is deliberately per-start (every start,
+    # including resume, needs an explicit tap); a stored toggle
+    # either duplicates that or weakens it, so it is removed.
+    "onboarding.voice_models_consented",
+})
+
+
+def migrate_settings(
+        settings: Optional[Dict[str, Any]],
+) -> "tuple[Dict[str, Any], List[str]]":
+    """Migrate removed/legacy setting keys in a saved profile.
+
+    Returns ``(settings, notes)``; the input dict is not mutated.
+    Old saved values must never break load: unknown-to-the-registry
+    legacy keys are converted to their modern equivalent or dropped
+    with a note. Only an explicit boolean True counts as opt-in to
+    the dedicated Chrome fallback -- a corrupt/truthy value must
+    never silently switch the user off their real profile.
+    """
+    if settings is None:
+        settings = {}
+    if not isinstance(settings, dict):
+        raise ValueError("settings must be an object")
+    migrated = dict(settings)
+    notes: List[str] = []
+    if "background.dedicated_chrome_enabled" in migrated:
+        legacy = migrated.pop("background.dedicated_chrome_enabled")
+        mode = str(migrated.get("browser.chrome_profile_mode")
+                   or "").strip().lower()
+        # An explicit modern opt-out wins over the legacy
+        # toggle: migration must never flip allow=false to
+        # true behind the user's back.
+        # Only an exact True is a modern opt-in; a corrupt
+        # present value ("false"/1) must not be flipped to
+        # True by the legacy toggle either.
+        explicit_opt_out = migrated.get(
+            "browser.allow_dedicated_fallback") is not True \
+            and "browser.allow_dedicated_fallback" in migrated
+        if legacy is True and not explicit_opt_out and mode in (
+                "", "dedicated", "dedicated_fallback", "jarvis"):
+            migrated["browser.chrome_profile_mode"] = \
+                "dedicated_fallback"
+            migrated["browser.allow_dedicated_fallback"] = True
+            notes.append(
+                "background.dedicated_chrome_enabled=true migrated "
+                "to browser.chrome_profile_mode=dedicated_fallback "
+                "+ browser.allow_dedicated_fallback=true (the "
+                "explicit Chrome selector every consumer reads)")
+        elif legacy is True:
+            notes.append(
+                "background.dedicated_chrome_enabled=true dropped: "
+                "an explicit modern Chrome choice already chosen "
+                "wins over the removed toggle")
+        else:
+            notes.append(
+                "background.dedicated_chrome_enabled removed "
+                "(use the Chrome profile selector); no opt-in "
+                "was recorded")
+    if "onboarding.voice_models_consented" in migrated:
+        migrated.pop("onboarding.voice_models_consented")
+        notes.append(
+            "onboarding.voice_models_consented removed: voice "
+            "model downloads ask for explicit consent on every "
+            "start, so no stored consent is kept")
+    return migrated, notes
 
 
 @dataclass(frozen=True)
@@ -26,43 +102,155 @@ class SettingSpec:
     maximum: Optional[float] = None
     secret: bool = False        # secrets are never stored in profile.toml
 
+    # Settings round-trip through JSON/TOML and the panel's JS
+    # numbers: cap magnitudes to the exactly-representable range
+    # and string length so a corrupt/imported profile cannot carry
+    # values that silently change meaning or bloat every save.
+    MAX_STR_CHARS = 8192
+    MAX_INT_ABS = 2 ** 53
+
     def validate(self, value: Any) -> Any:
+        if self.type not in _TYPES:
+            # Post-construction mutation to a bogus type must
+            # fail closed, never validate anything through.
+            raise ValueError("unknown setting type")
         if self.type == "bool":
             if not isinstance(value, bool):
                 raise ValueError(f"{self.key}: expected bool")
         elif self.type == "int":
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError(f"{self.key}: expected int")
+            if abs(value) > self.MAX_INT_ABS:
+                raise ValueError(f"{self.key}: int out of range")
         elif self.type == "float":
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ValueError(f"{self.key}: expected number")
-            value = float(value)
+            try:
+                value = float(value)
+            except OverflowError:
+                raise ValueError(
+                    f"{self.key}: number out of range") from None
+            # NaN defeats every min/max comparison below and inf
+            # passes any one-sided bound: reject non-finite always.
+            if not math.isfinite(value):
+                raise ValueError(f"{self.key}: expected finite number")
         elif self.type == "str":
             if not isinstance(value, str):
                 raise ValueError(f"{self.key}: expected str")
+            if len(value) > self.MAX_STR_CHARS:
+                raise ValueError(
+                    f"{self.key}: longer than {self.MAX_STR_CHARS} chars")
         elif self.type == "choice":
-            if self.choices is not None and value not in self.choices:
-                raise ValueError(f"{self.key}: must be one of {self.choices}")
-        if self.minimum is not None and value < self.minimum:
-            raise ValueError(f"{self.key}: below minimum {self.minimum}")
-        if self.maximum is not None and value > self.maximum:
-            raise ValueError(f"{self.key}: above maximum {self.maximum}")
+            # Exact type match: 1 must not satisfy a True choice
+            # (bool/int equality) or vice versa.
+            if self.choices is not None and not any(
+                    type(value) is type(c) and value == c
+                    for c in self.choices):
+                raise ValueError(f"{self.key}: invalid choice")
+        if self.type in ("int", "float"):
+            if self.minimum is not None and value < self.minimum:
+                raise ValueError(f"{self.key}: below minimum {self.minimum}")
+            if self.maximum is not None and value > self.maximum:
+                raise ValueError(f"{self.key}: above maximum {self.maximum}")
         return value
 
+    def validate_spec(self) -> None:
+        """A malformed declaration is a programming error: fail at
+        registration, not on the user's first save."""
+        if not isinstance(self.key, str) or not self.key.strip() \
+                or len(self.key) > 128 \
+                or any(c.isspace() for c in self.key):
+            raise ValueError("setting key must be a short string")
+        if self.type not in _TYPES:
+            raise ValueError("unknown setting type")
+        if not isinstance(self.description, str) \
+                or len(self.description) > 1000:
+            raise ValueError(
+                f"{self.key}: description must be short text")
+        if not isinstance(self.secret, bool):
+            # secret="false" is truthy and would hide/exclude a
+            # setting (or, inverted elsewhere, expose one).
+            raise ValueError(f"{self.key}: secret must be a bool")
+        if self.choices is not None:
+            # A string is iterable: choices="ab" must not become
+            # the two choices "a"/"b".
+            if not isinstance(self.choices, list) \
+                    or not (1 <= len(self.choices) <= 128) \
+                    or any(isinstance(c, (dict, list, tuple))
+                           or (isinstance(c, str)
+                               and len(c) > 500)
+                           or (isinstance(c, float)
+                               and not math.isfinite(c))
+                           for c in self.choices):
+                raise ValueError(
+                    f"{self.key}: choices must be a bounded list")
+        if self.choices is not None and self.type != "choice":
+            raise ValueError(
+                f"{self.key}: choices need the choice type")
+        for bound in (self.minimum, self.maximum):
+            if bound is not None:
+                if self.type not in ("int", "float"):
+                    raise ValueError(
+                        f"{self.key}: bounds need a numeric type")
+                if isinstance(bound, bool) or not isinstance(
+                        bound, (int, float)):
+                    raise ValueError(
+                        f"{self.key}: bound must be finite")
+                try:
+                    finite = math.isfinite(float(bound))
+                except OverflowError:
+                    finite = False
+                if not finite:
+                    raise ValueError(
+                        f"{self.key}: bound must be finite")
+        if self.minimum is not None and self.maximum is not None \
+                and self.minimum > self.maximum:
+            raise ValueError(f"{self.key}: minimum above maximum")
+        if self.type == "choice" and not self.choices:
+            raise ValueError(f"{self.key}: choice needs choices")
+
     def json_schema(self) -> Dict[str, Any]:
+        import copy
         schema: Dict[str, Any] = {
             "key": self.key,
             "type": self.type,
-            "default": self.default,
-            "description": self.description,
-            "secret": self.secret,
+            # A secret spec's default is credential-shaped data;
+            # the UI schema must never carry it.
+            # Only an exact False is known non-secret; a
+            # corrupt "false"/1 must not expose the default.
+            "default": copy.deepcopy(self.default)
+            if self.secret is False else None,
+            "description": self.description
+            if isinstance(self.description, str) else "",
+            "secret": self.secret is True,
         }
-        if self.choices is not None:
-            schema["choices"] = list(self.choices)
-        if self.minimum is not None:
-            schema["minimum"] = self.minimum
-        if self.maximum is not None:
-            schema["maximum"] = self.maximum
+        if isinstance(self.choices, list) \
+                and self.secret is False:
+            # Choices of a secret spec are credential-shaped
+            # data exactly like its default.
+            import copy
+            schema["choices"] = copy.deepcopy(
+                self.choices[:128])
+        for name in ("minimum", "maximum"):
+            bound = getattr(self, name)
+            if bound is None:
+                continue
+            clean = None
+            if isinstance(bound, (int, float)) \
+                    and not isinstance(bound, bool):
+                try:
+                    clean = float(bound)
+                except OverflowError:
+                    clean = None
+                if clean is not None and not math.isfinite(clean):
+                    clean = None
+            schema[name] = clean
+        # Re-type the identity fields too (mutation).
+        schema["key"] = self.key[:128] \
+            if isinstance(self.key, str) else ""
+        schema["type"] = self.type if self.type in _TYPES \
+            else "str"
+        schema["description"] = schema["description"][:1000]
         return schema
 
 
@@ -71,25 +259,41 @@ class SettingsRegistry:
         self._specs: Dict[str, SettingSpec] = {}
 
     def register(self, spec: SettingSpec) -> None:
-        if spec.type not in _TYPES:
-            raise ValueError(f"unknown setting type: {spec.type}")
+        spec.validate_spec()
         if spec.key in self._specs:
             raise ValueError(f"duplicate setting: {spec.key}")
+        if len(self._specs) >= 1000:
+            raise ValueError("settings registry full (1000)")
         spec.validate(spec.default)
         self._specs[spec.key] = spec
 
     def register_many(self, specs: List[SettingSpec]) -> None:
-        for spec in specs:
-            self.register(spec)
+        # Atomic: a duplicate/invalid later spec must not
+        # leave the earlier ones half-registered.
+        before = dict(self._specs)
+        try:
+            for spec in specs:
+                self.register(spec)
+        except Exception:
+            self._specs = before
+            raise
 
     def spec(self, key: str) -> SettingSpec:
         return self._specs[key]
+
+    def has(self, key: str) -> bool:
+        return key in self._specs
 
     def keys(self) -> List[str]:
         return sorted(self._specs)
 
     def defaults(self) -> Dict[str, Any]:
-        return {k: s.default for k, s in self._specs.items() if not s.secret}
+        import copy
+        # Deepcopy: a mutable default shared between callers
+        # lets one profile's edit rewrite every other profile.
+        return {k: copy.deepcopy(s.default)
+                for k, s in self._specs.items()
+                if s.secret is False}
 
     def resolve(self, profile_settings: Dict[str, Any]) -> Dict[str, Any]:
         """Layer profile values over defaults, validating everything.
@@ -98,12 +302,23 @@ class SettingsRegistry:
         profile file must never silently carry a credential or a typo'd
         setting that does nothing.
         """
+        if profile_settings is None:
+            profile_settings = {}
+        if not isinstance(profile_settings, dict):
+            raise ValueError("profile settings must be an object")
         resolved = self.defaults()
-        for key, value in (profile_settings or {}).items():
+        # Removed toggles in an old profile migrate instead of
+        # raising "unknown setting" and bricking load.
+        migrated, _notes = migrate_settings(profile_settings)
+        for key, value in migrated.items():
             spec = self._specs.get(key)
             if spec is None:
-                raise ValueError(f"unknown setting: {key}")
-            if spec.secret:
+                # Key is submitted data and may be secret-
+                # shaped: never echo any of it into errors.
+                raise ValueError("unknown setting")
+            if spec.secret is not False:
+                # Only an exact False is known non-secret; a
+                # corrupt secret flag fails closed here too.
                 raise ValueError(
                     f"{key} is a secret; it belongs in the credential "
                     "broker / OS keychain, not the profile")
@@ -127,26 +342,56 @@ def core_registry() -> SettingsRegistry:
                     "(af_heart English/Hinglish, hf_alpha Hindi)"),
         SettingSpec("voice.volume", "float", 1.0,
                     "Assistant voice volume", minimum=0.0, maximum=1.0),
+        SettingSpec("apps.file_manager", "str", "",
+                    "Preferred file manager app for folder tasks; "
+                    "empty = operating system default"),
+        SettingSpec("apps.browser", "str", "",
+                    "Preferred browser app for generic browser "
+                    "tasks; empty = operating system default"),
+        SettingSpec("apps.media_player", "str", "",
+                    "Preferred media/music app for generic media "
+                    "tasks; empty = operating system default"),
+        SettingSpec("apps.text_editor", "str", "",
+                    "Preferred text editor app for generic editor "
+                    "tasks; empty = operating system default"),
         SettingSpec("ui.orb_always_visible", "bool", True,
                     "Show the avatar orb while JARVIS is running"),
         SettingSpec("memory.learn_preferences", "bool", True,
                     "Learn preferences from how you work (visible and "
                     "editable in the Memory screen)"),
         SettingSpec("models.local_model", "str", "",
-                    "Local model name; empty = auto-tuned to this laptop"),
+                    "Preferred local model name (pinned first "
+                    "when detected); empty = auto"),
+        SettingSpec("files.allowed_roots", "str", "",
+                    "Extra folders FileTool may use, separated "
+                    "by ';' (empty = JARVIS output folder only)"),
         SettingSpec("cloud.queue_enabled", "bool", False,
                     "Queue work in the cloud while the laptop is off"),
         # Brain provider slots (slice 4): personal data goes to the
         # personal slot (local / no-train free tier), public research
         # to the public slot. Keys live in the credential broker.
         SettingSpec("brain.personal_provider", "str", "local",
-                    "Provider for personal tasks (local or no-train)"),
+                    "Provider for personal tasks. Default local: "
+                    "if no local model is configured, personal "
+                    "work auto-routes to personal-eligible "
+                    "providers only (privacy deny preserved). "
+                    "Any other value is honoured strictly and "
+                    "errors if not configured/keyed; empty = auto"),
         SettingSpec("brain.public_provider", "str", "gemini",
-                    "Provider for public research tasks"),
+                    "Provider for public research tasks. Default "
+                    "gemini: if not keyed, public work "
+                    "auto-routes to available free NVIDIA / "
+                    "OpenRouter :free. Any other value is "
+                    "honoured strictly and errors if not "
+                    "configured/keyed; empty = auto"),
         SettingSpec("brain.personal_model", "str", "",
-                    "Personal-slot model; empty = provider default"),
+                    "Personal-slot model pin; empty = router "
+                    "picks. A pinned model is honoured strictly "
+                    "(OpenRouter pins must be :free)"),
         SettingSpec("brain.public_model", "str", "",
-                    "Public-slot model; empty = provider default"),
+                    "Public-slot model pin; empty = router "
+                    "picks. A pinned model is honoured strictly "
+                    "(OpenRouter pins must be :free)"),
         SettingSpec("brain.personal_daily_quota", "int", 200,
                     "Personal provider requests per day (free tier)",
                     minimum=1, maximum=100000),
@@ -156,8 +401,10 @@ def core_registry() -> SettingsRegistry:
                     "Allow personal data to Gemini free tier (may "
                     "train on inputs). Default off."),
         SettingSpec("router.cloudflare_account_id", "str", "",
-                    "Cloudflare account id for Workers AI URL "
-                    "(not a secret; the API token is the key)"),
+                    "Cloudflare account id for Workers AI URL; "
+                    "required with the API token or Cloudflare "
+                    "stays not ready (letters, digits, '-' and "
+                    "'_' only, max 64 chars; not a secret)"),
         SettingSpec("router.registry_auto_refresh", "bool", True,
                     "Occasionally refresh model catalogue and "
                     "auto-migrate retired models"),
@@ -171,29 +418,43 @@ def core_registry() -> SettingsRegistry:
                     "its own code"),
         SettingSpec("repair.require_approval_consequential", "bool",
                     True,
-                    "Ask before promoting consequential self-"
-                    "repair patches (safety/credentials/deletions)"),
+                    "Ask before testing or promoting "
+                    "consequential self-repair patches "
+                    "(safety/credentials/deletions)"),
+        SettingSpec("files.output_dir", "str", "",
+                    "Folder JARVIS-created files go to by "
+                    "default (empty = Documents/FRIDAY)"),
+        SettingSpec("files.workspace_roots", "str", "",
+                    "Extra folders JARVIS file tasks may use, "
+                    "separated by ; (absolute paths outside "
+                    "these and the output folder are refused)"),
         SettingSpec("repair.max_attempts_per_error", "int", 3,
                     "Self-repair attempts per error before asking "
                     "you", minimum=1, maximum=10),
         SettingSpec("cloud.queue_url", "str", "",
                     "Your Cloudflare Worker queue URL "
                     "(workers.dev); empty = laptop-off queue off"),
-        SettingSpec("onboarding.voice_models_consented", "bool",
-                    False,
-                    "You agreed to download the on-device voice "
-                    "models during onboarding"),
+        # onboarding.voice_models_consented was removed: voice
+        # model downloads require explicit consent on every
+        # start, so a stored consent toggle would duplicate or
+        # weaken that. Saved values migrate away.
         # New requirements (interfaces slice 7, full build 8/9):
-        SettingSpec("memory.import_enabled", "bool", False,
-                    "Import memory exports (ChatGPT/Gemini/Muse/"
-                    "Claude) you pick, on-device only"),
+        # Default on preserves the behaviour users already had
+        # while this toggle was unwired; every import still needs
+        # explicit per-import consent. Turning it off blocks the
+        # import write path entirely.
+        SettingSpec("memory.import_enabled", "bool", True,
+                    "Allow importing memory exports (ChatGPT/"
+                    "Gemini/Muse/Claude) you pick, on-device "
+                    "only; each import still asks for consent"),
         SettingSpec("people.learning_enabled", "bool", False,
                     "Learn who your people are and what was said, "
                     "from messaging apps you enable; local only"),
         SettingSpec("background.virtual_desktop_enabled", "bool",
                     False,
                     "Place JARVIS windows on a dedicated virtual "
-                    "desktop you created"),
+                    "desktop you created (off = never park "
+                    "windows there)"),
         # Slice 8: big-AI escalation, memory import/brain, lanes.
         SettingSpec("escalation.enabled", "bool", True,
                     "Ask a big AI via sanctioned CLI only when own models realistically "
@@ -221,13 +482,11 @@ def core_registry() -> SettingsRegistry:
         SettingSpec("memory.domain_gmail", "bool", False,
                     "Remember Gmail knowledge (export/GUI only, "
                     "never a connector)"),
-        SettingSpec("background.dedicated_chrome_enabled", "bool",
-                    False,
-                    "Explicit fallback only: use the dedicated "
-                    "JARVIS Chrome profile (not your real profile) "
-                    "for background work"),
         # Real-Chrome profile selector: primary by default, never
         # Chromium, dedicated only as explicit labelled fallback.
+        # (background.dedicated_chrome_enabled was removed: it
+        # duplicated this selector and no consumer read it; saved
+        # values migrate via migrate_settings.)
         SettingSpec("browser.chrome_profile_mode", "choice",
                     "primary",
                     "Which real Chrome profile JARVIS uses: your "
@@ -246,7 +505,66 @@ def core_registry() -> SettingsRegistry:
                     "You explicitly chose the dedicated JARVIS "
                     "Chrome profile fallback instead of your real "
                     "profile"),
+        SettingSpec("perception.vision_closed_loop", "bool", True,
+                    "JARVIS looks at the target window crop "
+                    "before/after consequential clicks and media "
+                    "actions whenever structure is ambiguous; "
+                    "conclusive structure stays instant"),
+        SettingSpec("perception.ocr_fallback", "bool", True,
+                    "Local OCR fallback for surfaces with little "
+                    "accessibility structure"),
+        SettingSpec("perception.vision_max_calls", "int", 2,
+                    "Maximum vision-model calls per consequential "
+                    "action (before + after verification)",
+                    minimum=0, maximum=6),
+        SettingSpec("desktop.awareness_enabled", "bool", True,
+                    "JARVIS keeps a persistent inventory of "
+                    "windows and a cleanup ledger of files, tabs "
+                    "and apps it created/launched, and tidies "
+                    "only proven stale clutter (session-restore "
+                    "modals, deleted-file tabs, duplicate "
+                    "windows it launched) at startup, wake and "
+                    "task start; your own, Untitled and modified "
+                    "tabs are always preserved"),
         SettingSpec("hardening.offline_drill_enabled", "bool", True,
                     "Periodically verify what still works offline"),
+        # Audit-dead 2026-12-23: keys production already consumed
+        # but the UI could not set (unknown keys are rejected by
+        # update_settings) while a hand-edited/imported profile
+        # could carry them. Defaults match the consumers' prior
+        # implicit defaults exactly, so registering changes no
+        # behaviour for profiles that never set them.
+        SettingSpec("browser.cdp_endpoint", "str", "",
+                    "Explicit Chrome DevTools endpoint for your "
+                    "real profile; empty = auto-connect. An "
+                    "endpoint that does not match the selected "
+                    "profile is refused"),
+        SettingSpec("browser.extension_lane", "bool", False,
+                    "Report the browser extension lane as "
+                    "enabled in surface status"),
+        SettingSpec("cloud.device_id", "str", "",
+                    "Device id for the laptop-off cloud queue; "
+                    "empty = jarvis-pc"),
+        SettingSpec("perception.unknown_ui_research", "bool", True,
+                    "Research unknown UI on-device (cached "
+                    "observations) instead of guessing"),
+        SettingSpec("terminal.root", "str", "",
+                    "Folder terminal commands start in and file "
+                    "tasks may use; empty = profile folder"),
+        SettingSpec("router.allow_personal_providers", "str", "",
+                    "Comma-separated provider ids allowed to "
+                    "receive personal data despite being "
+                    "public-only by default (hard-blocked "
+                    "providers stay blocked); empty = none. "
+                    "Profile import never sets router.* keys"),
+        # Deliberately NOT registered (guard test pins this):
+        # router.custom_providers is a list of provider dicts --
+        # the registry has no list type and import strips
+        # router.* authority keys, so it stays managed outside
+        # the settings UI rather than as a fake text field.
+        # router.allow_personal_nvidia is hard-blocked/stripped
+        # and payments.exact_approval is audit-only legacy
+        # detection (exact approval is a hard floor); offering
+        # either as a toggle would imply it can weaken that.
     ])
     return reg

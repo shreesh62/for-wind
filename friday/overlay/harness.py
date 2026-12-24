@@ -37,6 +37,69 @@ from friday.overlay import (
 from friday.overlay.geometry import Monitor, Rect, TargetGeometry
 from friday.overlay.render import draw_commands, render_preview_png
 from friday.profile import Profile, ProfileGate
+from friday.exc_note import exc_note
+
+
+def _safe_print(text: str) -> None:
+    """Print without dying on a legacy-encoded console.
+
+    On Windows the console encoding is commonly cp1252, so a
+    FAIL detail (or an output path) carrying characters
+    outside cp1252 would raise UnicodeEncodeError and turn a
+    reported check failure into a harness crash.
+    """
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) \
+            or "utf-8"
+        print(str(text).encode(encoding, "replace")
+              .decode(encoding, "replace"))
+
+
+def _scratch_dir() -> tempfile.TemporaryDirectory:
+    """Temp dir whose cleanup can never fail the scenario.
+
+    PanelState keeps WAL SQLite connections open for its whole
+    lifetime (profile memory, quota, memory brain, ...), and
+    Windows refuses to delete files that are still open
+    (WinError 32) where Linux happily unlinks them; antivirus
+    and indexer locks do the same transiently.  A cleanup
+    failure is not evidence about the overlay, so it must not
+    raise out of the scenario.  Stores are also closed
+    explicitly where we hold them (see _close_panel_stores);
+    this is the backstop.
+    """
+    return tempfile.TemporaryDirectory(
+        ignore_cleanup_errors=True)
+
+
+def _wait_for(predicate, timeout_s: float = 10.0,
+              interval_s: float = 0.02):
+    """Poll ``predicate`` until truthy or the deadline passes.
+
+    Fixed sleeps sized on a fast VM flake on a loaded Windows
+    PC (thread start, demo travel over a real monitor); a
+    deadline asserts the same end state without assuming how
+    quickly the machine gets there.  Returns the last value.
+    """
+    from friday.polling import poll_until
+
+    def _check():
+        value = predicate()
+        # Truthy, not identity-True: predicates return task
+        # lists / state strings, and `is True` waited out the
+        # full timeout, by which time the slow task had
+        # finished and pause/cancel could never land.
+        return bool(value), value
+
+    # Bounded poll (poll14): non-finite timeout/interval are
+    # clamped instead of spinning or waiting forever; the last
+    # observed value is returned either way, as before.
+    return poll_until(
+        _check, timeout_s=timeout_s, interval_s=interval_s,
+        clock=time.monotonic,
+        sleep=lambda s: time.sleep(s)).value
 
 
 class Check:
@@ -44,10 +107,10 @@ class Check:
         self.rows = []
 
     def __call__(self, name: str, ok: bool, detail: str = ""):
-        self.rows.append({"name": name, "ok": bool(ok),
+        self.rows.append({"name": name, "ok": ok is True,
                           "detail": str(detail)[:300]})
         if not ok:
-            print(f"FAIL {name}: {detail}")
+            _safe_print(f"FAIL {name}: {detail}")
         return ok
 
     @property
@@ -79,6 +142,7 @@ class FixtureSite:
         self.actions = []
         self.slow_s = slow_s
         self.fail_clicks = fail_clicks
+        self.click_started = threading.Event()
         self.pages = {
             "https://mail.example": ("Inbox", [
                 el("e1", "button", "Compose", (40, 180, 140, 44)),
@@ -86,8 +150,12 @@ class FixtureSite:
             ], "Inbox Compose Search mail"),
             "mail/compose": ("New Message", [
                 el("e1", "textbox", "Recipients", (300, 200, 500, 36)),
-                el("e2", "button", "Send", (300, 420, 90, 38)),
-            ], "New Message Recipients Send"),
+                el("e2", "button", "Save draft", (300, 420, 90, 38)),
+                el("e3", "button", "Send", (410, 420, 90, 38)),
+            ], "New Message Recipients Save draft Send"),
+            "mail/draft": ("Inbox", [
+                el("e1", "button", "Compose", (40, 180, 140, 44)),
+            ], "Inbox Draft saved"),
             "mail/sent": ("Inbox", [
                 el("e1", "button", "Compose", (40, 180, 140, 44)),
             ], "Inbox Message sent"),
@@ -110,6 +178,7 @@ class FixtureSite:
         self.url = target
 
     def click(self, element):
+        self.click_started.set()
         if self.slow_s:
             time.sleep(self.slow_s)
         self.actions.append(("click", element.label))
@@ -118,6 +187,8 @@ class FixtureSite:
             return  # click lands, nothing happens: repair path
         if element.label == "Compose":
             self.url = "mail/compose"
+        elif element.label == "Save draft":
+            self.url = "mail/draft"
         elif element.label == "Send":
             self.url = "mail/sent"
 
@@ -145,19 +216,19 @@ def make_operator(site, tracker, cursor, tmp, preset="limitless"):
 
 
 def scenario_operator(check, out: Path):
-    with tempfile.TemporaryDirectory() as tmp:
+    with _scratch_dir() as tmp:
         tracker, cursor = ProgressTracker(), VirtualCursor(
             monitors=[Monitor(Rect(0, 0, 1920, 1200), scale=1.25,
                               primary=True)])
         site = FixtureSite()
         op = make_operator(site, tracker, cursor, Path(tmp))
-        result = op.run("email the team", "email", [
+        result = op.run("draft a note to the team", "email", [
             RoutineStep("open", "https://mail.example",
                         expect="Inbox"),
             RoutineStep("click", "Compose", expect="New Message"),
             RoutineStep("type", "Recipients",
                         text="team@example.com"),
-            RoutineStep("click", "Send", expect="Message sent"),
+            RoutineStep("click", "Save draft", expect="Draft saved"),
         ], lane="background")
         check("operator golden ok", result.ok, result.detail)
         snap = tracker.snapshot()
@@ -185,7 +256,7 @@ def scenario_operator(check, out: Path):
                           Rect(150, 365, 175, 55),
                           label="Clicking Compose",
                           delivery="background")
-            time.sleep(0.12)
+            time.sleep(0.12)  # simulated cursor frame pacing (harness)
             frame = cursor.tick()
         commands = draw_commands(
             frame, progress_card=task,
@@ -197,7 +268,7 @@ def scenario_operator(check, out: Path):
 
 
 def scenario_retry_repair_approval(check):
-    with tempfile.TemporaryDirectory() as tmp:
+    with _scratch_dir() as tmp:
         tracker, cursor = ProgressTracker(), VirtualCursor()
         site = FixtureSite(fail_clicks=1)
         op = make_operator(site, tracker, cursor, Path(tmp))
@@ -212,7 +283,7 @@ def scenario_retry_repair_approval(check):
               not result.ok and "step_failed" in kinds,
               result.detail)
     # Approval gate: ask-first preset.
-    with tempfile.TemporaryDirectory() as tmp:
+    with _scratch_dir() as tmp:
         tracker, cursor = ProgressTracker(), VirtualCursor()
         op = make_operator(FixtureSite(), tracker, cursor,
                            Path(tmp), preset="cautious")
@@ -226,11 +297,11 @@ def scenario_retry_repair_approval(check):
 
 
 def scenario_pause_cancel_concurrent(check):
-    with tempfile.TemporaryDirectory() as tmp:
+    with _scratch_dir() as tmp:
         tracker = ProgressTracker()
         cursor = VirtualCursor(OverlaySettings(
             max_arrival_wait_ms=0))
-        site = FixtureSite(slow_s=0.15)
+        site = FixtureSite(slow_s=1.5)
         op = make_operator(site, tracker, cursor, Path(tmp))
         holder = {}
 
@@ -240,24 +311,35 @@ def scenario_pause_cancel_concurrent(check):
                             expect="Inbox"),
                 RoutineStep("click", "Compose",
                             expect="New Message"),
-                RoutineStep("click", "Send",
-                            expect="Message sent"),
+                RoutineStep("click", "Save draft",
+                            expect="Draft saved"),
             ])
 
         thread = threading.Thread(target=run)
         thread.start()
-        time.sleep(0.05)
-        task_id = tracker.snapshot()["tasks"][0]["id"]
+        # Poll, do not assume the worker thread has registered
+        # its task within a fixed sleep on a loaded machine.
+        tasks = _wait_for(
+            lambda: tracker.snapshot()["tasks"]) or []
+        task_id = tasks[0]["id"]
+        # Deterministic: pause while a slow click is in flight,
+        # not whenever the poll happens to land under load.
+        site.click_started.wait(timeout=10)
         tracker.request_pause(task_id)
-        time.sleep(0.35)
-        paused = tracker.get(task_id)["state"]
+        paused = _wait_for(
+            lambda: tracker.get(task_id)["state"]
+            if tracker.get(task_id)["state"] == "paused"
+            else None, timeout_s=5.0) \
+            or tracker.get(task_id)["state"]
         tracker.request_resume(task_id)
-        thread.join(timeout=10)
+        thread.join(timeout=30)
         check("pause holds then resume completes",
-              paused == "paused" and holder["result"].ok,
+              paused == "paused"
+              and bool(holder.get("result"))
+              and holder["result"].ok,
               f"paused={paused} ok={holder.get('result')}")
         # Cancel a fresh slow task.
-        site2 = FixtureSite(slow_s=0.2)
+        site2 = FixtureSite(slow_s=1.5)
         op2 = make_operator(site2, tracker, cursor, Path(tmp))
         holder2 = {}
         thread2 = threading.Thread(target=lambda: holder2.update(
@@ -266,18 +348,23 @@ def scenario_pause_cancel_concurrent(check):
                             expect="Inbox"),
                 RoutineStep("click", "Compose",
                             expect="New Message"),
-                RoutineStep("click", "Send",
-                            expect="Message sent")])))
+                RoutineStep("click", "Save draft",
+                            expect="Draft saved")])))
         thread2.start()
-        time.sleep(0.05)
-        active = [t for t in tracker.snapshot()["tasks"]
-                  if t["state"] not in ("done", "error")]
-        tracker.request_cancel(active[0]["id"])
-        thread2.join(timeout=10)
+        active = _wait_for(lambda: [
+            t for t in tracker.snapshot()["tasks"]
+            if t["state"] not in ("done", "error")
+            and t["id"] != task_id]) or []
+        if active:
+            site2.click_started.wait(timeout=10)
+            tracker.request_cancel(active[0]["id"])
+        thread2.join(timeout=30)
+        result2 = holder2.get("result")
         check("cancel stops before later steps",
-              holder2["result"].status == "killed"
-              and ("click", "Send") not in site2.actions,
-              holder2["result"].status)
+              bool(active) and result2 is not None
+              and result2.status == "killed"
+              and ("click", "Save draft") not in site2.actions,
+              result2.status if result2 else "no result")
 
 
 def scenario_geometry(check):
@@ -396,18 +483,50 @@ def scenario_panel_api(check, out: Path):
     _panel_api_outer(check)
 
 
+def _close_panel_stores(panel) -> None:
+    """Best-effort close of the panel's SQLite connections.
+
+    PanelState's stores hold WAL connections open for the
+    panel's lifetime; on Windows those open files cannot be
+    deleted with the scratch profile dir.  Walk the panel and
+    its immediate components for ``_conn`` handles and close
+    each once.  Anything missed is covered by
+    _scratch_dir's ignore_cleanup_errors backstop.
+    """
+    seen = set()
+    candidates = [panel]
+    for value in list(vars(panel).values()):
+        candidates.append(value)
+        try:
+            candidates.extend(vars(value).values())
+        except TypeError:
+            pass
+    for obj in candidates:
+        conn = getattr(obj, "_conn", None)
+        if conn is None or id(conn) in seen:
+            continue
+        seen.add(id(conn))
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _panel_api_outer(check):
     from fastapi.testclient import TestClient
     from friday.api.app import create_jarvis_api
     from friday.api.routes.panel import PanelState
     from friday.profile import Profile, ProfileStore
-    with tempfile.TemporaryDirectory() as tmp:
+    with _scratch_dir() as tmp:
         panel = PanelState(
             profile=Profile(user_name="Harness"),
             store=ProfileStore(Path(tmp)))
-        client = TestClient(create_jarvis_api(api_key="",
-                                             panel=panel))
-        _panel_api_checks(check, client)
+        try:
+            with TestClient(create_jarvis_api(
+                    api_key="", panel=panel)) as client:
+                _panel_api_checks(check, client)
+        finally:
+            _close_panel_stores(panel)
 
 
 def _panel_api_checks(check, client):
@@ -416,10 +535,20 @@ def _panel_api_checks(check, client):
           == "jarvis.progress/1")
     demo = client.post("/api/panel/overlay/demo").json()
     check("overlay demo starts", bool(demo.get("task_id")), demo)
-    time.sleep(3.2)
-    snap = client.get("/api/panel/progress").json()
-    demo_task = next((t for t in snap["tasks"]
-                      if t["id"] == demo["task_id"]), None)
+
+    # The demo's travel waits scale with the real monitor on
+    # Windows (no monitor is known on the VM, so it runs over
+    # a fixed 1280x800 area there): poll for the end state
+    # with a deadline instead of one fixed sleep.
+    def _demo_task():
+        snap = client.get("/api/panel/progress").json()
+        return next((t for t in snap["tasks"]
+                     if t["id"] == demo.get("task_id")), None)
+
+    demo_task = _wait_for(
+        lambda: (lambda t: t if t and t["state"] in (
+            "done", "error", "killed") else None)(_demo_task()),
+        timeout_s=30.0, interval_s=0.1) or _demo_task()
     check("demo completes pointing only",
           demo_task and demo_task["state"] == "done",
           demo_task and demo_task["state"])
@@ -549,13 +678,13 @@ def main(argv=None) -> int:
             fn()
         except Exception as exc:
             import traceback
-            traceback.print_exc()
+            _safe_print(traceback.format_exc())
             check(f"scenario {name} raised", False,
                   f"{type(exc).__name__}: {exc}")
     try:
         perf = scenario_perf_soak(check)
     except Exception as exc:
-        check("perf raised", False, str(exc))
+        check("perf raised", False, exc_note(exc))
     evidence = {"passed": check.passed,
                 "failed": len(check.failed),
                 "checks": check.rows, "perf": perf,
@@ -563,9 +692,11 @@ def main(argv=None) -> int:
                         "draw commands the Win32 overlay executes; "
                         "not Windows captures."}
     (out / "evidence.json").write_text(
-        json.dumps(evidence, indent=2), encoding="utf-8")
-    print(f"{check.passed} passed, {len(check.failed)} failed; "
-          f"evidence in {out}")
+        json.dumps(evidence, indent=2), encoding="utf-8",
+        newline="")
+    _safe_print(
+        f"{check.passed} passed, {len(check.failed)} failed; "
+        f"evidence in {out}")
     return 1 if check.failed else 0
 
 

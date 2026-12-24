@@ -7,9 +7,13 @@ WindowInfo objects.
 
 from __future__ import annotations
 
+import logging
 from typing import List, Optional, Tuple
 
 from friday.perception.types import BoundingBox, UIElement, WindowInfo, PerceptionSource
+from friday.exc_note import exc_note
+
+logger = logging.getLogger(__name__)
 
 
 class DesktopPerception:
@@ -32,6 +36,8 @@ class DesktopPerception:
             state_cache: The existing awareness.state_cache.StateCache instance
         """
         self._state_cache = state_cache
+        self.last_error: str = ""
+        self.cursor_known: bool = False
 
     @property
     def available(self) -> bool:
@@ -58,10 +64,15 @@ class DesktopPerception:
                 pid=getattr(context, 'pid', 0) or 0,
                 class_name=getattr(context, 'class_name', '') or '',
                 handle=getattr(context, 'handle', 0) or 0,
-                is_foreground=True,
+                # Missing foreground flag is unknown, never a
+                # fabricated foreground claim.
+                is_foreground=getattr(context, 'is_foreground', False),
                 source=PerceptionSource.PROCESS,
             )
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"active window read failed: "
+                               f"{exc_note(exc)}")
+            logger.warning("desktop %s", self.last_error)
             return self._get_window_fallback()
 
     def get_ui_elements(self) -> List[UIElement]:
@@ -71,6 +82,8 @@ class DesktopPerception:
             List of UIElement objects
         """
         if not self._state_cache:
+            # Unknown elements are not an empty desktop.
+            self.last_error = "UI elements unknown: no state cache"
             return []
 
         try:
@@ -89,16 +102,65 @@ class DesktopPerception:
                 window = self._state_cache.get_window()
                 raw_elements = getattr(window, 'elements', None) if window else None
 
-            if not raw_elements:
+            if raw_elements is None:
+                # Unknown inventory is not an empty desktop.
+                self.last_error = (
+                    "UI elements unknown: no element inventory")
                 return []
+            if isinstance(raw_elements, (str, bytes, dict)):
+                self.last_error = (
+                    "UI elements unknown: inventory is "
+                    f"{type(raw_elements).__name__}, not a list")
+                return []
+            # Bounded materialisation: a huge/hostile
+            # inventory iterable must not be consumed whole
+            # to report a 2000-element truncation.
+            if isinstance(raw_elements, (list, tuple)):
+                raw_total = len(raw_elements)
+                raw_list = list(raw_elements[:2001])
+            else:
+                raw_list = []
+                for _item in raw_elements:
+                    raw_list.append(_item)
+                    if len(raw_list) > 2000:
+                        break
+                raw_total = len(raw_list)
+            # A clean read clears stale errors; conversion and
+            # truncation notes below re-set it for this read.
+            self.last_error = ""
 
             elements: List[UIElement] = []
-            for raw in raw_elements:
+            dropped = 0
+            convert_notes = []
+            for raw in raw_list[:2000]:
+                before = self.last_error
                 elem = self._convert_uia_element(raw)
+                if self.last_error and self.last_error != before:
+                    if self.last_error not in convert_notes:
+                        convert_notes.append(self.last_error)
                 if elem:
                     elements.append(elem)
+                else:
+                    dropped += 1
+            notes = []
+            if raw_total > 2000:
+                notes.append(
+                    f"UI elements truncated at 2000 of "
+                    f"{raw_total if isinstance(raw_elements, (list, tuple)) else 'more than 2000'}")
+            if dropped:
+                notes.append(
+                    f"UI elements partial: {dropped} malformed "
+                    "row(s) dropped")
+            notes.extend(convert_notes)
+            # Malformed/truncated rows survive the return: a
+            # partial inventory is never a clean complete list.
+            self.last_error = "; ".join(notes)[:1500]
             return elements
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            # Unknown elements are not an empty desktop.
+            self.last_error = (f"UI elements read failed: "
+                               f"{exc_note(exc)}")
+            logger.warning("desktop %s", self.last_error)
             return []
 
     def get_cursor_position(self) -> Tuple[int, int]:
@@ -110,8 +172,24 @@ class DesktopPerception:
         try:
             import pyautogui
             pos = pyautogui.position()
-            return (pos.x, pos.y)
-        except Exception:
+            x, y = pos.x, pos.y
+            if any(isinstance(v, bool)
+                   or not isinstance(v, (int, float))
+                   or (isinstance(v, int)
+                       and not (-10 ** 7 <= v <= 10 ** 7))
+                   or (isinstance(v, float)
+                       and not (-10 ** 7 <= v <= 10 ** 7))
+                   for v in (x, y)):
+                raise ValueError("cursor position corrupt")
+            self.cursor_known = True
+            return (int(x), int(y))
+        except Exception as exc:  # noqa: BLE001
+            # (0,0) is a real corner; cursor_known/last_error
+            # carry that this tuple is unknown, not measured.
+            self.cursor_known = False
+            self.last_error = (f"cursor position unknown: "
+                               f"{exc_note(exc)}")
+            logger.warning("desktop %s", self.last_error)
             return (0, 0)
 
     def get_focused_element(self) -> Optional[UIElement]:
@@ -121,10 +199,57 @@ class DesktopPerception:
             UIElement or None
         """
         elements = self.get_ui_elements()
-        for elem in elements:
-            if elem.focused:
-                return elem
-        return None
+        focused = [elem for elem in elements if elem.focused]
+        if len(focused) > 1:
+            # Ambiguous focus identity: never first-match.
+            self.last_error = (
+                f"focused element ambiguous: {len(focused)} "
+                "elements claim focus")
+            return None
+        return focused[0] if focused else None
+
+    @staticmethod
+    def _enabled_of(has, get) -> bool:
+        """Explicit disabled/hidden/corrupt flags are not
+        enabled, across producer spellings (aria_hidden,
+        isHidden, visibility/display/opacity shapes)."""
+        from friday.perception.types import (
+            _element_hidden_disabled)
+        keys = ("enabled", "disabled", "aria-disabled",
+                "aria_disabled", "ariaDisabled", "hidden",
+                "aria-hidden", "aria_hidden", "ariaHidden",
+                "is_hidden", "isHidden", "inert", "occluded",
+                "is_occluded", "offscreen", "is_offscreen",
+                "visible", "is_visible", "isVisible",
+                "visibility", "display", "opacity",
+                "pointer-events", "pointerEvents")
+        attrs = {k: get(k) for k in keys if has(k)}
+        return not _element_hidden_disabled(attrs)
+
+    def _bbox_of(self, bbox_data) -> BoundingBox:
+        """Strict geometry: a string/dict/bool/sub-pixel bbox
+        is unknown geometry (0x0, confidence 0), never digits
+        of a string read as coordinates."""
+        if bbox_data is None:
+            return BoundingBox(x=0, y=0, width=0, height=0)
+        import math
+        if isinstance(bbox_data, (list, tuple)) and \
+                len(bbox_data) == 4 and all(
+                    isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and -10 ** 7 <= v <= 10 ** 7
+                    and (isinstance(v, int) or math.isfinite(v))
+                    for v in bbox_data) and \
+                bbox_data[2] >= 0 and bbox_data[3] >= 0:
+            # HiDPI float geometry: floor origin, ceil size so
+            # the rect covers the element, never truncates it.
+            return BoundingBox(
+                x=math.floor(bbox_data[0]),
+                y=math.floor(bbox_data[1]),
+                width=math.ceil(bbox_data[2]),
+                height=math.ceil(bbox_data[3]))
+        self.last_error = "UI element bbox unknown: corrupt shape"
+        return BoundingBox(x=0, y=0, width=0, height=0)
 
     def _convert_uia_element(self, raw) -> Optional[UIElement]:
         """Convert a raw UIA element to our UIElement type.
@@ -136,28 +261,29 @@ class DesktopPerception:
             if isinstance(raw, dict):
                 text = raw.get('text', '') or raw.get('name', '') or ''
                 control_type = raw.get('control_type', '') or raw.get('type', '') or ''
+                if not isinstance(text, str) or \
+                        not isinstance(control_type, str):
+                    self.last_error = (
+                        "UI element label unknown: non-string text/type")
+                    text = text if isinstance(text, str) else ""
+                    control_type = control_type if isinstance(
+                        control_type, str) else ""
                 bbox_data = (raw.get('bbox', None) or raw.get('bounding_box', None)
                              or raw.get('bounding_rect', None))
 
-                if bbox_data and len(bbox_data) == 4:
-                    bbox = BoundingBox(
-                        x=int(bbox_data[0]),
-                        y=int(bbox_data[1]),
-                        width=int(bbox_data[2]),
-                        height=int(bbox_data[3]),
-                    )
-                else:
-                    bbox = BoundingBox(x=0, y=0, width=0, height=0)
+                bbox = self._bbox_of(bbox_data)
 
                 return UIElement(
                     text=text,
                     control_type=control_type,
                     bbox=bbox,
-                    focused=bool(raw.get('focused', False)),
-                    enabled=bool(raw.get('enabled', True)),
+                    focused=raw.get('focused', False),
+                    enabled=self._enabled_of(raw.__contains__, raw.get),
                     automation_id=raw.get('automation_id', '') or '',
                     class_name=raw.get('class_name', '') or '',
-                    confidence=1.0,
+                    confidence=(1.0 if bbox.width > 0
+                                and bbox.height > 0
+                                else 0.0),
                     source=PerceptionSource.UIA,
                 )
 
@@ -168,30 +294,29 @@ class DesktopPerception:
 
                 bbox_data = (getattr(raw, 'bounding_box', None) or getattr(raw, 'bbox', None)
                              or getattr(raw, 'bounding_rect', None))
-                if bbox_data and len(bbox_data) == 4:
-                    bbox = BoundingBox(
-                        x=int(bbox_data[0]),
-                        y=int(bbox_data[1]),
-                        width=int(bbox_data[2]),
-                        height=int(bbox_data[3]),
-                    )
-                else:
-                    bbox = BoundingBox(x=0, y=0, width=0, height=0)
+                bbox = self._bbox_of(bbox_data)
 
                 return UIElement(
                     text=text,
                     control_type=control_type,
                     bbox=bbox,
-                    focused=bool(getattr(raw, 'focused', False)),
-                    enabled=bool(getattr(raw, 'enabled', True)),
+                    focused=getattr(raw, 'focused', False),
+                    enabled=self._enabled_of(
+                        lambda k: hasattr(raw, k),
+                        lambda k: getattr(raw, k, None)),
                     automation_id=getattr(raw, 'automation_id', '') or '',
                     class_name=getattr(raw, 'class_name', '') or '',
-                    confidence=1.0,
+                    confidence=(1.0 if bbox.width > 0
+                                and bbox.height > 0
+                                else 0.0),
                     source=PerceptionSource.UIA,
                 )
 
             return None
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"UI element convert failed: "
+                               f"{exc_note(exc)}")
+            logger.warning("desktop %s", self.last_error)
             return None
 
     def _get_window_fallback(self) -> Optional[WindowInfo]:
@@ -208,6 +333,8 @@ class DesktopPerception:
                     is_foreground=True,
                     source=PerceptionSource.PROCESS,
                 )
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"window fallback failed: "
+                               f"{exc_note(exc)}")
+            logger.warning("desktop %s", self.last_error)
         return None

@@ -5,32 +5,40 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Jarvis</title>
 <style>
-  :root{--bg:#0b0e17;--card:#141a2a;--line:#232c45;--text:#eef1ff;
-        --muted:#93a0c2;--accent:#7c6cff;--accent2:#39d0ff;--ok:#2ee6a8;
-        --warn:#ffb454;--err:#ff6473}
-  *{box-sizing:border-box} body{margin:0;background:radial-gradient(1000px 600px at 50% -10%,#1c2450,var(--bg));
-    color:var(--text);font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif}
-  main{max-width:880px;margin:0 auto;padding:28px 18px 60px}
-  header{display:flex;align-items:center;gap:20px}
+  :root{color-scheme:dark;--bg:#0b0e17;--card:#141a2a;--line:#232c45;
+        --field:#0d1222;--glow:#1c2450;--control-line:#66759c;
+        --track:#2a3352;--knob:#cdd6f4;--on-accent:#0b0e17;
+        --overlay:rgba(5,7,14,.86);
+        --text:#eef1ff;--muted:#93a0c2;--accent:#7c6cff;--accent2:#39d0ff;
+        --ok:#2ee6a8;--warn:#ffb454;--err:#ff6473}
+  *{box-sizing:border-box} body{margin:0;background:radial-gradient(1000px 600px at 50% -10%,var(--glow),var(--bg));
+    color:var(--text);font-size:.9375rem;line-height:1.5;
+    font-family:system-ui,Segoe UI,Roboto,sans-serif}
+  main{max-width:55rem;margin:0 auto;padding:28px 18px 60px}
+  header{display:flex;align-items:center;gap:20px;flex-wrap:wrap}
+  header>div{min-width:0;flex:1 1 12rem;overflow-wrap:anywhere}
   #orb{width:92px;height:92px;flex:0 0 auto}
-  h1{font-size:26px;margin:0} .sub{color:var(--muted);margin:2px 0 0}
+  h1{font-size:1.625rem;margin:0} .sub{color:var(--muted);margin:2px 0 0}
   #state{font-weight:600;color:var(--accent2);text-transform:capitalize}
   section{background:var(--card);border:1px solid var(--line);
     border-radius:18px;padding:18px;margin-top:16px;min-width:0;
     overflow-wrap:anywhere}
-  h2{font-size:15px;margin:0 0 12px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
+  h2{font-size:.9375rem;margin:0 0 12px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
   .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
   .row>*{min-width:0}
-  input,select,textarea{background:#0d1222;border:1px solid var(--line);
+  input,select,textarea{background:#0d1222;border:1px solid var(--control-line);
     color:var(--text);border-radius:12px;padding:11px 13px;font:inherit;
-    max-width:100%}
+    max-width:100%;min-height:44px}
+  input::placeholder,textarea::placeholder{color:var(--muted);opacity:1}
+  input[type="checkbox"]{width:20px;height:20px;min-height:20px;
+    accent-color:var(--accent);flex:0 0 auto}
+  input[type="range"]{accent-color:var(--accent)}
   textarea{display:block;width:100%;min-height:88px;margin:10px 0;
     resize:vertical}
-  textarea::placeholder{color:var(--muted)}
   .output{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;
     background:#0d1222;border:1px solid var(--line);border-radius:12px;
     padding:12px;margin:10px 0 0;max-height:320px;overflow:auto;
-    font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}
+    font-size:.8125rem;line-height:1.5;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
   .summary{list-style:none;margin:10px 0 0;padding:0}
   .summary li{display:flex;justify-content:space-between;gap:16px;
     padding:7px 0;border-bottom:1px solid var(--line);
@@ -38,45 +46,76 @@
   .summary li:last-child{border-bottom:0}
   .summary b{color:var(--text);font-weight:600;flex:0 0 auto}
   .summary span{text-align:right;min-width:0}
-  details{margin-top:8px} summary{cursor:pointer;color:var(--muted)}
+  details{margin-top:8px} summary{cursor:pointer;color:var(--muted);min-height:44px;
+    padding:11px 0}
   #wiring,#voiceOut,#opsOut,#importOut,#tasks,#log,#answer{
     overflow-wrap:anywhere;min-width:0}
   #voiceOut{margin-bottom:12px}
-  #cmd{flex:1;min-width:240px}
+  #cmd{flex:1;min-width:min(240px,100%)}
   button{background:linear-gradient(135deg,var(--accent),var(--accent2));
-    border:0;color:#0b0e17;border-radius:12px;padding:11px 18px;font:inherit;
-    font-weight:600;cursor:pointer}
-  button.ghost{background:#0d1222;border:1px solid var(--line);color:var(--text)}
+    border:1px solid transparent;color:var(--on-accent);border-radius:12px;
+    padding:11px 18px;font:inherit;font-weight:600;cursor:pointer;
+    min-height:44px;overflow-wrap:normal;word-break:normal}
+  button.ghost{background:#0d1222;border:1px solid var(--control-line);color:var(--text)}
   .toggle{display:flex;justify-content:space-between;align-items:center;
-    padding:10px 0;border-bottom:1px solid var(--line)}
+    padding:10px 0;border-bottom:1px solid var(--line);flex-wrap:wrap;
+    gap:8px 12px}
+  .toggle>*{min-width:0}
+  .toggle>span:first-child{flex:1 1 14rem}
+  .toggle>input,.toggle>select{flex:0 1 16rem}
   .toggle:last-child{border-bottom:0}
-  .switch{width:52px;height:30px;border-radius:999px;background:#2a3352;
+  .switch{width:52px;height:30px;border-radius:999px;background:var(--track);
+    border:1px solid var(--control-line);
     position:relative;cursor:pointer;flex:0 0 auto;transition:.2s}
-  .switch::after{content:"";position:absolute;top:3px;left:3px;width:24px;
-    height:24px;border-radius:50%;background:#cdd6f4;transition:.2s}
+  /* Invisible hit area: 44px tall target, 30px visual track. */
+  .switch::before{content:"";position:absolute;inset:-8px -4px}
+  .switch::after{content:"";position:absolute;top:2px;left:2px;width:24px;
+    height:24px;border-radius:50%;background:var(--knob);transition:.2s;
+    border:1px solid rgba(11,14,23,.55)}
   .switch.on{background:linear-gradient(135deg,var(--accent),var(--accent2))}
-  .switch.on::after{left:25px;background:white}
+  .switch.on::after{left:24px;background:white}
   .preset{padding:9px 16px;border-radius:999px}
-  .preset.active{outline:2px solid var(--accent2)}
+  .preset.active{outline:2px solid var(--accent2);outline-offset:1px;
+    box-shadow:inset 0 0 0 2px var(--card);text-decoration:underline}
   .approval{display:flex;justify-content:space-between;gap:12px;
-    align-items:center;padding:12px 0;border-bottom:1px solid var(--line)}
+    align-items:center;padding:12px 0;border-bottom:1px solid var(--line);
+    flex-wrap:wrap}
+  .approval>*{min-width:0}
+  .approval>span:first-child{flex:1 1 16rem}
+  .approval .row{flex:0 1 auto}
   .muted{color:var(--muted)} #log{white-space:pre-wrap;color:var(--muted);
     max-height:180px;overflow:auto}
-  #wizard{position:fixed;inset:0;background:rgba(5,7,14,.86);
+  #wizard{position:fixed;inset:0;background:var(--overlay);
     display:none;place-items:center;padding:18px;z-index:5}
-  #wizard .box{background:var(--card);border:1px solid var(--line);
-    border-radius:22px;padding:28px;max-width:520px;width:100%}
+  #wizard .box{background:var(--card);border:1px solid var(--control-line);
+    border-radius:22px;padding:28px;max-width:520px;width:100%;
+    max-height:calc(100dvh - 36px);overflow:auto}
   #wizard input,#wizard select{width:100%;margin:8px 0}
+  #wizard .wfield{margin:12px 0}
+  #wizard .wfield label{display:block;min-height:0;margin:0;
+    color:var(--text);font-size:.9375rem;font-weight:600}
+  #wizard .wfield input,#wizard .wfield select{margin:4px 0 0}
+  #wizard .help{color:var(--muted);margin:4px 0 10px}
+  #wizard .presetDesc{display:block;color:var(--muted);
+    font-size:.84375rem;font-weight:400}
+  #wizard input[type="radio"]{width:24px;height:24px;
+    min-height:24px;flex:0 0 auto;margin:0;accent-color:var(--accent)}
+  .wizardNav{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;
+    position:sticky;bottom:-28px;background:var(--card);
+    padding:12px 0 28px;margin-bottom:-28px}
+  .wizardNav #wnext{margin-left:auto}
   .dots{color:var(--muted);letter-spacing:.3em}
   .err{color:var(--err)} .ok{color:var(--ok)}
   #answer{white-space:pre-wrap;background:#0d1222;border:1px solid var(--line);
-    border-radius:12px;padding:12px;margin-top:10px;display:none}
+    border-radius:12px;padding:12px;margin-top:10px}
   .switch:focus-visible,button:focus-visible,input:focus-visible,
-  select:focus-visible,textarea:focus-visible,summary:focus-visible{
-    outline:2px solid var(--accent2)}
-  label{font-size:13px;color:var(--muted)}
-  button:disabled{opacity:.45;cursor:not-allowed}
-  .progress{height:14px;background:#0d1222;border:1px solid var(--line);
+  select:focus-visible,textarea:focus-visible,summary:focus-visible,
+  a:focus-visible,[tabindex]:focus-visible{
+    outline:3px solid var(--accent2);outline-offset:2px}
+  label{font-size:.8125rem;color:var(--muted);display:inline-flex;
+    align-items:center;gap:6px;min-height:44px}
+  button:disabled{opacity:.6;cursor:not-allowed}
+  .progress{height:14px;background:#0d1222;border:1px solid var(--control-line);
     border-radius:999px;overflow:hidden;margin:10px 0 6px}
   .progress>div{height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent2));
     transition:width .4s ease}
@@ -94,18 +133,20 @@
     .summary li{flex-direction:column;gap:2px}
     .summary span{text-align:left}
     input,select{flex:1 1 100%}
+  }
   .taskcard{border:1px solid var(--line);border-radius:14px;
     padding:12px 14px;margin:10px 0;background:#0d1222}
   .taskcard .goal{font-weight:600}
-  .taskcard .meta{color:var(--muted);font-size:13px}
+  .taskcard .meta{color:var(--muted);font-size:.8125rem}
   .taskcard .now{margin-top:4px}
   .taskcard .steps{list-style:none;margin:8px 0 0;padding:0;
-    font-size:13.5px}
+    font-size:.84375rem}
   .taskcard .steps li{padding:2px 0;color:var(--muted)}
   .taskcard .steps li.done{color:var(--ok)}
   .taskcard .steps li.current{color:var(--text);font-weight:600}
   .taskcard .steps li.failed{color:var(--err)}
-  .taskcard .bar{height:8px;border-radius:99px;background:#2a3352;
+  .taskcard .bar{height:10px;border-radius:99px;background:var(--track);
+    border:1px solid var(--control-line);
     margin-top:10px;overflow:hidden}
   .taskcard .bar>i{display:block;height:100%;border-radius:99px;
     background:linear-gradient(90deg,var(--accent),var(--accent2));
@@ -114,35 +155,96 @@
     animation:slide 1.4s ease-in-out infinite alternate}
   @keyframes slide{from{margin-left:0}to{margin-left:62%}}
   .taskcard .actions{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
-  .taskcard .actions button{padding:7px 14px;font-size:13.5px}
+  .taskcard .actions button{padding:7px 14px;font-size:.84375rem}
   .pill{display:inline-block;border:1px solid var(--line);
-    border-radius:99px;padding:1px 9px;font-size:12px;
+    border-radius:99px;padding:1px 9px;font-size:.75rem;
     color:var(--accent2);margin-left:6px}
   .pill.warn{color:var(--warn)} .pill.err{color:var(--err)}
   .pill.ok{color:var(--ok)}
   @media (prefers-reduced-motion: reduce){
     .taskcard .bar.indeterminate>i{animation:none;width:100%!important}
-    .taskcard .bar>i{transition:none}
+    .taskcard .bar>i,.progress>div,.switch,.switch::after{transition:none}
+    *,*::before,*::after{animation-duration:.01ms!important;
+      animation-iteration-count:1!important;
+      transition-duration:.01ms!important;scroll-behavior:auto!important}
   }
-  .skip{position:absolute;left:-9999px}.skip:focus{left:12px;top:12px;background:var(--card);color:var(--text);padding:8px;z-index:9}
+  .skip{position:absolute;left:-9999px}.skip:focus{display:inline-flex;align-items:center;left:12px;top:12px;background:var(--card);color:var(--text);padding:12px;min-height:44px;z-index:9;outline:3px solid var(--accent2)}
+
+  ::selection{background:var(--accent);color:var(--on-accent)}
+  @media (prefers-color-scheme: light){
+    :root{color-scheme:light;--bg:#eef1f9;--card:#ffffff;--line:#c6cddd;
+      --field:#e8ecf6;--glow:#dbe4ff;--control-line:#6b7690;
+      --track:#c3cbdf;--knob:#ffffff;--on-accent:#ffffff;
+      --overlay:rgba(20,26,42,.55);--text:#141a2a;--muted:#44506b;
+      --accent:#5747c9;--accent2:#006a8a;--ok:#046c4e;--warn:#7a4a00;
+      --err:#b4233a}
+    input,select,textarea,button.ghost,.output,#answer,.taskcard,
+    .progress{background:var(--field)}
+  }
+  @media (forced-colors: active){
+    body{background:Canvas;color:CanvasText}
+    section,.taskcard,#wizard .box,.wizardNav{background:Canvas;
+      border:1px solid CanvasText}
+    button{background:ButtonFace;color:ButtonText;
+      border:1px solid ButtonText}
+    button.ghost,input,select,textarea,.output,#answer{
+      background:Field;color:FieldText;border:1px solid ButtonText}
+    .switch{background:Canvas;border:2px solid ButtonText}
+    .switch::after{background:ButtonText;border-color:ButtonText}
+    .switch.on{background:Highlight}
+    .switch.on::after{background:HighlightText}
+    .progress,.taskcard .bar{background:Canvas;
+      border:1px solid CanvasText}
+    .progress>div,.taskcard .bar>i{background:Highlight;
+      forced-color-adjust:none}
+    .pill{color:CanvasText;border-color:CanvasText}
+    .muted,h2,label,summary,.taskcard .meta{color:CanvasText}
+    a{color:LinkText}
+    #orb{forced-color-adjust:none}
+    .switch:focus-visible,button:focus-visible,input:focus-visible,
+    select:focus-visible,textarea:focus-visible,summary:focus-visible,
+    a:focus-visible,[tabindex]:focus-visible{
+      outline:3px solid Highlight;outline-offset:2px}
+  }
+  .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;
+    overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+  ul.plain{list-style:none;margin:0;padding:0}
+  #answer:empty{display:none}
+  #wizard h2.wizardTitle{font-size:1.5rem;text-transform:none;
+    letter-spacing:0;color:var(--text)}
+  fieldset{border:0;margin:0;padding:0;min-width:0}
+  @media print{
+    body{background:#fff;color:#000}
+    main{max-width:none;padding:0}
+    section{background:#fff;border:1px solid #999;break-inside:avoid}
+    .muted,h2,label{color:#333}
+    button,#wizard,.skip,#orb{display:none!important}
+    input,select,textarea{background:#fff;color:#000;
+      border:1px solid #666}
+    .output,#answer,.taskcard{background:#fff;max-height:none}
+    #log{max-height:none}
+  }
 </style>
 </head>
 <body>
-<a href="#cmd" class="skip">Skip to ask Jarvis</a>
-<main>
+<a href="#cmd" class="skip" id="skipLink">Skip to ask Jarvis</a>
+<main id="main" tabindex="-1">
   <header>
-    <canvas id="orb" width="184" height="184" aria-label="Jarvis status orb"></canvas>
+    <canvas id="orb" width="184" height="184" role="img"
+      aria-label="Jarvis status orb">Jarvis status orb. The current state is shown in text beside it.</canvas>
     <div>
       <h1 id="title">Jarvis</h1>
       <p class="sub"><span id="state">idle</span> · <span id="who"></span></p>
     </div>
   </header>
   <div id="degraded" role="alert"></div>
+  <p id="srStatus" class="sr-only" role="status"></p>
+  <p id="srAlert" class="sr-only" role="alert"></p>
 
-  <section>
-    <h2>Ask Jarvis</h2>
+  <section aria-labelledby="askH">
+    <h2 id="askH">Ask Jarvis</h2>
     <div class="row">
-      <label for="cmd">Ask or tell Jarvis</label><input id="cmd" aria-label="Open Gmail, research this, organise my downloads…" placeholder="Open Gmail, research this, organise my downloads…"
+      <label for="cmd">Ask or tell Jarvis</label><input id="cmd" placeholder="Open Gmail, research this, organise my downloads…"
              autocomplete="off">
       <button id="send">Do it</button>
     </div>
@@ -150,41 +252,61 @@
     <div id="answer" aria-live="polite"></div>
   </section>
 
-  <section id="authBox" hidden>
-    <h2>Connect to Jarvis</h2>
-    <p class="muted">This Jarvis needs its API key (REMOTE_API_KEY from
-       setup). Paste it once; it stays in this browser only.</p>
+  <section id="authBox" hidden aria-labelledby="authH">
+    <h2 id="authH">Connect to Jarvis</h2>
+    <p class="muted" id="authHelp">This Jarvis needs its panel key.
+       Open the <b>.env</b> file in the Jarvis folder, find the line
+       starting <b>REMOTE_API_KEY=</b>, and paste the part after the
+       = sign. It stays in this browser session only, so a new
+       browser session asks again.</p>
     <div class="row">
       <label for="apiKey">API key</label>
       <input id="apiKey" type="password" autocomplete="off"
-             aria-label="Paste API key" placeholder="Paste API key">
+             aria-describedby="authHelp authErr" placeholder="Paste API key">
       <button id="saveKey">Connect</button>
     </div>
-    <p id="authErr" class="err"></p>
+    <p id="authErr" class="err" role="alert"></p>
   </section>
 
-  <section id="setupBox">
-    <h2>Setup checklist</h2>
-    <div id="setupList" aria-live="polite"></div>
+  <section id="setupBox" aria-labelledby="setupH">
+    <h2 id="setupH">Setup checklist</h2>
+    <div id="setupList"></div>
+    <p class="muted">Paused the setup wizard? Reopen it with
+       <b>Run setup again</b> in Settings below. Your answers so
+       far are kept for this browser session.</p>
   </section>
 
-  <section id="approvalsBox" hidden>
-    <h2>Needs your approval</h2>
-    <div id="approvals"></div>
+  <section id="approvalsBox" hidden aria-labelledby="approvalsH">
+    <h2 id="approvalsH">Needs your approval</h2>
+    <ul class="plain" id="approvals"></ul>
   </section>
 
-  <section>
-    <h2>What Jarvis may use</h2>
-    <div class="row" id="presets"></div>
-    <div id="toggles"></div>
+  <section aria-labelledby="useH">
+    <h2 id="useH">What Jarvis may use</h2>
+    <div class="row" id="presets" role="group" aria-label="Autonomy preset"></div>
+    <ul class="plain" id="toggles"></ul>
   </section>
 
-  <section>
-    <h2>Profile</h2>
+  <section aria-labelledby="settingsH">
+    <h2 id="settingsH">Settings</h2>
+    <p class="muted">Every setting here applies immediately,
+       no restart. Changes are saved to your profile.</p>
     <div class="row">
-      <label for="user_name">Your name</label><input id="user_name" aria-label="Your name" placeholder="Your name">
-      <label for="assistant_name">Assistant name</label><input id="assistant_name" aria-label="Assistant name" placeholder="Assistant name">
-      <label for="wake_phrase">Wake phrase</label><input id="wake_phrase" aria-label="Wake phrase" placeholder="Wake phrase">
+      <button id="reopenWizard" class="ghost">Run setup again</button>
+      <span class="muted">Reopens the first-run setup wizard
+        (name, how freely Jarvis may act, model provider, Chrome and
+        voice). Nothing is reset.</span>
+    </div>
+    <ul class="plain muted" id="settingsList"><li>Loading settings…</li></ul>
+    <p id="settingsMsg" role="status" class="muted"></p>
+  </section>
+
+  <section aria-labelledby="profileH">
+    <h2 id="profileH">Profile</h2>
+    <div class="row">
+      <label for="user_name">Your name</label><input id="user_name" placeholder="Your name">
+      <label for="assistant_name">Assistant name</label><input id="assistant_name" placeholder="Assistant name">
+      <label for="wake_phrase">Wake phrase</label><input id="wake_phrase" placeholder="Wake phrase">
       <label for="language">Language</label><select id="language">
         <option value="en">English</option>
         <option value="hi">Hindi</option>
@@ -198,8 +320,8 @@
        without ever seeing them.</p>
   </section>
 
-  <section>
-    <h2>Chrome profile (real Chrome only)</h2>
+  <section aria-labelledby="chromeH">
+    <h2 id="chromeH">Chrome profile (real Chrome only)</h2>
     <p class="muted">JARVIS uses your real Google Chrome and your
        real profile, never Chromium. Primary is the default. The
        dedicated JARVIS profile is an explicit fallback only and
@@ -207,68 +329,70 @@
     <div class="row">
       <label for="chromeProfileSelect">Chrome profile</label>
       <select id="chromeProfileSelect"
-              aria-label="Chrome profile"></select>
+              aria-describedby="chromeProfileStatus"></select>
       <button id="chromeProfileSave" class="ghost">Use this profile</button>
     </div>
     <p id="chromeProfileStatus" class="muted" role="status">
       Loading Chrome profiles…</p>
   </section>
 
-  <section>
-    <h2>Model providers</h2>
-    <p class="muted">Paste a free provider key once; it is stored in
-       your OS keychain, never shown again. Jarvis routes each task
-       to the best available model automatically.</p>
-    <div id="providers" class="muted">Loading providers…</div>
+  <section aria-labelledby="providersH">
+    <h2 id="providersH">Model providers</h2>
+    <p class="muted">A detected local chat model needs no key.
+       Or paste a free provider key once; it is stored in your OS
+       keychain, never shown again. Jarvis routes each task to the
+       best available model automatically. An embedding/reranker-only
+       local model helps memory but does not answer chat.</p>
+    <ul class="plain muted" id="providers"><li>Loading providers…</li></ul>
     <p id="routerMsg" role="status"></p>
   </section>
 
-  <section>
-    <h2>Standing rules</h2>
-    <div id="rules" class="muted">No standing rules. Approvals you
-      mark "Always allow" appear here and can be deleted.</div>
+  <section aria-labelledby="rulesH">
+    <h2 id="rulesH">Standing rules</h2>
+    <ul class="plain muted" id="rules"><li>No standing rules. Approvals you
+      mark "Always allow" appear here and can be deleted.</li></ul>
   </section>
 
-  <section>
-    <h2>Scheduled &amp; proactive</h2>
-    <div id="jobs" class="muted">No scheduled jobs yet.</div>
-    <div id="notifications"></div>
+  <section aria-labelledby="scheduledH">
+    <h2 id="scheduledH">Scheduled &amp; proactive</h2>
+    <ul class="plain muted" id="jobs"><li>No scheduled jobs yet.</li></ul>
+    <ul class="plain" id="notifications"></ul>
   </section>
 
-  <section>
-    <h2>Memory</h2>
+  <section aria-labelledby="memoryH">
+    <h2 id="memoryH">Memory</h2>
     <div class="row">
-      <label for="memq">Search memory</label><input id="memq" aria-label="Search what Jarvis remembers…" placeholder="Search what Jarvis remembers…"
+      <label for="memq">Search memory</label><input id="memq" placeholder="Search what Jarvis remembers…"
              autocomplete="off">
       <button id="memsearch" class="ghost">Search</button>
     </div>
-    <div id="memory" class="muted"></div>
+    <ul class="plain muted" id="memory"></ul>
     <p class="muted">Search facts, events and preferences. Every item
        can be edited or forgotten here.</p>
   </section>
 
-  <section>
-    <h2>Safety</h2>
+  <section aria-labelledby="safetyH">
+    <h2 id="safetyH">Safety</h2>
     <div class="row">
       <button id="killBtn">Kill switch: stop everything</button>
       <button id="killReset" class="ghost">Reset kill switch</button>
-      <span id="killState" class="muted"></span>
+      <span id="killState" class="muted" role="status"></span>
     </div>
     <div id="wiring" class="muted">Wiring status loading…</div>
   </section>
 
-  <section>
-    <h2>Doctor</h2>
+  <section aria-labelledby="doctorH">
+    <h2 id="doctorH">Doctor</h2>
     <p class="muted">A plain-English health check of sign-in,
        providers, Chrome, voice models, downloads and safety.
        It never shows secret values.</p>
     <div class="row">
       <button id="doctorBtn" class="ghost">Run doctor check</button>
     </div>
-    <div id="doctorOut" class="muted" aria-live="polite">
+    <div id="doctorOut" class="muted">
       Doctor has not run yet.</div>
-    <h2>What Jarvis is doing</h2>
-    <div id="progress" aria-live="polite">
+    <h2 id="progressH">What Jarvis is doing</h2>
+    <div id="progress">
       <p class="muted">Nothing running right now.</p>
     </div>
     <details>
@@ -277,41 +401,43 @@
         cursor shows where it is about to click or type. Your real
         mouse is never moved for background work. Progress below
         comes from real steps, never a guessed percentage.</p>
-      <div class="row">
+      <fieldset class="row">
+        <legend class="sr-only">Cursor display options</legend>
         <label><input type="checkbox" id="ovEnabled"> Show cursor</label>
         <label><input type="checkbox" id="ovLabels"> Labels</label>
         <label><input type="checkbox" id="ovTrail"> Trail</label>
         <label><input type="checkbox" id="ovReduced"> Reduced motion</label>
         <button class="ghost" id="ovDemo">Try the cursor demo</button>
-      </div>
+      </fieldset>
       <p id="ovStatus" class="muted" role="status"></p>
     </details>
   </section>
 
-  <section>
-    <h2>Tasks</h2>
-    <div id="tasks" class="muted">No tasks yet.</div>
+  <section aria-labelledby="tasksH">
+    <h2 id="tasksH">Tasks</h2>
+    <ul class="plain muted" id="tasks"><li>No tasks yet.</li></ul>
   </section>
 
-  <section>
-    <h2>Create scheduled job</h2>
+  <section aria-labelledby="jobH">
+    <h2 id="jobH">Create scheduled job</h2>
     <div class="row">
       <input id="jobGoal" aria-label="Goal, e.g. open gmail" placeholder="Goal, e.g. open gmail">
       <input id="jobToggle" aria-label="Toggle" placeholder="Toggle" value="browser">
       <input id="jobDaily" aria-label="Daily time HH:MM" placeholder="Daily time HH:MM">
+      <input id="jobInMinutes" aria-label="Or run once in N minutes" placeholder="Or run once in N minutes" inputmode="numeric">
       <button id="jobCreate" class="ghost">Create job</button>
     </div>
   </section>
 
-  <section>
-    <h2>Credentials &amp; sign-in</h2>
+  <section aria-labelledby="credH">
+    <h2 id="credH">Credentials &amp; sign-in</h2>
     <p class="muted">Add a login once (Gmail, Instagram, any site).
        The password is write-only: it goes to Windows Credential
        Manager, is never shown again, and JARVIS injects it only on
        that site's real origin. Existing Chrome sessions and Google
        one-click are always tried first; CAPTCHA/2FA pauses for you.</p>
     <div class="row">
-      <input id="credService" aria-label="Service"
+      <input id="credService" aria-label="Service (gmail, instagram, …)"
              placeholder="Service (gmail, instagram, …)" list="credServices">
       <datalist id="credServices">
         <option value="gmail"></option><option value="instagram"></option>
@@ -319,21 +445,21 @@
         <option value="github"></option>
       </datalist>
       <input id="credUser" aria-label="Username" placeholder="Username">
-      <input id="credOrigin" aria-label="Site origin"
+      <input id="credOrigin" aria-label="Site origin (auto for known services)"
              placeholder="Site origin (auto for known services)">
-      <input id="credLabel" aria-label="Label"
+      <input id="credLabel" aria-label="Label (e.g. personal)"
              placeholder="Label (e.g. personal)">
       <input id="credSecret" type="password" autocomplete="new-password"
-             aria-label="Password" placeholder="Password (write-only)">
+             aria-label="Password (write-only)" placeholder="Password (write-only)">
       <button id="credAdd" class="ghost">Save credential</button>
     </div>
-    <div id="credentials" class="muted"></div>
+    <ul class="plain muted" id="credentials"></ul>
     <p id="signinOut" role="status" class="muted"></p>
   </section>
 
-  <section>
-    <h2>Memory import</h2>
-    <textarea id="importText" rows="4" aria-label="Memory export to import"
+  <section aria-labelledby="importH">
+    <h2 id="importH">Memory import</h2>
+    <textarea id="importText" rows="4" aria-label="Paste a ChatGPT/Gemini/Muse export"
       placeholder="Paste a ChatGPT/Gemini/Muse export"></textarea>
     <div class="row">
       <input id="importFile" aria-label="Filename" placeholder="Filename" value="export.json">
@@ -342,8 +468,8 @@
     <div id="importOut" class="muted"></div>
   </section>
 
-  <section>
-    <h2>Escalation, cloud, repair</h2>
+  <section aria-labelledby="opsH">
+    <h2 id="opsH">Escalation, cloud, repair</h2>
     <div class="row">
       <input id="escGoal" aria-label="Hard goal for big-AI CLI handoff" placeholder="Hard goal for big-AI CLI handoff">
       <button id="escRun" class="ghost">Run escalation</button>
@@ -362,10 +488,10 @@
     <div id="opsOut" class="muted"></div>
   </section>
 
-  <section>
-    <h2>Voice</h2>
+  <section aria-labelledby="voiceH">
+    <h2 id="voiceH">Voice</h2>
     <div id="voiceOut" class="muted">Voice status loading…</div>
-    <div id="downloadOut" aria-live="polite"></div>
+    <div id="downloadOut"></div>
     <div class="row">
       <button id="voiceDownload" class="ghost">Download voice models</button>
       <button id="voiceCancel" class="ghost" hidden>Cancel download</button>
@@ -374,16 +500,16 @@
       <button id="voiceStop" class="ghost">Stop listening</button>
     </div>
     <div class="row">
-      <select id="voicePick" aria-label="Speaking voice"></select>
-      <label>Speed <input id="voiceSpeed" type="range" min="0.5" max="1.5" step="0.05" value="0.95"></label>
-      <label>Volume <input id="voiceVolume" type="range" min="0" max="1" step="0.05" value="1"></label>
+      <label for="voicePick">Speaking voice</label><select id="voicePick"></select>
+      <label for="voiceSpeed">Speed <input id="voiceSpeed" type="range" min="0.5" max="1.5" step="0.05" value="0.95"></label>
+      <label for="voiceVolume">Volume <input id="voiceVolume" type="range" min="0" max="1" step="0.05" value="1"></label>
       <button id="voicePreview" class="ghost">Preview voice</button>
       <button id="voiceSave" class="ghost">Save voice</button>
     </div>
   </section>
 
-  <section>
-    <h2>Profiles</h2>
+  <section aria-labelledby="profilesH">
+    <h2 id="profilesH">Profiles</h2>
     <div id="profiles" class="muted"></div>
     <div class="row">
       <button id="profileExport" class="ghost">Export profile</button>
@@ -391,17 +517,19 @@
       <button id="profileSwitch" class="ghost">Switch profile</button>
     </div>
     <textarea id="profileImportText" rows="3"
-      aria-label="Exported profile to import"
+      aria-label="Paste exported profile to import"
       placeholder="Paste exported profile to import"></textarea>
     <button id="profileImport" class="ghost">Import profile</button>
   </section>
 </main>
 
-<div id="wizard"><div class="box" role="dialog" aria-modal="true" aria-label="Jarvis onboarding">
-  <p class="dots" id="wdots">● ○ ○ ○ ○</p>
+<div id="wizard"><div class="box" id="wizardBox" tabindex="-1" role="dialog" aria-modal="true" aria-label="Jarvis onboarding">
+  <p class="dots" id="wdots" aria-hidden="true">● ○ ○ ○ ○ ○</p>
+  <p class="sr-only" id="wstepText" role="status"></p>
   <div id="wbody"></div>
-  <div class="row" style="margin-top:16px;justify-content:space-between">
+  <div class="wizardNav">
     <button class="ghost" id="wback">Back</button>
+    <button class="ghost" id="wskip">Do this later</button>
     <button id="wnext">Continue</button>
   </div>
 </div></div>
@@ -409,13 +537,289 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-let key = sessionStorage.getItem("jarvis_api_key") || "";
-localStorage.removeItem("jarvis_api_key"); // never persist the key
+// Storage access itself can throw (blocked cookies, sandboxed
+// frame); a bare top-level read would kill the whole panel
+// script, so every access goes through these guards.
+function _storageGet(store, name) {
+  try { return window[store].getItem(name); } catch (e) { return null; }
+}
+function _storageSet(store, name, value) {
+  try { window[store].setItem(name, value); return true; }
+  catch (e) { return false; }
+}
+function _storageRemove(store, name) {
+  try { window[store].removeItem(name); } catch (e) { /* already gone */ }
+}
+let key = _storageGet("sessionStorage", "jarvis_api_key") || "";
+_storageRemove("localStorage", "jarvis_api_key"); // never persist the key
 const esc = v => String(v ?? "").replace(/[&<>"']/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+// Numeric slots are still untrusted API data: coerce to a finite
+// number (or fallback) before interpolating into innerHTML, so a
+// string smuggled into a numeric field cannot become markup.
+// Strict truthiness: only a real boolean true is on/done/ready.
+// A "false" string, 1, or a missing field from a malformed or
+// older payload must never render as enabled/done/safe.
+const isTrue = v => v === true;
+// List fields are untrusted too: a null/object/string where an
+// array belongs must render as empty, not crash the refresh.
+const arr = v => Array.isArray(v) ? v : [];
+// Own-property label lookup: "__proto__"/"constructor" as a
+// status must fall back, never leak Object members into markup.
+const own = (map, k, fallback) =>
+  Object.prototype.hasOwnProperty.call(map, k) ? map[k] : fallback;
+const num = (v, fallback = 0) => {
+  // null/undefined/bool/"" are "unknown", not 0: Number(null) is 0,
+  // which turned a null progress fraction into a fake 0% bar.
+  // Strict: "5"/[5]/{valueOf} are not measurements.
+  return typeof v === "number" && Number.isFinite(v)
+    ? v : fallback;
+};
+
+/* --- render economy: polls must not rebuild unchanged DOM ---
+   Progress/ops/refresh re-render on a timer. Rebuilding innerHTML
+   for an identical payload wastes layout work and destroys focus,
+   text selection and scroll inside the region, then rebinds every
+   handler. setHTML compares the rendered string first (elapsed
+   time is part of that string, so a ticking clock still updates),
+   and when the HTML really changed it restores focus (matched by
+   id or data-* identity), in-progress input value/selection and
+   scroll after the rebuild. Lists that can grow without bound are
+   capped with an honest "Showing X of Y" note; pending approvals
+   are the exception and always render in full. */
+const RENDER_CAPS = {progressTasks: 20, progressSteps: 30,
+  tasks: 50, notifications: 50, jobs: 50, memory: 50, rules: 50,
+  credentials: 50, degraded: 20, setup: 50, presets: 50,
+  toggles: 100, settings: 250, providers: 100, doctorChecks: 100,
+  downloadModels: 50, chromeProfiles: 100, voiceCatalog: 100,
+  summaryRows: 100, choices: 100, joinedNames: 20, jsonChars: 20000,
+  evidenceChars: 500, textChars: 1000, goalChars: 300};
+const _renderCache = new WeakMap();
+function capNote(shown, total, noun) {
+  return total > shown
+    ? `<p class="muted">Showing ${num(shown)} of ${num(total)} ${esc(noun)}.</p>`
+    : "";
+}
+function capNoteLi(shown, total, noun) {
+  const note = capNote(shown, total, noun);
+  return note ? `<li>${note}</li>` : "";
+}
+function clipText(value, max) {
+  const text = typeof value === "string" ? value
+    : typeof value === "number" && Number.isFinite(value)
+      ? String(value)
+      : value == null ? "" : "unknown";
+  return text.length > max ? text.slice(0, max) + "…" : text;
+}
+function capJoin(list, max) {
+  const items = arr(list);
+  return items.slice(0, max).join(", ")
+    + (items.length > max ? `, +${items.length - max} more` : "");
+}
+/* --- keyboard/focus discipline ---
+   A rebuilt list must never drop focus to <body> (the next Tab
+   would restart at the skip link): exact identity first, then
+   the control now at the same tab position, then the region
+   itself, then the next visible control after a hidden/empty
+   region.  Custom switches and plain-Enter submits ignore key
+   repeat, modifier combos and IME composition, so holding Space
+   or pressing Ctrl+Enter while typing cannot fire an action. */
+const _FOCUSABLE = "a[href],button,input,select,textarea,summary,"
+  + "[tabindex],[contenteditable]";
+function _isShown(el) {
+  for (let n = el; n; n = n.parentElement) {
+    if (n.hidden) return false;
+    if (typeof getComputedStyle === "function") {
+      const st = getComputedStyle(n);
+      if (st.display === "none" || st.visibility === "hidden")
+        return false;
+    }
+  }
+  return true;
+}
+function _isTabbable(el) {
+  if (!el || el.disabled || typeof el.focus !== "function")
+    return false;
+  if (el.tagName === "INPUT" && el.type === "hidden") return false;
+  const ti = el.getAttribute ? el.getAttribute("tabindex") : null;
+  if (ti != null && Number(ti) < 0) return false;
+  return _isShown(el);
+}
+function _focusablesIn(box) {
+  if (!box || !box.querySelectorAll) return [];
+  const els = [...box.querySelectorAll(_FOCUSABLE)]
+    .filter(_isTabbable);
+  // A radio group is one tab stop: the checked radio (or the
+  // first, when none is checked), never every radio.
+  return els.filter(el => {
+    if (el.tagName !== "INPUT" || el.type !== "radio") return true;
+    const group = els.filter(c => c.tagName === "INPUT"
+      && c.type === "radio" && c.name === el.name);
+    const checked = group.find(c => c.checked);
+    return checked ? el === checked : el === group[0];
+  });
+}
+function _focusSnapshot(box) {
+  const el = document.activeElement;
+  if (!el || el === document.body || !box.contains(el)) return null;
+  const editable = el.tagName === "INPUT" || el.tagName === "TEXTAREA";
+  const checkable = editable
+    && (el.type === "checkbox" || el.type === "radio");
+  let selStart = null, selEnd = null;
+  try {
+    if (editable && !checkable) {
+      selStart = el.selectionStart; selEnd = el.selectionEnd; }
+  } catch (e) { /* some input types expose no selection range */ }
+  const parent = el.parentElement;
+  return {id: el.id || "", tag: el.tagName,
+    data: {...(el.dataset || {})},
+    index: _focusablesIn(box).indexOf(el),
+    value: (editable && !checkable && el.type !== "file")
+        || el.tagName === "SELECT" ? el.value : undefined,
+    checked: checkable ? !!el.checked : undefined,
+    detailsOpen: el.tagName === "SUMMARY" && parent
+        && parent.tagName === "DETAILS" ? !!parent.open : undefined,
+    selStart, selEnd};
+}
+function _restoreFocus(box, snap) {
+  if (!snap) return;
+  let el = snap.id && box.querySelector
+    ? box.querySelector("#" + CSS.escape(snap.id)) : null;
+  if (!el && snap.id && box.id === snap.id) el = box;
+  if (!el) {
+    const keys = Object.keys(snap.data);
+    if (keys.length) el = [...box.querySelectorAll("*")].find(c =>
+      c.tagName === snap.tag && c.dataset
+      && keys.every(k => c.dataset[k] === snap.data[k]));
+  }
+  if (el && !_isTabbable(el) && el !== box) el = null;
+  if (!el) {
+    // The focused control is gone (approval decided, job
+    // cancelled, item forgotten, pause became resume): land on
+    // the control that took its tab position, clamped to the
+    // list, instead of losing the user's place entirely.
+    const els = _focusablesIn(box);
+    if (els.length)
+      el = els[Math.min(Math.max(snap.index, 0), els.length - 1)];
+  }
+  if (!el && _isShown(box) && typeof box.focus === "function") {
+    if (box.setAttribute && box.getAttribute
+        && box.getAttribute("tabindex") == null)
+      box.setAttribute("tabindex", "-1");
+    el = box;
+  }
+  if (!el && document.querySelectorAll) {
+    // Region emptied and hidden (last approval decided): move
+    // to the next visible control after it in tab order.
+    const all = [...document.querySelectorAll(_FOCUSABLE)]
+      .filter(_isTabbable);
+    el = all.find(c => box.compareDocumentPosition
+      && (box.compareDocumentPosition(c)
+          & Node.DOCUMENT_POSITION_FOLLOWING)) || all[0] || null;
+  }
+  if (!el || typeof el.focus !== "function") return;
+  if (snap.value !== undefined && el.tagName === snap.tag
+      && (snap.value !== "" || el.tagName !== "SELECT")
+      && "value" in el && el.value !== snap.value) {
+    // A select only takes a value it still offers; an input
+    // keeps the in-progress text the user was typing.
+    if (el.tagName !== "SELECT" || !el.options
+        || [...el.options].some(o => o.value === snap.value))
+      el.value = snap.value;
+  }
+  if (snap.checked !== undefined && el.tagName === snap.tag
+      && "checked" in el)
+    el.checked = snap.checked;
+  if (snap.detailsOpen !== undefined && el.parentElement
+      && el.parentElement.tagName === "DETAILS")
+    el.parentElement.open = snap.detailsOpen;
+  el.focus({preventScroll: true});
+  try {
+    if (snap.selStart != null && el.setSelectionRange)
+      el.setSelectionRange(snap.selStart, snap.selEnd);
+  } catch (e) { /* number inputs have no selection range */ }
+}
+function _restoreFocusIfLost(el, wasFocused) {
+  // Disabling/hiding the focused control drops focus to <body>
+  // in browsers; re-enabling it does not bring focus back.
+  if (wasFocused && el && !el.disabled && !el.hidden
+      && (!document.activeElement
+          || document.activeElement === document.body))
+    el.focus({preventScroll: true});
+}
+function _plainEnter(e) {
+  return e.key === "Enter" && !e.repeat && !e.isComposing
+    && e.keyCode !== 229
+    && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+}
+function _switchKeydown(activate) {
+  return e => {
+    if (e.repeat || e.isComposing
+        || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
+      e.preventDefault(); activate();
+    }
+  };
+}
+function setHTML(box, html, onRender) {
+  if (!box || _renderCache.get(box) === html) return false;
+  const snap = _focusSnapshot(box);
+  const top = box.scrollTop, left = box.scrollLeft;
+  box.innerHTML = html;
+  _renderCache.set(box, html);
+  try {
+    if (onRender) onRender();
+  } finally {
+    if (top) box.scrollTop = top;
+    if (left) box.scrollLeft = left;
+    _restoreFocus(box, snap);
+  }
+  return true;
+}
+function setText(el, text) {
+  if (el && el.textContent !== text) el.textContent = text;
+}
+// Single-flight for user actions: a second click while the first
+// is still in flight (slow daemon, double-tap) must not create a
+// duplicate job/credential/save. The guard lives in the closure,
+// so re-rendered list buttons each get their own.
+function once(fn) {
+  let busy = false;
+  return async (...args) => {
+    if (busy) return;
+    busy = true;
+    try { return await fn(...args); } finally { busy = false; }
+  };
+}
+/* --- announcements: polled regions are NOT live regions ---
+   Progress/download/setup/doctor re-render on timers; putting
+   aria-live on those containers made a screen reader re-read
+   whole cards (elapsed clocks, byte counts) every poll. Instead
+   one polite status + one assertive alert announcer speak only
+   meaningful transitions: a new approval, a task reaching an
+   attention/terminal state, a download finishing/failing, and
+   the result of an action the user just took. Errors from a
+   direct action are assertive; background transitions polite. */
+function announce(msg, assertive) {
+  const el = $(assertive ? "srAlert" : "srStatus");
+  if (!el || !msg) return;
+  el.textContent = "";
+  // Clear first (next frame) so repeating the same message is
+  // announced again instead of being swallowed as no change.
+  requestAnimationFrame(() => { el.textContent = String(msg); });
+}
+
 async function api(path, opts = {}) {
+  const {timeoutMs, ...rest} = opts;
+  // Poll/read GETs pass timeoutMs so a hung request cannot stall
+  // a single-flight poller (or a busy-guarded action) forever.
+  // Long actions (command, doctor, escalation) pass none.
+  const signal = timeoutMs && typeof AbortSignal !== "undefined"
+      && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs)
+    : rest.signal;
   const r = await fetch(path, {headers: {"Content-Type": "application/json",
-    ...(key ? {"X-API-Key": key} : {})}, ...opts});
+    ...(key ? {"X-API-Key": key} : {})}, ...rest,
+    ...(signal ? {signal} : {})});
   if (!r.ok) {
     let detail = "";
     try { detail = (await r.json()).detail || ""; } catch (e) {}
@@ -423,22 +827,132 @@ async function api(path, opts = {}) {
     err.status = r.status;
     throw err;
   }
-  return r.json();
+  // An empty 200 body is a success with no payload, not a parse
+  // failure that looks like the action failed. A non-JSON body
+  // (proxy/error page) stays an honest failure.
+  const text = await r.text();
+  if (!text) return {};
+  try { return JSON.parse(text); } catch (e) {
+    const err = new Error(path + " -> non-JSON response");
+    err.status = r.status;
+    throw err;
+  }
 }
-let profile = null, orbState = "idle";
+let profile = null, orbState = "idle", orbVisible = true;
+let _seenApprovals = null, _seenNotifications = null;
+
+/* --- polling discipline: one shared helper for every poll ---
+   A slow endpoint cannot stack overlapping requests, nothing
+   polls while the tab is hidden, consecutive failures back off
+   exponentially (capped at 30s, reset on success), and returning
+   to visible refreshes each active poller exactly once.
+   fn result: undefined/true = success, reschedule at interval;
+   a number = success, reschedule after that many ms; null =
+   success, stop until kicked again; false or throw = failure.
+   A kick during an in-flight run coalesces into one rerun. */
+/* poller:start */
+const pollers = new Set();
+const visibleOnce = [];
+function onVisibleOnce(fn) { visibleOnce.push(fn); }
+function makePoller(intervalMs, fn) {
+  const p = {active: false, inFlight: false, queued: false,
+             failures: 0, timer: null};
+  const clearTimer = () => { if (p.timer != null) {
+    clearTimeout(p.timer); p.timer = null; } };
+  // A numeric result / requested delay is bounded: NaN, 0 or a
+  // negative would busy-loop, an unbounded one would stall.
+  const _boundDelay = delay => {
+    const d = typeof delay === "number" && Number.isFinite(delay)
+      ? delay : intervalMs;
+    return Math.max(250, Math.min(30000, d));
+  };
+  const schedule = delay => {
+    clearTimer();
+    if (!p.active || document.hidden) return; // visibility kicks
+    p.timer = setTimeout(run, _boundDelay(delay));
+  };
+  async function run() {
+    p.timer = null;
+    if (!p.active || document.hidden) return;
+    if (p.inFlight) { p.queued = true; return; }
+    p.inFlight = true;
+    let result, failed = false;
+    try { result = await fn(); if (result === false) failed = true; }
+    catch (e) { failed = true; }
+    p.inFlight = false;
+    if (!p.active) { p.queued = false; return; }
+    if (p.queued) { // one coalesced rerun, never a burst
+      p.queued = false;
+      if (!failed) p.failures = 0;
+      run();
+      return;
+    }
+    if (failed) {
+      p.failures += 1;
+      schedule(Math.min(30000, intervalMs * 2 ** p.failures));
+    } else {
+      p.failures = 0;
+      if (result === null) { p.active = false; return; }
+      schedule(typeof result === "number" ? result : intervalMs);
+    }
+  }
+  p.kick = () => { // run now, or once more after the in-flight run
+    p.active = true;
+    if (document.hidden) return; // return-to-visible kicks actives
+    if (p.inFlight) { p.queued = true; return; }
+    clearTimer(); run();
+  };
+  p.schedule = delay => { // run after delay, replacing any pending
+    p.active = true;
+    if (p.inFlight) { p.queued = true; return; }
+    schedule(delay);
+  };
+  p.stop = () => { p.active = false; p.queued = false; clearTimer(); };
+  pollers.add(p);
+  return p;
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    for (const p of pollers) if (p.timer != null) {
+      clearTimeout(p.timer); p.timer = null; }
+    return;
+  }
+  for (const p of pollers) if (p.active) p.kick();
+  for (const fn of visibleOnce.splice(0)) fn();
+});
+/* poller:end */
 
 /* --- orb: one canvas, shader-like radial glow, state-driven --- */
 const ctx = $("orb").getContext("2d");
 const COLORS = {idle:["#7c6cff","#39d0ff"], listening:["#2ee6a8","#39d0ff"],
   thinking:["#7c6cff","#ff6ce0"], acting:["#39d0ff","#2ee6a8"],
   waiting:["#ffb454","#ff6473"], error:["#ff6473","#ffb454"],
-  offline:["#556","#334"]};
-function drawOrb(t) {
-  const [a, b] = COLORS[orbState] || COLORS.idle;
-  const speed = {idle:.001, listening:.004, thinking:.006, acting:.005,
-                 waiting:.002, error:.008, offline:0}[orbState] ?? .001;
-  const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const pulse = reduced ? 1
+  offline:["#556","#334"], background_busy:["#39d0ff","#7c6cff"],
+  paused:["#ffb454","#7c6cff"], unknown:["#888","#555"]};
+let orbRaf = null, orbTimer = null;
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+function stopOrbLoop() {
+  if (orbRaf != null) cancelAnimationFrame(orbRaf);
+  if (orbTimer != null) clearTimeout(orbTimer);
+  orbRaf = orbTimer = null;
+}
+function setOrbVisible(v) {
+  // ui.orb_always_visible: the panel orb honours it live.
+  // Missing defaults to visible; only a real true (or absent
+  // field) shows it -- corrupt 0/1/"true" never reads as on.
+  const visible = v === true || v == null;
+  if (visible === orbVisible) return;
+  orbVisible = visible;
+  $("orb").style.display = orbVisible ? "" : "none";
+  if (orbVisible) kickOrb(); else stopOrbLoop();
+}
+function paintOrb(t) {
+  const [a, b] = own(COLORS, orbState, COLORS.unknown);
+  const speed = own({idle:.001, listening:.004, thinking:.006, acting:.005,
+                 waiting:.002, error:.008, offline:0,
+                 background_busy:.003, paused:0, unknown:0},
+                orbState, 0);
+  const pulse = reducedMotion.matches ? 1
     : 1 + Math.sin(t * speed * 6.28) * (orbState === "idle" ? .04 : .1);
   ctx.clearRect(0, 0, 184, 184);
   for (let i = 3; i >= 0; i--) {
@@ -450,195 +964,581 @@ function drawOrb(t) {
     ctx.beginPath(); ctx.arc(92, 92, r, 0, 6.29); ctx.fill();
   }
   ctx.globalAlpha = 1;
-  requestAnimationFrame(drawOrb);
 }
-requestAnimationFrame(drawOrb);
+function scheduleOrb() {
+  if (!orbVisible || document.hidden ||
+      orbRaf != null || orbTimer != null) return;
+  orbRaf = requestAnimationFrame(orbFrame);
+}
+function kickOrb() { stopOrbLoop(); scheduleOrb(); } // prompt redraw
+function orbFrame(t) {
+  orbRaf = null;
+  if (!orbVisible || document.hidden) return; // loop fully stops
+  paintOrb(t);
+  // Reduced motion and offline are static: one draw per state
+  // change (setState/setOrbVisible/visibility kick), no loop.
+  if (reducedMotion.matches || orbState === "offline") return;
+  if (orbState === "idle") { // gentle pulse needs ~9fps, not 60
+    orbTimer = setTimeout(() => { orbTimer = null; scheduleOrb(); }, 100);
+  } else scheduleOrb(); // active states stay smooth
+}
+if (reducedMotion.addEventListener)
+  reducedMotion.addEventListener("change", kickOrb);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopOrbLoop(); else scheduleOrb();
+});
+scheduleOrb();
 
-function setState(s) { orbState = s; $("state").textContent = s; }
-function log(msg) { $("log").textContent = msg; }
+function setState(s) {
+  if (typeof s !== "string" || !s) s = "unknown";
+  const changed = s !== orbState;
+  orbState = s; setText($("state"), s);
+  $("orb").setAttribute("aria-label", "Jarvis status: " + s);
+  if (changed) kickOrb();
+}
+function log(msg) { setText($("log"), msg); }
+$("skipLink").addEventListener("click", e => {
+  e.preventDefault(); $("cmd").focus();
+});
 
+const _decidingApprovals = new Set();
+let _refreshSeq = 0;
 async function refresh() {
-  profile = await api("/api/panel/profile");
-  $("title").textContent = profile.assistant_name;
-  $("who").textContent = profile.user_name ? "for " + profile.user_name : "";
+  // Overlapping refreshes (action + poll + reconnect) must not
+  // let a slower older response overwrite a newer one: each
+  // run checks its sequence after every await and abandons
+  // rendering once superseded. Section failures are isolated:
+  // one failing endpoint neither kills the rest of the panel
+  // nor renders as "none/ready".
+  const seq = ++_refreshSeq;
+  const stale = () => seq !== _refreshSeq;
+  profile = await api("/api/panel/profile", {timeoutMs: 15000});
+  if (stale()) return;
+  if (!profile || typeof profile !== "object") profile = {};
+  setText($("title"),
+    typeof profile.assistant_name === "string" && profile.assistant_name
+      ? profile.assistant_name : "Jarvis");
+  if (profile.assistant_name) document.title = profile.assistant_name;
+  setText($("who"), profile.user_name
+    && profile.user_name !== "default"
+    ? "for " + profile.user_name : "");
   setState(profile.orb_state);
-  $("degraded").innerHTML = (profile.degraded_notices||[]).map(
-    n => `<section><p class="err">${esc(n)}</p></section>`).join("");
-  for (const f of ["user_name","assistant_name","wake_phrase","language"])
-    $(f).value = profile[f];
-  $("presets").innerHTML = profile.presets.map(p =>
-    `<button class="preset ghost ${p===profile.autonomy_preset?"active":""}"
-       data-preset="${esc(p)}">${esc(p)}</button>`).join("");
-  document.querySelectorAll("[data-preset]").forEach(el =>
-    el.onclick = async () => { await api("/api/panel/preset",
-      {method:"POST", body: JSON.stringify({preset: el.dataset.preset})});
-      refresh(); });
-  $("toggles").innerHTML = profile.toggles.map(t =>
-    `<div class="toggle"><span>${esc(t.label)}
-       <span class="muted">level ${esc(t.level)}/3</span></span>
-     <span class="switch ${t.enabled?"on":""}" data-toggle="${esc(t.key)}"
-       role="switch" tabindex="0" aria-label="${esc(t.label)}"
-       aria-checked="${t.enabled}"></span></div>`).join("");
-  document.querySelectorAll("[data-toggle]").forEach(el =>
-    el.onclick = async () => {
-      const on = !el.classList.contains("on");
-      await api("/api/panel/toggles/" + el.dataset.toggle,
-        {method:"POST", body: JSON.stringify({enabled: on})});
-      refresh(); });
+  const notices = arr(profile.degraded_notices);
+  setHTML($("degraded"),
+    notices.slice(0, RENDER_CAPS.degraded).map(
+      n => `<p class="err">${esc(clipText(n,
+        RENDER_CAPS.textChars))}</p>`).join("")
+    + (notices.length > RENDER_CAPS.degraded
+        ? capNote(RENDER_CAPS.degraded,
+            notices.length, "notices") : ""));
+  for (const f of ["user_name","assistant_name","wake_phrase","language"]) {
+    // Never clobber a profile field the user is editing.
+    const el = $(f);
+    if (document.activeElement !== el
+        && el.value !== String(profile[f] ?? ""))
+      el.value = String(profile[f] ?? "");
+  }
+  profile.presets = arr(profile.presets);
+  setHTML($("presets"),
+    profile.presets.slice(0, RENDER_CAPS.presets).map(p =>
+      `<button class="preset ghost ${p===profile.autonomy_preset?"active":""}"
+         data-preset="${esc(p)}"
+         aria-pressed="${p===profile.autonomy_preset}">${esc(p)}</button>`).join("")
+    + capNote(Math.min(profile.presets.length, RENDER_CAPS.presets),
+        profile.presets.length, "presets"),
+    () => $("presets").querySelectorAll("[data-preset]").forEach(el =>
+      el.onclick = once(async () => { try {
+          await api("/api/panel/preset",
+            {method:"POST", body: JSON.stringify({preset: el.dataset.preset})});
+          await refresh().catch(() => {});
+        } catch (e) { announce("Preset not saved: " + e.message, true); } })));
+  // Normalise enabled to a real boolean at ingestion so a
+  // "false" string can never render as on (markup or aria).
+  profile.toggles = arr(profile.toggles)
+    .map(t => t && typeof t === "object" ? t : {})
+    .map(t => ({...t, enabled: t.enabled === true}));
+  setHTML($("toggles"),
+    profile.toggles.slice(0, RENDER_CAPS.toggles).map(t =>
+      `<li class="toggle"><span>${esc(t.label)}
+         <span class="muted">level ${esc(t.level)}/3</span></span>
+       <span class="switch ${t.enabled?"on":""}" data-toggle="${esc(t.key)}"
+         role="switch" tabindex="0"
+         aria-label="${esc(t.label)}, level ${esc(t.level)} of 3"
+         aria-checked="${!!t.enabled}"></span></li>`).join("")
+    + capNoteLi(Math.min(profile.toggles.length, RENDER_CAPS.toggles),
+        profile.toggles.length, "toggles"),
+    () => $("toggles").querySelectorAll("[data-toggle]").forEach(el => {
+      let busy = false;
+      el.onclick = async () => {
+        if (busy) return; busy = true;
+        const on = !el.classList.contains("on");
+        el.classList.toggle("on", on);
+        el.setAttribute("aria-checked", String(on));
+        try {
+          await api("/api/panel/toggles/"
+            + encodeURIComponent(el.dataset.toggle),
+            {method:"POST", body: JSON.stringify({enabled: on})});
+          await refresh().catch(() => {});
+        } catch (e) {
+          el.classList.toggle("on", !on);
+          el.setAttribute("aria-checked", String(!on));
+          announce("Toggle not saved: " + e.message, true);
+        } finally { busy = false; }
+      };
+      el.onkeydown = _switchKeydown(() => el.click());
+    }));
   try {
-    const {setup} = await api("/api/panel/setup");
-    $("setupList").innerHTML = setup.items.map(i =>
-      `<div class="toggle"><span>${i.done ? "Done" : "Todo"}:
-       <b>${esc(i.label)}</b>
-       <span class="muted">${esc(i.next)}</span></span></div>`).join("");
-    $("setupBox").hidden = setup.ready;
-  } catch (e) { $("setupBox").hidden = true; }
-  const {approvals} = await api("/api/panel/approvals");
+    let {setup} = await api("/api/panel/setup", {timeoutMs: 15000});
+    if (stale()) return;
+    setup = setup && typeof setup === "object" ? setup : {};
+    setup.items = arr(setup.items);
+    setHTML($("setupList"),
+      '<ul class="plain">' + setup.items.slice(0, RENDER_CAPS.setup).map(i =>
+        `<li class="toggle"><span>${isTrue(i.done) ? "Done" : "Todo"}:
+         <b>${esc(i.label)}</b>
+         <span class="muted">${esc(i.next)}</span></span></li>`).join("")
+      + "</ul>"
+      + capNote(Math.min(setup.items.length, RENDER_CAPS.setup),
+          setup.items.length, "setup items"));
+    // Ready hides the box, unless a non-blocking warning
+    // (e.g. broken cloud config beside a working local
+    // model) must stay visible and named.
+    $("setupBox").hidden = isTrue(setup.ready)
+      && !arr(setup.warnings).length;
+  } catch (e) {
+    if (stale()) return;
+    // Unknown is not ready: keep the checklist visible and say
+    // it could not be checked instead of hiding it as done.
+    $("setupBox").hidden = false;
+    setHTML($("setupList"),
+      '<p class="err">Setup checklist unavailable: '
+      + esc(e.message) + "</p>");
+  }
+  try {
+  let {approvals} = await api("/api/panel/approvals",
+    {timeoutMs: 15000});
+  if (stale()) return;
+  approvals = arr(approvals).filter(
+    a => a && typeof a === "object");
   $("approvalsBox").hidden = !approvals.length;
+  const approvalIds = approvals.map(a => String(a.id));
+  if (approvals.length && (_seenApprovals === null
+      || approvalIds.some(id => !_seenApprovals.has(id))))
+    announce(approvals.length === 1
+      ? "1 approval waiting for your decision."
+      : approvals.length + " approvals waiting for your decision.");
+  _seenApprovals = new Set(approvalIds);
   if (approvals.length) setState("waiting");
-  $("approvals").innerHTML = approvals.map(a =>
-    `<div class="approval"><span><b>${esc(a.action)}</b>
-       <span class="muted">${esc(a.detail || a.toggle)}${a.amount ? " · amount " + esc(a.amount) : ""}</span></span>
+  // Approvals are never capped or clipped: every pending approval
+  // stays visible and actionable, however many there are.
+  setHTML($("approvals"), approvals.map(a =>
+    `<li class="approval"><span><b>${esc(a.action)}</b>
+       <span class="muted">${esc(a.detail || a.toggle)}${a.amount != null && a.amount !== "" ? " · amount " + esc(a.amount) : ""}</span></span>
      <span class="row">
-       <button data-decide="once" data-id="${esc(a.id)}">Approve once</button>
-       <button class="ghost" data-decide="always" data-id="${esc(a.id)}">Always allow</button>
-       <button class="ghost" data-decide="deny" data-id="${esc(a.id)}">Deny</button>
-     </span></div>`).join("");
-  document.querySelectorAll("[data-decide]").forEach(el =>
-    el.onclick = async () => {
-      await api(`/api/panel/approvals/${el.dataset.id}/decide`,
-        {method:"POST", body: JSON.stringify({decision: el.dataset.decide})});
-      refresh(); });
-  const {jobs} = await api("/api/panel/jobs");
-  const active = jobs.filter(j => j.status === "active" || j.status === "done");
-  $("jobs").innerHTML = active.length ? active.map(j =>
-    `<div class="toggle"><span>${esc(j.goal)}
-       <span class="muted">${esc(j.kind)}${j.daily_time ? " " + esc(j.daily_time) : ""} · ${esc(j.status)}</span></span>
-     <button class="ghost" data-cancel-job="${esc(j.id)}">Cancel</button></div>`
-    ).join("") : "No scheduled jobs yet.";
-  document.querySelectorAll("[data-cancel-job]").forEach(el =>
-    el.onclick = async () => {
-      await api("/api/panel/jobs/" + el.dataset.cancelJob,
-        {method: "DELETE"}); refresh(); });
-  const {notifications} = await api("/api/panel/notifications");
-  $("notifications").innerHTML = notifications.filter(n => !n.read)
-    .map(n => `<div class="approval"><span><b>${esc(n.title)}</b>
-       <span class="muted">${esc(n.body || "")}</span></span>
-     <button class="ghost" data-read="${esc(n.id)}">Done</button></div>`).join("")
-    || '<p class="muted">No notifications.</p>';
-  document.querySelectorAll("[data-read]").forEach(el =>
-    el.onclick = async () => {
-      await api(`/api/panel/notifications/${el.dataset.read}/read`,
-        {method: "POST"}); refresh(); });
-  document.querySelectorAll("[data-toggle]").forEach(el =>
-    el.onkeydown = e => {
-      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); el.click(); }
-    });
-  const rules = profile.standing_rules || [];
-  $("rules").innerHTML = rules.length ? rules.map(r =>
-    `<div class="toggle"><span>${esc(r.toggle)}: ${esc(r.action_pattern)}
-       <span class="muted">${r.cap ? "cap " + esc(r.cap) : "no cap"}</span></span>
-     <button class="ghost" data-del-rule="${esc(r.id)}">Delete</button></div>`
-    ).join("") : "No standing rules.";
-  document.querySelectorAll("[data-del-rule]").forEach(el =>
-    el.onclick = async () => {
-      await api("/api/panel/standing-rules/" + el.dataset.delRule,
-        {method: "DELETE"});
-      refresh();
-    });
+       <button data-decide="once" data-id="${esc(a.id)}"
+         aria-label="Approve once: ${esc(a.action)}">Approve once</button>
+       <button class="ghost" data-decide="always" data-id="${esc(a.id)}"
+         aria-label="Always allow: ${esc(a.action)}">Always allow</button>
+       <button class="ghost" data-decide="deny" data-id="${esc(a.id)}"
+         aria-label="Deny: ${esc(a.action)}">Deny</button>
+     </span></li>`).join(""),
+    () => $("approvals").querySelectorAll("[data-decide]").forEach(el =>
+      el.onclick = async () => {
+        if (_decidingApprovals.has(el.dataset.id)) return;
+        _decidingApprovals.add(el.dataset.id);
+        // Disable every decision for this approval at once: the
+        // stale buttons left in the DOM while refresh runs must
+        // not be able to decide a second time.
+        const siblings = [...$("approvals")
+          .querySelectorAll("[data-decide]")]
+          .filter(b => b.dataset.id === el.dataset.id);
+        siblings.forEach(b => { b.disabled = true; });
+        try {
+          await api("/api/panel/approvals/"
+            + encodeURIComponent(el.dataset.id) + "/decide",
+            {method:"POST", body: JSON.stringify({decision: el.dataset.decide})});
+          await refresh().catch(() => {});
+        } catch (e) {
+          siblings.forEach(b => { b.disabled = false; });
+          log("Approval not recorded: " + e.message);
+          announce("Approval not recorded: " + e.message, true);
+        } finally { _decidingApprovals.delete(el.dataset.id); }
+      }));
+  } catch (e) {
+    if (stale()) return;
+    $("approvalsBox").hidden = false;
+    setHTML($("approvals"),
+      '<li class="err">Approvals unavailable: '
+      + esc(e.message) + "</li>");
+  }
+  try {
+  const {jobs} = await api("/api/panel/jobs",
+    {timeoutMs: 15000});
+  if (stale()) return;
+  const jobList = arr(jobs).filter(
+    j => j && typeof j === "object");
+  setHTML($("jobs"), jobList.length
+    ? jobList.slice(0, RENDER_CAPS.jobs).map(j =>
+        `<li class="toggle"><span>${esc(clipText(j.goal,
+            RENDER_CAPS.goalChars))}
+           <span class="muted">${esc(clipText(j.kind, 64))}${typeof j.daily_time === "string" && j.daily_time ? " " + esc(j.daily_time) : ""} · ${esc(clipText(j.status, 64) || "unknown")}</span></span>
+         ${j.status === "active" ? `<button class="ghost" data-cancel-job="${esc(j.id)}"
+           aria-label="Cancel job: ${esc(clipText(j.goal, RENDER_CAPS.goalChars))}">Cancel</button>` : ""}</li>`
+        ).join("")
+      + capNoteLi(Math.min(jobList.length, RENDER_CAPS.jobs),
+          jobList.length, "scheduled jobs")
+    : "<li>No scheduled jobs yet.</li>",
+    () => $("jobs").querySelectorAll("[data-cancel-job]").forEach(el =>
+      el.onclick = once(async () => {
+        el.disabled = true;
+        try {
+          await api("/api/panel/jobs/"
+            + encodeURIComponent(el.dataset.cancelJob),
+            {method: "DELETE"});
+          await refresh().catch(() => {});
+        } catch (e) {
+          el.disabled = false;
+          announce("Job not cancelled: " + e.message, true);
+        } })));
+  } catch (e) {
+    if (stale()) return;
+    setHTML($("jobs"),
+      '<li class="err">Scheduled jobs unavailable: '
+      + esc(e.message) + "</li>");
+  }
+  try {
+  const {notifications} = await api(
+    "/api/panel/notifications", {timeoutMs: 15000});
+  if (stale()) return;
+  const notificationList = arr(notifications);
+  const unread = notificationList.filter(n => n && !isTrue(n.read));
+  const unreadIds = unread.map(n => String(n.id));
+  if (_seenNotifications !== null) {
+    const fresh = unreadIds.filter(id => !_seenNotifications.has(id));
+    if (fresh.length) announce(fresh.length === 1
+      ? "1 new notification." : fresh.length + " new notifications.");
+  }
+  _seenNotifications = new Set(unreadIds);
+  setHTML($("notifications"), unread.length
+    ? unread.slice(0, RENDER_CAPS.notifications).map(n =>
+        `<li class="approval"><span><b>${esc(clipText(n.title,
+            RENDER_CAPS.goalChars))}</b>
+           <span class="muted">${esc(clipText(n.body || "",
+             RENDER_CAPS.textChars))}</span></span>
+         <button class="ghost" data-read="${esc(n.id)}"
+           aria-label="Done: ${esc(clipText(n.title, RENDER_CAPS.goalChars))}">Done</button></li>`
+        ).join("")
+      + capNoteLi(Math.min(unread.length, RENDER_CAPS.notifications),
+          unread.length, "notifications")
+    : '<li class="muted">No notifications.</li>',
+    () => $("notifications").querySelectorAll("[data-read]").forEach(el =>
+      el.onclick = once(async () => {
+        el.disabled = true;
+        try {
+          await api("/api/panel/notifications/"
+            + encodeURIComponent(el.dataset.read) + "/read",
+            {method: "POST"});
+          await refresh().catch(() => {});
+        } catch (e) {
+          el.disabled = false;
+          announce("Notification not marked done: " + e.message, true);
+        } })));
+  } catch (e) {
+    if (stale()) return;
+    setHTML($("notifications"),
+      '<li class="err">Notifications unavailable: '
+      + esc(e.message) + "</li>");
+  }
+  const rules = arr(profile.standing_rules);
+  setHTML($("rules"), rules.length
+    ? rules.slice(0, RENDER_CAPS.rules).map(r =>
+        `<li class="toggle"><span>${esc(r.toggle)}: ${esc(clipText(
+            r.action_pattern, RENDER_CAPS.goalChars))}
+           <span class="muted">${r.cap != null && r.cap !== "" ? "cap " + esc(r.cap) : "no cap"}</span></span>
+         <button class="ghost" data-del-rule="${esc(r.id)}"
+           aria-label="Delete standing rule: ${esc(r.toggle)} ${esc(clipText(r.action_pattern, RENDER_CAPS.goalChars))}">Delete</button></li>`
+        ).join("")
+      + capNoteLi(Math.min(rules.length, RENDER_CAPS.rules),
+          rules.length, "standing rules")
+    : "<li>No standing rules.</li>",
+    () => $("rules").querySelectorAll("[data-del-rule]").forEach(el =>
+      el.onclick = once(async () => {
+        el.disabled = true;
+        try {
+          await api("/api/panel/standing-rules/"
+            + encodeURIComponent(el.dataset.delRule),
+            {method: "DELETE"});
+          await refresh().catch(() => {});
+        } catch (e) {
+          el.disabled = false;
+          announce("Standing rule not deleted: " + e.message, true);
+        }
+      })));
+  if (stale()) return;
   await refreshProviders();
   await refreshChromeProfiles();
-  if (!profile.onboarded) startWizard();
+  await refreshSettings();
+  if (!stale() && profile.onboarded !== true) startWizard();
 }
 
-async function refreshProviders() {
+/* --- settings registry: auto-rendered, applied live --- */
+let _settingsSeq = 0;
+async function refreshSettings() {
+  const box = $("settingsList");
+  if (!box) return;
+  if (box.contains(document.activeElement) &&
+      document.activeElement !== document.body) return;
+  const seq = ++_settingsSeq;
   try {
-    const {providers} = await api("/api/panel/router/providers");
-    $("providers").innerHTML = providers.map(p => {
-      const st = (p.key || {}).state || "no_key";
-      const needs = p.needs_key;
-      return `<div class="toggle"><span><b>${esc(p.name)}</b>
-        <span class="muted">${esc(st)}${p.personal_allowed ? " · personal ok" : " · public only"}</span></span>
+    const view = await api("/api/panel/settings", {timeoutMs: 15000});
+    if (seq !== _settingsSeq) return;
+    view.values = view.values || {};
+    view.settings = arr(view.settings).map(s =>
+      s && typeof s === "object"
+        ? {...s, value: s.type === "bool" ? s.value === true : s.value}
+        : {});
+    setOrbVisible(view.values["ui.orb_always_visible"]);
+    const save = async (key, value) => {
+      try {
+        const r = await api("/api/panel/settings", {method: "PUT",
+          body: JSON.stringify({settings: {[key]: value}})});
+        r.values = r.values || {};
+        setOrbVisible(r.values["ui.orb_always_visible"]);
+        $("settingsMsg").textContent =
+          "Saved and applied: " + key;
+        if (key.startsWith("browser.chrome_profile") ||
+            key === "browser.allow_dedicated_fallback")
+          refreshChromeProfiles();
+        return true;
+      } catch (e) {
+        $("settingsMsg").textContent =
+          "Could not save " + key + ": " + e.message;
+        refreshSettings();
+        return false;
+      }
+    };
+    setHTML(box, view.settings.slice(0, RENDER_CAPS.settings).map(s => {
+      const label = `<span>${esc(s.description)}<br>
+        <span class="muted">${esc(s.key)}</span></span>`;
+      let control = "";
+      if (s.type === "bool") {
+        control = `<span class="switch ${s.value ? "on" : ""}"
+          data-setting="${esc(s.key)}" data-type="bool"
+          role="switch" tabindex="0"
+          aria-label="${esc(s.description)}"
+          aria-checked="${!!s.value}"></span>`;
+      } else if (s.type === "choice") {
+        const choices = arr(s.choices);
+        const shown = choices.slice(0, RENDER_CAPS.choices);
+        if (!shown.includes(s.value) && choices.includes(s.value))
+          shown.push(s.value);  // current value always selectable
+        control = `<select data-setting="${esc(s.key)}"
+          data-type="choice" aria-label="${esc(s.description)}">` +
+          shown.map(c =>
+            `<option value="${esc(c)}"
+              ${c === s.value ? "selected" : ""}>${esc(c)}</option>`
+          ).join("") + "</select>";
+      } else if (s.type === "int" || s.type === "float") {
+        control = `<input type="number" data-setting="${esc(s.key)}"
+          data-type="${esc(s.type)}" value="${esc(s.value)}"
+          ${num(s.minimum, null) != null ? `min="${num(s.minimum)}"` : ""}
+          ${num(s.maximum, null) != null ? `max="${num(s.maximum)}"` : ""}
+          step="${s.type === "int" ? "1" : "any"}"
+          aria-label="${esc(s.description)}">`;
+      } else {
+        control = `<input type="text" data-setting="${esc(s.key)}"
+          data-type="str" value="${esc(s.value)}"
+          aria-label="${esc(s.description)}">`;
+      }
+      return `<li class="toggle">${label}${control}</li>`;
+    }).join("")
+      + capNoteLi(Math.min(view.settings.length, RENDER_CAPS.settings),
+          view.settings.length, "settings"),
+    () => box.querySelectorAll("[data-setting]").forEach(el => {
+      if (el.dataset.type === "bool") {
+        let busy = false;
+        const flip = async () => {
+          if (busy) return; busy = true;
+          const on = !el.classList.contains("on");
+          el.classList.toggle("on", on);
+          el.setAttribute("aria-checked", String(on));
+          const ok = await save(el.dataset.setting, on);
+          if (!ok) {
+            el.classList.toggle("on", !on);
+            el.setAttribute("aria-checked", String(!on));
+          }
+          busy = false;
+          refreshSettings();
+        };
+        el.onclick = flip;
+        el.onkeydown = _switchKeydown(flip);
+      } else {
+        el.onchange = () => {
+          let value = el.value;
+          if (el.dataset.type === "int" || el.dataset.type === "float") {
+            value = el.dataset.type === "int"
+              ? parseInt(value, 10) : parseFloat(value);
+            if (!Number.isFinite(value)) {
+              // Empty/invalid number must not save as null/NaN.
+              $("settingsMsg").textContent =
+                "Not saved: " + el.dataset.setting
+                + " needs a number.";
+              return;
+            }
+          }
+          save(el.dataset.setting, value);
+        };
+      }
+    }));
+  } catch (e) {
+    if (seq !== _settingsSeq) return;
+    setHTML(box, "<li>" + esc("Settings unavailable: " + e.message) + "</li>");
+  }
+}
+
+let _providersSeq = 0;
+async function refreshProviders() {
+  const seq = ++_providersSeq;
+  try {
+    let {providers} = await api(
+      "/api/panel/router/providers", {timeoutMs: 15000});
+    if (seq !== _providersSeq) return;
+    providers = arr(providers);
+    const msg = t => { $("routerMsg").textContent = t; };
+    setHTML($("providers"),
+      providers.slice(0, RENDER_CAPS.providers).map(rawP => {
+      const p = rawP && typeof rawP === "object" ? rawP : {};
+      const rawState = (p.key && typeof p.key === "object"
+        ? p.key.state : null);
+      const st = typeof rawState === "string" && rawState
+        ? rawState : "unknown";
+      const needs = isTrue(p.needs_key);
+      const localKnown = p.needs_key === false;
+      const localNote = needs ? "" : (isTrue(p.chat_available)
+        ? " · chat model detected"
+        : isTrue(p.embedding_available)
+          ? " · embedding only, does not answer chat"
+          : p.local_present === false
+            ? " · not detected"
+            : p.local_present === true
+              ? " · detected, no chat model"
+              : " · not probed yet");
+      return `<li class="toggle"><span><b>${esc(p.name)}</b>
+        <span class="muted">${esc(st)}${localNote}${isTrue(p.personal_allowed) ? " · personal ok" : " · public only"}</span></span>
         ${needs ? `<span class="row">
           <input type="password" autocomplete="off"
-            aria-label="API key" placeholder="Paste key" data-key-for="${esc(p.id)}"
+            placeholder="Paste key" data-key-for="${esc(p.id)}"
             aria-label="${esc(p.name)} API key">
-          <button class="ghost" data-save-key="${esc(p.id)}">Save key</button>
-          <button class="ghost" data-test-key="${esc(p.id)}">Test</button>
-          <button class="ghost" data-del-key="${esc(p.id)}">Delete</button>
-        </span>` : '<span class="muted">local, no key needed</span>'}
-      </div>`;
-    }).join("");
-    const msg = t => { $("routerMsg").textContent = t; };
-    document.querySelectorAll("[data-save-key]").forEach(el =>
-      el.onclick = async () => {
+          <button class="ghost" data-save-key="${esc(p.id)}"
+            aria-label="Save key for ${esc(p.name)}">Save key</button>
+          <button class="ghost" data-test-key="${esc(p.id)}"
+            aria-label="Test ${esc(p.name)} key">Test</button>
+          <button class="ghost" data-del-key="${esc(p.id)}"
+            aria-label="Delete ${esc(p.name)} key">Delete</button>
+        </span>` : localKnown
+          ? '<span class="muted">local, no key needed</span>'
+          : '<span class="muted">key requirement unknown</span>'}
+      </li>`;
+      }).join("")
+      + capNoteLi(Math.min(providers.length, RENDER_CAPS.providers),
+          providers.length, "providers"),
+    () => {
+    $("providers").querySelectorAll("[data-save-key]").forEach(el =>
+      el.onclick = once(async () => {
         const input = document.querySelector(
-          `[data-key-for="${el.dataset.saveKey}"]`);
+          `[data-key-for="${CSS.escape(el.dataset.saveKey)}"]`);
         const value = input.value.trim();
         if (!value) { msg("Paste a key first."); return; }
         try {
-          await api(`/api/panel/router/providers/${el.dataset.saveKey}/key`,
+          await api("/api/panel/router/providers/"
+            + encodeURIComponent(el.dataset.saveKey) + "/key",
             {method: "POST", body: JSON.stringify({api_key: value})});
           input.value = "";
           msg("Key saved to OS keychain. Run Test to verify.");
           refreshProviders();
         } catch (e) { msg("Could not save key: " + e.message); }
-      });
-    document.querySelectorAll("[data-test-key]").forEach(el =>
-      el.onclick = async () => {
+      }));
+    $("providers").querySelectorAll("[data-test-key]").forEach(el =>
+      el.onclick = once(async () => {
         try {
-          const r = await api(
-            `/api/panel/router/providers/${el.dataset.testKey}/test`,
+          const r = await api("/api/panel/router/providers/"
+            + encodeURIComponent(el.dataset.testKey) + "/test",
             {method: "POST"});
-          msg(el.dataset.testKey + ": " + (r.key.detail || r.key.state));
+          const k = r.key || {};
+          msg(el.dataset.testKey + ": " + (k.detail || k.state || "unknown"));
           refreshProviders();
         } catch (e) { msg("Test failed: " + e.message); }
-      });
-    document.querySelectorAll("[data-del-key]").forEach(el =>
-      el.onclick = async () => {
+      }));
+    $("providers").querySelectorAll("[data-del-key]").forEach(el =>
+      el.onclick = once(async () => {
         try {
-          await api(`/api/panel/router/providers/${el.dataset.delKey}/key`,
+          const r = await api("/api/panel/router/providers/"
+            + encodeURIComponent(el.dataset.delKey) + "/key",
             {method: "DELETE"});
-          msg("Key deleted.");
+          msg(r && r.deleted === true ? "Key deleted."
+            : "Delete not confirmed; check provider state.");
           refreshProviders();
         } catch (e) { msg("Could not delete key: " + e.message); }
-      });
+      }));
+    });
   } catch (e) {
-    $("providers").textContent = "Providers unavailable: " + e.message;
+    if (seq !== _providersSeq) return;
+    setHTML($("providers"),
+      "<li>" + esc("Providers unavailable: " + e.message) + "</li>");
   }
 }
 
 
+let _chromeSeq = 0;
 async function refreshChromeProfiles() {
+  const seq = ++_chromeSeq;
   try {
-    const view = await api("/api/panel/chrome-profiles");
+    const view = await api("/api/panel/chrome-profiles",
+      {timeoutMs: 15000});
+    if (seq !== _chromeSeq) return;
     const sel = view.selection || {};
+    const allProfiles = arr(view.profiles);
+    const shownProfiles = allProfiles.slice(0, RENDER_CAPS.chromeProfiles);
+    if (sel.mode === "selected" && sel.profile_directory
+        && !shownProfiles.some(p => p.directory === sel.profile_directory)) {
+      const current = allProfiles.find(
+        p => p.directory === sel.profile_directory);
+      if (current) shownProfiles.push(current);
+    }
     const options = [
-      `<option value="primary">${esc(view.primary_option.label)}</option>`,
-      ...(view.profiles || []).map(p =>
+      `<option value="primary">${esc((view.primary_option || {}).label || "Primary")}</option>`,
+      ...shownProfiles.map(p =>
         `<option value="selected:${esc(p.directory)}">${esc(p.label)}</option>`),
-      `<option value="dedicated_fallback">${esc(view.dedicated_option.label)}</option>`,
+      `<option value="dedicated_fallback">${esc((view.dedicated_option || {}).label || "Dedicated fallback")}</option>`,
     ];
-    $("chromeProfileSelect").innerHTML = options.join("");
-    $("chromeProfileSelect").value =
-      sel.mode === "selected" && sel.profile_directory
-        ? "selected:" + sel.profile_directory
-        : (sel.mode || "primary");
+    const select = $("chromeProfileSelect");
+    setHTML(select, options.join(""));
+    if (document.activeElement !== select) {
+      select.value =
+        sel.mode === "selected" && sel.profile_directory
+          ? "selected:" + sel.profile_directory
+          : (sel.mode || "primary");
+    }
     const auto = view.autoconnect || {};
-    $("chromeProfileStatus").textContent =
+    setText($("chromeProfileStatus"),
       "Current: " + (sel.label || "Primary real Chrome profile")
+      + (allProfiles.length > shownProfiles.length
+          ? ` (showing ${shownProfiles.length} of ${allProfiles.length} profiles)`
+          : "")
       + (view.selection_error ? " — " + view.selection_error : "")
-      + (auto.available
+      + (isTrue(auto.available)
           ? " · Auto-connect endpoint found in your real Chrome."
           : " · " + (auto.hint || ""))
-      + (view.chrome_executable_found
-          ? "" : " · Google Chrome executable not found on this device.");
+      + (view.chrome_executable_found === false
+          ? " · Google Chrome executable not found on this device."
+          : ""));
   } catch (e) {
-    $("chromeProfileStatus").textContent =
-      "Chrome profiles unavailable: " + e.message;
+    if (seq !== _chromeSeq) return;
+    setText($("chromeProfileStatus"),
+      "Chrome profiles unavailable: " + e.message);
   }
 }
-$("chromeProfileSave").onclick = async () => {
+$("chromeProfileSave").onclick = once(async () => {
   const value = $("chromeProfileSelect").value;
   let body;
   if (value === "dedicated_fallback") {
@@ -655,191 +1555,816 @@ $("chromeProfileSave").onclick = async () => {
   try {
     const view = await api("/api/panel/chrome-profile",
       {method: "POST", body: JSON.stringify(body)});
-    log("Chrome profile: " + view.selection.label);
+    log("Chrome profile: " + ((view.selection || {}).label || "saved"));
     await refreshChromeProfiles();
   } catch (e) { log("Chrome profile not saved: " + e.message); }
-};
+});
 
+let _memSeq = 0;
 $("memsearch").onclick = async () => {
+  const seq = ++_memSeq;
   const q = $("memq").value.trim();
   let items0 = [];
+  try {
   if (q) {
-    const r = await api("/api/panel/memory?q=" + encodeURIComponent(q));
-    items0 = r.results || [];
+    const r = await api("/api/panel/memory?q=" + encodeURIComponent(q),
+      {timeoutMs: 15000});
+    items0 = arr(r.results);
   } else {
     for (const kind of ["fact", "event", "preference"]) {
-      const r = await api("/api/panel/memory?kind=" + kind);
-      items0 = items0.concat(r.items || []);
+      const r = await api("/api/panel/memory?kind=" + kind,
+        {timeoutMs: 15000});
+      items0 = items0.concat(arr(r.items));
     }
   }
-  const r = {results: items0};
-  const items = r.results || r.items || [];
-  $("memory").innerHTML = items.length ? items.map(i =>
-    `<div class="toggle"><span>${esc(i.text)}
-       <span class="muted">${esc(i.kind)} · ${esc(i.source)}</span></span>
-     <span class="row"><button class="ghost" data-edit="${esc(i.kind)}:${esc(i.id)}">Edit</button>
-     <button class="ghost" data-forget="${esc(i.kind)}:${esc(i.id)}">Forget</button></span></div>`
-    ).join("") : (q ? "No memory matches that search." : "Nothing remembered yet.");
-  document.querySelectorAll("[data-forget]").forEach(el =>
-    el.onclick = async () => {
-      const [kind, id] = el.dataset.forget.split(":");
-      await api(`/api/panel/memory/${kind}/${id}`, {method: "DELETE"});
-      $("memsearch").click(); });
-  document.querySelectorAll("[data-edit]").forEach(el =>
-    el.onclick = async () => {
-      const [kind, id] = el.dataset.edit.split(":");
+  if (seq !== _memSeq) return; // a newer search superseded this
+  const items = items0;
+  announce(items.length === 1 ? "1 memory item found."
+    : items.length + " memory items found.");
+  setHTML($("memory"), items.length
+    ? items.slice(0, RENDER_CAPS.memory).map(i =>
+        `<li class="toggle"><span>${esc(clipText(i.text,
+            RENDER_CAPS.textChars))}
+           <span class="muted">${esc(i.kind)} · ${esc(i.source)}</span></span>
+         <span class="row"><button class="ghost" data-edit="1" data-kind="${esc(i.kind)}" data-id="${esc(i.id)}"
+           aria-label="Edit memory: ${esc(clipText(i.text, RENDER_CAPS.goalChars))}">Edit</button>
+         <button class="ghost" data-forget="1" data-kind="${esc(i.kind)}" data-id="${esc(i.id)}"
+           aria-label="Forget memory: ${esc(clipText(i.text, RENDER_CAPS.goalChars))}">Forget</button></span></li>`
+        ).join("")
+      + capNoteLi(Math.min(items.length, RENDER_CAPS.memory),
+          items.length, "memory items")
+    : (q ? "<li>No memory matches that search.</li>"
+         : "<li>Nothing remembered yet.</li>"),
+    () => {
+  $("memory").querySelectorAll("[data-forget]").forEach(el =>
+    el.onclick = once(async () => {
+      el.disabled = true;
+      try {
+        await api("/api/panel/memory/"
+          + encodeURIComponent(el.dataset.kind) + "/"
+          + encodeURIComponent(el.dataset.id), {method: "DELETE"});
+        $("memsearch").click();
+      } catch (e) {
+        el.disabled = false;
+        announce("Memory not forgotten: " + e.message, true);
+      } }));
+  $("memory").querySelectorAll("[data-edit]").forEach(el =>
+    el.onclick = once(async () => {
+      const kind = el.dataset.kind, id = el.dataset.id;
       const item = items.find(i => i.kind === kind && String(i.id) === id);
       const text = prompt("Edit memory", item ? item.text : "");
       if (!text || !text.trim()) return;
       try {
-        await api(`/api/panel/memory/${kind}/${id}`,
+        await api("/api/panel/memory/"
+          + encodeURIComponent(kind) + "/"
+          + encodeURIComponent(id),
           {method: "PUT", body: JSON.stringify({text: text.trim()})});
         $("memsearch").click();
       } catch (e) { log("Could not edit memory: " + e.message); }
+    }));
     });
+  } catch (e) {
+    if (seq === _memSeq)
+      announce("Memory search failed: " + e.message, true);
+  }
 };
 
-let sending = false;
+let sending = false, commandRefreshTimer = null,
+    commandRefreshPending = false;
 $("send").onclick = async () => {
   const text = $("cmd").value.trim(); if (!text || sending) return;
+  const sendWasFocused = document.activeElement === $("send");
   sending = true; $("send").disabled = true;
   setState("thinking"); log("Working on: " + text);
-  $("answer").style.display = "none";
+  $("answer").textContent = "";
   try {
     const r = await api("/api/panel/command",
       {method:"POST", body: JSON.stringify({text})});
     $("cmd").value = "";
     if (r.path === "answer") {
       $("answer").textContent = r.answer;
-      $("answer").style.display = "block";
       log("Answered directly (no laptop action needed).");
       setState("idle");
     } else {
       log(r.path === "fast" ? "Fast path: " + r.routine
                             : "Operator task queued: " + r.task.id);
       setState(r.path === "fast" ? "acting" : "thinking");
-      setTimeout(() => { refresh().catch(() => {}); setState("idle"); }, 1500);
+      if (commandRefreshTimer != null)
+        clearTimeout(commandRefreshTimer);
+      commandRefreshTimer = setTimeout(() => {
+        commandRefreshTimer = null;
+        setState("idle");
+        if (document.hidden) { // one refresh on return, not a burst
+          if (!commandRefreshPending) {
+            commandRefreshPending = true;
+            onVisibleOnce(() => { commandRefreshPending = false;
+              refresh().catch(() => {}); });
+          }
+        } else refresh().catch(() => {});
+      }, 1500);
     }
   } catch (e) { setState("error"); log(e.message || String(e)); }
-  sending = false; $("send").disabled = false;
+  finally {
+    sending = false; $("send").disabled = false;
+    // Enter in #cmd keeps focus there; activating the button
+    // itself must not lose focus when it is disabled mid-send.
+    _restoreFocusIfLost($("send"), sendWasFocused);
+  }
 };
-$("memq").addEventListener("keydown", e => { if (e.key === "Enter") $("memsearch").click(); });
-$("cmd").addEventListener("keydown", e => { if (e.key === "Enter") $("send").click(); });
-$("saveProfile").onclick = async () => {
+$("memq").addEventListener("keydown", e => {
+  if (_plainEnter(e)) { e.preventDefault(); $("memsearch").click(); } });
+$("cmd").addEventListener("keydown", e => {
+  if (_plainEnter(e)) { e.preventDefault(); $("send").click(); } });
+$("apiKey").addEventListener("keydown", e => {
+  if (_plainEnter(e)) { e.preventDefault(); $("saveKey").click(); } });
+$("saveProfile").onclick = once(async () => {
   try {
     await api("/api/panel/profile", {method:"PUT", body: JSON.stringify({
       user_name: $("user_name").value, assistant_name: $("assistant_name").value,
       wake_phrase: $("wake_phrase").value, language: $("language").value})});
     log("Profile saved.");
-    refresh();
+    await refresh().catch(() => {});
   } catch (e) { log("Profile not saved: " + e.message); }
-};
-$("saveKey").onclick = async () => {
-  key = $("apiKey").value.trim();
-  if (!key) { $("authErr").textContent = "Paste the API key first."; return; }
-  sessionStorage.setItem("jarvis_api_key", key);
+});
+$("saveKey").onclick = once(async () => {
+  const candidate = $("apiKey").value.trim();
+  if (!candidate) { $("apiKey").setAttribute("aria-invalid", "true");
+    $("authErr").textContent = "Paste the API key first.";
+    $("apiKey").focus(); return; }
+  // Validate before storing: a rejected key must not replace a
+  // working one in sessionStorage or poison every poller.
+  const previousKey = key;
+  key = candidate;
   try {
     await refresh();
+    _storageSet("sessionStorage", "jarvis_api_key", key);
+    $("apiKey").value = "";
+    $("apiKey").removeAttribute("aria-invalid");
+    $("authErr").textContent = "";
     $("authBox").hidden = true;
+    // Hiding the box would drop focus to <body>; land on the
+    // command box, the panel's primary control.
+    $("cmd").focus();
+    // Pollers may be sitting in failure backoff from the 401s;
+    // reconnecting should recover now, not at the next retry.
+    progressPoller.kick(); opsPoller.kick(); orbPoller.kick();
     runDoctor();
-    api("/api/panel/voice/download").then(r => renderDownload(r.job))
-      .catch(() => {});
+    api("/api/panel/voice/download", {timeoutMs: 15000}).then(r => {
+      renderDownload(r.job);
+      if (r.job && (r.job.status === "running"
+          || r.job.status === "cancelling"))
+        downloadPoller.schedule(1000);
+    }).catch(() => {});
     log("Connected.");
   } catch (e) {
+    key = previousKey;
+    $("apiKey").setAttribute("aria-invalid", "true");
     $("authErr").textContent = "That key was rejected. Check it and try again.";
-  }
-};
-
-/* --- onboarding wizard: 5 steps, everything stored to profile --- */
-let step = 0;
-const steps = [
-  () => `<h1>Meet your Jarvis</h1><p class="muted">One assistant that uses
-    your laptop like you do. Two minutes to make it yours.</p>`,
-  () => `<h2>You</h2><input id="w_user" aria-label="Your name" placeholder="Your name">
-    <input id="w_assistant" aria-label="Assistant name" placeholder="Assistant name" value="Jarvis">
-    <input id="w_wake" aria-label="Wake phrase" placeholder="Wake phrase" value="Hey Jarvis">
-    <select id="w_lang"><option value="en">English</option>
-    <option value="hi">Hindi</option><option value="mr">Marathi</option>
-    <option value="hinglish">Hinglish</option></select>`,
-  () => `<h2>How freely may it act?</h2>
-    ${["cautious","balanced","limitless"].map(p =>
-      `<label class="toggle"><span>${p}</span>
-       <input type="radio" name="w_preset" value="${p}"
-         ${p==="balanced"?"checked":""}></label>`).join("")}
-    <p class="muted">Payments always ask first. Change anytime.</p>`,
-  () => `<h2>Model provider</h2><p class="muted">Paste a free
-    provider key (for example NVIDIA) so Jarvis can think about
-    novel tasks. You can skip and add it later in Model providers.</p>
-    <input id="w_provider" aria-label="Provider id (nvidia)" placeholder="Provider id (nvidia)" value="nvidia">
-    <input id="w_key" type="password" autocomplete="off"
-      aria-label="Paste API key (optional)" placeholder="Paste API key (optional)">
-    <p class="muted" id="w_err"></p>`,
-  () => `<h1>Done</h1><p class="muted">Ask it anything, schedule anything.
-    Approvals you grant once are remembered, so it asks less over time.</p>
-    <p class="err" id="w_err"></p>`,
-];
-let wizardReturnFocus = null;
-function startWizard() { wizardReturnFocus = document.activeElement;
-  $("wizard").style.display = "grid"; renderStep();
-  const first = $("wizard").querySelector("input,select,button:not(#wback)");
-  if (first) first.focus(); }
-document.addEventListener("keydown", e => {
-  if ($("wizard").style.display !== "grid") return;
-  if (e.key === "Escape") { $("wizard").style.display = "none";
-    if (wizardReturnFocus) wizardReturnFocus.focus(); }
-  if (e.key === "Tab") {
-    const els = [...$("wizard").querySelectorAll(
-      "input,select,button")].filter(el => el.offsetParent !== null);
-    if (!els.length) return;
-    const first = els[0], last = els[els.length - 1];
-    if (e.shiftKey && document.activeElement === first) {
-      e.preventDefault(); last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault(); first.focus();
-    }
+    $("apiKey").focus(); $("apiKey").select();
   }
 });
-function renderStep() {
+
+/* --- onboarding wizard: 6 screens, stored to profile ---
+   Plain-language first run for a non-technical install. Every
+   screen can be paused with "Do this later" or Escape and
+   resumed from Settings -> Run setup again; neither is a dead
+   end. Non-secret answers are kept in sessionStorage so Back,
+   pause and a page refresh in the same browser session keep
+   them. The provider key is never kept: it is masked, saved to
+   the OS keychain, tested honestly, then cleared and never
+   shown again. The last screen reports the real setup
+   checklist instead of claiming everything is ready. */
+const WIZARD_DRAFT_KEY = "jarvis_wizard_draft";
+const _SECRET_DRAFT_TOKENS = new Set(["key", "password",
+  "passwd", "passphrase", "passcode", "passkey", "secret",
+  "token", "credential", "credentials", "session", "cookie",
+  "otp", "totp", "auth", "private", "bearer", "mnemonic"]);
+function _isSecretDraftKey(k) {
+  // Tokenised like the server redaction: apiKey, sessionId
+  // and signing-key name secrets; author/keyboard do not.
+  const tokens = String(k)
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .toLowerCase().split(/[^a-z]+/).filter(Boolean);
+  if (tokens.some(t => _SECRET_DRAFT_TOKENS.has(t))) return true;
+  const glued = tokens.join("");
+  return ["apikey", "password", "secret", "token",
+    "credential"].some(tag => glued.includes(tag));
+}
+function _stripSecretDraftKeys(d) {
+  for (const k of Object.keys(d))
+    if (_isSecretDraftKey(k)) delete d[k];
+  return d;
+}
+function _wizardDraftLoad() {
+  try {
+    const raw = sessionStorage.getItem(WIZARD_DRAFT_KEY);
+    const d = raw ? JSON.parse(raw) : null;
+    return d && typeof d === "object" && !Array.isArray(d)
+      ? _stripSecretDraftKeys(d) : {};
+  } catch (e) { return {}; }
+}
+let wizardDraft = _wizardDraftLoad();
+let wizardModelState = "";  // local_ready/green_ready/probing/saved_not_ready, from /api/panel/setup, never persisted
+let step = Math.max(0, Math.min(5,
+  Number.isInteger(wizardDraft.step) ? wizardDraft.step : 0));
+function wizardValue(field, fallback) {
+  const v = wizardDraft[field];
+  return typeof v === "string" && v ? v : fallback;
+}
+function saveWizardDraft() {
+  wizardDraft.step = step;
+  // Defence in depth: a key value must never reach storage,
+  // even if a future field is added to the draft by mistake.
+  delete wizardDraft.key; delete wizardDraft.api_key;
+  _stripSecretDraftKeys(wizardDraft);
+  try {
+    sessionStorage.setItem(WIZARD_DRAFT_KEY,
+      JSON.stringify(wizardDraft));
+  } catch (e) { /* storage full/blocked: in-memory draft stays */ }
+}
+function clearWizardDraft() {
+  wizardDraft = {}; step = 0;
+  try { sessionStorage.removeItem(WIZARD_DRAFT_KEY); }
+  catch (e) { /* nothing else to clear */ }
+}
+function seedWizardFromProfile() {
+  // Refresh/reopen after a step already saved: show the saved
+  // values, not factory defaults. A live draft wins over both.
+  if (!profile) return;
+  const seed = (field, value) => {
+    if (!wizardDraft[field] && value) wizardDraft[field] = value;
+  };
+  if (profile.user_name && profile.user_name !== "default")
+    seed("user", profile.user_name);
+  seed("assistant", profile.assistant_name);
+  seed("wake", profile.wake_phrase);
+  seed("lang", profile.language);
+  seed("preset", profile.autonomy_preset);
+}
+function captureWizardDraft() {
+  const grab = (id, field) => {
+    const el = $(id);
+    if (el) wizardDraft[field] = el.value;
+  };
+  grab("w_user", "user"); grab("w_assistant", "assistant");
+  grab("w_wake", "wake"); grab("w_lang", "lang");
+  grab("w_provider", "provider");
+  const preset = document.querySelector(
+    "input[name=w_preset]:checked");
+  if (preset) wizardDraft.preset = preset.value;
+  saveWizardDraft();
+}
+const WIZARD_PRESETS = [
+  ["cautious", "Cautious",
+   "Asks before email, messages, code and system changes. " +
+   "Tells you after using the browser or files."],
+  ["balanced", "Balanced",
+   "Acts on its own in the browser, files and code. Tells you " +
+   "after email or messages, and asks before system changes."],
+  ["limitless", "Limitless",
+   "Acts on its own almost everywhere, and tells you after " +
+   "system changes."],
+];
+const steps = [
+  () => `<h2 class="wizardTitle">Meet your Jarvis</h2>
+    <p class="muted">Jarvis is an assistant that can use this
+    laptop for you: open websites, organise files, schedule
+    things and answer questions. This setup takes about two
+    minutes and asks three things: who you are, how freely
+    Jarvis may act, and an optional model provider (a detected
+    local chat model, or a free cloud key).</p>
+    <p class="muted">You can press <b>Do this later</b> (or the
+    Escape key) at any point and pick up where you left off
+    with <b>Run setup again</b> in Settings. Voice listening
+    stays off unless you turn it on later. Payments, sends and
+    deletes always ask you first.</p>
+    <p class="err" id="w_err" role="alert"></p>`,
+  () => `<h2 class="wizardTitle">You</h2>
+    <p class="help">So Jarvis knows what to call you, and what
+    you call it. You can change all of this later in Profile.</p>
+    <div class="wfield"><label for="w_user">Your name</label>
+    <input id="w_user" aria-label="Your name" placeholder="Your name"
+      autocomplete="name" value="${esc(wizardValue("user", ""))}"></div>
+    <div class="wfield"><label for="w_assistant">Assistant name</label>
+    <input id="w_assistant" aria-label="Assistant name"
+      placeholder="Assistant name"
+      value="${esc(wizardValue("assistant", "Jarvis"))}"></div>
+    <div class="wfield"><label for="w_wake">Wake phrase</label>
+    <input id="w_wake" aria-label="Wake phrase"
+      placeholder="Wake phrase"
+      value="${esc(wizardValue("wake", "Hey Jarvis"))}">
+    <p class="help">Only used if you turn voice on later.
+    Listening is off by default.</p></div>
+    <div class="wfield"><label for="w_lang">Language</label>
+    <select id="w_lang" aria-label="Language">${[
+      ["en", "English"], ["hi", "Hindi"], ["mr", "Marathi"],
+      ["hinglish", "Hinglish"]].map(([v, label]) =>
+      `<option value="${v}"${wizardValue("lang", "en") === v
+        ? " selected" : ""}>${label}</option>`).join("")}</select>
+    <p class="help">The language Jarvis replies in.</p></div>
+    <p class="err" id="w_err" role="alert"></p>`,
+  () => `<h2 class="wizardTitle" id="wPresetH">How freely may it act?</h2>
+    <p class="help">Pick a starting point. You can change every
+    part of it later under "What Jarvis may use".</p>
+    <div role="radiogroup" aria-labelledby="wPresetH">
+    ${WIZARD_PRESETS.map(([p, label, desc]) =>
+      `<label class="toggle"><span>${label}
+       <span class="presetDesc">${desc}</span></span>
+       <input type="radio" name="w_preset" value="${p}"
+         ${wizardValue("preset", "balanced") === p
+           ? "checked" : ""}></label>`).join("")}
+    </div>
+    <p class="muted">Whichever you pick: payments always ask
+    first, and voice listening stays off.</p>
+    <p class="err" id="w_err" role="alert"></p>`,
+  () => `<h2 class="wizardTitle">Model provider (optional)</h2>
+    <p class="muted">A free key from NVIDIA or OpenRouter lets
+    Jarvis think about new tasks. Get one from that provider's
+    website (your account's API keys page), then paste it here.
+    It is hidden as you paste, stored in this computer's secure
+    keychain, and never shown again.</p>
+    <p class="muted">If a local chat model is already detected
+    on this computer, no cloud key is needed; this screen checks
+    and says so below, and the button becomes <b>Continue</b>.
+    An embedding/reranker-only local model does not count. While
+    Jarvis is still checking for a local model, that is unknown,
+    not ready yet.</p>
+    <p class="muted">No key yet? Leave the key box empty and
+    press <b>Skip for now</b>. You can add one later in the
+    <b>Model providers</b> section of this panel, or start a
+    local chat model instead.</p>
+    <div id="w_key_saved">${wizardDraft.keySavedProvider
+      ? `<p class="ok">A ${esc(wizardDraft.keySavedProvider)}
+         key was already saved in this setup. It is not shown
+         here. Paste a new one only to replace it.</p>` : ""}</div>
+    <div class="wfield"><label for="w_provider">Provider</label>
+    <select id="w_provider" aria-label="Provider">${[
+      ["nvidia", "NVIDIA (free)"],
+      ["openrouter", "OpenRouter (free models)"]].map(([v, label]) =>
+      `<option value="${v}"${wizardValue("provider", "nvidia") === v
+        ? " selected" : ""}>${label}</option>`).join("")}</select></div>
+    <div class="wfield"><label for="w_key">Paste API key (optional)</label>
+    <input id="w_key" type="password" autocomplete="off"
+      aria-label="Paste API key (optional)"
+      placeholder="Paste API key (optional)">
+    <p class="help">For your safety the key is not kept if you
+    go Back, pause, or refresh this page before saving it.</p></div>
+    <p id="w_key_result" role="status"></p>
+    <p class="err" id="w_err" role="alert"></p>`,
+  () => `<h2 class="wizardTitle">Chrome and voice (optional)</h2>
+    <p class="muted"><b>Chrome:</b> Jarvis uses your real
+    Google Chrome and your main (primary) profile by default,
+    so it sees the sites you are already signed in to. It never
+    uses Chromium. To pick a different real profile, use the
+    <b>Chrome profile (real Chrome only)</b> section of this
+    panel and press <b>Use this profile</b>.</p>
+    <p class="muted"><b>Sign-ins:</b> staying signed in in your
+    real Chrome is best. Never paste passwords in chat. If a
+    site shows a CAPTCHA or a two-step code, Jarvis pauses and
+    asks you to do that part.</p>
+    <p class="muted"><b>Voice:</b> optional and off by default.
+    Chat works without it. If you want it later, open the
+    <b>Voice</b> section and press <b>Download voice
+    models</b>; listening only starts when you press
+    <b>Start listening</b>.</p>
+    <p class="err" id="w_err" role="alert"></p>`,
+  () => `<h2 class="wizardTitle">Setup summary</h2>
+    <p class="muted">Here is what is done and what is still
+    left, from the Setup checklist. Anything still to do stays
+    listed in that checklist on the panel, with its next step.</p>
+    <div id="w_summary"><p class="muted">Checking your setup…</p></div>
+    <p class="err" id="w_err" role="alert"></p>`,
+];
+let wizardReturnFocus = null, wizardDismissed = false;
+function wizardOpen() { return $("wizard").style.display === "grid"; }
+function focusStepStart() {
+  // Form steps land on their first field (the checked radio for
+  // a radio group); text steps land on the dialog itself so the
+  // heading is announced instead of silently focusing Continue.
+  const fields = _focusablesIn($("wbody"));
+  (fields[0] || $("wizardBox")).focus();
+}
+function startWizard() {
+  // Idempotent: a background refresh while the wizard is open
+  // must not rebuild the step, wipe typed values or steal focus
+  // back to the first field, and Escape means "not now" for the
+  // session rather than reopening on the next refresh. The
+  // Settings button clears wizardDismissed to reopen on purpose.
+  if (wizardOpen() || wizardDismissed) return;
+  wizardModelState = "";
+  seedWizardFromProfile();
+  step = Math.max(0, Math.min(steps.length - 1, step));
+  const active = document.activeElement;
+  wizardReturnFocus = active && active !== document.body
+      && !$("wizard").contains(active) ? active : null;
+  $("wizard").style.display = "grid";
+  // True modal: background is inert for keyboard, pointer and
+  // assistive tech while the dialog is open.
+  $("main").inert = true; $("skipLink").inert = true;
+  renderStep(); focusStepStart();
+}
+function closeWizard() {
+  $("wizard").style.display = "none";
+  $("main").inert = false; $("skipLink").inert = false;
+  const back = wizardReturnFocus;
+  wizardReturnFocus = null;
+  if (back && back.isConnected && _isTabbable(back)) back.focus();
+  else $("cmd").focus();
+}
+let wizardBusy = false;
+function dismissWizard() {
+  // "Do this later" and Escape are the same pause: keep the
+  // answers, close for this session, reopen from Settings.
+  if (!wizardOpen() || wizardBusy) return;
+  captureWizardDraft();
+  wizardDismissed = true; closeWizard();
+  log("Setup paused. Reopen it any time with Run setup again "
+    + "in Settings; your answers so far are kept for this "
+    + "browser session.");
+  announce("Setup paused. Reopen it with Run setup again "
+    + "in Settings.");
+}
+$("wskip").onclick = dismissWizard;
+$("reopenWizard").onclick = () => {
+  wizardDismissed = false;
+  startWizard();
+};
+document.addEventListener("keydown", e => {
+  if (!wizardOpen()) return;
+  if (e.key === "Escape") {
+    // Escape that cancels IME composition, closes a select
+    // dropdown, or carries a modifier is not a dialog close.
+    if (e.isComposing || e.keyCode === 229
+        || e.ctrlKey || e.metaKey || e.altKey
+        || (e.target && e.target.tagName === "SELECT")) return;
+    e.preventDefault();
+    dismissWizard();
+    return;
+  }
+  if (_plainEnter(e) && e.target
+      && $("wbody").contains(e.target)
+      && e.target.tagName === "INPUT"
+      && e.target.type !== "checkbox") {
+    // Plain Enter in a wizard field is Continue, as in a form;
+    // select/button/textarea keep their native Enter.
+    e.preventDefault(); $("wnext").click();
+    return;
+  }
+  if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const els = _focusablesIn($("wizard"));
+    e.preventDefault();
+    if (!els.length) { $("wizardBox").focus(); return; }
+    const first = els[0], last = els[els.length - 1];
+    const at = els.indexOf(document.activeElement);
+    if (at === -1) {
+      // Focus escaped (dialog container, background, body):
+      // pull it back in instead of tabbing behind the modal.
+      (e.shiftKey ? last : first).focus();
+    } else if (e.shiftKey && at === 0) last.focus();
+    else if (!e.shiftKey && at === els.length - 1) first.focus();
+    else els[at + (e.shiftKey ? -1 : 1)].focus();
+  }
+});
+function wizardNextLabel() {
+  if (step === steps.length - 1) return "Finish setup";
+  if (step === 3) {
+    const keyEl = $("w_key");
+    if (keyEl && keyEl.value.trim()) return "Save and test key";
+    return wizardDraft.keySavedProvider
+      || wizardModelState === "local_ready"
+      || wizardModelState === "green_ready"
+      || wizardModelState === "saved_not_ready"
+      ? "Continue" : "Skip for now";
+  }
+  return "Continue";
+}
+let _wizardGen = 0;
+function renderStep(moveFocus) {
+  _wizardGen += 1; // invalidate async loaders from prior steps
   $("wbody").innerHTML = steps[step]();
   $("wdots").textContent = steps.map((_, i) => i === step ? "●" : "○").join(" ");
+  $("wstepText").textContent =
+    "Step " + (step + 1) + " of " + steps.length;
   $("wback").style.visibility = step ? "visible" : "hidden";
-  $("wnext").textContent = step === steps.length - 1 ? "Start" : "Continue";
+  $("wback").disabled = !step;
+  $("wnext").textContent = wizardNextLabel();
+  const heading = $("wbody").querySelector("h1,h2");
+  $("wizardBox").setAttribute("aria-label",
+    "Jarvis onboarding, step " + (step + 1) + " of " + steps.length
+    + (heading ? ": " + heading.textContent : ""));
+  $("wbody").querySelectorAll("input,select").forEach(el =>
+    el.addEventListener("input", () => {
+      el.removeAttribute("aria-invalid");
+      captureWizardDraft();
+      if (el.id === "w_key")
+        $("wnext").textContent = wizardNextLabel();
+    }));
+  $("wbody").querySelectorAll("input,select").forEach(el =>
+    el.addEventListener("change", captureWizardDraft));
+  saveWizardDraft();
+  if (step === 3) loadWizardKeyState();
+  if (step === steps.length - 1) loadWizardSummary();
+  if (moveFocus) focusStepStart();
 }
-$("wback").onclick = () => { step = Math.max(0, step - 1); renderStep(); };
-$("wnext").onclick = async () => {
+async function loadWizardKeyState() {
+  const gen = _wizardGen;
+  // The setup checklist is the single source of truth here:
+  // local-detected means no key is needed (Continue, never
+  // "you must add a key"), probing means unknown/not ready
+  // yet (Skip for now, never a ready claim), and a saved but
+  // broken/not-green key is named as not ready. Key values
+  // are never read or shown.
   try {
-    if (step === 1) {
-      if (!$("w_user").value.trim() || !$("w_assistant").value.trim()
-          || !$("w_wake").value.trim()) {
-        $("wbody").insertAdjacentHTML("beforeend",
-          '<p class="err">Your name, assistant name and wake phrase are required.</p>');
+    const {setup} = await api("/api/panel/setup", {timeoutMs: 15000});
+    if (gen !== _wizardGen || !wizardOpen() || step !== 3
+        || !$("w_key_saved")) return;
+    const item = arr(setup && setup.items).find(
+      i => i && i.id === "model_key") || {};
+    const diag = (setup && setup.diagnosis) || {};
+    const via = arr(diag.model_ready_via);
+    if (isTrue(item.done) && via.includes("local")) {
+      wizardModelState = "local_ready";
+      setHTML($("w_key_saved"),
+        '<p class="ok">A local chat model is already '
+        + "detected, so no cloud key is needed. Leave the "
+        + "key box empty and press Continue; add a key only "
+        + "if you want a cloud alternative. "
+        + esc(item.next || "") + "</p>");
+    } else if (item.code === "local_probing_unknown") {
+      wizardModelState = "probing";
+      setHTML($("w_key_saved"),
+        '<p class="muted">Still checking for a local chat '
+        + "model: whether one is available is unknown yet, "
+        + "so setup is not ready on local alone yet. "
+        + esc(item.next || "")
+        + " Or press Skip for now and check the Setup "
+        + "checklist later.</p>");
+    } else if (isTrue(item.done) && via.includes("green_cloud")) {
+      wizardModelState = "green_ready";
+      setHTML($("w_key_saved"),
+        '<p class="ok">A green cloud route is already '
+        + "ready, so no new key is needed. Leave the key "
+        + "box empty and press Continue. "
+        + esc(item.next || "") + "</p>");
+    } else {
+      const {providers} = await api(
+        "/api/panel/router/providers", {timeoutMs: 15000});
+      if (gen !== _wizardGen || !wizardOpen() || step !== 3
+          || !$("w_key_saved"))
+        return;
+      const saved = arr(providers).filter(
+        p => p && p.key && isTrue(p.key.saved));
+      if (!saved.length) {
+        wizardModelState = "";
         return;
       }
-      await api("/api/panel/profile", {method:"PUT",
-        body: JSON.stringify({user_name: $("w_user").value.trim(),
-          assistant_name: $("w_assistant").value.trim(),
-          wake_phrase: $("w_wake").value.trim(),
-          language: $("w_lang").value})});
+      wizardModelState = "saved_not_ready";
+      setHTML($("w_key_saved"),
+        '<p class="muted">A key is already saved for '
+        + esc(capJoin(saved.map(p => p.name || p.id),
+            RENDER_CAPS.joinedNames))
+        + ", but setup does not count it as ready yet: "
+        + esc(item.next || "")
+        + " It is not shown here. Leave the key box empty "
+        + "to keep it, or paste a new one to replace it.</p>");
     }
-    if (step === 2) await api("/api/panel/preset", {method:"POST",
-      body: JSON.stringify({preset:
-        document.querySelector("input[name=w_preset]:checked").value})});
+    if (!$("w_key").value.trim())
+      $("wnext").textContent = wizardNextLabel();
+  } catch (e) { /* summary screen reports setup state honestly */ }
+}
+async function loadWizardSummary() {
+  const box = $("w_summary");
+  if (!box) return;
+  const gen = _wizardGen;
+  try {
+    const {setup} = await api("/api/panel/setup");
+    if (gen !== _wizardGen || !wizardOpen()
+        || step !== steps.length - 1 || !$("w_summary")) return;
+    const items = arr(setup && setup.items);
+    const todo = items.filter(i => !isTrue(i.done));
+    const blocking = setup && setup.diagnosis
+      && Array.isArray(setup.diagnosis.blocking)
+      ? setup.diagnosis.blocking.length : todo.length;
+    const shown = items.slice(0, RENDER_CAPS.setup);
+    const warnings = arr(setup && setup.warnings);
+    setHTML($("w_summary"),
+      (isTrue(setup && setup.ready)
+        ? '<p class="ok">Everything needed is done.'
+          + (warnings.length
+            ? " " + warnings.length + " non-blocking warning"
+              + (warnings.length === 1 ? " is" : "s are")
+              + " named below; chat already works and setup "
+              + "is not blocked by "
+              + (warnings.length === 1 ? "it." : "them.")
+            : "")
+          + (todo.length
+            ? " The optional items below can be done later."
+            : "")
+          + "</p>"
+        : "<p><b>Not finished yet:</b> " + blocking
+          + (blocking === 1 ? " needed item is"
+             : " needed items are")
+          + " still to do"
+          + (todo.length > blocking
+             ? ", plus optional items" : "")
+          + ". You can finish setup now and do these later "
+          + "from the Setup checklist.</p>")
+      + '<ul class="plain">' + shown.map(i =>
+        `<li class="toggle"><span>${isTrue(i.done) ? "Done" : "Todo"}:
+         <b>${esc(i.label)}</b>
+         <span class="muted">${esc(i.next)}</span></span></li>`
+        ).join("") + "</ul>"
+      + capNote(shown.length, items.length, "setup items"));
+    $("wnext").textContent = isTrue(setup && setup.ready)
+      ? "Start using Jarvis" : "Finish for now";
+  } catch (e) {
+    if (!$("w_summary")) return;
+    setHTML($("w_summary"),
+      '<p class="err">Could not check the Setup checklist ('
+      + esc(e.message) + "). That does not mean setup failed: "
+      + "look at the Setup checklist on the panel after "
+      + "finishing here.</p>");
+  }
+}
+$("wback").onclick = () => {
+  if (wizardBusy) return;
+  captureWizardDraft();
+  step = Math.max(0, step - 1); renderStep(); focusStepStart(); };
+function wizardError(message) {
+  const err = $("w_err");
+  if (err) {
+    err.setAttribute("role", "alert");
+    err.textContent = message;
+    err.setAttribute("tabindex", "-1"); err.focus();
+  } else log("Onboarding: " + message);
+}
+$("wnext").onclick = async () => {
+  if (wizardBusy) return;
+  wizardBusy = true;
+  const nextBtn = $("wnext");
+  const restoreLabel = nextBtn.textContent;
+  nextBtn.disabled = true;
+  $("wback").disabled = true; $("wskip").disabled = true;
+  try {
+    if (step === 1) {
+      const fields = [["w_user", "Your name"],
+        ["w_assistant", "Assistant name"],
+        ["w_wake", "Wake phrase"]];
+      const problems = [];
+      for (const [id, label] of fields) {
+        const value = $(id).value.trim();
+        let problem = "";
+        if (!value) problem = label + " is empty.";
+        else if (value.length > 80)
+          problem = label + " is too long (80 characters max).";
+        else if (id === "w_user" && (value === "default"
+            || /[<>/\\]/.test(value) || value.includes("..")))
+          problem = "Your name cannot be \"default\" or contain "
+            + "< > / \\ or two dots in a row. Try your first "
+            + "name instead.";
+        const el = $(id);
+        if (problem) {
+          problems.push(problem);
+          el.setAttribute("aria-invalid", "true");
+          el.setAttribute("aria-describedby", "w_required");
+        } else {
+          el.setAttribute("aria-invalid", "false");
+          el.removeAttribute("aria-describedby");
+        }
+      }
+      if (problems.length) {
+        let err = $("w_required");
+        if (!err) {
+          $("wbody").insertAdjacentHTML("beforeend",
+            '<p class="err" role="alert" id="w_required">Your name, assistant name and wake phrase are required.</p>');
+          err = $("w_required");
+        }
+        err.textContent = "Your name, assistant name and wake "
+          + "phrase are required. " + problems.join(" ");
+        const firstBad = fields.map(([id]) => $(id))
+          .find(el => el.getAttribute("aria-invalid") === "true");
+        if (firstBad) firstBad.focus();
+        return;
+      }
+      captureWizardDraft();
+      nextBtn.textContent = "Saving…";
+      try {
+        await api("/api/panel/profile", {method:"PUT",
+          body: JSON.stringify({user_name: $("w_user").value.trim(),
+            assistant_name: $("w_assistant").value.trim(),
+            wake_phrase: $("w_wake").value.trim(),
+            language: $("w_lang").value})});
+      } catch (e) {
+        wizardError("Your details were not saved, so setup has "
+          + "not moved on. Check the names above and press "
+          + "Continue again. Detail: " + e.message);
+        return;
+      }
+    }
+    if (step === 2) {
+      captureWizardDraft();
+      nextBtn.textContent = "Saving…";
+      try {
+        await api("/api/panel/preset", {method:"POST",
+          body: JSON.stringify({preset:
+            document.querySelector("input[name=w_preset]:checked").value})});
+      } catch (e) {
+        wizardError("That choice was not saved. Press Continue "
+          + "to try again, or Do this later and change it under "
+          + "\"What Jarvis may use\". Detail: " + e.message);
+        return;
+      }
+    }
     if (step === 3 && $("w_key").value.trim()) {
-      await api(`/api/panel/router/providers/${$("w_provider").value.trim() || "nvidia"}/key`,
-        {method: "POST",
-         body: JSON.stringify({api_key: $("w_key").value.trim()})});
+      const provider = $("w_provider").value;
+      const providerLabel = provider === "openrouter"
+        ? "OpenRouter" : "NVIDIA";
+      captureWizardDraft();
+      nextBtn.textContent = "Saving and testing…";
+      try {
+        await api(
+          `/api/panel/router/providers/${encodeURIComponent(provider)}/key`,
+          {method: "POST",
+           body: JSON.stringify({api_key: $("w_key").value.trim()})});
+      } catch (e) {
+        wizardError("That key was not saved. Check you picked "
+          + "the right provider and pasted the whole key, then "
+          + "try again. Or clear the key box and press Skip "
+          + "for now. Detail: " + e.message);
+        return;
+      }
+      // Saved is not working: clear the field at once (never
+      // echoed back), then run the same real test as the Model
+      // providers section and report exactly what it says.
+      $("w_key").value = "";
+      wizardDraft.keySavedProvider = providerLabel;
+      saveWizardDraft();
+      const result = $("w_key_result");
+      let message, ok = false;
+      try {
+        const r = await api(
+          `/api/panel/router/providers/${encodeURIComponent(provider)}/test`,
+          {method: "POST"});
+        const state = (r.key || {}).state || "";
+        const detail = (r.key || {}).detail || "";
+        ok = state === "green";
+        message = ok
+          ? "Key saved and tested: " + providerLabel
+            + " accepted it. You are good to continue."
+          : "Key saved, but the test did not pass yet"
+            + (detail ? " (" + detail + ")" : "")
+            + ". Saved is not the same as working. You can "
+            + "press Continue and fix this later in Model "
+            + "providers, or paste a different key now.";
+      } catch (e) {
+        message = "Key saved, but the test could not run ("
+          + e.message + "). That does not prove the key is "
+          + "wrong. Press Continue and use Test in Model "
+          + "providers later, or paste a different key now.";
+      }
+      if (result) {
+        result.className = ok ? "ok" : "warn";
+        result.textContent = message;
+        // Focus stays on Continue; the status text plus the
+        // announcer carry the result without moving the user.
+      }
+      announce(message, !ok);
+      return;  // stay: user reads the honest result, then continues
     }
     if (step === steps.length - 1) {
-      await api("/api/panel/onboarding/complete", {method: "POST"});
-      $("wizard").style.display = "none";
-      await refresh();
+      nextBtn.textContent = "Finishing…";
+      try {
+        await api("/api/panel/onboarding/complete", {method: "POST"});
+      } catch (e) {
+        wizardError("Setup could not be marked finished. "
+          + "Nothing was lost: press Back to check your name, "
+          + "or Do this later and reopen setup from Settings. "
+          + "Detail: " + e.message);
+        return;
+      }
+      clearWizardDraft();
+      wizardDismissed = false;
+      closeWizard();
+      refresh().catch(e => log("Onboarding: " + e.message));
       return;
     }
-    step++; renderStep();
+    captureWizardDraft();
+    step++; renderStep(); focusStepStart();
   } catch (e) {
-    const err = $("w_err");
-    if (err) err.textContent = e.message;
-    else log("Onboarding: " + e.message);
+    wizardError("Something went wrong and setup has not moved "
+      + "on. Try Continue again, or Do this later and reopen "
+      + "setup from Settings. Detail: " + e.message);
+  } finally {
+    wizardBusy = false;
+    nextBtn.disabled = false;
+    $("wskip").disabled = false;
+    $("wback").disabled = !step;
+    if (wizardOpen() && step !== steps.length - 1)
+      nextBtn.textContent = wizardNextLabel();
+    else if (wizardOpen()
+        && nextBtn.textContent === "Finishing…")
+      nextBtn.textContent = restoreLabel;
   }
 };
 
@@ -856,30 +2381,54 @@ refresh().catch(e => {
 
 /* --- readable status/output rendering (never dump raw JSON) --- */
 function pretty(value) {
-  return typeof value === "string" ? value
+  const text = typeof value === "string" ? value
     : JSON.stringify(value, null, 2) ?? String(value);
+  // Technical-detail JSON is capped before it reaches the DOM: a
+  // huge payload must not blow up the page, and the cut is stated.
+  return text.length > RENDER_CAPS.jsonChars
+    ? text.slice(0, RENDER_CAPS.jsonChars)
+      + `\n\u2026 truncated: showing first ${RENDER_CAPS.jsonChars} of `
+      + `${text.length} characters.`
+    : text;
 }
 function showOutput(el, value) {
-  el.innerHTML = `<pre class="output">${esc(pretty(value))}</pre>`;
+  setHTML(el, `<pre class="output">${esc(pretty(value))}</pre>`);
 }
 function summaryRows(rows) {
-  return `<ul class="summary">${rows.map(([label, value]) =>
-    `<li><b>${esc(label)}</b><span>${value}</span></li>`).join("")}</ul>`;
+  rows = arr(rows);
+  const shown = rows.slice(0, RENDER_CAPS.summaryRows);
+  const note = rows.length > shown.length
+    ? `<li><b>More</b><span>Showing ${shown.length} of `
+      + `${rows.length} rows.</span></li>` : "";
+  return `<ul class="summary">${shown.map(([label, value]) =>
+    `<li><b>${esc(label)}</b><span>${value}</span></li>`).join("")}${note}</ul>`;
 }
 const VOICE_LABELS = {wake: "Wake word", vad: "Voice activity detection",
   stt: "Speech to text", tts_model: "Text to speech model",
   tts_voices: "Text to speech voices"};
 function voiceSummary(files, loop) {
-  const entries = Object.entries(files || {});
-  const missing = entries.filter(([, s]) => s !== "installed");
+  const entries = files && typeof files === "object"
+      && !Array.isArray(files) ? Object.entries(files) : [];
+  const missing = entries.filter(([, s]) => s === "missing");
+  const unknown = entries.filter(
+    ([, s]) => s !== "installed" && s !== "missing");
   const head = !entries.length ? "Voice status unavailable."
     : missing.length
       ? "Voice is not ready yet. Download the missing models to use it."
-      : "Voice models are installed and ready.";
-  const rows = entries.map(([k, s]) => [VOICE_LABELS[k] || k,
-    s === "installed" ? '<span class="ok">Installed</span>'
-                      : '<span class="err">Missing</span>']);
-  const listening = loop && loop.running
+      : unknown.length
+        ? "Voice model status is unknown for some components."
+        : "Voice models are installed and ready.";
+  const rowCap = entries.length > RENDER_CAPS.summaryRows
+    ? RENDER_CAPS.summaryRows - 1 : RENDER_CAPS.summaryRows;
+  const rows = entries.slice(0, rowCap)
+    .map(([k, s]) => [own(VOICE_LABELS, k, k),
+      s === "installed" ? '<span class="ok">Installed</span>'
+        : s === "missing" ? '<span class="err">Missing</span>'
+        : '<span class="err">Unknown</span>']);
+  if (entries.length > rows.length)
+    rows.push(["More", `Showing ${rows.length} of `
+      + `${entries.length} voice components.`]);
+  const listening = loop && loop.running === true
     ? '<p class="ok">Listening now.</p>' : "";
   return `<p>${esc(head)}</p>${summaryRows(rows)}${listening}`;
 }
@@ -898,31 +2447,60 @@ function surfaceSummary(surface) {
   return text.length > 160 ? text.slice(0, 157) + "…" : text;
 }
 function wiringSummary(w) {
-  const providers = w.keyed_providers || [];
+  w = w && typeof w === "object" ? w : {};
+  const providers = arr(w.keyed_providers);
   const local = w.local_models || {};
-  const detected = Object.keys(local.detected || {});
+  const detected = Object.keys(
+    local.detected && typeof local.detected === "object"
+      ? local.detected : {});
   const beat = (w.heartbeat || {}).last || {};
+  // Unknown is never rendered as the safe/definite state: only
+  // a real boolean earns "Off", "Ready" or "Not configured".
   const rows = [
-    ["Kill switch", w.kill_tripped
+    ["Kill switch", w.kill_tripped === true
       ? '<span class="err">Tripped — everything is stopped</span>'
-      : '<span class="ok">Off — Jarvis can act</span>'],
-    ["Laptop control", w.operator
+      : w.kill_tripped === false
+        ? '<span class="ok">Off — Jarvis can act</span>'
+        : '<span class="warn">State unknown — not confirmed off</span>'],
+    ["Laptop control", w.operator === true
       ? '<span class="ok">Ready</span>'
-      : "Not attached on this machine — operator tasks will queue"],
+      : w.operator === false
+        ? "Not attached on this machine — operator tasks will queue"
+        : "State unknown"],
     ["Desktop surface", esc(surfaceSummary(w.surface))],
-    ["Providers with keys", providers.length
-      ? esc(providers.join(", ")) : "None yet — add one above"],
-    ["Local models", detected.length ? esc(detected.join(", "))
-      : (local.errors && Object.keys(local.errors).length
-          ? "None detected (local model servers unreachable)"
-          : "None detected")],
-    ["Cloud queue", w.cloud_configured ? "Configured" : "Not configured"],
-    ["Voice", w.voice_ready ? '<span class="ok">Ready</span>'
-      : "Not ready — models missing (see Voice below)"],
+    ["Chat providers", providers.length
+      ? esc(capJoin(providers, RENDER_CAPS.joinedNames))
+      : "None yet — add a key above or start a local chat model"],
+    ["Local models", local.status === "probing"
+      ? "Still probing local model servers — whether a "
+        + "local chat model is available is unknown yet, "
+        + "not ready yet"
+      : local.status === "error"
+        ? "Local model check failed — availability is "
+          + "unknown, not absent"
+        : local.status === "not_probed"
+          ? "Not probed yet — local availability is unknown"
+          : detected.length
+            ? esc(capJoin(detected, RENDER_CAPS.joinedNames))
+              + (local.chat_available === true
+                  ? " (chat model detected; no cloud key needed)"
+                  : " (embedding/reranker only — helps "
+                    + "memory, does not answer chat)")
+            : local.errors && Object.keys(local.errors).length
+              ? "None detected (local model servers unreachable)"
+              : "None detected"],
+    ["Cloud queue", w.cloud_configured === true ? "Configured"
+      : w.cloud_configured === false ? "Not configured"
+      : "State unknown"],
+    ["Voice", w.voice_ready === true ? '<span class="ok">Ready</span>'
+      : w.voice_ready === false
+        ? "Not ready — models missing (see Voice below)"
+        : "State unknown"],
     ["Heartbeat", esc([beat.status || "unknown",
-      beat.tasks != null ? beat.tasks + " task(s)" : "",
-      beat.approvals_pending != null
-        ? beat.approvals_pending + " approval(s) waiting" : ""]
+      num(beat.tasks, null) != null
+        ? num(beat.tasks) + " task(s)" : "",
+      num(beat.approvals_pending, null) != null
+        ? num(beat.approvals_pending) + " approval(s) waiting" : ""]
       .filter(Boolean).join(" · "))],
   ];
   return summaryRows(rows)
@@ -932,74 +2510,164 @@ function wiringSummary(w) {
 
 async function refreshOps() {
   try {
-    const w = await api("/api/panel/wiring");
-    $("wiring").innerHTML = wiringSummary(w.wiring || {});
-    $("killState").textContent = w.wiring && w.wiring.kill_tripped
-      ? "KILLED" : "";
-    const {tasks} = await api("/api/panel/tasks");
-    $("tasks").innerHTML = tasks.length ? tasks.map(x =>
-      `<div>${esc(x.goal)}: <b>${esc(x.status)}</b> ${esc(x.result)}</div>`).join("")
-      : "No tasks yet.";
-    const creds = await api("/api/panel/credentials");
-    $("credentials").innerHTML = creds.handles.length ? creds.handles.map(h =>
-      `<div>${esc(h.label || h.service)} / ${esc(h.username)}
+    const w = await api("/api/panel/wiring", {timeoutMs: 15000});
+    setHTML($("wiring"), wiringSummary(w.wiring || {}));
+    setText($("killState"),
+      w.wiring && w.wiring.kill_tripped === true ? "KILLED"
+      : w.wiring && w.wiring.kill_tripped === false ? ""
+      : "Kill switch state unknown");
+    let {tasks} = await api("/api/panel/tasks", {timeoutMs: 15000});
+    tasks = arr(tasks);
+    setHTML($("tasks"), tasks.length
+      ? tasks.slice(0, RENDER_CAPS.tasks).map(x =>
+          `<li>${esc(clipText(x.goal, RENDER_CAPS.goalChars))}: `
+          + `<b>${esc(x.status)}</b> `
+          + `${esc(clipText(x.result, RENDER_CAPS.textChars))}</li>`
+          ).join("")
+        + capNoteLi(Math.min(tasks.length, RENDER_CAPS.tasks),
+            tasks.length, "tasks")
+      : "<li>No tasks yet.</li>");
+    const creds = await api("/api/panel/credentials",
+      {timeoutMs: 15000});
+    creds.handles = arr(creds.handles);
+    setHTML($("credentials"), creds.handles.length
+      ? creds.handles.slice(0, RENDER_CAPS.credentials).map(h =>
+      `<li>${esc(h.label || h.service)} / ${esc(h.username)}
        <span class="muted">${esc(h.origin || "")}
        ${h.present === true ? "· saved" : h.present === false ? "· missing" : "· keychain unavailable"}
-       ${h.locked_seconds ? "· locked " + h.locked_seconds + "s" : ""}</span>
-       <button class="ghost" data-signin="${esc(h.service)}" data-user="${esc(h.username)}">Sign in</button>
-       <button class="ghost" data-rotate-cred="${esc(h.id)}">Rotate</button>
-       <button class="ghost" data-del-cred="${esc(h.id)}">Delete</button></div>`).join("")
-      : "No saved logins yet. Add Gmail/Instagram above, or just stay signed in in Chrome.";
-    document.querySelectorAll("[data-del-cred]").forEach(el =>
-      el.onclick = async () => { await api("/api/panel/credentials/" + el.dataset.delCred, {method:"DELETE"}); refreshOps(); });
-    document.querySelectorAll("[data-rotate-cred]").forEach(el =>
-      el.onclick = async () => {
+       ${num(h.locked_seconds, null) > 0 ? "· locked " + Math.ceil(num(h.locked_seconds)) + "s" : ""}</span>
+       <button class="ghost" data-signin="${esc(h.service)}" data-user="${esc(h.username)}"
+         aria-label="Sign in to ${esc(h.service)} as ${esc(h.username)}">Sign in</button>
+       <button class="ghost" data-rotate-cred="${esc(h.id)}"
+         aria-label="Rotate credential for ${esc(h.label || h.service)} / ${esc(h.username)}">Rotate</button>
+       <button class="ghost" data-del-cred="${esc(h.id)}"
+         aria-label="Delete credential for ${esc(h.label || h.service)} / ${esc(h.username)}">Delete</button></li>`).join("")
+        + capNoteLi(Math.min(creds.handles.length,
+            RENDER_CAPS.credentials),
+            creds.handles.length, "saved logins")
+      : "<li>No saved logins yet. Add Gmail/Instagram above, or just stay signed in in Chrome.</li>",
+    () => {
+    $("credentials").querySelectorAll("[data-del-cred]").forEach(el =>
+      el.onclick = once(async () => {
+        el.disabled = true;
+        try {
+          await api("/api/panel/credentials/"
+            + encodeURIComponent(el.dataset.delCred),
+            {method:"DELETE"});
+        } catch (e) {
+          el.disabled = false;
+          announce("Credential not deleted: " + e.message, true);
+        }
+        opsPoller.kick(); }));
+    $("credentials").querySelectorAll("[data-rotate-cred]").forEach(el =>
+      el.onclick = once(async () => {
         const secret = $("credSecret").value;
         if (!secret) { $("signinOut").textContent =
           "Type the new password in the password box, then click Rotate."; return; }
-        await api("/api/panel/credentials/" + el.dataset.rotateCred + "/rotate",
-          {method:"POST", body: JSON.stringify({secret})});
-        $("credSecret").value = ""; refreshOps(); });
-    document.querySelectorAll("[data-signin]").forEach(el =>
-      el.onclick = async () => {
+        try {
+          await api("/api/panel/credentials/"
+            + encodeURIComponent(el.dataset.rotateCred) + "/rotate",
+            {method:"POST", body: JSON.stringify({secret})});
+          $("credSecret").value = "";
+          $("signinOut").textContent = "Credential rotated.";
+        } catch (e) {
+          $("signinOut").textContent =
+            "Credential not rotated: " + e.message;
+        }
+        opsPoller.kick(); }));
+    $("credentials").querySelectorAll("[data-signin]").forEach(el =>
+      el.onclick = once(async () => {
         $("signinOut").textContent = "Signing in to " + el.dataset.signin + "…";
-        const r = await api("/api/panel/signin", {method:"POST",
-          body: JSON.stringify({service: el.dataset.signin,
-            username: el.dataset.user, background: true})});
-        $("signinOut").textContent = r.detail || r.status; refreshOps(); });
-    const v = await api("/api/panel/voice");
-    $("voiceOut").innerHTML = voiceSummary(
-      (v.components || {}).files, v.loop);
+        try {
+          const r = await api("/api/panel/signin", {method:"POST",
+            body: JSON.stringify({service: el.dataset.signin,
+              username: el.dataset.user, background: true})});
+          $("signinOut").textContent =
+            r.detail || r.status || "Sign-in started.";
+        } catch (e) {
+          $("signinOut").textContent = "Sign-in failed: " + e.message;
+        }
+        opsPoller.kick(); }));
+    });
+    const v = await api("/api/panel/voice", {timeoutMs: 15000});
+    setHTML($("voiceOut"), voiceSummary(
+      (v.components || {}).files, v.loop));
     const tts = v.tts || {};
-    if (tts.catalog && !$("voicePick").options.length) {
-      $("voicePick").innerHTML = '<option value="">Auto normal voice</option>'
-        + tts.catalog.map(c =>
-          `<option value="${esc(c.id)}">${esc(c.label)}</option>`).join("");
+    tts.catalog = arr(tts.catalog);
+    if (tts.catalog.length && !$("voicePick").options.length) {
+      const catalog = tts.catalog.slice(0, RENDER_CAPS.voiceCatalog);
+      if (tts.selected && !catalog.some(c => c.id === tts.selected)) {
+        const current = tts.catalog.find(c => c.id === tts.selected);
+        if (current) catalog.push(current);
+      }
+      setHTML($("voicePick"),
+        '<option value="">Auto normal voice</option>'
+        + catalog.map(c =>
+          `<option value="${esc(c.id)}">${esc(c.label)}</option>`).join(""));
       $("voicePick").value = tts.selected || "";
-      $("voiceSpeed").value = tts.speed ?? 0.95;
-      $("voiceVolume").value = tts.volume ?? 1;
+      $("voiceSpeed").value = num(tts.speed, 0.95);
+      $("voiceVolume").value = num(tts.volume, 1);
     }
-    const profs = await api("/api/panel/profiles");
-    $("profiles").textContent = "Active: " + profs.active + " | All: " + profs.profiles.join(", ");
-  } catch (e) {}
+    const profs = await api("/api/panel/profiles",
+      {timeoutMs: 15000});
+    setText($("profiles"),
+      "Active: " + (profs.active || "unknown") + " | All: "
+      + capJoin(arr(profs.profiles), RENDER_CAPS.joinedNames));
+    return true;
+  } catch (e) { return false; } // poller backs off; stale stays stale
 }
-$("killBtn").onclick = async () => { await api("/api/panel/kill", {method:"POST"}); $("killState").textContent = "KILLED"; refreshOps(); };
-$("killReset").onclick = async () => { await api("/api/panel/kill/reset", {method:"POST"}); $("killState").textContent = ""; refreshOps(); };
-$("jobCreate").onclick = async () => {
-  await api("/api/panel/jobs", {method:"POST", body: JSON.stringify({
-    goal: $("jobGoal").value, toggle: $("jobToggle").value || "browser",
-    kind: $("jobDaily").value ? "daily" : "once",
-    daily_time: $("jobDaily").value || null})});
-  refresh(); };
-$("credAdd").onclick = async () => {
-  await api("/api/panel/credentials", {method:"POST", body: JSON.stringify({
-    service: $("credService").value, username: $("credUser").value,
-    origin: $("credOrigin").value, label: $("credLabel").value,
-    secret: $("credSecret").value})});
-  $("credSecret").value = ""; refreshOps(); };
+$("killBtn").onclick = once(async () => { try { await api("/api/panel/kill", {method:"POST"}); $("killState").textContent = "KILLED"; } catch (e) { announce("Kill switch failed: " + e.message, true); } opsPoller.kick(); });
+$("killReset").onclick = once(async () => { try { await api("/api/panel/kill/reset", {method:"POST"}); $("killState").textContent = "Kill switch reset."; } catch (e) { announce("Kill switch reset failed: " + e.message, true); } opsPoller.kick(); });
+$("jobCreate").onclick = once(async () => {
+  // A once job needs run_at; without it the API rightly 422s and
+  // the click used to fail silently. Default: run in 1 minute.
+  const mins = parseFloat($("jobInMinutes").value);
+  const daily = $("jobDaily").value.trim();
+  try {
+    await api("/api/panel/jobs", {method:"POST", body: JSON.stringify({
+      goal: $("jobGoal").value, toggle: $("jobToggle").value || "browser",
+      kind: daily ? "daily" : "once",
+      daily_time: daily || "",
+      run_at: daily ? null
+        : Date.now() / 1000 + (Number.isFinite(mins) && mins > 0
+            ? mins : 1) * 60})});
+    log("Job created.");
+  } catch (e) { log("Job not created: " + e.message); }
+  await refresh().catch(() => {}); });
+$("credAdd").onclick = once(async () => {
+  try {
+    await api("/api/panel/credentials", {method:"POST", body: JSON.stringify({
+      service: $("credService").value, username: $("credUser").value,
+      origin: $("credOrigin").value, label: $("credLabel").value,
+      secret: $("credSecret").value})});
+    $("credSecret").value = "";
+    $("signinOut").textContent = "Credential saved.";
+  } catch (e) {
+    $("signinOut").textContent = "Credential not saved: " + e.message;
+  }
+  opsPoller.kick(); });
+const _runIntoSeq = new WeakMap();
+const _runIntoBusy = new WeakSet();
 async function runInto(el, label, fn) {
-  try { showOutput(el, await fn()); }
-  catch (e) { showOutput(el, label + " failed: " + e.message); }
+  if (_runIntoBusy.has(el)) {
+    announce(label + " is already running.");
+    return;
+  }
+  _runIntoBusy.add(el);
+  // One in-flight run per output region: a double-click must not
+  // run escalation/cloud-sync twice, and a slow older run must
+  // not overwrite a newer result in the same region.
+  const seq = (_runIntoSeq.get(el) || 0) + 1;
+  _runIntoSeq.set(el, seq);
+  try {
+    const value = await fn();
+    if (_runIntoSeq.get(el) !== seq) return;
+    showOutput(el, value); announce(label + " finished.");
+  } catch (e) {
+    if (_runIntoSeq.get(el) !== seq) return;
+    showOutput(el, label + " failed: " + e.message);
+    announce(label + " failed: " + e.message, true);
+  } finally { _runIntoBusy.delete(el); }
 }
 $("importPreview").onclick = () => runInto($("importOut"), "Import preview",
   async () => (await api("/api/panel/memory-import/preview", {method:"POST",
@@ -1028,6 +2696,8 @@ const DOWNLOAD_LABELS = {queued: "Waiting", downloading: "Downloading",
   needs_consent: "Waiting for your consent",
   unverified_hash: "No pinned checksum"};
 function fmtBytes(n) {
+  n = num(n, null);
+  if (n == null || n < 0) return "unknown size";
   if (!n) return "0 MB";
   if (n >= 1e9) return (n / 1e9).toFixed(2) + " GB";
   if (n >= 1e6) return Math.round(n / 1e6) + " MB";
@@ -1035,130 +2705,251 @@ function fmtBytes(n) {
 }
 function fmtEta(seconds) {
   if (seconds == null) return "";
-  if (seconds < 60) return "about " + Math.max(1, seconds) + "s left";
+  seconds = num(seconds, null);
+  if (seconds == null || seconds < 0) return "";
+  if (seconds < 60)
+    return "about " + Math.max(1, Math.round(seconds)) + "s left";
   return "about " + Math.ceil(seconds / 60) + " min left";
 }
-let downloadPoll = null, unverifiedAsked = false;
+let unverifiedAsked = false, downloadConsentPending = false;
+let _downloadStatus = null;
 function renderDownload(job) {
   const out = $("downloadOut");
-  if (!job || job.status === "idle") { out.innerHTML = ""; return; }
+  const downloadButtons = [$("voiceCancel"), $("voiceRetry"),
+    $("voiceDownload")];
+  const focusedDownloadBtn = downloadButtons.includes(
+    document.activeElement) ? document.activeElement : null;
+  const handOffDownloadFocus = () => {
+    if (!focusedDownloadBtn) return;
+    if (!focusedDownloadBtn.hidden && !focusedDownloadBtn.disabled
+        && document.activeElement === focusedDownloadBtn) return;
+    const next = downloadButtons.find(b => !b.hidden && !b.disabled);
+    if (next) next.focus({preventScroll: true});
+    else { out.setAttribute("tabindex", "-1"); out.focus(); }
+  };
+  if (!job || job.status === "idle") {
+    _downloadStatus = "idle"; setHTML(out, "");
+    $("voiceCancel").hidden = true; $("voiceRetry").hidden = true;
+    $("voiceDownload").disabled = false;
+    handOffDownloadFocus();
+    return;
+  }
   const running = job.status === "running" || job.status === "cancelling";
+  const pctRaw = num(job.percent, null);
+  const pct = pctRaw == null ? null
+    : Math.max(0, Math.min(100, pctRaw));
+  if (_downloadStatus !== null && _downloadStatus !== job.status
+      && !running) {
+    const failed = ["error", "checksum_failed", "disk_full",
+      "interrupted"].includes(job.status);
+    announce(job.status === "done"
+      ? "Voice models downloaded and checksum-verified."
+      : "Voice model download " + job.status
+        + (job.detail ? ": " + clipText(job.detail,
+            RENDER_CAPS.evidenceChars) : ""), failed);
+  }
+  _downloadStatus = job.status;
   const head = running
-    ? `Downloading voice models: ${job.percent}% ` +
+    ? (pct == null ? "Downloading voice models… "
+        : `Downloading voice models: ${pct}% `) +
       `(${fmtBytes(job.bytes_downloaded)} of ${fmtBytes(job.total_bytes)})` +
-      (job.bytes_per_second
+      (num(job.bytes_per_second, null) > 0
         ? ` at ${fmtBytes(job.bytes_per_second)}/s` : "") +
       (job.eta_seconds != null ? ", " + fmtEta(job.eta_seconds) : "")
     : job.status === "done"
       ? "Voice models downloaded and checksum-verified."
       : esc(job.detail || ("Download " + job.status));
-  const rows = (job.models || []).map(m =>
+  const models = Array.isArray(job.models) ? job.models : [];
+  const rows = models.slice(0, RENDER_CAPS.downloadModels).map(m =>
     `<li><b>${esc(m.id)}</b><span>${esc(
-      DOWNLOAD_LABELS[m.status] || m.status)} · ${m.percent}% ` +
+      Object.prototype.hasOwnProperty.call(DOWNLOAD_LABELS, m.status)
+        ? DOWNLOAD_LABELS[m.status] : m.status)}` +
+    (num(m.percent, null) == null ? " · " : ` · ${num(m.percent)}% `) +
     `(${fmtBytes(m.bytes_downloaded)} of ${fmtBytes(m.total_bytes)})` +
     (m.detail && m.status !== "installed" &&
      m.status !== "already_present" && m.status !== "downloading"
-      ? `<br><span class="muted">${esc(m.detail)}</span>` : "") +
-    `</span></li>`).join("");
-  out.innerHTML = `<p>${running || job.status === "done" ? esc(head) : head}</p>`
+      ? `<br><span class="muted">${esc(clipText(m.detail,
+          RENDER_CAPS.evidenceChars))}</span>` : "") +
+    `</span></li>`).join("")
+    + (models.length > RENDER_CAPS.downloadModels
+        ? `<li><b>More</b><span>Showing `
+          + `${RENDER_CAPS.downloadModels} of ${models.length} models.`
+          + `</span></li>` : "");
+  setHTML(out, `<p>${running || job.status === "done" ? esc(head) : head}</p>`
     + `<div class="progress" role="progressbar" `
     + `aria-label="Voice model download progress" aria-valuemin="0" `
-    + `aria-valuemax="100" aria-valuenow="${Math.round(job.percent || 0)}">`
-    + `<div style="width:${Math.min(100, job.percent || 0)}%"></div></div>`
-    + (rows ? `<ul class="summary">${rows}</ul>` : "");
-  $("voiceCancel").hidden = !job.can_cancel;
-  $("voiceRetry").hidden = !job.can_retry;
-  $("voiceRetry").textContent = job.resumable
+    + `aria-valuemax="100"${pct == null
+        ? ' aria-valuetext="In progress, amount unknown"'
+        : ` aria-valuenow="${Math.round(pct)}"`
+          + ` aria-valuetext="${Math.round(pct)} percent"`}>`
+    + `<div style="width:${pct == null ? 38
+        : Math.max(0, Math.min(100, pct))}%"></div></div>`
+    + (rows ? `<ul class="summary">${rows}</ul>` : ""));
+  // Button state is not part of the HTML above, so it is applied
+  // even when setHTML skipped an unchanged rebuild.
+  $("voiceCancel").hidden = job.can_cancel !== true;
+  $("voiceRetry").hidden = job.can_retry !== true;
+  $("voiceRetry").textContent = job.resumable === true
     ? "Resume download" : "Retry download";
   $("voiceDownload").disabled = running;
+  handOffDownloadFocus();
 }
 async function pollDownload() {
-  try {
-    const r = await api("/api/panel/voice/download");
-    renderDownload(r.job);
-    if (r.job.status === "running" || r.job.status === "cancelling") {
-      downloadPoll = setTimeout(pollDownload, 1000);
-      return;
+  // Throws on failure: the poller retries at 3s, then backs off
+  // to a 30s cap. While running it polls every 1s as before.
+  const r = await api("/api/panel/voice/download",
+    {timeoutMs: 15000});
+  r.job = r.job || {};
+  renderDownload(r.job);
+  if (r.job.status === "running" || r.job.status === "cancelling")
+    return 1000;
+  const results = arr(r.job.results);
+  if (!unverifiedAsked &&
+      results.some(r => r.status === "unverified_hash")) {
+    const active = document.activeElement;
+    const typing = active && (active.tagName === "INPUT"
+      || active.tagName === "TEXTAREA" || active.tagName === "SELECT"
+      || active.isContentEditable);
+    if (document.hidden) {
+      // Never prompt in a background tab, and never twice: the
+      // consent question waits for the return to visible, which
+      // re-polls once and asks then if it is still pending.
+      downloadConsentPending = true;
+      return null;
     }
-    downloadPoll = null;
-    const results = r.job.results || [];
-    if (!unverifiedAsked &&
-        results.some(r => r.status === "unverified_hash")) {
-      unverifiedAsked = true;
-      if (confirm("Some models have no pinned checksum yet. " +
-          "Download them anyway from their official sources?")) {
-        await startDownload({consent: true, allow_unverified: true});
-        return;
-      }
+    if (typing || wizardOpen()) {
+      // Same deferral mid-typing or behind the wizard modal:
+      // a poller must not steal focus with a native confirm.
+      downloadConsentPending = true;
+      return null;
     }
-    refreshOps();
-  } catch (e) {
-    downloadPoll = setTimeout(pollDownload, 3000);
+    unverifiedAsked = true;
+    downloadConsentPending = false;
+    if (confirm("Some models have no pinned checksum yet. " +
+        "Download them anyway from their official sources?")) {
+      await startDownload({consent: true, allow_unverified: true});
+      return null;
+    }
   }
+  opsPoller.kick();
+  return null; // terminal: stop until a download is started again
 }
+// Base 1500 only sets the failure backoff (first retry 3s, as
+// before); the running cadence is the 1000 returned above.
+const downloadPoller = makePoller(1500, pollDownload);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  if (downloadConsentPending) {
+    downloadConsentPending = false;
+    downloadPoller.kick();
+  }
+});
+document.addEventListener("focusout", e => {
+  if (!downloadConsentPending || document.hidden
+      || !document.hasFocus()) return;
+  // Only ask once focus has left an editable field for a
+  // non-editable target and the wizard is closed.  (No timer:
+  // timers17 accounts for every panel timer.)
+  const next = e.relatedTarget;
+  const typing = next && (next.tagName === "INPUT"
+    || next.tagName === "TEXTAREA" || next.tagName === "SELECT"
+    || next.isContentEditable);
+  if (next && !typing && !wizardOpen()) {
+    downloadConsentPending = false;
+    downloadPoller.kick();
+  }
+});
+let _downloadBusy = false;
 async function startDownload(body) {
+  if (_downloadBusy) return;
+  _downloadBusy = true;
+  try { await _startDownload(body); }
+  finally { _downloadBusy = false; }
+}
+async function _startDownload(body) {
   try {
     const r = await api("/api/panel/voice/download",
       {method: "POST", body: JSON.stringify(body)});
     renderDownload(r.job);
-    if (downloadPoll) clearTimeout(downloadPoll);
-    downloadPoll = setTimeout(pollDownload, 500);
+    downloadPoller.schedule(500);
   } catch (e) {
-    if (e.status === 409) { pollDownload(); return; }
-    $("downloadOut").innerHTML =
-      `<p class="err">Download could not start: ${esc(e.message)}</p>`;
+    if (e.status === 409) { downloadPoller.kick(); return; }
+    setHTML($("downloadOut"),
+      `<p class="err">Download could not start: ${esc(e.message)}</p>`);
+    announce("Download could not start: " + e.message, true);
   }
 }
 $("voiceDownload").onclick = () => {
   if (!confirm("Download voice models (about 1.9 GB)? " +
       "You can cancel anytime and resume where it stopped. " +
       "Each file is checksum-verified before it is used.")) return;
-  unverifiedAsked = false;
+  unverifiedAsked = false; downloadConsentPending = false;
   startDownload({consent: true, allow_unverified: false});
 };
-$("voiceCancel").onclick = async () => {
+$("voiceCancel").onclick = once(async () => {
   try {
     const r = await api("/api/panel/voice/download/cancel",
       {method: "POST"});
     renderDownload(r.job);
-    if (!downloadPoll) downloadPoll = setTimeout(pollDownload, 500);
+    if (!downloadPoller.active) downloadPoller.schedule(500);
   } catch (e) {
-    $("downloadOut").innerHTML =
-      `<p class="err">Cancel failed: ${esc(e.message)}</p>`;
+    setHTML($("downloadOut"),
+      `<p class="err">Cancel failed: ${esc(e.message)}</p>`);
+    announce("Cancel failed: " + e.message, true);
   }
-};
+});
 $("voiceRetry").onclick = () => {
   // The tap is the consent; partial files resume, damaged
   // files are replaced, installed files are skipped.
-  unverifiedAsked = false;
+  unverifiedAsked = false; downloadConsentPending = false;
   startDownload({consent: true, allow_unverified: false});
 };
 
 /* --- doctor: plain-English health check --- */
 function renderDoctor(report) {
+  report = report && typeof report === "object" ? report : {};
   const cls = {ok: "ok", warn: "warn", fail: "err"};
   const word = {ok: "OK", warn: "Needs attention", fail: "Fix this"};
-  $("doctorOut").innerHTML =
-    `<p class="${cls[report.status] || ""}"><b>${esc(report.summary)}</b></p>`
-    + (report.checks || []).map(c =>
-      `<div class="doctor-check"><b>${esc(c.label || c.name)}</b> `
-      + `<span class="${cls[c.status] || ""}">${esc(word[c.status] || c.status)}</span>`
-      + `<div>${esc(c.detail)}</div>`
+  const checks = arr(report.checks);
+  setHTML($("doctorOut"),
+    `<p class="${own(cls, report.status, "")}"><b>${esc(clipText(
+      report.summary, RENDER_CAPS.textChars))}</b></p>`
+    + '<ul class="plain">'
+    + checks.slice(0, RENDER_CAPS.doctorChecks).map(c =>
+      `<li class="doctor-check"><b>${esc(c.label || c.name)}</b> `
+      + `<span class="${own(cls, c.status, "")}">${esc(own(word, c.status, c.status))}</span>`
+      + `<div>${esc(clipText(c.detail, RENDER_CAPS.textChars))}</div>`
       + (c.next_step
-          ? `<div class="next">Next: ${esc(c.next_step)}</div>` : "")
-      + `</div>`).join("");
+          ? `<div class="next">Next: ${esc(clipText(c.next_step,
+              RENDER_CAPS.textChars))}</div>` : "")
+      + `</li>`).join("")
+    + "</ul>"
+    + capNote(Math.min(checks.length, RENDER_CAPS.doctorChecks),
+        checks.length, "doctor checks"));
 }
+let _doctorSeq = 0;
 async function runDoctor() {
+  const seq = ++_doctorSeq;
+  const doctorWasFocused = document.activeElement === $("doctorBtn");
   $("doctorBtn").disabled = true;
-  $("doctorOut").textContent = "Running doctor check…";
+  setHTML($("doctorOut"), esc("Running doctor check…"));
   try {
     const r = await api("/api/panel/doctor");
+    if (seq !== _doctorSeq) return;
     renderDoctor(r.doctor);
+    announce("Doctor check finished. " + clipText(
+      (r.doctor || {}).summary || "", RENDER_CAPS.evidenceChars));
   } catch (e) {
-    $("doctorOut").innerHTML =
-      `<p class="err">Doctor could not run: ${esc(e.message)}</p>`;
+    if (seq !== _doctorSeq) return;
+    setHTML($("doctorOut"),
+      `<p class="err">Doctor could not run: ${esc(e.message)}</p>`);
+    announce("Doctor could not run: " + e.message, true);
+  } finally {
+    if (seq === _doctorSeq) {
+      $("doctorBtn").disabled = false;
+      _restoreFocusIfLost($("doctorBtn"), doctorWasFocused);
+    }
   }
-  $("doctorBtn").disabled = false;
 }
 $("doctorBtn").onclick = runDoctor;
 $("voiceStart").onclick = () => runInto($("voiceOut"), "Start listening",
@@ -1175,17 +2966,27 @@ $("voiceSave").onclick = () => runInto($("voiceOut"), "Save voice",
   async () => { const r = await api("/api/panel/voice/settings",
     {method:"POST", body: JSON.stringify(voiceReq())});
     return "Voice saved: " + (r.tts.voice || "auto"); });
-$("profileExport").onclick = async () => {
-  const r = await api("/api/panel/profiles/export");
-  $("profileImportText").value = r.content; };
-$("profileImport").onclick = async () => {
-  await api("/api/panel/profiles/import", {method:"POST",
-    body: JSON.stringify({content: $("profileImportText").value})});
-  refreshOps(); };
-$("profileSwitch").onclick = async () => {
-  await api("/api/panel/profiles/switch", {method:"POST",
-    body: JSON.stringify({name: $("profileSwitchName").value})});
-  refreshOps(); };
+$("profileExport").onclick = once(async () => {
+  try {
+    const r = await api("/api/panel/profiles/export");
+    $("profileImportText").value = r.content;
+    $("profileImportText").focus(); $("profileImportText").select();
+    announce("Profile exported into the import box.");
+  } catch (e) { announce("Profile export failed: " + e.message, true); } });
+$("profileImport").onclick = once(async () => {
+  try {
+    await api("/api/panel/profiles/import", {method:"POST",
+      body: JSON.stringify({content: $("profileImportText").value})});
+    announce("Profile imported.");
+  } catch (e) { announce("Profile import failed: " + e.message, true); }
+  opsPoller.kick(); });
+$("profileSwitch").onclick = once(async () => {
+  try {
+    await api("/api/panel/profiles/switch", {method:"POST",
+      body: JSON.stringify({name: $("profileSwitchName").value})});
+    announce("Profile switched.");
+  } catch (e) { announce("Profile switch failed: " + e.message, true); }
+  opsPoller.kick(); });
 
 /* --- task progress + virtual cursor settings --- */
 const STATE_WORDS = {queued:"Queued", planning:"Planning",
@@ -1198,135 +2999,230 @@ const STATE_WORDS = {queued:"Queued", planning:"Planning",
   unverified:"Done, but not verified"};
 function elapsedWords(sec) {
   if (sec == null) return "";
+  sec = num(sec, null);
+  if (sec == null || sec < 0) return "";
   if (sec < 60) return Math.round(sec) + "s";
   return Math.floor(sec / 60) + "m " +
     String(Math.floor(sec % 60)).padStart(2, "0") + "s";
 }
 function stepMark(st) {
-  return {done:"✓", current:"●", failed:"✕", skipped:"–",
-          pending:"○"}[st] || "○";
+  const marks = {done:"✓", current:"●", failed:"✕", skipped:"–",
+          pending:"○"};
+  // Unknown step status is unknown, not pending.
+  return Object.prototype.hasOwnProperty.call(marks, st)
+    ? marks[st] : "?";
 }
+let _taskStates = null;
+const ATTENTION_STATES = ["waiting_approval", "blocked", "done",
+  "error", "denied", "killed", "interrupted", "unverified"];
 function renderProgress(snap) {
   const box = $("progress");
-  if (!snap.tasks || !snap.tasks.length) {
-    box.innerHTML = '<p class="muted">Nothing running right now.</p>';
+  snap = snap && typeof snap === "object" ? snap : {};
+  snap.tasks = Array.isArray(snap.tasks)
+    ? snap.tasks.filter(t => t && typeof t === "object") : [];
+  const allTasks = snap.tasks;
+  const stateWord = st =>
+    typeof st !== "string" ? "Unknown"
+      : Object.prototype.hasOwnProperty.call(STATE_WORDS, st)
+        ? STATE_WORDS[st] : clipText(st, 64);
+  if (_taskStates !== null) {
+    const notes = allTasks.filter(t =>
+      ATTENTION_STATES.includes(t.state)
+      && _taskStates.get(String(t.id)) !== t.state)
+      .map(t => clipText(t.goal, RENDER_CAPS.goalChars) + ": "
+        + stateWord(t.state));
+    if (notes.length) announce(notes.slice(0, 5).join(". ")
+      + (notes.length > 5
+          ? ". And " + (notes.length - 5) + " more." : "."));
+  }
+  _taskStates = new Map(allTasks.map(t => [String(t.id), t.state]));
+  if (!allTasks.length) {
+    setHTML(box, '<p class="muted">Nothing running right now.</p>');
     return;
   }
-  box.innerHTML = snap.tasks.map(t => {
+  setHTML(box, snap.tasks.slice(0, RENDER_CAPS.progressTasks).map(t => {
     const warn = ["waiting_approval","blocked","paused"]
       .includes(t.state);
     const bad = ["error","denied","killed"].includes(t.state);
     const pill = `<span class="pill ${warn ? "warn" : bad ? "err"
       : t.state === "done" ? "ok" : ""}">${
-      esc(STATE_WORDS[t.state] || t.state)}</span>`;
-    const lane = t.lane && t.lane !== "foreground"
-      ? `<span class="pill">${esc(t.lane)}</span>` : "";
-    const queue = t.queue_position
-      ? ` · #${t.queue_position} in queue` : "";
+      esc(stateWord(t.state))}</span>`;
+    const lane = typeof t.lane === "string" && t.lane
+        && t.lane !== "foreground"
+      ? `<span class="pill">${esc(clipText(t.lane, 64))}</span>` : "";
+    const queuePos = num(t.queue_position);
+    const queue = Number.isInteger(queuePos) && queuePos > 0
+      ? ` · #${queuePos} in queue` : "";
     const now = t.current_step
-      ? `<div class="now">Now: <b>${esc(t.current_step.label)}</b>${
+      ? `<div class="now">Now: <b>${esc(clipText(
+          t.current_step.label, RENDER_CAPS.goalChars))}</b>${
           t.next_step ? ` <span class="muted">then ${
-            esc(t.next_step.label)}</span>` : ""}</div>`
-      : t.detail ? `<div class="now">${esc(t.detail)}</div>` : "";
-    const steps = t.steps && t.steps.length
-      ? `<ul class="steps">${t.steps.map(st =>
-          `<li class="${esc(st.status)}">${stepMark(st.status)} ${
-            esc(st.label)}${st.attempts > 1
-            ? ` <span class="muted">(try ${st.attempts})</span>` : ""}${
+            esc(clipText(t.next_step.label,
+              RENDER_CAPS.goalChars))}</span>` : ""}</div>`
+      : t.detail ? `<div class="now">${esc(clipText(t.detail,
+          RENDER_CAPS.evidenceChars))}</div>` : "";
+    const steps = Array.isArray(t.steps) && t.steps.length
+      ? `<ul class="steps">${t.steps
+          .filter(st => st && typeof st === "object")
+          .slice(0, RENDER_CAPS.progressSteps).map(st =>
+          `<li class="${esc(st.status)}"><span aria-hidden="true">${stepMark(st.status)}</span> <span class="sr-only">${esc(st.status)}:</span> ${
+            esc(clipText(st.label, RENDER_CAPS.goalChars))}${
+            Number.isInteger(num(st.attempts, null))
+              && num(st.attempts) > 1
+            ? ` <span class="muted">(try ${num(st.attempts)})</span>` : ""}${
             st.evidence && st.status !== "pending"
-            ? `<br><span class="muted">${esc(st.evidence)}</span>` : ""
-          }</li>`).join("")}</ul>` : "";
-    const bar = t.fraction != null
+            ? `<br><span class="muted">${esc(clipText(st.evidence,
+                RENDER_CAPS.evidenceChars))}</span>` : ""
+          }</li>`).join("")}${
+          t.steps.length > RENDER_CAPS.progressSteps
+            ? `<li class="muted">Showing ${RENDER_CAPS.progressSteps} of `
+              + `${t.steps.length} steps</li>` : ""}</ul>` : "";
+    const frac = num(t.fraction, null);
+    const stepsTotal = num(t.steps_total, null);
+    const stepsDone = stepsTotal == null ? num(t.steps_done)
+      : Math.max(0, Math.min(stepsTotal, num(t.steps_done)));
+    const bar = frac != null && stepsTotal != null && stepsTotal > 0
+        && num(t.steps_done, null) != null
       ? `<div class="bar" role="progressbar" aria-valuemin="0"
-           aria-valuemax="${t.steps_total}"
-           aria-valuenow="${t.steps_done}"
-           aria-label="${t.steps_done} of ${t.steps_total} steps done">
-           <i style="width:${Math.round(t.fraction * 100)}%"></i></div>
-         <div class="meta">${t.steps_done}/${t.steps_total} steps
+           aria-valuemax="${stepsTotal}"
+           aria-valuenow="${stepsDone}"
+           aria-valuetext="${stepsDone} of ${stepsTotal} steps done"
+           aria-label="Progress for ${esc(clipText(t.goal, RENDER_CAPS.goalChars))}">
+           <i style="width:${Math.max(0, Math.min(100, Math.round(frac * 100)))}%"></i></div>
+         <div class="meta">${stepsDone}/${stepsTotal} steps
            verified</div>`
       : ["running","verifying","retrying","repairing","planning"]
           .includes(t.state)
-        ? `<div class="bar indeterminate" aria-hidden="true"><i></i></div>`
+        ? `<div class="bar indeterminate" role="progressbar"
+             aria-valuemin="0" aria-valuemax="100"
+             aria-valuetext="In progress, amount unknown"
+             aria-label="Progress for ${esc(clipText(t.goal, RENDER_CAPS.goalChars))}"><i></i></div>`
         : "";
-    const cursorNote = t.cursor && !t.cursor.visible &&
+    const cursorNote = t.cursor && t.cursor.visible === false &&
         t.cursor.reason && ["running","verifying"].includes(t.state)
       ? `<div class="meta">Cursor hidden: ${esc(t.cursor.reason)}</div>`
       : "";
     const actions = [
-      t.can_pause && !t.pause_requested
-        ? `<button class="ghost" data-pause="${esc(t.id)}">Pause</button>` : "",
-      t.can_resume
-        ? `<button class="ghost" data-resume="${esc(t.id)}">Resume</button>` : "",
-      t.can_cancel
-        ? `<button class="ghost" data-cancel="${esc(t.id)}">Cancel</button>` : "",
+      t.can_pause === true && t.pause_requested !== true
+        ? `<button class="ghost" data-pause="${esc(t.id)}"
+             aria-label="Pause task: ${esc(clipText(t.goal, RENDER_CAPS.goalChars))}">Pause</button>` : "",
+      t.can_resume === true
+        ? `<button class="ghost" data-resume="${esc(t.id)}"
+             aria-label="Resume task: ${esc(clipText(t.goal, RENDER_CAPS.goalChars))}">Resume</button>` : "",
+      t.can_cancel === true
+        ? `<button class="ghost" data-cancel="${esc(t.id)}"
+             aria-label="Cancel task: ${esc(clipText(t.goal, RENDER_CAPS.goalChars))}">Cancel</button>` : "",
     ].join("");
-    return `<article class="taskcard" aria-label="${esc(t.goal)}">
-      <div class="goal">${esc(t.goal)}${pill}${lane}</div>
-      <div class="meta">${esc(t.agent || "JARVIS")} · ${
+    return `<article class="taskcard" aria-label="${esc(clipText(
+        t.goal, RENDER_CAPS.goalChars))}: ${esc(stateWord(t.state))}">
+      <div class="goal">${esc(clipText(t.goal,
+        RENDER_CAPS.goalChars))}${pill}${lane}</div>
+      <div class="meta">${esc(typeof t.agent === "string"
+        && t.agent ? clipText(t.agent, 64) : "JARVIS")} · ${
         elapsedWords(t.elapsed_s)}${queue}</div>
       ${now}${steps}${bar}${cursorNote}
-      ${t.error ? `<div class="err">${esc(t.error)}</div>` : ""}
+      ${t.error ? `<div class="err">${esc(clipText(t.error,
+          RENDER_CAPS.evidenceChars))}</div>` : ""}
       ${actions ? `<div class="actions">${actions}</div>` : ""}
     </article>`;
-  }).join("");
-  for (const [attr, verb] of [["data-cancel","cancel"],
-      ["data-pause","pause"], ["data-resume","resume"]]) {
-    box.querySelectorAll("[" + attr + "]").forEach(el =>
-      el.onclick = async () => {
-        await api("/api/panel/progress/" +
-          el.getAttribute(attr) + "/" + verb, {method: "POST"});
-        refreshProgress();
-      });
-  }
+  }).join("")
+    + capNote(Math.min(snap.tasks.length, RENDER_CAPS.progressTasks),
+        snap.tasks.length, "tasks"),
+  () => {
+    for (const [attr, verb] of [["data-cancel","cancel"],
+        ["data-pause","pause"], ["data-resume","resume"]]) {
+      box.querySelectorAll("[" + attr + "]").forEach(el =>
+        el.onclick = once(async () => {
+          el.disabled = true;
+          try {
+            await api("/api/panel/progress/"
+              + encodeURIComponent(el.getAttribute(attr))
+              + "/" + verb, {method: "POST"});
+          } catch (e) {
+            el.disabled = false;
+            announce("Could not " + verb + " task: " + e.message, true);
+          }
+          progressPoller.kick();
+        }));
+    }
+  });
   if (snap.orb_state) setState(snap.orb_state === "background_busy"
     ? "acting" : snap.orb_state);
 }
 async function refreshProgress() {
-  try { renderProgress(await api("/api/panel/progress")); }
-  catch (e) {}
-}
-async function refreshOverlay() {
   try {
-    const r = await api("/api/panel/overlay");
-    const st = r.cursor.settings;
-    $("ovEnabled").checked = !!st.enabled;
-    $("ovLabels").checked = !!st.show_labels;
-    $("ovTrail").checked = !!st.show_trail;
-    $("ovReduced").checked = !!st.reduced_motion ||
+    renderProgress(await api("/api/panel/progress",
+      {timeoutMs: 10000}));
+    return true;
+  }
+  catch (e) { return false; } // poller backs off; no fake progress
+}
+async function refreshOverlay(keepStatus) {
+  try {
+    const r = await api("/api/panel/overlay", {timeoutMs: 10000});
+    const st = (r.cursor || {}).settings || {};
+    $("ovEnabled").checked = st.enabled === true;
+    $("ovLabels").checked = st.show_labels === true;
+    $("ovTrail").checked = st.show_trail === true;
+    $("ovReduced").checked = st.reduced_motion === true ||
       matchMedia("(prefers-reduced-motion: reduce)").matches;
-    $("ovStatus").textContent = r.service.running
-      ? "Cursor overlay is running on this laptop."
-      : r.service.detail;
-  } catch (e) {}
+    if (!keepStatus) $("ovStatus").textContent =
+      r.service && r.service.running === true
+        ? "Cursor overlay is running on this laptop."
+        : (r.service && r.service.detail)
+          || "Cursor overlay status unknown.";
+  } catch (e) {
+    if (!keepStatus) $("ovStatus").textContent =
+      "Cursor overlay status unavailable: " + e.message;
+  }
 }
 async function saveOverlay() {
-  await api("/api/panel/overlay/settings", {method: "PUT",
-    body: JSON.stringify({enabled: $("ovEnabled").checked,
-      show_labels: $("ovLabels").checked,
-      show_trail: $("ovTrail").checked,
-      reduced_motion: $("ovReduced").checked})});
-  refreshOverlay();
+  let failed = false;
+  try {
+    await api("/api/panel/overlay/settings", {method: "PUT",
+      body: JSON.stringify({enabled: $("ovEnabled").checked,
+        show_labels: $("ovLabels").checked,
+        show_trail: $("ovTrail").checked,
+        reduced_motion: $("ovReduced").checked})});
+  } catch (e) {
+    // A failed save must not look saved: say so where the
+    // overlay status lives, then resync checkboxes from the
+    // server without overwriting that failure message.
+    failed = true;
+    $("ovStatus").textContent = "Overlay settings not saved: " + e.message;
+  }
+  refreshOverlay(failed);
 }
 for (const id of ["ovEnabled","ovLabels","ovTrail","ovReduced"])
   $(id).onchange = saveOverlay;
-$("ovDemo").onclick = async () => {
-  const r = await api("/api/panel/overlay/demo", {method: "POST"});
-  $("ovStatus").textContent = r.detail;
-  refreshProgress();
-};
-refreshProgress();
+$("ovDemo").onclick = once(async () => {
+  try {
+    const r = await api("/api/panel/overlay/demo", {method: "POST"});
+    $("ovStatus").textContent = r.detail || "Cursor demo started.";
+  } catch (e) {
+    $("ovStatus").textContent = "Cursor demo failed: " + e.message;
+  }
+  progressPoller.kick();
+});
+const progressPoller = makePoller(1200, refreshProgress);
+const opsPoller = makePoller(5000, refreshOps);
+const orbPoller = makePoller(4000, async () => {
+  try {
+    const r = await api("/api/panel/orb", {timeoutMs: 10000});
+    setState(r.state); setOrbVisible(r.always_visible);
+  } catch (e) { setState("offline"); throw e; } // honest, then backoff
+});
+progressPoller.kick();
 refreshOverlay();
-setInterval(refreshProgress, 1200);
-
-refreshOps();
-api("/api/panel/voice/download").then(r => {
+opsPoller.kick();
+api("/api/panel/voice/download", {timeoutMs: 15000}).then(r => {
   renderDownload(r.job);
-  if (r.job.status === "running" || r.job.status === "cancelling")
-    downloadPoll = setTimeout(pollDownload, 1000);
+  if (r.job && (r.job.status === "running"
+      || r.job.status === "cancelling"))
+    downloadPoller.schedule(1000);
 }).catch(() => {});
 runDoctor();
-setInterval(refreshOps, 5000);
-setInterval(() => api("/api/panel/orb").then(r => setState(r.state)).catch(() => {}), 4000);
+orbPoller.schedule(4000); // first orb poll after 4s, as before
 </script>
 </body>
 </html>

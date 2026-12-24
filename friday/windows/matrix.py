@@ -20,6 +20,7 @@ from typing import Callable, Dict, List, Optional
 
 from friday.profile.autonomy import ProfileGate
 from friday.windows.probes import CapabilityRegistry, Rung
+from friday.exc_note import exc_note
 
 
 class TaskClass(Enum):
@@ -47,9 +48,16 @@ class HumanLane:
     prepared: str = ""     # everything JARVIS already did before pausing
 
     def to_dict(self) -> dict:
-        return {"reason": self.reason.value, "prompt": self.prompt,
-                "resume_token": self.resume_token,
-                "prepared": self.prepared}
+        from friday.secrets_text import redact as _redact
+        return {"reason": self.reason.value
+                if isinstance(self.reason, HumanLaneReason)
+                else "unknown",
+                "prompt": _redact(self.prompt)[:500]
+                if isinstance(self.prompt, str) else "",
+                "resume_token": self.resume_token[:200]
+                if isinstance(self.resume_token, str) else "",
+                "prepared": _redact(self.prepared)[:500]
+                if isinstance(self.prepared, str) else ""}
 
 
 @dataclass(frozen=True)
@@ -190,6 +198,11 @@ _HINTS = (
 
 
 def classify_goal(goal: str) -> Optional[MatrixEntry]:
+    if not isinstance(goal, str) or not goal.strip() \
+            or len(goal) > 20000:
+        # Beyond the scan cap the tail is unexamined; a prefix
+        # classification would present a partial goal as whole.
+        return None
     text = goal.lower()
     for task, hints in _HINTS:
         for hint in hints:
@@ -216,14 +229,29 @@ class RouteDecision:
     notify: bool = False
 
     def to_dict(self) -> dict:
-        return {"task": self.entry.task,
-                "task_class": self.entry.task_class.value,
-                "toggle": self.entry.toggle, "route": self.route,
-                "rung": self.rung.name, "reason": self.reason,
-                "evidence_required": self.evidence_required,
-                "surface": self.surface,
+        from friday.secrets_text import redact as _redact
+        def _t(value, limit=500):
+            return _redact(value)[:limit] \
+                if isinstance(value, str) else ""
+        entry = self.entry if isinstance(
+            self.entry, MatrixEntry) else None
+        return {"task": _t(entry.task, 200) if entry else "",
+                "task_class": entry.task_class.value
+                if entry and isinstance(entry.task_class, TaskClass)
+                else "unknown",
+                "toggle": _t(entry.toggle, 200) if entry else "",
+                "route": self.route if self.route in (
+                    "official", "gui", "human_lane", "denied",
+                    "ask") else "denied",
+                "rung": self.rung.name
+                if isinstance(self.rung, Rung) else "HUMAN_LANE",
+                "reason": _t(self.reason),
+                "evidence_required": _t(self.evidence_required),
+                "surface": _t(self.surface, 200) or None,
                 "human_lane": (self.human_lane.to_dict()
-                               if self.human_lane else None)}
+                               if isinstance(self.human_lane,
+                                             HumanLane) else None),
+                "notify": self.notify is True}
 
 
 class WindowsPlanner:
@@ -244,6 +272,12 @@ class WindowsPlanner:
         entry = classify_goal(goal)
         if entry is None:
             return None
+        # Corrupt human-lane flags are restrictive, never a
+        # bypass: only exactly False clears each lane.
+        payment = payment is not False
+        captcha = captcha is not False
+        locked = locked is not False
+        elevated_target = elevated_target is not False
         # Human lane first: prepared everything, pause for the human.
         lane = None
         if payment or needs_human_lane(goal) is not None:
@@ -273,16 +307,22 @@ class WindowsPlanner:
         notify = False
         if self.gate is not None:
             decision = self.gate.check(entry.toggle, entry.task)
-            if not decision.allowed and decision.needs_approval:
-                return RouteDecision(
-                    entry, "ask", Rung.UI_TREE,
-                    decision.reason, entry.evidence)
-            if not decision.allowed:
+            reason = decision.reason[:500] if isinstance(
+                getattr(decision, "reason", None), str) else ""
+            if getattr(decision, "allowed", None) is not True:
+                # Corrupt allowed ("false"/1) is not permission.
+                if getattr(decision, "needs_approval",
+                           None) is True:
+                    return RouteDecision(
+                        entry, "ask", Rung.UI_TREE,
+                        reason, entry.evidence)
                 return RouteDecision(
                     entry, "denied", Rung.UI_TREE,
-                    decision.reason, entry.evidence)
-            notify = decision.notify
-            if entry.consequential and not decision.rule_id:
+                    reason, entry.evidence)
+            notify = getattr(decision, "notify", None) is True
+            if entry.consequential and not (
+                    isinstance(getattr(decision, "rule_id", None),
+                               str) and decision.rule_id):
                 # Install/power: a FREE toggle is not exact
                 # approval. Only a standing rule (rule_id) or an
                 # explicit ask clears a consequential entry.
@@ -317,6 +357,22 @@ class LadderResult:
     human_lane: Optional[HumanLane] = None
 
 
+_UNKNOWN_MARKERS = ("outcome unknown", "do not retry",
+                    "do not re-", "may have landed",
+                    "not retrying blind", "unknown",
+                    "not verified", "unverified", "no evidence")
+
+
+def _redact_note(text: str) -> str:
+    from friday.secrets_text import redact as _redact
+    return _redact(text)[:200]
+
+
+def _outcome_unknown(text: str) -> bool:
+    low = text.lower() if isinstance(text, str) else ""
+    return any(m in low for m in _UNKNOWN_MARKERS)
+
+
 def walk_ladder(attempts: Dict[Rung, Callable[[], str]],
                 *, human_lane: Optional[HumanLane] = None,
                 should_stop: Optional[Callable[[], bool]] = None
@@ -328,23 +384,66 @@ def walk_ladder(attempts: Dict[Rung, Callable[[], str]],
     reports honestly with the full attempt trail.
     """
     result = LadderResult(ok=False)
-    for rung in sorted(attempts, key=lambda r: r.value):
+    if not isinstance(attempts, dict):
+        result.attempts.append("ladder: malformed attempts")
+        result.human_lane = human_lane
+        return result
+    rungs = [r for r in attempts if isinstance(r, Rung)]
+    for rung in sorted(rungs, key=lambda r: r.value):
         if rung is Rung.HUMAN_LANE:
             continue
-        if should_stop is not None and should_stop():
+        stop = False
+        if should_stop is not None:
+            try:
+                stop = should_stop() is not False
+            except Exception as exc:
+                result.attempts.append(
+                    f"{rung.name}: stop check failed "
+                    f"({exc_note(exc)}); stopped")
+                break
+        if stop:
             # Kill switch between rungs: stop means stop, the next
             # (possibly foreground) rung must not run.
             result.attempts.append(f"{rung.name}: stopped (kill)")
             break
+        if not callable(attempts[rung]):
+            result.attempts.append(f"{rung.name}: not callable")
+            continue
         try:
             evidence = attempts[rung]()
         except Exception as exc:
-            result.attempts.append(f"{rung.name}: {exc}")
+            note = exc_note(exc)
+            result.attempts.append(f"{rung.name}: {note}")
+            if _outcome_unknown(note):
+                # The attempt may have landed; escalating to the
+                # next rung could duplicate a send/click/paste.
+                result.attempts.append(
+                    "ladder: outcome unknown; not escalating")
+                break
             continue
-        if evidence:
+        if isinstance(evidence, str) and _outcome_unknown(evidence):
+            result.attempts.append(
+                f"{rung.name}: outcome unknown; not escalating")
+            break
+        if isinstance(evidence, str) and evidence.strip() \
+                .lower().startswith(("unknown", "not done",
+                                     "outcome unknown")):
+            result.attempts.append(
+                f"{rung.name}: outcome unknown; not escalating")
+            break
+        from friday.actions.result import failure_evidence_text
+        if isinstance(evidence, str) and evidence.strip() \
+                and failure_evidence_text(evidence):
+            # Explicit failure evidence is not success; escalate
+            # to the next rung like a raised failure.  (Unknown
+            # evidence stopped above: it may have landed.)
+            result.attempts.append(
+                f"{rung.name}: {_redact_note(evidence)}")
+            continue
+        if isinstance(evidence, str) and evidence.strip():
             result.ok = True
             result.rung = rung
-            result.evidence = evidence
+            result.evidence = _redact_note(evidence)[:1000]
             result.attempts.append(f"{rung.name}: ok")
             return result
         result.attempts.append(f"{rung.name}: no evidence")
@@ -352,10 +451,17 @@ def walk_ladder(attempts: Dict[Rung, Callable[[], str]],
     return result
 
 
-_PAYMENT_RE = re.compile(r"\b(pay|checkout|buy now|place order)\b", re.I)
+_PAYMENT_RE = re.compile(
+    r"\b(pay|payment|checkout|buy now|place order|purchase|"
+    r"transfer money|send money|paytm|upi payment|card payment)\b",
+    re.I)
 
 
 def needs_human_lane(goal: str) -> Optional[HumanLaneReason]:
-    if _PAYMENT_RE.search(goal):
+    if isinstance(goal, str) and len(goal) > 20000:
+        # Unexamined tail could carry the payment wording;
+        # unknown fails closed to the human lane.
+        return HumanLaneReason.PAYMENT
+    if isinstance(goal, str) and _PAYMENT_RE.search(goal):
         return HumanLaneReason.PAYMENT
     return None

@@ -17,6 +17,7 @@ them, and the redaction policy here is JARVIS's own, built on
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -29,16 +30,73 @@ MAX_DETAIL = 240
 _EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.]+\b")
 _PHONE = re.compile(r"(?<!\d)(?:\+?\d[\s-]?){9,14}\d(?!\d)")
 _OTP = re.compile(r"\b\d{4,8}\b")
-_URL = re.compile(r"https?://[^\s'\"]+", re.IGNORECASE)
+_URL = re.compile(
+    r"(?:https?://|ftp://|file://|www\.)[^\s'\"]+", re.IGNORECASE)
 # Long opaque tokens (session ids, hashes) never belong in a label.
 _TOKEN = re.compile(r"\b[A-Za-z0-9_\-]{24,}\b")
-_PATH = re.compile(r"(?:[A-Za-z]:\\|~/|/home/|/Users/)[^\s'\"]*")
+_PATH = re.compile(
+    r"(?:[A-Za-z]:\\|\\\\[^\\\s]+\\|~/|/home/|/Users/)"
+    r"[^\s'\"]*")
 _WHITESPACE = re.compile(r"\s+")
+# Identity PII values: labelled date of birth / home address.
+# The label may show ("date of birth [date]"); the value never
+# does.  Bare dates and street names are ordinary labels and
+# stay ("MG Road station", a calendar date).
+_DOB = re.compile(
+    r"\b(?P<label>date\s+of\s+birth|d\.?o\.?b\.?|born(?:\s+on)?|"
+    r"birth\s*date|janm\s*(?:tithi|din|tareekh|tarikh|date))"
+    r"\b\s*(?:[:\-]|\bis\b|\bwas\b)?\s*"
+    r"(?:\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}"
+    r"|\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2}"
+    r"|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|"
+    r"nov|dec)[a-z]*\.?\s+\d{4}"
+    r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)"
+    r"[a-z]*\.?\s+\d{1,2},?\s+\d{4})",
+    re.IGNORECASE)
+_ADDRESS = re.compile(
+    r"\b(?P<label>(?:home|residential|postal|permanent|"
+    r"current|mailing|billing|shipping)?\s*address)\b"
+    r"\s*(?:[:\-]|\bis\b)\s*[^\n;]+",
+    re.IGNORECASE)
+_ADDRESS_HI = re.compile(
+    r"\b(?P<label>(?:mera\s+|ghar\s+ka\s+|apna\s+)?pata)"
+    r"\s*(?:[:\-]|\bis\b)\s*[^\n;]+",
+    re.IGNORECASE)
+_ADDRESS_HI_STREET = re.compile(
+    r"\b(?P<label>pata)\b\s+"
+    r"\d{1,5}[a-z]?\b[^\n;]*?\b(?:road|rd|street|st|"
+    r"avenue|ave|lane|ln|nagar|chowk|marg|sector|colony|"
+    r"society)\b[^\n;,]*(?:,\s*[^\n;,]+)?",
+    re.IGNORECASE)
+_ADDRESS_STREET = re.compile(
+    r"\b(?P<label>address)\b\s+"
+    r"\d{1,5}[a-z]?\b[^\n;]*?\b(?:road|rd|street|st|avenue|"
+    r"ave|lane|ln|nagar|chowk|marg|sector|colony|society)\b"
+    r"[^\n;,]*(?:,\s*[^\n;,]+)?",
+    re.IGNORECASE)
 
 # Words that mark a field/control as secret-bearing.  The label may say
 # "password field" (that is not a secret) but never echo a value.
 _SECRET_FIELD = re.compile(
-    r"password|passcode|\botp\b|\bpin\b|cvv|secret|token|api[ _-]?key",
+    r"password|pass[\s\-]*word|passcode|passphrase|pass[\s\-]+phrase|passwd|"
+    r"\bpwd\b|\bmpin\b|\bupin\b|seed[\s_\-]*phrase|mnemonic|"
+    r"private[\s_\-]*key|signing[\s_\-]*key|secret[\s_\-]*key|credentials?|"
+    r"verification[\s_\-]*code|auth[\s_\-]*code|security[\s_\-]*code|"
+    r"recovery\s+code|backup\s+code|authenticator|"
+    r"one[ -]?time\s+code|\botp\b|\bpin\b|cvv|\bssn\b|"
+    r"social\s+security|\biban\b|secret|token|api[ _-]?key|"
+    r"session\s+id|card\s+number|account\s+number|"
+    r"security\s+answer|maiden\s+name",
+    re.IGNORECASE)
+# Labelled forms the shared redactor misses: "pass phrase is X",
+# "pwd X", grouped social-security digits.
+_PASS_PHRASE = re.compile(
+    r"\b(?P<label>pass[\s\-]+phrase|passphrase|pass[\s\-]+word|secret[\s_\-]*key|seed[\s_\-]*phrase|pwd|mpin|upin)\b"
+    r"(?:\s*(?:is|:|=)\s*\S+|\s+\S{4,})",
+    re.IGNORECASE)
+_SSN = re.compile(
+    r"\b(?P<label>social\s+security(?:\s+number)?|ssn)\b"
+    r"\s*[:\-]?\s*(?:\d[ -]?){8,}\d",
     re.IGNORECASE)
 
 
@@ -52,7 +110,68 @@ def _host_only(url: str) -> str:
 
 def safe_text(text: object, *, limit: int = MAX_DETAIL) -> str:
     """Redact and bound arbitrary text for display on the overlay."""
-    s = redact(str(text or ""))
+    if isinstance(limit, bool) \
+            or not isinstance(limit, (int, float)):
+        limit = MAX_DETAIL
+    try:
+        limit = int(limit)
+    except (OverflowError, ValueError):
+        limit = MAX_DETAIL
+    limit = max(0, min(1000, limit))
+    # Bound before regex work: a megabyte label must not pin
+    # the overlay thread in redaction patterns.
+    # Non-text is unknown; str() can leak/raise before bounding.
+    # Fullwidth/zero-width obfuscation must not hide a secret
+    # label from the redactor: normalise before redacting.
+    raw = unicodedata.normalize("NFKC", text[:20000]) \
+        if isinstance(text, str) else ""
+    raw = "".join(ch for ch in raw
+                  if unicodedata.category(ch) != "Cf")
+    raw = re.sub(
+        r"(\*\*|__)(?=[A-Za-z])"
+        r"|(?<![`])`(?=[A-Za-z])"
+        r"|(?<=[A-Za-z])(\*\*|__)"
+        r"|(?<=[A-Za-z])`(?![`])",
+        "", raw)
+    # Before redact(): it eats the first digit group of a
+    # grouped SSN and leaves the rest readable.
+    s = re.sub(r"\b(?:\d{4}[- ]){3}\d{4}\b", "[number]", raw)
+    s = re.sub(r"\b(seed[\s_\-]*phrase|mnemonic)\b"
+               r"(?:\s*(?:is|:|=)\s*|\s+)[^\n;.]+",
+               r"\1 [redacted]", s, flags=re.IGNORECASE)
+    s = _PASS_PHRASE.sub(
+        lambda m: m.group("label") + " [redacted]", s)
+    s = _SSN.sub(
+        lambda m: m.group("label") + " [redacted]", s)
+    s = redact(s)
+    s = _DOB.sub(lambda m: m.group("label") + " [date]", s)
+    s = _ADDRESS.sub(lambda m: m.group("label") + ": [address]", s)
+    s = _ADDRESS_STREET.sub(
+        lambda m: m.group("label") + " [address]", s)
+    s = _ADDRESS_HI.sub(
+        lambda m: m.group("label") + ": [address]", s)
+    s = _ADDRESS_HI_STREET.sub(
+        lambda m: m.group("label") + " [address]", s)
+    s = re.sub(r"\b(?:\d[ .,_:/-]?){9,18}\d\b", "[number]", s)
+    s = re.sub(r"\b(?:\d[ -]){3,7}\d\b", "[code]", s)
+    s = re.sub(r"(?:\+\d{1,3}[ -]?)?\(\d{3,5}\)[ -]?\d{3,5}"
+               r"[ -]?\d{4}\b", "[number]", s)
+    s = re.sub(
+        r"\b(code|pin)\b\s*(?:is|:|=)\s*"
+        r"(?:\d[ -]?){3,7}\d\b",
+        r"\1 [redacted]", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"
+               r"-[0-9a-fA-F]{4}-(?:[0-9a-fA-F]{12}\b|\[(?:number|id)\])", "[id]", s)
+    s = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "[address]", s)
+    s = re.sub(r"\b(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b",
+               "[id]", s)
+    s = re.sub(r"\$\{[^}]+\}(?:/\S*)?", "[path]", s)
+    s = re.sub(
+        r"\b(?:[\w-]+\.)+(?:com|in|org|net|io|ai|co|dev|app|"
+        r"edu|gov|info|me|tv|uk|us)(?:\.[\w-]+)?/\S*",
+        "[link]", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b(?:mailto|tel|sms):\S+", "[link]", s,
+               flags=re.IGNORECASE)
     s = _URL.sub(lambda m: _host_only(m.group(0)), s)
     s = _EMAIL.sub("[email]", s)
     s = _PHONE.sub("[number]", s)
@@ -72,7 +191,7 @@ def safe_goal(goal: object) -> str:
     redaction.  A secret-bearing goal is replaced wholesale, matching
     the panel's existing refusal to queue such tasks.
     """
-    raw = str(goal or "")
+    raw = goal[:20000] if isinstance(goal, str) else ""
     if contains_secret(raw):
         return "[redacted secret-bearing task]"
     return safe_text(raw, limit=MAX_GOAL) or "Task"
@@ -86,14 +205,14 @@ def safe_target_label(target: object, *, role: str = "") -> str:
     short plain name is kept.  Anything that looks like an email,
     phone, OTP, token, path or secret value is masked.
     """
-    raw = str(target or "").strip()
+    raw = target.strip()[:20000] if isinstance(target, str) else ""
     if not raw:
         return ""
     if raw.lower().startswith(("http://", "https://")):
         return _host_only(raw)
     s = safe_text(raw, limit=MAX_LABEL)
     # A bare digit run in a label is an OTP/account fragment, not a name.
-    if _OTP.fullmatch(s.replace(" ", "")):
+    if _OTP.fullmatch(re.sub(r"[\s\-]", "", s)):
         return "[code]"
     return s
 
@@ -110,34 +229,124 @@ _VERBS = {
     "hover": "Pointing at",
     "drag": "Dragging",
     "select": "Selecting",
+    "write_file": "Writing",
+}
+
+
+def _open_target_label(target: object,
+                       display_target: str = "") -> str:
+    """What an ``open`` step will actually open, as a label.
+
+    ``display_target`` is the surface-resolved phrase (profile
+    preferred app applied, e.g. "RustyFiles" or "Downloads in
+    RustyFiles"); without it, known app/folder/launch-id targets
+    are canonicalised (explorer -> File Explorer, calc ->
+    Calculator, msedge -> Microsoft Edge) so a raw planner token
+    never reaches the cursor.  Unknown names keep their casing;
+    URLs show the host; local paths show the file/folder name,
+    never the full path."""
+    if display_target:
+        return safe_text(display_target, limit=MAX_LABEL)
+    raw = target.strip()[:500] if isinstance(target, str) else ""
+    if not raw:
+        return ""
+    if raw.lower().startswith(("http://", "https://")):
+        return _host_only(raw)
+    try:
+        from friday.windows.app_launch import resolved_display_name
+        resolved = resolved_display_name(raw)
+    except Exception:
+        resolved = ""
+    return safe_text(resolved or safe_target_label(raw),
+                     limit=MAX_LABEL)
+
+
+_MEDIA_LABELS = {
+    "play": "Playing music", "resume": "Playing music",
+    "pause": "Pausing music", "stop": "Pausing music",
+    "next": "Next track", "skip": "Next track",
+    "previous": "Previous track", "prev": "Previous track",
+    "now_playing": "Checking what's playing",
+    "spotify_search_play": "Playing music",
+}
+_LEVEL_LABELS = {
+    ("volume", "mute"): "Muting volume",
+    ("volume", "unmute"): "Unmuting volume",
+    ("volume", "up"): "Turning volume up",
+    ("volume", "down"): "Turning volume down",
+    ("volume", "set"): "Setting volume",
+    ("brightness", "up"): "Turning brightness up",
+    ("brightness", "down"): "Turning brightness down",
+    ("brightness", "set"): "Setting brightness",
 }
 
 
 def step_label(action: str, target: object = "", *,
-               typed_chars: Optional[int] = None) -> str:
+               typed_chars: Optional[int] = None,
+               display_target: str = "") -> str:
     """Plain-language step label.  Typed *content* is never included;
     at most its length, and not even that for secret fields."""
-    action = str(action or "").strip().lower()
+    action = action.strip().lower()[:64] \
+        if isinstance(action, str) else ""
+    target = target[:500] if isinstance(target, str) else ""
     label = safe_target_label(target)
     if action == "type":
-        if _SECRET_FIELD.search(str(target or "")):
+        _norm_target = unicodedata.normalize("NFKC", target)
+        _norm_target = "".join(
+            ch for ch in _norm_target
+            if unicodedata.category(ch) != "Cf")
+        _norm_target = re.sub(
+            r"(?<=[a-z0-9])(?=[A-Z])", " ", _norm_target)
+        if _SECRET_FIELD.search(_norm_target):
             return "Typing in a password field" \
-                if "password" in str(target).lower() \
+                if "password" in _norm_target.lower() \
                 else "Typing in a secure field"
         base = f"Typing in {label}" if label else "Typing"
-        if typed_chars:
+        if isinstance(typed_chars, int) and not isinstance(
+                typed_chars, bool) and 0 < typed_chars <= 100000:
             base += f" ({typed_chars} characters)"
         return base[:MAX_LABEL]
     if action == "scroll":
-        direction = str(target or "down").strip().lower()
+        direction = (target or "down").strip().lower()
         if direction in ("up", "down", "left", "right"):
             return f"Scrolling {direction}"
         return "Scrolling"
     if action == "key":
-        key = safe_target_label(target)
-        return f"Pressing {key}" if key else "Pressing a key"
+        # Only allowlisted key shapes are shown; arbitrary
+        # target text here may be typed secret content.
+        key = target.strip().lower()
+        _part = (r"(?:ctrl|alt|shift|win|cmd|meta|enter|esc|"
+                 r"escape|tab|space|backspace|delete|insert|home|"
+                 r"end|pageup|pagedown|up|down|left|right|"
+                 r"f[1-9]|f1[0-2]|[a-z0-9])")
+        if re.fullmatch(_part + r"(?:[+\-]" + _part + r")*", key):
+            return f"Pressing {key}"
+        return "Pressing a key"
     if action == "open":
-        return f"Opening {label}" if label else "Opening"
+        opened = _open_target_label(target, display_target)
+        return f"Opening {opened}" if opened else "Opening"
+    if action == "media":
+        return _MEDIA_LABELS.get(
+            target.strip().lower(), "Media control")
+    if action in ("volume", "brightness"):
+        verb = target.strip().lower()
+        if verb not in ("mute", "unmute", "up", "down"):
+            verb = "set"
+        return _LEVEL_LABELS[(action, verb)]
+    if action == "paint_draw":
+        return f"Drawing {label}".strip()[:MAX_LABEL] \
+            if label else "Drawing"
+    if action == "video_edit":
+        return f"Editing {label}".strip()[:MAX_LABEL] \
+            if label else "Editing"
+    if action == "write_file":
+        name = re.split(r"[/\\]", target)[-1]
+        name = safe_text(name, limit=MAX_LABEL)
+        return f"Writing {name}" if name else "Writing a file"
+    if action == "close_reopen_file":
+        name = re.split(r"[/\\]", target)[-1]
+        name = safe_text(name, limit=MAX_LABEL)
+        return f"Reopening {name}" if name else "Reopening file"
     verb = _VERBS.get(action)
     if verb:
         return f"{verb} {label}".strip()[:MAX_LABEL]
@@ -148,10 +357,11 @@ def step_label(action: str, target: object = "", *,
 def command_label(argv) -> str:
     """Terminal progress label: program name only, never arguments
     (arguments carry paths, tokens and message text)."""
-    try:
-        prog = str(list(argv)[0]) if argv else ""
-    except Exception:
-        prog = ""
+    # Only a real argv list/tuple: a generator/dict/string is
+    # not argv, and materialising it could consume unbounded
+    # input just to read the program name.
+    prog = argv[0][:500] if isinstance(argv, (list, tuple)) \
+        and argv and isinstance(argv[0], str) else ""
     prog = prog.replace("\\", "/").rstrip("/").split("/")[-1]
     prog = re.sub(r"\.(exe|bat|cmd|ps1|sh)$", "", prog,
                   flags=re.IGNORECASE)
@@ -163,7 +373,7 @@ def evidence_label(evidence: object) -> str:
     """Verification evidence, bounded and redacted.  Evidence strings
     quote expected page text, which can be private, so quotes are
     shortened aggressively."""
-    raw = str(evidence or "")
+    raw = evidence[:20000] if isinstance(evidence, str) else ""
     if _SECRET_FIELD.search(raw) or contains_secret(raw):
         return "evidence recorded (details hidden)"
     s = safe_text(raw, limit=MAX_DETAIL)

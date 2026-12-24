@@ -28,9 +28,273 @@ Nothing personal is hard-coded here: no names, paths or keys.
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Dict, List, Optional, Sequence
+from urllib.parse import urlparse
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_TRUE_WORDS = frozenset({"true", "yes", "on", "1"})
+_FALSE_WORDS = frozenset({"false", "no", "off", "0", ""})
+_KNOWN_MODALITIES = frozenset({"text", "image", "video", "audio"})
+_PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_TEMPLATE_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+# A template value becomes one URL path segment (e.g. a
+# Cloudflare account id).  Real account ids are short; the cap
+# refuses paste accidents/oversize values instead of building
+# a kilometre-long request URL.
+MAX_TEMPLATE_VALUE_CHARS = 64
+
+
+def _canon(value) -> str:
+    """Canonical verdict/key spelling: fullwidth, zero-width,
+    camelCase and separator variants are one identity."""
+    if not isinstance(value, str):
+        return ""
+    import re as _re
+    import unicodedata as _ud
+    text = "".join(ch for ch in _ud.normalize("NFKC", value)
+                   if _ud.category(ch) != "Cf")
+    text = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
+    return _re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+
+
+def _claim_ok(value) -> bool:
+    return value is True or (isinstance(value, int)
+                             and not isinstance(value, bool)
+                             and value == 1) or _canon(value) in (
+                                 "true", "yes", "on", "1", "ok",
+                                 "success", "done", "verified",
+                                 "completed", "passed", "finished",
+                                 "complete")
+
+
+def _flag_set(value) -> bool:
+    if value is None or value is False:
+        return False
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value != 0
+    if isinstance(value, str):
+        return _canon(value) not in (
+            "", "false", "no", "off", "0", "none", "error_free",
+            "no_error", "not_failed", "failure_free")
+    return True
+
+
+_FAILURE_STATUSES = frozenset({
+    "failed", "failure", "error", "denied", "killed",
+    "cancelled", "canceled", "partial", "incomplete", "unknown",
+    "timeout", "timed_out", "refused", "landed_unknown",
+    "needs_approval", "queued", "blocked", "paused",
+    "human_lane", "waiting", "not_completed", "not_done",
+    "pending", "running", "skipped", "unverified",
+    "not_started", "in_progress", "needs_choice", "incomplete",
+    "needs_choice", "awaiting_approval", "approval_needed"})
+
+
+def _record_failure(record) -> bool:
+    """Explicit failure evidence in a verdict record, under any
+    canonical key/status spelling. Benign error_free/error_code=0
+    and author/verification_status fields stay clean."""
+    if not isinstance(record, dict):
+        return True
+    for key, value in list(record.items())[:256]:
+        name = _canon(key)
+        if name in ("error", "errors", "failed", "is_failed", "has_failed",
+                    "truncated", "is_truncated", "landed_unknown",
+                    "needs_approval", "refusal", "refused",
+                    "blocked", "cancelled", "canceled"):
+            if _flag_set(value):
+                return True
+        elif name in ("error_code", "status_code", "http_status",
+                      "code"):
+            if isinstance(value, bool) or value is None:
+                if value is not None:
+                    return True
+            elif isinstance(value, (int, float)):
+                if value not in (0, 200, 201, 202, 204) and not (
+                        name == "code" and value == 0):
+                    # error_code=0 is benign; a bare code is only
+                    # failure evidence when it is an HTTP error.
+                    if name != "code" or value >= 400:
+                        return True
+            elif _canon(value) not in ("", "0", "ok", "success",
+                                       "none", "error_free"):
+                return True
+        elif name == "status":
+            if value is not None and not isinstance(value, str):
+                if isinstance(value, (int, float)) and not isinstance(
+                        value, bool):
+                    if value >= 400:
+                        return True
+                else:
+                    return True
+            elif _canon(value) in _FAILURE_STATUSES:
+                return True
+        elif name in ("ok", "success", "done", "verified",
+                      "completed", "passed", "finished",
+                      "complete", "is_done", "is_complete",
+                      "is_success", "succeeded"):
+            if not _claim_ok(value):
+                return True
+        elif name in ("finish_reason", "finishreason"):
+            if _canon(value) in ("length", "content_filter",
+                                 "error", "max_tokens", "refusal",
+                                 "incomplete", "failed"):
+                return True
+    return False
+
+class ProviderConfigError(ValueError):
+    """Typed provider-configuration refusal.
+
+    ``code`` is the stable machine-readable reason surfaced in
+    routing rejections, key status, setup and panel views; the
+    message is plain language for the user.  Neither ever echoes
+    the offending configured value (an account id pasted with
+    URL characters must not bounce back into logs/panel HTML).
+    """
+
+    def __init__(self, code: str, message: str, *,
+                 provider_id: str = "",
+                 placeholder: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+        self.provider_id = provider_id
+        self.placeholder = placeholder
+
+    def to_dict(self) -> dict:
+        return {"code": self.code, "detail": str(self),
+                "provider": self.provider_id,
+                "placeholder": self.placeholder}
+
+
+def valid_template_value(value: Any) -> bool:
+    """One safe URL path segment: no whitespace (not even
+    surrounding -- a padded paste is malformed, not trimmed
+    into trust), slashes, URL punctuation or oversize."""
+    return isinstance(value, str) \
+        and 1 <= len(value) <= MAX_TEMPLATE_VALUE_CHARS \
+        and bool(_ACCOUNT_ID_RE.fullmatch(value))
+
+
+def template_placeholders(url: Any) -> tuple:
+    """Placeholder names in a base-URL template, in order."""
+    if not isinstance(url, str):
+        return ()
+    return tuple(dict.fromkeys(_TEMPLATE_RE.findall(url)))
+
+
+def parse_bool(value: Any, *, default: Optional[bool] = None,
+               field_name: str = "value") -> bool:
+    """Strict bool for config values.
+
+    Stored settings round-trip through TOML/JSON/panel forms, so
+    a toggle can arrive as the string ``"false"`` -- which plain
+    ``bool()`` reads as True.  That must never turn a privacy
+    toggle on, a tool-less model tool-capable, or a training
+    provider no-train.  Unrecognised shapes raise unless a
+    fail-closed ``default`` is supplied.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        word = _canon(value)
+        if word in _TRUE_WORDS:
+            return True
+        if word in _FALSE_WORDS:
+            return False
+    if default is not None:
+        return default
+    raise ValueError(f"{field_name} must be a boolean")
+
+
+def _validate_base_url(url: Any, *, field_name: str = "base_url"):
+    """Parse + validate a provider base URL, or raise ValueError.
+
+    A base URL carries a cloud key (Authorization header) or
+    secret/personal payloads, so embedded credentials, query
+    strings (keys leak into logs), fragments, whitespace/control
+    characters, template braces and dot-segment paths are all
+    refused rather than silently carried.  Plain http is
+    loopback-only.
+    """
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError(f"{field_name} must be a non-empty string")
+    text = url.strip()
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in text) \
+            or "\\" in text or "{" in text or "}" in text:
+        raise ValueError(f"{field_name} contains illegal characters")
+    parsed = urlparse(text)
+    # FQDN trailing dot is the same host: normalise so
+    # groq.com. / nvidia.com. / openrouter.ai. cannot slip
+    # past exact-host hard blocks.
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if parsed.scheme not in ("https", "http") or not host \
+            or host.startswith(".") or ".." in host:
+        raise ValueError(
+            f"{field_name} must be an http(s) URL with a host")
+    if parsed.username or parsed.password:
+        raise ValueError(
+            f"{field_name} must not embed credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError(
+            f"{field_name} must not carry a query or fragment")
+    try:
+        _port = parsed.port
+    except ValueError:
+        raise ValueError(f"{field_name} has an invalid port")
+    if parsed.scheme == "http" and host not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            f"{field_name} must be https (http only for loopback)")
+    path = parsed.path or ""
+    lowered = path.lower()
+    if "%2f" in lowered or "%5c" in lowered or any(
+            seg in (".", "..") for seg in path.split("/")):
+        raise ValueError(f"{field_name} path is not clean")
+    return parsed, host
+
+
+def _clean_url_text(url: str) -> str:
+    return url.strip().rstrip("/")
+
+
+def _parse_context(value: Any) -> int:
+    """Model context window: a real, bounded positive integer.
+
+    NaN would make every ``est > context`` comparison False
+    (any prompt "fits"), a negative/zero context makes the
+    model unroutable-but-listed, and bool is not a size."""
+    if isinstance(value, bool):
+        raise ValueError("bad context")
+    if isinstance(value, str) and value.strip().isdigit() \
+            and len(value.strip()) <= 10:
+        value = int(value.strip())
+    if isinstance(value, float) and value.is_integer() \
+            and abs(value) <= 2 ** 24:
+        value = int(value)
+    if not isinstance(value, int) or not 1 <= value <= 2 ** 24:
+        raise ValueError("bad context")
+    return value
+
+
+def _parse_quality(value: Any) -> float:
+    """Quality prior, documented 0..1.  NaN/inf/out-of-range
+    values poison candidate sort order (a NaN score can sort
+    anywhere), so they are refused at the registry door."""
+    if isinstance(value, bool):
+        raise ValueError("bad quality")
+    try:
+        quality = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("bad quality")
+    if not math.isfinite(quality) or not 0.0 <= quality <= 1.0:
+        raise ValueError("bad quality")
+    return quality
 
 
 class Role(str, Enum):
@@ -67,11 +331,13 @@ ROLE_BUDGETS: Dict[Role, Dict[str, Any]] = {
                    "reasoning": "medium", "quality_weight": 1.0},
     Role.EXECUTOR: {"deadline_s": 30.0, "max_tokens": 1024,
                     "reasoning": "low", "quality_weight": 0.8},
-    # Spoken/typed Q&A: short answer, fast. 320 tokens is safe
-    # only because thinking-off quirks are pinned in adapter.py;
-    # reasoning-on free models eat the whole cap and return
-    # empty (verified live 2026-12-20).
-    Role.ANSWER: {"deadline_s": 15.0, "max_tokens": 320,
+    # Spoken/typed Q&A: short answer, fast. The cap reserves
+    # reasoning-token headroom (adapter.py also floors short
+    # roles on reasoning providers): reasoning-on free models
+    # eat a small cap whole and return empty content
+    # (verified live 2026-12-20 and again 2026-12-22, where
+    # 64 tokens were all reasoning and content was null).
+    Role.ANSWER: {"deadline_s": 15.0, "max_tokens": 512,
                   "reasoning": "low", "quality_weight": 0.8},
     Role.CODER: {"deadline_s": 180.0, "max_tokens": 4096,
                  "reasoning": "medium", "quality_weight": 1.0},
@@ -99,6 +365,23 @@ class ModelSpec:
     context: int = 32768
     modalities: Sequence[str] = ("text",)
     tools: bool = True
+    # Tool-only endpoint: refuses plain chat (400 without a
+    # non-empty tools array).  Routing/adapter must never send
+    # it a tool-less request; see scaledown/toolcall:free.
+    tools_required: bool = False
+    # OpenRouter data_collection=deny compatibility,
+    # measured live per model: True = an endpoint served
+    # (or rate-limited) under deny, False = deny refused
+    # it (404 data policy), None = unprobed.  Routing and
+    # the adapter fail closed on anything but True for a
+    # deny provider, so an unprobed catalogue model can
+    # never burn quota on a guaranteed 404 -- and deny is
+    # never weakened to make it serve.
+    deny_compatible: Optional[bool] = None
+    # Endpoint refuses reasoning effort=none (400
+    # reasoning mandatory, measured live): the adapter
+    # sends a real effort instead of none for these.
+    reasoning_mandatory: bool = False
     structured: bool = True
     quality: float = 0.5        # prior 0..1, canary scores update it
     seed: bool = True           # shipped seed; lifecycle verifies live
@@ -110,12 +393,101 @@ class ModelSpec:
     neurons_per_1k_in: float = 0.0
     neurons_per_1k_out: float = 0.0
 
+    def __post_init__(self):
+        # Direct construction is a trust boundary too: a bare
+        # string roles/modalities char-split, "false" tools and
+        # NaN quality must not enter routing/to_dict.
+        setf = object.__setattr__
+        setf(self, "id", self.id.strip()[:256]
+             if isinstance(self.id, str) else "")
+        raw_roles = (self.roles,) if isinstance(
+            self.roles, (str, Role)) else self.roles
+        roles = []
+        if isinstance(raw_roles, (list, tuple, set, frozenset)):
+            for role in list(raw_roles)[:16]:
+                try:
+                    parsed = role if isinstance(role, Role) else Role(
+                        str(role).strip().lower())
+                except ValueError:
+                    continue
+                if parsed not in roles:
+                    roles.append(parsed)
+        setf(self, "roles", tuple(roles))
+        try:
+            setf(self, "context", _parse_context(self.context))
+        except ValueError:
+            # Keep the invalid value: routing excludes invalid
+            # context/quality outright (pinned), and to_dict
+            # sanitises for display. Substituting a plausible
+            # value would let a corrupt model win routes.
+            pass
+        raw_mods = (self.modalities,) if isinstance(
+            self.modalities, str) else self.modalities
+        mods = []
+        if isinstance(raw_mods, (list, tuple, set, frozenset)):
+            for mod in list(raw_mods)[:8]:
+                if isinstance(mod, str) and \
+                        mod.strip().lower() in _KNOWN_MODALITIES and \
+                        mod.strip().lower() not in mods:
+                    mods.append(mod.strip().lower())
+        setf(self, "modalities", tuple(mods) or ("text",))
+        for name, default in (("tools", False),
+                              ("tools_required", True),
+                              ("reasoning_mandatory", False),
+                              ("structured", False),
+                              ("seed", False)):
+            setf(self, name, parse_bool(
+                getattr(self, name), default=default, field_name=name))
+        deny = self.deny_compatible
+        setf(self, "deny_compatible",
+             deny if isinstance(deny, bool) else
+             parse_bool(deny, default=None, field_name="deny")
+             if isinstance(deny, (int, str)) and
+             str(deny).strip().lower() in _TRUE_WORDS | _FALSE_WORDS
+             else None)
+        try:
+            setf(self, "quality", _parse_quality(self.quality))
+        except ValueError:
+            pass  # invalid quality stays invalid; see context
+        for name in ("rpm", "rpd", "tpm", "tokens_per_day"):
+            value = getattr(self, name)
+            # Invalid quota stays invalid (-1 sentinel) so
+            # headroom fails closed, never unlimited.
+            if value is not None and not (
+                    isinstance(value, int)
+                    and not isinstance(value, bool)
+                    and 0 < value <= 10 ** 9):
+                setf(self, name, -1)
+        for name in ("neurons_per_1k_in", "neurons_per_1k_out"):
+            value = getattr(self, name)
+            try:
+                rate = float(value)
+            except (TypeError, ValueError, OverflowError):
+                rate = -1.0
+            setf(self, name, rate if math.isfinite(rate)
+                 and 0.0 <= rate <= 1e9 else -1.0)
+
     def to_dict(self) -> dict:
+        # Re-sanitise: a frozen spec mutated after
+        # construction must not echo corrupt fields.
+        self.__post_init__()
+        try:
+            context = _parse_context(self.context)
+        except ValueError:
+            context = 1
+        try:
+            quality = _parse_quality(self.quality)
+        except ValueError:
+            quality = 0.0
         return {"id": self.id, "roles": [r.value for r in self.roles],
-                "context": self.context,
+                "context": context,
                 "modalities": list(self.modalities),
-                "tools": self.tools, "structured": self.structured,
-                "quality": self.quality, "seed": self.seed,
+                "tools": self.tools,
+                "tools_required": self.tools_required,
+                "deny_compatible": self.deny_compatible,
+                "reasoning_mandatory": self.reasoning_mandatory,
+                "structured": self.structured,
+                "quality": quality, "seed": self.seed,
                 "rpm": self.rpm, "rpd": self.rpd, "tpm": self.tpm,
                 "tokens_per_day": self.tokens_per_day}
 
@@ -129,6 +501,28 @@ class QuotaSpec:
     failed_counts: bool = True  # failed attempts burn quota here?
     concurrency: int = 2
     neurons_per_day: Optional[int] = None  # Cloudflare Workers AI
+
+    def __post_init__(self):
+        setf = object.__setattr__
+        for name in ("rpm", "rpd", "tpm", "neurons_per_day"):
+            value = getattr(self, name)
+            if value is not None and not (
+                    isinstance(value, int)
+                    and not isinstance(value, bool)
+                    and 0 < value <= 10 ** 9):
+                setf(self, name, -1)  # invalid stays fail-closed
+        setf(self, "reset_tz", self.reset_tz.strip()[:64]
+             if isinstance(self.reset_tz, str)
+             and self.reset_tz.strip() else "UTC")
+        # "false" must not count failed attempts as quota burn
+        # by truthiness; corrupt defaults to counting (safe).
+        setf(self, "failed_counts", parse_bool(
+            self.failed_counts, default=True,
+            field_name="failed_counts"))
+        setf(self, "concurrency",
+             max(1, min(self.concurrency, 64))
+             if isinstance(self.concurrency, int)
+             and not isinstance(self.concurrency, bool) else 2)
 
 
 @dataclass(frozen=True)
@@ -148,6 +542,100 @@ class ProviderSpec:
     catalogue_path: str = "/models"
     poll_hours: int = 24
 
+    def __post_init__(self):
+        setf = object.__setattr__
+        setf(self, "id", self.id.strip().lower()[:128]
+             if isinstance(self.id, str) else "")
+        setf(self, "name", self.name.strip()[:128]
+             if isinstance(self.name, str) and self.name.strip()
+             else self.id)
+        # Panel-safe base_url: userinfo/query/fragment never
+        # survive construction (template path placeholders do).
+        url = self.base_url.strip()[:2048] \
+            if isinstance(self.base_url, str) else ""
+        parsed = urlparse(url)
+        if parsed.scheme in ("https", "http") and parsed.hostname:
+            host = parsed.hostname.lower().rstrip(".")
+            try:
+                port = parsed.port
+            except ValueError:
+                port = None
+            netloc = f"[{host}]" if ":" in host else host
+            if port:
+                netloc += f":{port}"
+            url = f"{parsed.scheme}://{netloc}{parsed.path or ''}"
+        else:
+            url = ""
+        setf(self, "base_url", url.rstrip("/"))
+        setf(self, "auth", self.auth.strip().lower()
+             if isinstance(self.auth, str)
+             and self.auth.strip().lower() in
+             ("bearer", "x-api-key", "query", "none-local")
+             else "bearer")
+        setf(self, "key_hint", self.key_hint.strip()[:64]
+             if isinstance(self.key_hint, str) else "")
+        privacy = self.privacy
+        if isinstance(privacy, str) and not isinstance(
+                privacy, PrivacyClass):
+            try:
+                privacy = PrivacyClass(privacy.strip().lower())
+            except ValueError:
+                privacy = PrivacyClass.PUBLIC_ONLY
+        elif not isinstance(privacy, PrivacyClass):
+            privacy = PrivacyClass.PUBLIC_ONLY
+        setf(self, "privacy", privacy)
+        setf(self, "trains_on_data", parse_bool(
+            self.trains_on_data, default=True,
+            field_name="trains_on_data"))
+        setf(self, "terms_note", self.terms_note[:1000]
+             if isinstance(self.terms_note, str) else "")
+        if not isinstance(self.quota, QuotaSpec):
+            setf(self, "quota", QuotaSpec())
+        raw_quirks = (self.quirks,) if isinstance(
+            self.quirks, str) else self.quirks
+        quirks = []
+        if isinstance(raw_quirks, (list, tuple, set, frozenset)):
+            for quirk in list(raw_quirks)[:128]:
+                if isinstance(quirk, str) and quirk.strip() \
+                        and quirk.strip()[:64] not in quirks:
+                    quirks.append(quirk.strip()[:64])
+        if len(quirks) > 32:
+            # Hard-rule quirks are never the ones truncated
+            # away: 32 junk quirks ahead of the OpenRouter
+            # free/deny pair used to silently drop the pair
+            # and with it the routing-side hard rules.
+            hard = [q for q in quirks if q in (
+                "free_suffix_models", "data_collection_deny")]
+            rest = [q for q in quirks if q not in hard]
+            quirks = (hard + rest)[:32]
+        setf(self, "quirks", tuple(quirks))
+        models = []
+        if isinstance(self.models, (list, tuple)):
+            seen = set()
+            for model in list(self.models)[:10000]:
+                if isinstance(model, ModelSpec) and model.id \
+                        and model.id not in seen:
+                    seen.add(model.id)
+                    models.append(model)
+        setf(self, "models", tuple(models))
+        setf(self, "needs_key", parse_bool(
+            self.needs_key, default=True, field_name="needs_key"))
+        setf(self, "catalogue_path",
+             self.catalogue_path[:256]
+             if isinstance(self.catalogue_path, str)
+             and self.catalogue_path.startswith("/")
+             and not self.catalogue_path.startswith("//")
+             and ".." not in self.catalogue_path
+             and "\\" not in self.catalogue_path
+             and "%" not in self.catalogue_path
+             and not any(ord(c) <= 0x20 for c in self.catalogue_path)
+             and "?" not in self.catalogue_path
+             and "#" not in self.catalogue_path else "/models")
+        setf(self, "poll_hours",
+             max(1, min(self.poll_hours, 720))
+             if isinstance(self.poll_hours, int)
+             and not isinstance(self.poll_hours, bool) else 24)
+
     def model(self, model_id: str) -> Optional[ModelSpec]:
         for m in self.models:
             if m.id == model_id:
@@ -158,19 +646,86 @@ class ProviderSpec:
         # ANSWER rides executor-capable models with its own
         # deadline/token budget; no separate seed list to rot.
         if role is Role.ANSWER:
+            # ANSWER is plain chat: a tool-only executor model
+            # must never ride this list into an answer route.
             return [m for m in self.models
-                    if Role.EXECUTOR in m.roles
-                    or Role.ANSWER in m.roles]
+                    if m.tools_required is not True
+                    and (Role.EXECUTOR in m.roles
+                         or Role.ANSWER in m.roles)]
         return [m for m in self.models if role in m.roles]
 
     def resolve_base_url(self, config: Optional[Dict[str, str]] = None) -> str:
-        url = self.base_url
-        for key, value in (config or {}).items():
+        """Resolve every ``{placeholder}`` or refuse typed.
+
+        A provider whose template cannot be fully resolved is
+        not ready: returning the literal ``{account_id}`` URL
+        made it look keyed/routable and would have sent the
+        key + payload to a nonsense path.  This is general --
+        any provider template, not one provider's quirk."""
+        url = self.base_url if isinstance(self.base_url, str) \
+            else ""
+        placeholders = template_placeholders(url)
+        # Stray/malformed braces are a template too, just a
+        # broken one: never let them reach a request URL.
+        _stripped = _TEMPLATE_RE.sub("", url)
+        if "{" in _stripped or "}" in _stripped:
+            raise ProviderConfigError(
+                "malformed_url_template",
+                f"{self.name} is not ready: its endpoint URL "
+                "template is malformed; no request was sent",
+                provider_id=self.id)
+        config = config or {}
+        for key in placeholders:
+            value = config.get(key)
+            if value is None or value == "":
+                if key == "account_id":
+                    raise ProviderConfigError(
+                        "missing_account_id",
+                        f"{self.name} is not ready: an API key "
+                        "alone is not enough, the account id is "
+                        "missing. Set router.cloudflare_account_id "
+                        "in Settings, then run Test; no request "
+                        "was sent",
+                        provider_id=self.id, placeholder=key)
+                raise ProviderConfigError(
+                    "unresolved_url_template",
+                    f"{self.name} is not ready: its endpoint "
+                    f"needs a {{{key}}} value that is not "
+                    "configured; no request was sent",
+                    provider_id=self.id, placeholder=key)
+            if not valid_template_value(value):
+                if key == "account_id":
+                    raise ProviderConfigError(
+                        "invalid_account_id",
+                        f"{self.name} is not ready: the "
+                        "configured account id is malformed "
+                        "(letters, digits, '-' and '_' only, "
+                        f"max {MAX_TEMPLATE_VALUE_CHARS} chars, "
+                        "no spaces or URL characters). Fix "
+                        "router.cloudflare_account_id in "
+                        "Settings, then run Test; no request "
+                        "was sent",
+                        provider_id=self.id, placeholder=key)
+                raise ProviderConfigError(
+                    "invalid_url_template_value",
+                    f"{self.name} is not ready: the configured "
+                    f"{{{key}}} value is malformed; no request "
+                    "was sent",
+                    provider_id=self.id, placeholder=key)
             url = url.replace("{" + key + "}", value)
+        if "{" in url or "}" in url:  # defence in depth
+            raise ProviderConfigError(
+                "unresolved_url_template",
+                f"{self.name} is not ready: its endpoint URL "
+                "template is unresolved; no request was sent",
+                provider_id=self.id)
         return url.rstrip("/")
 
     def to_dict(self) -> dict:
         """Panel-safe view: no keys, ever (there are none here)."""
+        self.__post_init__()
+        if isinstance(self.quota, QuotaSpec):
+            self.quota.__post_init__()
         return {
             "id": self.id, "name": self.name,
             "base_url": self.base_url, "auth": self.auth,
@@ -189,11 +744,195 @@ class ProviderSpec:
         }
 
 
+# Roles that can answer chat. Embeddings (and rerankers, which
+# are never registered as models) help memory search; their
+# presence must never count as chat/keyed-chat availability.
+CHAT_ROLES = frozenset({
+    Role.PLANNER, Role.EXECUTOR, Role.ANSWER, Role.CODER,
+    Role.CLASSIFIER, Role.VISION})
+
+
+def _model_role_values(model: Any) -> set:
+    roles = (_row_get(model, "roles") if isinstance(model, dict)
+             else getattr(model, "roles", None)) or ()
+    if isinstance(roles, (str, Role)):
+        roles = (roles,)
+    if not isinstance(roles, (list, tuple, set, frozenset)):
+        return set()
+    values = set()
+    for role in list(roles)[:32]:
+        if isinstance(role, Role):
+            values.add(role.value)
+        elif isinstance(role, str) and len(role) <= 64:
+            values.add(role.strip().lower())
+        # Non-string role objects are never str()-ified into
+        # evidence (or into a log via a secret-bearing repr).
+    return values
+
+
+def _row_get(row, name, default=None):
+    if not isinstance(row, dict):
+        return default
+    for key, value in row.items():
+        if _canon(key) == _canon(name):
+            return value
+    return default
+
+
+def _row_has(row, name) -> bool:
+    return isinstance(row, dict) and any(
+        _canon(k) == _canon(name) for k in row)
+
+
+def _row_blocked(row: dict) -> bool:
+    """Config-error / not-ready rows are never available,
+    however good their model list looks."""
+    if _row_get(row, "config_error"):
+        return True
+    if _row_has(row, "ready") and _row_get(row, "ready") is not True:
+        return True
+    return False
+
+
+def _flag_corrupt(row: dict, name: str) -> bool:
+    value = _row_get(row, name)
+    return value is not None and not isinstance(value, bool)
+
+
+def model_has_chat_role(model: Any) -> bool:
+    return bool(_model_role_values(model)
+                & {r.value for r in CHAT_ROLES})
+
+
+def model_has_embedding_role(model: Any) -> bool:
+    return Role.EMBEDDINGS.value in _model_role_values(model)
+
+
+def spec_has_chat_model(spec: Any) -> bool:
+    return any(model_has_chat_role(m)
+               for m in getattr(spec, "models", ()) or ())
+
+
+def spec_has_embedding_model(spec: Any) -> bool:
+    return any(model_has_embedding_role(m)
+               for m in getattr(spec, "models", ()) or ())
+
+
+def row_is_local(row: Any) -> bool:
+    if not isinstance(row, dict):
+        return False
+    pid = str(_row_get(row, "id") or "")
+    key = _row_get(row, "key") if isinstance(
+        _row_get(row, "key"), dict) else {}
+    return (pid.startswith("local-")
+            or _row_get(row, "needs_key") is False
+            or _row_get(key, "state") in ("local", "local_absent"))
+
+
+def _row_probing(row: Any) -> bool:
+    status = _row_get(row, "status") if isinstance(row, dict) else None
+    return isinstance(status, str) and status.strip().lower() \
+        in ("probing", "not_probed", "error")
+
+
+def _model_is_seed(model: Any) -> bool:
+    if isinstance(model, dict):
+        # A missing seed flag on a legacy row is a listed
+        # model, not a placeholder; only an explicit seed
+        # marker makes it placeholder evidence.
+        return _row_get(model, "seed") is True
+    return getattr(model, "seed", True) is True
+
+
+def row_chat_available(row: Any) -> bool:
+    """Chat evidence in a provider view row.
+
+    Model evidence decides whenever a models list is present:
+    an explicit ``chat_available`` flag cannot upgrade an
+    embed/rerank-only, empty, or seed-placeholder-only list,
+    and ``chat_available is False`` is never upgraded. A
+    local row needs a non-seed (detected/configured) chat
+    model; a bare ``local_present is True`` presence claim
+    with no chat-model evidence is unknown, not chat-ready
+    (audit-probe23 -- the legacy doctor-row contract that
+    trusted presence alone is retired). Probing/not-probed/
+    error rows are unknown likewise. Only a row with no
+    models list at all may rely on an explicit
+    ``chat_available is True`` producer assertion (e.g. a
+    row synthesised from an already chat-filtered keyed
+    list); presence alone never suffices."""
+    if not isinstance(row, dict) or _row_probing(row) \
+            or _row_blocked(row) \
+            or _flag_corrupt(row, "chat_available"):
+        return False
+    if _row_get(row, "chat_available") is False:
+        return False
+    models = _row_get(row, "models")
+    if isinstance(models, list):
+        chat = [m for m in models[:10000]
+                if model_has_chat_role(m)]
+        if not chat:
+            return False
+        if row_is_local(row):
+            if _row_get(row, "local_present") is not None \
+                    and _row_get(row, "local_present") is not True:
+                return False
+            # Seed placeholders are not detection: presence
+            # plus a placeholder is still no chat evidence.
+            return any(not _model_is_seed(m) for m in chat)
+        return True
+    if _row_get(row, "chat_available") is True:
+        return not (row_is_local(row)
+                    and _row_get(row, "local_present") is not None
+                    and _row_get(row, "local_present") is not True)
+    return False
+
+
+def row_keyed_chat(row: Any) -> bool:
+    """Row counts as a keyed/detected CHAT provider.
+
+    Local: chat-detected only (embed/rerank/unknown never).
+    Cloud: a saved key, unless the row's own evidence says
+    chat is unavailable or its models are embed-only."""
+    if not isinstance(row, dict) or not _row_get(row, "id"):
+        return False
+    # Saved-but-not-ready (unresolved endpoint template, e.g.
+    # Cloudflare without account id) is never keyed chat.
+    if _row_blocked(row) or _flag_corrupt(row, "chat_available"):
+        return False
+    _key = _row_get(row, "key") if isinstance(
+        _row_get(row, "key"), dict) else {}
+    if _row_get(_key, "state") == "not_ready":
+        return False
+    if row_is_local(row):
+        return row_chat_available(row)
+    key = _row_get(row, "key") if isinstance(
+        _row_get(row, "key"), dict) else {}
+    if _row_get(key, "saved") is not True:
+        return False
+    if _row_get(row, "chat_available") is not True \
+            and not isinstance(_row_get(row, "models"), list):
+        # "false"/missing availability with no model evidence
+        # is unknown, not keyed chat.
+        return False
+    if _row_get(row, "chat_available") is False:
+        return False
+    models = _row_get(row, "models")
+    if isinstance(models, list):
+        return any(model_has_chat_role(m) for m in models)
+    return True
+
+
 def _m(mid, roles, ctx=131072, modalities=("text",), quality=0.6,
-       tools=True, rpm=None, rpd=None, tpm=None, tokens_per_day=None,
+       tools=True, tools_required=False, deny_compatible=None,
+       reasoning_mandatory=False, rpm=None, rpd=None,
+       tpm=None, tokens_per_day=None,
        neurons_in=0.0, neurons_out=0.0):
     return ModelSpec(mid, tuple(roles), ctx, tuple(modalities),
-                     tools=tools, quality=quality, rpm=rpm, rpd=rpd,
+                     tools=tools, tools_required=tools_required,
+                     deny_compatible=deny_compatible,
+                     reasoning_mandatory=reasoning_mandatory,
+                     quality=quality, rpm=rpm, rpd=rpd,
                      tpm=tpm, tokens_per_day=tokens_per_day,
                      neurons_per_1k_in=neurons_in,
                      neurons_per_1k_out=neurons_out)
@@ -258,9 +997,13 @@ SEED_PROVIDERS: List[ProviderSpec] = [
                [Role.CODER, Role.PLANNER, Role.VISION,
                 Role.ANSWER],
                1048576, ("text", "image"), quality=0.88),
+            # Demoted 2026-12-22 (round15 live probe): exact
+            # answer but 49s latency -- outside executor/
+            # answer deadlines, so planner/coder only (their
+            # budgets can absorb the queue), quality cut.
             _m("z-ai/glm-5.3-flash",
-               [Role.EXECUTOR, Role.PLANNER], 1048576,
-               ("text", "image"), 0.75),
+               [Role.PLANNER, Role.CODER], 1048576,
+               ("text", "image"), 0.45),
             _m("nvidia/nemotron-3-ultra-550b-a55b",
                [Role.PLANNER], 1048576, quality=0.4),
             _m("minimaxai/minimax-m3.1-flash",
@@ -268,8 +1011,12 @@ SEED_PROVIDERS: List[ProviderSpec] = [
                ("text", "image"), 0.5),
             _m("moonshotai/kimi-k3.1-pro",
                [Role.CODER, Role.PLANNER], 1048576, quality=0.5),
+            # Demoted 2026-12-22: timed out >90s on an exact-
+            # word probe (and >120s in the earlier probe) --
+            # no interactive role can use it, so it carries
+            # no roles until a live canary proves otherwise.
             _m("nvidia/nemotron-3.5-bolt-e4b",
-               [Role.CLASSIFIER], 65536, quality=0.3),
+               [], 65536, quality=0.1),
             _m("poolside/laguna-xs-2.1", [Role.CODER], 262144,
                quality=0.7),
             _m("nvidia/nemotron-3.5-embed-1b", [Role.EMBEDDINGS],
@@ -364,31 +1111,70 @@ SEED_PROVIDERS: List[ProviderSpec] = [
         quirks=("free_suffix_models", "data_collection_deny",
                 "openrouter_reasoning_none"),
         models=[
-            # Verified live 2026-12-20 with a real key:
-            # NVIDIA is integrated on OpenRouter. Lightning
-            # reasoning=none classifier 0.54s/planner 1.65s/
-            # coder 1.82s; Ultra DEGRADED 400 (same upstream);
-            # Super VL text ok, image 503 safety screening;
-            # GLM/Gemma free 429 upstream shared pool.
+            # Deny compatibility measured live under the
+            # exact JARVIS payload (data_collection=deny):
+            # NVIDIA-hosted and Intellect endpoints refuse
+            # deny (404 data policy, re-verified 2026-12-22
+            # on lightning:free), so they are seeded
+            # deny_compatible=False and routing/adapter
+            # refuse them fail-closed -- selecting one
+            # would only burn the 50/day quota on a 404.
+            # Google/Gemma endpoints pass deny (429 shared
+            # pool under deny = endpoint matched, rate
+            # limited), Z-AI/GLM passes deny but refuses
+            # reasoning=none (reasoning mandatory), and
+            # ScaleDown toolcall below served under deny.
+            # Their non-OR routes (NVIDIA direct) are
+            # unaffected; deny is never weakened.
             _m("nvidia/nemotron-3.5-lightning:free",
                [Role.CLASSIFIER, Role.EXECUTOR, Role.PLANNER,
-                Role.CODER], 1048576, quality=0.9),
+                Role.CODER], 1048576, quality=0.9,
+               deny_compatible=False),
             _m("nvidia/nemotron-3.5-super-vl:free",
                [Role.VISION, Role.ANSWER], 1048576,
-               ("text", "image"), 0.85),
+               ("text", "image"), 0.85, deny_compatible=False),
             _m("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
-               [Role.CLASSIFIER], quality=0.35),
+               [Role.CLASSIFIER], quality=0.35,
+               deny_compatible=False),
             _m("google/gemma-4-26b-a4b-it:free",
                [Role.EXECUTOR, Role.CLASSIFIER], 262144,
-               ("text", "image"), quality=0.72),
+               ("text", "image"), quality=0.72,
+               deny_compatible=True),
             _m("prime-intellect/intellect-4:free",
-               [Role.PLANNER, Role.CODER], 262144, quality=0.6),
+               [Role.PLANNER, Role.CODER], 262144, quality=0.6,
+               deny_compatible=False),
             _m("z-ai/glm-5.3:free",
-               [Role.CODER, Role.PLANNER], quality=0.6),
+               [Role.CODER, Role.PLANNER], quality=0.6,
+               deny_compatible=True, reasoning_mandatory=True),
             _m("google/gemma-4-31b-it:free",
-               [Role.PLANNER, Role.EXECUTOR], quality=0.6),
+               [Role.PLANNER, Role.EXECUTOR], quality=0.6,
+               deny_compatible=True),
             _m("nvidia/nemotron-3-ultra-550b-a55b:free",
-               [Role.PLANNER], 1048576, quality=0.4),
+               [Role.PLANNER], 1048576, quality=0.4,
+               deny_compatible=False),
+            # Verified live 2026-12-22: first
+            # data_collection=deny success on OpenRouter.
+            # Tool-role only by construction -- without a
+            # tools array it 400s, with one it returned an
+            # exact tool call in 0.81s at cost 0.  Seeded
+            # EXECUTOR + tools_required so routing, ANSWER
+            # lists, key probes and the adapter all refuse
+            # to send it plain chat.  Context unprobed, so
+            # seeded conservatively.
+            # Round15 live probe: with tools present but no
+            # call needed it forced a call and invented an
+            # argument -- only ever send it a request where a
+            # tool call is truly required.
+            _m("scaledown/toolcall:free",
+               [Role.EXECUTOR], 32768, quality=0.65,
+               tools_required=True, deny_compatible=True),
+            # Verified live 2026-12-22 (round15): exact tool
+            # call under data_collection=deny in 1.61s, cost
+            # 0 -- second tool-only candidate, same
+            # tools_required guard as toolcall above.
+            _m("scaledown/toolcall-fast:free",
+               [Role.EXECUTOR], 32768, quality=0.65,
+               tools_required=True, deny_compatible=True),
         ]),
     ProviderSpec(
         id="sambanova", name="SambaNova (free, no card linked)",
@@ -452,62 +1238,210 @@ class ProviderRegistry:
     def __init__(self, providers: Optional[Sequence[ProviderSpec]] = None,
                  settings: Optional[Dict[str, Any]] = None) -> None:
         self._providers: Dict[str, ProviderSpec] = {}
-        for p in (providers if providers is not None
-                  else SEED_PROVIDERS):
-            if p.id == "groq":
+        for p in list(providers if providers is not None
+                      else SEED_PROVIDERS)[:128]:
+            if not isinstance(p, ProviderSpec) \
+                    or not isinstance(p.id, str):
+                continue
+            if p.id.strip().lower() == "groq" \
+                    or p.id.strip().lower().startswith(
+                        ("groq-", "groq_")):
                 continue  # removed provider: ignore legacy config
+            if p.id in self._providers:
+                # A duplicate id must never silently replace an
+                # earlier (seed) provider's host/privacy class
+                # with a later spec of the same name.
+                continue
             self._providers[p.id] = p
         # Migration-safe: strip any existing groq settings/pins so
         # an old profile loads cleanly without resurrecting it.
-        self.settings = {k: v for k, v in dict(settings or {}).items()
-                         if str(k).lower() != "router.allow_personal_nvidia"
-                         and "groq" not in str(k).lower()
-                         and str(v).lower() != "groq"
-                         and not str(v).lower().startswith("groq/")}
-        for custom in self.settings.get("router.custom_providers",
-                                        []) or []:
-            if str(custom.get("id", "")).strip().lower() == "groq":
-                continue
-            self.add_custom(custom)
+        raw_settings = settings if isinstance(settings, dict) \
+            else {}
+        def _setting_ok(k, v):
+            key = _canon(k)
+            if key == "router_allow_personal_nvidia":
+                return False
+            if "groq" in key.replace("_", ""):
+                return False
+            values = v if isinstance(v, (list, tuple, set)) else [v]
+            for item in values:
+                if isinstance(item, str):
+                    folded = _canon(item)
+                    if folded == "groq" or folded.startswith(
+                            "groq_"):
+                        return False
+            return True
+        self.settings = {k: v for k, v in raw_settings.items()
+                         if _setting_ok(k, v)}
+        customs = self.settings.get("router.custom_providers",
+                                    []) or []
+        if isinstance(customs, (list, tuple)):
+            for custom in list(customs)[:64]:
+                if not isinstance(custom, dict):
+                    continue
+                if str(custom.get("id", "")).strip().lower() \
+                        == "groq":
+                    continue
+                try:
+                    self.add_custom(custom)
+                except (ValueError, KeyError, TypeError):
+                    continue  # invalid stored custom never blocks boot
 
     def add_custom(self, cfg: Dict[str, Any]) -> ProviderSpec:
         """User-added OpenAI-compatible endpoint. Defaults to
-        public-only until the user classifies it otherwise."""
-        pid = str(cfg["id"]).strip().lower()
-        if pid == "groq":
+        public-only until the user classifies it otherwise.
+
+        The spec is validated strictly: a corrupt stored custom
+        provider must fail here (and be skipped at boot), never
+        enter routing with a NaN quality poisoning scores, a
+        bare-string modality char-split into nonsense, a
+        ``"false"`` string read as True, duplicate model ids
+        shadowing each other, or a base URL smuggling
+        credentials/query past the host checks."""
+        if not isinstance(cfg, dict):
+            raise ValueError("custom provider config must be a dict")
+        # Canonical config-key identity: trainsOnData /
+        # baseUrl / needsKey spellings carry the same meaning
+        # as their snake_case forms, never silently default.
+        cfg = {_canon(k): v for k, v in cfg.items()
+               if isinstance(k, str)}
+        raw_id = cfg.get("id")
+        if not isinstance(raw_id, str):
+            raise ValueError("bad provider id")
+        pid = raw_id.strip().lower()
+        if pid == "groq" or pid.startswith(("groq-", "groq_")):
             raise ValueError("groq is not a JARVIS provider")
-        if not pid or pid in self._providers:
-            raise ValueError(f"bad or duplicate provider id: {pid!r}")
-        privacy = PrivacyClass(str(cfg.get("privacy", "public")))
-        from urllib.parse import urlparse as _up
-        _host = (_up(str(cfg.get("base_url", ""))).hostname
-                 or "").lower()
-        if privacy is PrivacyClass.LOCAL and _host not in (
-                "127.0.0.1", "localhost", "::1"):
+        if not _PROVIDER_ID_RE.match(pid) or pid == "local" \
+                or pid.startswith("local-"):
+            # "local"/"local-*" are reserved: routing, pins and
+            # presence checks read that prefix as an on-machine
+            # server, so a cloud endpoint must not claim it.
+            raise ValueError(f"bad provider id: {pid!r}")
+        if pid in self._providers:
+            raise ValueError(f"duplicate provider id: {pid!r}")
+        raw_privacy = cfg.get("privacy", "public")
+        privacy = raw_privacy if isinstance(
+            raw_privacy, PrivacyClass) else PrivacyClass(
+                str(raw_privacy).strip().lower())
+        parsed, host = _validate_base_url(cfg.get("base_url", ""))
+        if host == "groq.com" or host.endswith(".groq.com"):
+            raise ValueError("groq is not a JARVIS provider")
+        trains = parse_bool(cfg.get("trains_on_data", False),
+                            field_name="trains_on_data")
+        if privacy is PrivacyClass.LOCAL \
+                and host not in _LOOPBACK_HOSTS:
             privacy = PrivacyClass.PUBLIC_ONLY
-        if _host in ("integrate.api.nvidia.com",) or \
-                _host.endswith(".nvidia.com"):
+        if host == "nvidia.com" or host.endswith(".nvidia.com"):
+            # Personal data never goes to NVIDIA, whatever the
+            # custom entry is called or classified as. The
+            # root host counts too, not only subdomains.
             privacy = PrivacyClass.PUBLIC_ONLY
+            trains = True
+        if trains and privacy is PrivacyClass.PERSONAL_OK:
+            # A provider that trains on data cannot also be
+            # classified no-train/personal-ok; the training
+            # fact wins and personal needs an explicit toggle.
+            privacy = PrivacyClass.PUBLIC_ONLY
+        quirks_raw = cfg.get("quirks", []) or []
+        if isinstance(quirks_raw, str):
+            quirks_raw = [quirks_raw]
+        if not isinstance(quirks_raw, (list, tuple)) or not all(
+                isinstance(q, str) and q.strip()
+                for q in quirks_raw):
+            raise ValueError("quirks must be a list of strings")
+        if len(quirks_raw) > 32:
+            raise ValueError("too many quirks")
+        quirks = list(dict.fromkeys(
+            q.strip()[:64] for q in quirks_raw))
+        if host == "openrouter.ai" \
+                or host.endswith(".openrouter.ai"):
+            # OpenRouter under any custom name keeps the hard
+            # rules: :free models only, data_collection=deny
+            # fail-closed, public-only by default.
+            privacy = PrivacyClass.PUBLIC_ONLY
+            for quirk in ("free_suffix_models",
+                          "data_collection_deny"):
+                if quirk not in quirks:
+                    quirks.append(quirk)
+        auth = str(cfg.get("auth", "bearer")).strip().lower()
+        if auth not in ("bearer", "x-api-key", "query",
+                        "none-local"):
+            raise ValueError(f"unsupported auth style: {auth!r}")
+        if auth == "none-local" and host not in _LOOPBACK_HOSTS:
+            raise ValueError(
+                "none-local auth is loopback-only")
+        models_raw = cfg.get("models", []) or []
+        if not isinstance(models_raw, (list, tuple)) \
+                or len(models_raw) > 256:
+            raise ValueError("models must be a bounded list")
         models = []
-        for m in cfg.get("models", []) or []:
-            roles = [Role(r) for r in m.get("roles", ["executor"])]
+        seen_models = set()
+        for m in models_raw:
+            if not isinstance(m, dict):
+                raise ValueError("each model must be a dict")
+            m = {_canon(k): v for k, v in m.items()
+                 if isinstance(k, str)}
+            raw_mid = m.get("id")
+            if not isinstance(raw_mid, str) \
+                    or not raw_mid.strip() \
+                    or len(raw_mid.strip()) > 256 \
+                    or any(ch.isspace() or ord(ch) < 0x20
+                           for ch in raw_mid.strip()):
+                raise ValueError("bad model id")
+            mid = raw_mid.strip()
+            if mid in seen_models:
+                raise ValueError(f"duplicate model id: {mid!r}")
+            seen_models.add(mid)
+            roles_raw = m.get("roles", ["executor"])
+            if isinstance(roles_raw, (str, Role)):
+                roles_raw = [roles_raw]
+            if not isinstance(roles_raw, (list, tuple)):
+                raise ValueError("roles must be a list")
+            roles = list(dict.fromkeys(
+                r if isinstance(r, Role)
+                else Role(str(r).strip().lower())
+                for r in roles_raw))
+            context = _parse_context(m.get("context", 32768))
+            quality = _parse_quality(m.get("quality", 0.5))
+            modalities_raw = m.get("modalities", ["text"])
+            if isinstance(modalities_raw, str):
+                modalities_raw = [modalities_raw]
+            if not isinstance(modalities_raw, (list, tuple)) \
+                    or not modalities_raw:
+                raise ValueError(
+                    "modalities must be a non-empty list")
+            modalities = list(dict.fromkeys(
+                str(x).strip().lower() for x in modalities_raw))
+            if not set(modalities) <= _KNOWN_MODALITIES:
+                raise ValueError(
+                    f"unknown modalities: {modalities!r}")
+            deny = m.get("deny_compatible")
+            if deny is not None:
+                deny = parse_bool(deny,
+                                  field_name="deny_compatible")
             models.append(ModelSpec(
-                id=str(m["id"]), roles=tuple(roles),
-                context=int(m.get("context", 32768)),
-                modalities=tuple(m.get("modalities", ["text"])),
-                tools=bool(m.get("tools", True)),
-                quality=float(m.get("quality", 0.5)), seed=False))
+                id=mid, roles=tuple(roles), context=context,
+                modalities=tuple(modalities),
+                tools=parse_bool(m.get("tools", True),
+                                 field_name="tools"),
+                tools_required=parse_bool(
+                    m.get("tools_required", False),
+                    field_name="tools_required"),
+                deny_compatible=deny,
+                reasoning_mandatory=parse_bool(
+                    m.get("reasoning_mandatory", False),
+                    field_name="reasoning_mandatory"),
+                quality=quality, seed=False))
         spec = ProviderSpec(
-            id=pid, name=str(cfg.get("name", pid)),
-            base_url=str(cfg["base_url"]),
-            auth=str(cfg.get("auth", "bearer")),
-            privacy=privacy,
-            trains_on_data=bool(cfg.get("trains_on_data", False)),
-            terms_note=str(cfg.get("terms_note",
-                                   "Custom provider added by you.")),
-            quirks=tuple(cfg.get("quirks", []) or []),
-            models=tuple(models),
-            needs_key=bool(cfg.get("needs_key", True)))
+            id=pid, name=str(cfg.get("name", pid))[:128],
+            base_url=_clean_url_text(str(cfg["base_url"])),
+            auth=auth, privacy=privacy, trains_on_data=trains,
+            terms_note=str(cfg.get(
+                "terms_note",
+                "Custom provider added by you."))[:1000],
+            quirks=tuple(quirks), models=tuple(models),
+            needs_key=parse_bool(cfg.get("needs_key", True),
+                                 field_name="needs_key"))
         self._providers[pid] = spec
         return spec
 
@@ -524,84 +1458,225 @@ class ProviderRegistry:
         return list(self._providers)
 
     def replace_models(self, provider_id: str,
-                       models: Sequence[ModelSpec]) -> None:
-        """Lifecycle catalogue truth replaces seed models."""
+                       models: Sequence[ModelSpec], *,
+                       verified_complete: bool = False) -> bool:
+        """Lifecycle catalogue truth replaces seed models.
+        Duplicate ids keep the first entry: a later duplicate
+        must not shadow the catalogue's own spec, and routing
+        must never offer the same model as its own fallback.
+
+        Returns True only when the catalogue was applied.
+        An empty list clears the catalogue only when the
+        caller explicitly asserts a complete/verified source
+        (``verified_complete is True``): a plain/corrupt empty
+        (failed poll, truncated page, "true"/1 flag) must
+        never wipe the seed catalogue into a phantom absence.
+        The flag never blesses a corrupt shape: non-list,
+        oversized, or any invalid entry is refused whole,
+        because applying the valid subset would read an
+        incomplete catalogue as complete."""
         spec = self.get(provider_id)
+        if not isinstance(models, (list, tuple)) \
+                or len(models) > 10000:
+            return False
+        if not models:
+            if verified_complete is not True:
+                return False
+            self._providers[provider_id] = replace(
+                spec, models=())
+            return True
+        seen, unique = set(), []
+        for model in list(models):
+            if not isinstance(model, ModelSpec) \
+                    or not isinstance(model.id, str) \
+                    or not model.id.strip() \
+                    or len(model.id) > 256:
+                return False
+            if model.id in seen:
+                continue
+            seen.add(model.id)
+            unique.append(model)
+        if not unique:
+            return False
         self._providers[provider_id] = replace(
-            spec, models=tuple(models))
+            spec, models=tuple(unique))
+        return True
 
     def url_config(self, provider_id: str) -> Dict[str, str]:
         cfg: Dict[str, str] = {}
         account = self.settings.get("router.cloudflare_account_id")
-        if account:
-            cfg["account_id"] = str(account)
+        if account is not None and account != "":
+            # Pass the raw value through: resolve_base_url
+            # validates it typed (missing vs malformed are
+            # different user fixes).  "../", "?", whitespace or
+            # oversize shapes are refused there, never trimmed
+            # or silently dropped into an unresolved template.
+            cfg["account_id"] = account
         override = self.settings.get(
             f"router.{provider_id}_base_url")
-        if override:
-            cfg["__base_url__"] = str(override)
+        if isinstance(override, str) and override.strip():
+            cfg["__base_url__"] = override.strip()
+        elif override:
+            # A non-string override is corrupt config, not a
+            # URL to stringify and trust.
+            cfg["__base_url__"] = "\x00invalid"
         return cfg
 
     def base_url(self, provider_id: str) -> str:
         cfg = self.url_config(provider_id)
-        if "__base_url__" in cfg and not provider_id.startswith("local-"):
-            # Cloud key must never be pointed at an arbitrary host.
-            from urllib.parse import urlparse as _up
-            _want = (_up(self.get(provider_id).base_url).hostname
-                     or "").lower()
-            _got = (_up(cfg["__base_url__"]).hostname or "").lower()
-            if _want and _got != _want:
-                raise ValueError(
-                    f"base_url override host {_got!r} does not match "
-                    f"provider host {_want!r}; refusing to send key")
-        if provider_id.startswith("local-") and "__base_url__" in cfg:
-            from urllib.parse import urlparse
-            host = urlparse(cfg["__base_url__"]).hostname or ""
-            if host not in ("127.0.0.1", "localhost", "::1"):
+        spec = self.get(provider_id)
+        if "__base_url__" not in cfg:
+            return spec.resolve_base_url(cfg)
+        override = cfg["__base_url__"]
+        parsed, host = _validate_base_url(
+            override, field_name="base_url override")
+        seed = urlparse(spec.base_url)
+        seed_host = (seed.hostname or "").lower().rstrip(".")
+        is_local = provider_id.startswith("local-") \
+            or seed_host in _LOOPBACK_HOSTS
+        if is_local:
+            # Local endpoint may move port/path (a different
+            # llama.cpp/Ollama port is legitimate) but must
+            # stay loopback: secret data defaults here.
+            if host not in _LOOPBACK_HOSTS:
                 raise ValueError(
                     "local model endpoint must be loopback-only; "
                     "llama.cpp socket exposure is disabled")
-        if "__base_url__" in cfg:
-            return cfg["__base_url__"].rstrip("/")
-        return self.get(provider_id).resolve_base_url(cfg)
+            return _clean_url_text(override)
+        # Cloud key must never be pointed at an arbitrary host,
+        # a downgraded scheme (key in plaintext), or a
+        # nonstandard port on the provider host (a different
+        # service may answer there).  A clean path change on
+        # the same https host is the only override honoured.
+        try:
+            seed_port = seed.port
+        except ValueError:
+            seed_port = None
+        default_port = 443 if seed.scheme == "https" else 80
+        if host != seed_host or parsed.scheme != seed.scheme \
+                or (parsed.port or default_port) \
+                != (seed_port or default_port):
+            # Never echo the configured override: it may carry
+            # a pasted key/credentials into logs and panel.
+            raise ValueError(
+                "base_url override does not match the provider "
+                f"endpoint {seed.scheme}://{seed_host}; "
+                "refusing to send key")
+        return _clean_url_text(override)
+
+    def config_error(
+            self, provider_id: str) -> Optional[ProviderConfigError]:
+        """Typed not-ready reason for this provider's endpoint
+        configuration, or None when a request URL can be built.
+
+        The single determination every surface shares (routing,
+        keyed/ready lists, key status, setup, catalogue poll):
+        a saved key with an unresolved/invalid URL template is
+        saved-but-not-ready, never keyed-ready.  A clean
+        base-url override that needs no template is ready even
+        without the templated setting."""
+        try:
+            self.base_url(provider_id)
+        except ProviderConfigError as exc:
+            return exc
+        except Exception:
+            # Other base-url refusals (override host/scheme
+            # guards, unknown provider) are config errors too;
+            # do not echo the configured value into status
+            # surfaces.
+            spec = self._providers.get(provider_id)
+            if spec is None:
+                return ProviderConfigError(
+                    "unknown_provider",
+                    "that provider is not configured; no "
+                    "request was sent",
+                    provider_id=str(provider_id))
+            return ProviderConfigError(
+                "invalid_base_url",
+                f"{spec.name} is not ready: its configured "
+                "endpoint URL was refused; no request was sent",
+                provider_id=provider_id)
+        return None
 
     def personal_allowed(self, provider_id: str) -> bool:
+        """Explicit profile toggle allowing personal data to a
+        provider that is public-only by default.  Fail-closed:
+        only an unmistakable true (bool True, 1, "true"/"yes"/
+        "on"/"1") counts -- the string "false" from a form or
+        TOML round-trip must never allow personal data."""
         if provider_id in PERSONAL_HARD_BLOCK:
             return False  # P0 hard block, toggle removed
-        """Explicit profile toggle allowing personal data to a
-        provider that is public-only by default."""
-        if bool(self.settings.get(
-                f"router.allow_personal_{provider_id}", False)):
+        _wanted = _canon(f"router.allow_personal_{provider_id}")
+        _toggle = next(
+            (v for k, v in self.settings.items()
+             if _canon(k) == _wanted), False)
+        if parse_bool(_toggle, default=False,
+                      field_name="allow_personal"):
             return True
-        allowed = self.settings.get(
-            "router.allow_personal_providers", []) or []
+        allowed = next(
+            (v for k, v in self.settings.items()
+             if _canon(k) == "router_allow_personal_providers"),
+            []) or []
         if isinstance(allowed, str):
-            allowed = [a.strip() for a in allowed.split(",")]
-        return provider_id in allowed
+            allowed = allowed.split(",")
+        if not isinstance(allowed, (list, tuple, set)):
+            return False
+        names = {_canon(a) for a in allowed
+                 if isinstance(a, str)}
+        return isinstance(provider_id, str) \
+            and _canon(provider_id) in names
 
     def privacy_allows(self, provider_id: str,
                        sensitivity: Sensitivity) -> bool:
-        spec = self.get(provider_id)
-        # Host-bound hard blocks, not id spelling (C-C9).
-        from urllib.parse import urlparse as _up
-        try:
-            _host = (_up(self.base_url(provider_id)).hostname
-                     or "").lower()
-        except Exception:
-            return sensitivity is Sensitivity.PUBLIC
-        if sensitivity is Sensitivity.SECRET:
-            return _host in ("127.0.0.1", "localhost", "::1")
-        if sensitivity is Sensitivity.PERSONAL and (
-                _host.endswith(".nvidia.com")
-                or _host == "integrate.api.nvidia.com"):
+        # String sensitivity ("secret" from a panel/API shape)
+        # must parse or fail closed: identity checks against
+        # the enum let "secret" fall through to personal
+        # logic and reach a personal-ok cloud provider.
+        if isinstance(sensitivity, str):
+            try:
+                sensitivity = Sensitivity(_canon(sensitivity))
+            except ValueError:
+                return False
+        if not isinstance(sensitivity, Sensitivity):
             return False
+        if provider_id not in self._providers:
+            return False
+        spec = self.get(provider_id)
+        privacy = spec.privacy
+        if isinstance(privacy, str):
+            try:
+                privacy = PrivacyClass(privacy.strip().lower())
+            except ValueError:
+                privacy = PrivacyClass.PUBLIC_ONLY
+        # Mutated/corrupt trains flag: recognised true and
+        # unknown both count as trains (fail closed); only a
+        # recognised false clears it.
+        trains = parse_bool(spec.trains_on_data, default=True,
+                            field_name="trains_on_data")
+        # Host-bound hard blocks, not id spelling (C-C9).
+        try:
+            host = (urlparse(self.base_url(provider_id)).hostname
+                    or "").lower().rstrip(".")
+        except Exception:
+            # Unknown host is not a safe host for any class:
+            # base_url() raising can be the key-exfiltration
+            # guard itself.
+            return False
+        if sensitivity is Sensitivity.SECRET:
+            return host in _LOOPBACK_HOSTS
         if sensitivity is Sensitivity.PUBLIC:
             return True
-        if sensitivity is Sensitivity.SECRET:
-            return spec.privacy is PrivacyClass.LOCAL
-        # personal: NVIDIA hard-blocked, no toggle unlocks it.
-        if provider_id in PERSONAL_HARD_BLOCK:
-            return False
-        if spec.privacy in (PrivacyClass.LOCAL,
-                            PrivacyClass.PERSONAL_OK):
+        # personal from here on.
+        if host == "nvidia.com" or host.endswith(".nvidia.com") \
+                or provider_id in PERSONAL_HARD_BLOCK:
+            return False  # never NVIDIA, no toggle unlocks it
+        if privacy is PrivacyClass.LOCAL:
+            # "Local" classification only counts on loopback;
+            # a remote host wearing the label is public-only.
+            return host in _LOOPBACK_HOSTS \
+                or self.personal_allowed(provider_id)
+        if privacy is PrivacyClass.PERSONAL_OK and not trains:
             return True
+        # Public-only, or a contradictory personal-ok label on
+        # a trains-on-data provider: explicit toggle or nothing.
         return self.personal_allowed(provider_id)

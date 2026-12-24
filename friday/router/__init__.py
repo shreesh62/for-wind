@@ -16,7 +16,8 @@ Two routers, one coherent surface:
 from friday.router.classifier import RequestClassifier, ComplexityLevel, RequestMode
 from friday.router.request_router import RequestRouter
 from friday.router.providers import (
-    ModelSpec, PrivacyClass, ProviderRegistry, ProviderSpec,
+    ModelSpec, PrivacyClass, ProviderConfigError,
+    ProviderRegistry, ProviderSpec,
     QuotaSpec, Role, Sensitivity,
 )
 from friday.router.adapter import (
@@ -29,10 +30,7 @@ from friday.router.lifecycle import (
     CanaryResult, ChainEntry, Lifecycle, classify_error,
     diff_catalogue, parse_deprecation_headers, run_canary,
 )
-from friday.router.buddy import (
-    BuddyBudgets, LocalModelCaps, LocalModelResidency, Presence,
-    WindowsQoS, background_decision, local_model_caps,
-)
+from friday.router.buddy import BuddyBudgets, LocalModelCaps, Presence, WindowsQoS, background_decision, local_model_caps
 from friday.router.routing import (
     Candidate, ExecuteResult, ModelRouter, RouteDecision, RouteRequest,
 )
@@ -44,7 +42,8 @@ from friday.router.answer_verification import (
 __all__ = [
     "RequestClassifier", "ComplexityLevel", "RequestMode",
     "RequestRouter",
-    "ModelSpec", "PrivacyClass", "ProviderRegistry", "ProviderSpec",
+    "ModelSpec", "PrivacyClass", "ProviderConfigError",
+    "ProviderRegistry", "ProviderSpec",
     "QuotaSpec", "Role", "Sensitivity",
     "ChatResult", "OpenAIAdapter", "TransportResponse", "redact",
     "urllib_transport",
@@ -52,9 +51,11 @@ __all__ = [
     "Breaker", "Health", "HealthStore", "QuotaLedger",
     "CanaryResult", "ChainEntry", "Lifecycle", "classify_error",
     "diff_catalogue", "parse_deprecation_headers", "run_canary",
-    "BuddyBudgets", "LocalModelCaps", "LocalModelResidency",
+    "BuddyBudgets", "LocalModelCaps", 
     "Presence", "WindowsQoS", "background_decision",
     "local_model_caps",
     "Candidate", "ExecuteResult", "ModelRouter", "RouteDecision",
     "RouteRequest", "RouterService",
+    "Verification", "isolated_prompt", "solve",
+    "split_subtasks", "verify_answer",
 ]

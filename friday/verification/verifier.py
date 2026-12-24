@@ -11,6 +11,15 @@ And produces a verification verdict: VERIFIED, UNVERIFIED, or FAILED.
 
 from __future__ import annotations
 
+import math
+
+def _is_finite(value) -> bool:
+    """math.isfinite without OverflowError on huge ints."""
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
@@ -40,8 +49,74 @@ class VerificationResult:
     repair_hints: List[str] = None
 
     def __post_init__(self):
-        if self.repair_hints is None:
+        if not isinstance(self.verdict, VerificationVerdict):
+            # Unknown verdict is inconclusive, never verified.
+            try:
+                self.verdict = VerificationVerdict(self.verdict)
+            except Exception:  # noqa: BLE001
+                self.verdict = VerificationVerdict.INCONCLUSIVE
+        confidence = self.confidence
+        if isinstance(confidence, bool) or not isinstance(
+                confidence, (int, float)) or not _is_finite(confidence):
+            confidence = 0.0
+        self.confidence = float(min(1.0, max(0.0, confidence)))
+        try:
+            from friday.secrets_text import redact
+            self.reason = redact(str(self.reason))[:300]
+        except Exception:  # noqa: BLE001
+            self.reason = "[withheld]"
+        if not isinstance(self.repair_hints, list):
             self.repair_hints = []
+        try:
+            from friday.secrets_text import redact as _redact_hint
+            self.repair_hints = [
+                _redact_hint(h)[:100] if isinstance(h, str) else ""
+                for h in self.repair_hints[:20]]
+        except Exception:  # noqa: BLE001
+            self.repair_hints = []
+
+
+def _url_matches_target(target_url: Any, after_url: Any) -> bool:
+    """Host-exact (or subdomain) URL match; substring is spoofable.
+
+    ``bank.example`` inside ``bank.example.evil.com`` or a query
+    string is not navigation to the target.
+    """
+    if not isinstance(target_url, str) or not target_url.strip() \
+            or not isinstance(after_url, str) or not after_url.strip():
+        return False
+    from urllib.parse import urlsplit
+    target = target_url.strip()
+    parsed_after = urlsplit(after_url.strip())
+    after_host = (parsed_after.hostname or "").lower().rstrip(".")
+    if not after_host:
+        return False
+    if "://" in target:
+        parsed_target = urlsplit(target)
+        target_host = (parsed_target.hostname or "").lower().rstrip(".")
+        target_path = parsed_target.path or ""
+        # Scheme downgrade / different port is a different origin.
+        if parsed_after.scheme.lower() != parsed_target.scheme.lower():
+            return False
+        try:
+            if (parsed_after.port or None) != (parsed_target.port or None):
+                return False
+        except ValueError:
+            return False
+    else:
+        parsed_target = urlsplit("//" + target)
+        target_host = (parsed_target.hostname or "").lower().rstrip(".")
+        target_path = parsed_target.path or ""
+    if not target_host:
+        return False
+    if after_host != target_host \
+            and not after_host.endswith("." + target_host):
+        return False
+    if target_path and target_path != "/":
+        after_path = parsed_after.path or ""
+        return after_path == target_path or after_path.startswith(
+            target_path.rstrip("/") + "/")
+    return True
 
 
 class ActionVerifier:
@@ -79,7 +154,16 @@ class ActionVerifier:
         self, action_type: str, strategy: Callable
     ) -> None:
         """Register a custom verification strategy for an action type."""
-        self._strategies[action_type] = strategy
+        if not isinstance(action_type, str) or not callable(strategy):
+            raise ValueError("strategy needs a name and a callable")
+        key = action_type.strip().lower()
+        if not key or len(key) > 100 or key in self._strategies:
+            # Overwriting a built-in verifier with a fabricated
+            # VERIFIED strategy is not registration.
+            raise ValueError("strategy name invalid or already registered")
+        if len(self._strategies) >= 100:
+            raise ValueError("strategy registry cap reached")
+        self._strategies[key] = strategy
 
     def verify(
         self,
@@ -102,11 +186,53 @@ class ActionVerifier:
             VerificationResult with verdict and evidence
         """
         evidence = collect_evidence(before, after)
+        if not isinstance(before, WorldState) \
+                or not isinstance(after, WorldState):
+            return VerificationResult(
+                verdict=VerificationVerdict.INCONCLUSIVE,
+                evidence=evidence,
+                reason="unknown before/after snapshot",
+                confidence=0.0)
+        if expected is not None and not isinstance(expected, dict):
+            # Malformed postconditions are unknown, never
+            # silently dropped into a state-change verdict.
+            return VerificationResult(
+                verdict=VerificationVerdict.INCONCLUSIVE,
+                evidence=evidence,
+                reason="malformed expected postconditions",
+                confidence=0.0)
+        if not isinstance(expected, dict):
+            expected = {}
 
         # Use specific strategy if available
-        strategy = self._strategies.get(action_type.lower())
+        strategy = self._strategies.get(
+            action_type.lower()[:100]
+            if isinstance(action_type, str) else "")
         if strategy:
-            return strategy(target, before, after, evidence, expected)
+            try:
+                result = strategy(target, before, after, evidence, expected)
+            except Exception:  # noqa: BLE001 - strategy failure: unknown
+                return VerificationResult(
+                    verdict=VerificationVerdict.INCONCLUSIVE,
+                    evidence=evidence,
+                    reason="verification strategy failed",
+                    confidence=0.0)
+            if not isinstance(result, VerificationResult):
+                return VerificationResult(
+                    verdict=VerificationVerdict.INCONCLUSIVE,
+                    evidence=evidence,
+                    reason="verification strategy returned unknown result",
+                    confidence=0.0)
+            # Re-sanitise: a strategy may have mutated fields after
+            # construction (verdict="verified", confidence=NaN).
+            return VerificationResult(
+                verdict=result.verdict
+                if isinstance(result.verdict, VerificationVerdict)
+                else VerificationVerdict.INCONCLUSIVE,
+                evidence=evidence,
+                reason=result.reason,
+                confidence=result.confidence,
+                repair_hints=result.repair_hints)
 
         # Fall back to generic verification
         return self._verify_generic(target, before, after, evidence, expected)
@@ -134,9 +260,10 @@ class ActionVerifier:
 
         # Update the result with verification data
         result.evidence = evidence
-        if verification.verdict == VerificationVerdict.VERIFIED:
+        if verification.verdict == VerificationVerdict.VERIFIED \
+                and result.status == ActionStatus.SUCCESS:
             result.status = ActionStatus.SUCCESS
-        elif verification.verdict in (VerificationVerdict.FAILED, VerificationVerdict.UNVERIFIED):
+        elif verification.verdict in (VerificationVerdict.FAILED, VerificationVerdict.UNVERIFIED, VerificationVerdict.INCONCLUSIVE):
             if result.status == ActionStatus.SUCCESS:
                 result.status = ActionStatus.NEEDS_REPAIR
                 result.error = verification.reason
@@ -156,9 +283,9 @@ class ActionVerifier:
     ) -> VerificationResult:
         """Verify a click action succeeded."""
         # A successful click should change something
-        if evidence.state_changed:
+        if evidence.state_changed is True:
             # Check if we see expected changes
-            if evidence.url_changed or evidence.window_changed or evidence.focus_changed:
+            if evidence.url_changed is True or evidence.window_changed is True or evidence.focus_changed is True:
                 return VerificationResult(
                     verdict=VerificationVerdict.VERIFIED,
                     evidence=evidence,
@@ -170,7 +297,7 @@ class ActionVerifier:
                 return VerificationResult(
                     verdict=VerificationVerdict.VERIFIED,
                     evidence=evidence,
-                    reason=f"New text appeared: {evidence.text_appeared[:50]}",
+                    reason="New text appeared after click",
                     confidence=0.8,
                 )
 
@@ -202,17 +329,30 @@ class ActionVerifier:
         """Verify a type/input action succeeded."""
         # Check if the typed text appears in the after state
         typed_text = (expected or {}).get("typed_text", "")
+        if not isinstance(typed_text, str):
+            typed_text = ""
 
-        if typed_text and after.contains_text(typed_text):
+        if typed_text:
+            if after.contains_text(typed_text) is True:
+                return VerificationResult(
+                    verdict=VerificationVerdict.VERIFIED,
+                    evidence=evidence,
+                    reason="Typed text found in state",
+                    confidence=0.9,
+                )
+            # Expected text absent: a generic state change does
+            # not prove this text was entered.
             return VerificationResult(
-                verdict=VerificationVerdict.VERIFIED,
+                verdict=VerificationVerdict.UNVERIFIED,
                 evidence=evidence,
-                reason=f"Typed text '{typed_text[:30]}' found in state",
-                confidence=0.9,
+                reason="Expected typed text not found in state",
+                confidence=0.2,
+                repair_hints=["check_focus", "click_input_first",
+                              "retype"],
             )
 
         # Check for focus change (input field was focused)
-        if evidence.focus_changed and evidence.state_changed:
+        if evidence.focus_changed is True and evidence.state_changed is True:
             return VerificationResult(
                 verdict=VerificationVerdict.VERIFIED,
                 evidence=evidence,
@@ -220,7 +360,7 @@ class ActionVerifier:
                 confidence=0.7,
             )
 
-        if evidence.state_changed:
+        if evidence.state_changed is True:
             return VerificationResult(
                 verdict=VerificationVerdict.VERIFIED,
                 evidence=evidence,
@@ -248,24 +388,33 @@ class ActionVerifier:
         target_url = (expected or {}).get("url", target)
 
         # Best case: URL changed to expected target
-        if evidence.url_changed and after.browser_url:
-            if target_url and target_url.lower() in after.browser_url.lower():
+        if evidence.url_changed is True and after.browser_url:
+            if _url_matches_target(target_url, after.browser_url):
                 return VerificationResult(
                     verdict=VerificationVerdict.VERIFIED,
                     evidence=evidence,
-                    reason=f"URL changed to target: {after.browser_url}",
+                    reason="URL changed to target",
                     confidence=0.95,
                 )
-            # URL changed but not to expected — might be redirect
+            if isinstance(target_url, str) and target_url:
+                # Changed, but not to the expected target: that
+                # is not verified navigation to the target.
+                return VerificationResult(
+                    verdict=VerificationVerdict.UNVERIFIED,
+                    evidence=evidence,
+                    reason="URL changed but not to expected target",
+                    confidence=0.3,
+                    repair_hints=["check_redirect", "wait_for_load"],
+                )
             return VerificationResult(
                 verdict=VerificationVerdict.VERIFIED,
                 evidence=evidence,
-                reason=f"URL changed to: {after.browser_url}",
+                reason="URL changed after navigation",
                 confidence=0.7,
             )
 
         # Window changed (maybe opened new browser)
-        if evidence.window_changed:
+        if evidence.window_changed is True:
             after_title = after.active_window.title if after.active_window else ""
             if "chrome" in after_title.lower() or "firefox" in after_title.lower() or "edge" in after_title.lower():
                 return VerificationResult(
@@ -293,7 +442,7 @@ class ActionVerifier:
     ) -> VerificationResult:
         """Verify a scroll action succeeded."""
         # Scrolling should change the visible content
-        if evidence.screenshot_changed or evidence.state_changed:
+        if evidence.screenshot_changed is True or evidence.state_changed is True:
             return VerificationResult(
                 verdict=VerificationVerdict.VERIFIED,
                 evidence=evidence,
@@ -302,11 +451,13 @@ class ActionVerifier:
             )
 
         # If target text is now visible, scroll worked
-        if target and after.contains_text(target) and not before.contains_text(target):
+        if isinstance(target, str) and target \
+                and after.contains_text(target) is True and \
+                before.contains_text(target) is not True:
             return VerificationResult(
                 verdict=VerificationVerdict.VERIFIED,
                 evidence=evidence,
-                reason=f"Target text '{target[:30]}' now visible after scroll",
+                reason="Target text now visible after scroll",
                 confidence=0.9,
             )
 
@@ -327,19 +478,28 @@ class ActionVerifier:
         expected: Optional[Dict] = None,
     ) -> VerificationResult:
         """Verify a focus/window-switch action succeeded."""
-        if evidence.window_changed:
+        if evidence.window_changed is True:
             after_title = after.active_window.title if after.active_window else ""
-            if target and target.lower() in after_title.lower():
+            if target and isinstance(target, str) and \
+                    target.lower() in after_title.lower():
                 return VerificationResult(
                     verdict=VerificationVerdict.VERIFIED,
                     evidence=evidence,
-                    reason=f"Window focused: {after_title}",
+                    reason="Expected window focused",
                     confidence=0.95,
+                )
+            if target:
+                return VerificationResult(
+                    verdict=VerificationVerdict.UNVERIFIED,
+                    evidence=evidence,
+                    reason="Window changed but not to expected target",
+                    confidence=0.3,
+                    repair_hints=["retry_focus", "find_window"],
                 )
             return VerificationResult(
                 verdict=VerificationVerdict.VERIFIED,
                 evidence=evidence,
-                reason=f"Window changed to: {after_title}",
+                reason="Window changed after focus attempt",
                 confidence=0.7,
             )
 
@@ -361,7 +521,7 @@ class ActionVerifier:
     ) -> VerificationResult:
         """Verify a dialog dismissal succeeded."""
         # Dialog should no longer show error/consent keywords
-        if before.derived.possible_error_dialog and not after.derived.possible_error_dialog:
+        if before.derived.possible_error_dialog is True and after.derived.possible_error_dialog is not True:
             return VerificationResult(
                 verdict=VerificationVerdict.VERIFIED,
                 evidence=evidence,
@@ -369,7 +529,7 @@ class ActionVerifier:
                 confidence=0.85,
             )
 
-        if before.derived.possible_consent_dialog and not after.derived.possible_consent_dialog:
+        if before.derived.possible_consent_dialog is True and after.derived.possible_consent_dialog is not True:
             return VerificationResult(
                 verdict=VerificationVerdict.VERIFIED,
                 evidence=evidence,
@@ -377,11 +537,11 @@ class ActionVerifier:
                 confidence=0.85,
             )
 
-        if evidence.state_changed and evidence.text_disappeared:
+        if evidence.state_changed is True and evidence.text_disappeared:
             return VerificationResult(
                 verdict=VerificationVerdict.VERIFIED,
                 evidence=evidence,
-                reason=f"Dialog text disappeared: {evidence.text_disappeared[:40]}",
+                reason="Dialog text disappeared",
                 confidence=0.75,
             )
 
@@ -403,7 +563,7 @@ class ActionVerifier:
     ) -> VerificationResult:
         """Verify a login action succeeded."""
         # Login screen should disappear
-        if before.derived.possible_login_screen and not after.derived.possible_login_screen:
+        if before.derived.possible_login_screen is True and after.derived.possible_login_screen is not True:
             return VerificationResult(
                 verdict=VerificationVerdict.VERIFIED,
                 evidence=evidence,
@@ -412,7 +572,7 @@ class ActionVerifier:
             )
 
         # URL changed away from login page
-        if evidence.url_changed and before.browser_url and after.browser_url:
+        if evidence.url_changed is True and before.browser_url and after.browser_url:
             if "login" in before.browser_url.lower() and "login" not in after.browser_url.lower():
                 return VerificationResult(
                     verdict=VerificationVerdict.VERIFIED,
@@ -421,7 +581,7 @@ class ActionVerifier:
                     confidence=0.85,
                 )
 
-        if after.derived.possible_error_dialog:
+        if after.derived.possible_error_dialog is True:
             return VerificationResult(
                 verdict=VerificationVerdict.FAILED,
                 evidence=evidence,
@@ -447,7 +607,7 @@ class ActionVerifier:
         expected: Optional[Dict] = None,
     ) -> VerificationResult:
         """Generic verification based on state hash change."""
-        if evidence.has_evidence:
+        if evidence.has_evidence is True:
             return VerificationResult(
                 verdict=VerificationVerdict.VERIFIED,
                 evidence=evidence,

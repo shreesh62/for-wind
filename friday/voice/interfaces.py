@@ -31,6 +31,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import unicodedata
 import wave
 from pathlib import Path
 from typing import Iterable, Optional, Protocol, runtime_checkable
@@ -46,6 +47,138 @@ PINS = {
     "dropped": ["piper (GPL)", "pvporcupine", "edge-tts",
                 "chatterbox (demoted)"],
 }
+
+
+def _strict_number(value):
+    """Real int/float only: bool/"0.5"/None are corrupt, not numbers."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _finite_clamp(value, lo: float, hi: float,
+                  fallback: float) -> float:
+    """Clamp to [lo, hi]; non-finite/non-numeric -> fallback.
+
+    ``max(lo, min(hi, nan))`` is ``hi``: a corrupt NaN volume
+    became full volume and NaN speed became maximum speed.
+    Bool/str are corrupt settings, never coerced (True != 1.0).
+    """
+    number = _strict_number(value)
+    return max(lo, min(hi, number)) if number is not None else fallback
+
+
+def _probability(value):
+    """Model score in [0,1] or None when unknown/corrupt.
+
+    Out-of-range/non-finite/bool/str scores are not confidence:
+    inf clamped to 1.0 fabricated speech/wake from a broken model.
+    """
+    if not isinstance(value, (int, float)) and \
+            hasattr(value, "item"):
+        try:
+            value = value.item()  # numpy scalar score
+        except Exception:
+            return None
+    number = _strict_number(value)
+    if number is None or not 0.0 <= number <= 1.0:
+        return None
+    return number
+
+
+def _threshold(value) -> float:
+    # 0 would detect silence (score 0 >= 0); 1 could never fire.
+    return _finite_clamp(value, 0.05, 0.95, 0.5)
+
+
+MAX_TRANSCRIPT_CHARS = 2000
+MAX_AUDIO_BYTES = 35 * 32000  # 35s of 16kHz int16; pipeline cap 30s
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def redact_bounded(text, limit: int = 300) -> str:
+    """Typed callers add the type; secret-redacted + bounded here.
+
+    Fail closed: if the redactor chokes, no raw text escapes.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        limit = 300
+    limit = max(0, min(10000, limit))
+    # Non-text is unknown, not a string to echo: str() on a
+    # corrupt object can leak or raise before any bound applies.
+    raw = text if isinstance(text, str) else ""
+    raw = _CONTROL.sub(" ", raw[:20000])
+    # Obfuscation must not hide a secret label: fullwidth /
+    # zero-width forms normalise, and markdown emphasis glued
+    # to a label ("**password**", "pass**word**") collapses
+    # before any label pattern runs.
+    raw = unicodedata.normalize("NFKC", raw)
+    raw = "".join(ch for ch in raw
+                  if unicodedata.category(ch) != "Cf")
+    raw = re.sub(
+        r"(\*\*|__)(?=[A-Za-z])"
+        r"|(?<![`])`(?=[A-Za-z])"
+        r"|(?<=[A-Za-z])(\*\*|__)"
+        r"|(?<=[A-Za-z])`(?![`])",
+        "", raw)
+    # Labelled forms the shared redactor misses, scrubbed
+    # before it can eat a first digit group and leave the
+    # rest: pass phrase/pwd values, grouped SSN, labelled
+    # date of birth and home address (spoken text included).
+    raw = re.sub(
+        r"\b(pass[\s\-]+phrase|passphrase|pass[\s\-]+word|secret[\s_\-]*key|seed[\s_\-]*phrase|pwd|mpin|upin)\b"
+        r"(?:\s*(?:is|:|=)\s*\S+|\s+\S{4,})",
+        r"\1 [redacted]", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\b(?:\d{4}[- ]){3}\d{4}\b",
+                 "[redacted]", raw)
+    raw = re.sub(r"\b(seed[\s_\-]*phrase|mnemonic)\b"
+                 r"(?:\s*(?:is|:|=)\s*|\s+)[^\n;.]+",
+                 r"\1 [redacted]", raw, flags=re.IGNORECASE)
+    raw = re.sub(
+        r"\b(social\s+security(?:\s+number)?|ssn)\b"
+        r"\s*[:\-]?\s*(?:\d[ -]?){8,}\d",
+        r"\1 [redacted]", raw, flags=re.IGNORECASE)
+    raw = re.sub(
+        r"\b(date\s+of\s+birth|d\.?o\.?b\.?|born(?:\s+on)?|"
+        r"birth\s*date)\b\s*(?:[:\-]|\bis\b|\bwas\b)?\s*"
+        r"(?:\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}"
+        r"|\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2}"
+        r"|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|"
+        r"oct|nov|dec)[a-z]*\.?\s+\d{4}"
+        r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)"
+        r"[a-z]*\.?\s+\d{1,2},?\s+\d{4})",
+        r"\1 [date]", raw, flags=re.IGNORECASE)
+    raw = re.sub(
+        r"\b((?:home|residential|postal|permanent|current|"
+        r"mailing|billing|shipping)?\s*address)\b"
+        r"(?:\s*(?:[:\-]|\bis\b)\s*[^\n;.]+"
+        r"|\s+\d{1,5}[a-z]?\b[^\n;.]*?\b(?:road|rd|street|st|"
+        r"avenue|ave|lane|ln|nagar|chowk|marg|sector|colony|"
+        r"society)\b[^\n;.,]*(?:,\s*[^\n;.]+)?)",
+        r"\1 [address]", raw, flags=re.IGNORECASE)
+    raw = re.sub(
+        r"\b(code|pin)\b\s*(?:is|:|=)\s*"
+        r"(?:\d[ -]?){3,7}\d\b",
+        r"\1 [redacted]", raw, flags=re.IGNORECASE)
+    try:
+        from friday.secrets_text import redact
+        raw = redact(raw)
+    except Exception:
+        return "[redaction unavailable]"
+    return raw[:limit]
+
+
+def _audio_bytes(audio, cap=None):
+    if not isinstance(audio, (bytes, bytearray, memoryview)):
+        return b""
+    # Slice before copying: a huge buffer must not be duplicated
+    # whole just to keep its first cap bytes.
+    data = bytes(audio[:cap]) if cap is not None else bytes(audio)
+    return data[:len(data) - (len(data) % 2)]
 
 
 class VoiceDependencyError(RuntimeError):
@@ -78,7 +211,7 @@ STT_TIER_BY_NAME = {t["tier"]: t for t in STT_TIERS}
 
 def detect_specs() -> dict:
     """Logical CPUs + total RAM (stdlib only, Windows/Linux/macOS)."""
-    cpus = os.cpu_count() or 4
+    cpus = max(1, min(256, os.cpu_count() or 4))
     ram_gb = 0.0
     try:
         if hasattr(os, "sysconf") and "SC_PHYS_PAGES" in os.sysconf_names:
@@ -108,7 +241,9 @@ def detect_specs() -> dict:
                 ram_gb = mem.ullTotalPhys / 1e9
         except Exception:
             pass
-    return {"cpus": cpus, "ram_gb": round(ram_gb, 1)}
+    if not math.isfinite(ram_gb) or ram_gb < 0:
+        ram_gb = 0.0
+    return {"cpus": cpus, "ram_gb": round(min(ram_gb, 4096.0), 1)}
 
 
 def choose_stt_tier(specs: Optional[dict] = None, *,
@@ -122,18 +257,16 @@ def choose_stt_tier(specs: Optional[dict] = None, *,
     <=8 logical CPUs or <12GB RAM -> base-q5_1 (latency first).
     Bigger CPU + RAM -> small-q5_1. large tiers are never
     auto-picked on CPU; explicit override/GPU path only."""
-    if override in STT_TIER_BY_NAME:
+    if isinstance(override, str) and override in STT_TIER_BY_NAME:
         return dict(STT_TIER_BY_NAME[override], reason="override")
-    specs = specs or detect_specs()
-    try:
-        cpus = int(float(specs.get("cpus") or 4))
-    except (TypeError, ValueError):
-        cpus = 4
-    try:
-        ram = float(specs.get("ram_gb") or 0)
-    except (TypeError, ValueError):
-        ram = 0.0
-    lang = (language or "").lower()
+    if not isinstance(specs, dict):
+        specs = detect_specs()
+    cpus_num = _strict_number(specs.get("cpus"))
+    cpus = int(cpus_num) if cpus_num is not None else 4
+    cpus = max(1, min(256, cpus))
+    ram_num = _strict_number(specs.get("ram_gb"))
+    ram = max(0.0, min(4096.0, ram_num)) if ram_num is not None else 0.0
+    lang = language.lower() if isinstance(language, str) else ""
     if lang in ("hinglish", "hi", "hindi", "mr", "marathi") \
             and cpus >= 4 and (not ram or ram >= 8):
         # Base garbles Hindi/Hinglish (PC synthetic + tier notes);
@@ -156,10 +289,10 @@ def stt_threads(specs: Optional[dict] = None) -> int:
     Ryzen 7520U (8 logical): 8 threads beat 4 by ~20% on every
     tier (base 2.85->2.37s EN, 4.04->3.07s Hinglish) for a short
     utterance burst; clamp 2..8 so JARVIS stays a buddy."""
-    try:
-        cpus = int(float((specs or detect_specs()).get("cpus") or 4))
-    except (TypeError, ValueError):
-        cpus = 4
+    if not isinstance(specs, dict):
+        specs = detect_specs()
+    cpus_num = _strict_number(specs.get("cpus"))
+    cpus = int(cpus_num) if cpus_num is not None else 4
     return max(2, min(8, cpus))
 
 
@@ -178,14 +311,19 @@ HALLUCINATIONS = {
 
 
 def audio_stats(audio: bytes) -> dict:
-    n = len(audio) // 2
+    data = _audio_bytes(audio, cap=MAX_AUDIO_BYTES)
+    n = len(data) // 2
     if not n:
         return {"samples": 0, "seconds": 0.0, "rms": 0.0, "peak": 0}
-    vals = struct.unpack("<%dh" % n, audio[:n * 2])
-    peak = max(abs(v) for v in vals)
-    rms = math.sqrt(sum(v * v for v in vals) / n)
+    # Chunked iter_unpack: no whole-utterance tuple copy.
+    peak = 0
+    squares = 0
+    for (v,) in struct.iter_unpack("<h", data):
+        if abs(v) > peak:
+            peak = abs(v)
+        squares += v * v
     return {"samples": n, "seconds": n / 16000.0,
-            "rms": rms, "peak": peak}
+            "rms": math.sqrt(squares / n), "peak": peak}
 
 
 def is_silence(audio: bytes) -> bool:
@@ -197,7 +335,15 @@ def is_silence(audio: bytes) -> bool:
 def clean_transcript(text: str, audio: bytes) -> str:
     """Drop known silence hallucinations on low-energy audio only;
     the same words at real speech energy pass untouched."""
-    cleaned = " ".join((text or "").split()).strip()
+    if not isinstance(text, str):
+        return ""
+    _norm = unicodedata.normalize("NFKC", text[:20000])
+    _norm = "".join(ch for ch in _norm
+                    if unicodedata.category(ch) != "Cf")
+    cleaned = " ".join(_CONTROL.sub(
+        " ", _norm).split()).strip()
+    cleaned = cleaned[:MAX_TRANSCRIPT_CHARS].rsplit(" ", 1)[0] \
+        if len(cleaned) > MAX_TRANSCRIPT_CHARS else cleaned
     if not cleaned:
         return ""
     # Decoder repetition loop (EN audio forced through hi gave one
@@ -210,7 +356,8 @@ def clean_transcript(text: str, audio: bytes) -> str:
             return ""
     if audio_stats(audio)["rms"] < LOW_ENERGY_RMS:
         norm = cleaned.lower().strip(" .!?।,")
-        if norm in HALLUCINATIONS:
+        if norm in HALLUCINATIONS or norm.replace(" ", "") in {
+                h.replace(" ", "") for h in HALLUCINATIONS}:
             return ""
     return cleaned
 
@@ -255,9 +402,10 @@ class LiveKitWakeDetector:
     def __init__(self, model_path: Optional[str] = None,
                  threshold: float = 0.5, *, model=None,
                  model_name: str = "hey_jarvis") -> None:
-        self.model_path = model_path
-        self.threshold = threshold
-        self.model_name = model_name
+        self.model_path = model_path if isinstance(
+            model_path, str) else None
+        self.threshold = _threshold(threshold)
+        self.model_name = model_name if isinstance(model_name, str) and model_name else "hey_jarvis"
         self._model = model
 
     def _load(self):
@@ -283,11 +431,10 @@ class LiveKitWakeDetector:
         # Single call: the old bytes-retry masked the real error
         # and doubled latency on every failing frame.
         import numpy as np
-        frame = bytes(frame or b"")
+        if not isinstance(frame, (bytes, bytearray, memoryview)):
+            return 0.0
+        frame = bytes(frame[:32768])  # slice before copying
         if len(frame) % 2:
-            # Odd trailing byte: pad, never silently drop the
-            # frame (a 1-byte frame scored 0.0 without the model
-            # ever seeing it).
             frame = frame + b"\x00"
         if not frame:
             if self._model is None:
@@ -297,17 +444,111 @@ class LiveKitWakeDetector:
                  .astype(np.float32) / 32768.0)
         result = self._load().predict(audio)
         if isinstance(result, dict):
-            if self.model_name in result:
-                value = float(result[self.model_name])
-            else:
-                value = max((float(v) for v in result.values()),
-                            default=0.0)
+            # Only our wake model's score counts; another model's
+            # 0.99 must never wake JARVIS.
+            # A score beside a contradictory verdict (status/
+            # ok/approved saying no, failure flag in any form)
+            # is failed inference, never a wake.
+            _words = ("false", "0", "failed", "failure", "fail",
+                      "error", "refused", "denied", "cancelled",
+                      "canceled", "killed", "timeout", "timed_out",
+                      "aborted", "no", "off", "unknown", "blocked",
+                      "unsuccessful", "rejected", "declined",
+                      "incomplete", "pending", "unverified",
+                      "not_ok", "queued", "running")
+            _success = ("true", "yes", "1", "on", "ok", "done",
+                        "success", "completed", "verified",
+                        "approved", "accepted")
+
+            def _norm_key(key):
+                if isinstance(key, (bytes, bytearray)):
+                    try:
+                        key = bytes(key).decode("ascii")
+                    except (UnicodeDecodeError, ValueError):
+                        return ""
+                if not isinstance(key, str):
+                    return ""
+                key = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_",
+                              key.strip())
+                return re.sub(r"[^A-Za-z0-9]+", "_", key) \
+                    .strip("_").lower()
+
+            def _no(value):
+                if value is True:
+                    return False
+                if value is False or value is None:
+                    return True
+                if isinstance(value, (int, float)) and \
+                        not isinstance(value, bool):
+                    return value != 1
+                if isinstance(value, str):
+                    return re.sub(r"[\s\-]+", "_",
+                                  value.strip().lower()
+                                  ).strip("_.!?") not in _success
+                return True  # corrupt present verdict
+
+            def _flagged(value):
+                if value is None or value is False:
+                    return False
+                if isinstance(value, (int, float)) and \
+                        not isinstance(value, bool):
+                    return value != 0
+                if isinstance(value, str):
+                    return value.strip().lower() not in (
+                        "", "false", "no", "off", "0")
+                return True
+
+            _bad = False
+            for _k, _v in result.items():
+                _nk = _norm_key(_k)
+                if _nk in ("error", "errors", "exception",
+                           "failure", "error_message", "err") \
+                        and _v:
+                    _bad = True
+                elif _nk in ("ok", "success", "verified",
+                             "approved", "accepted", "is_ok") \
+                        and _no(_v):
+                    _bad = True
+                elif _nk in ("status", "state", "verdict",
+                             "phase", "status_code",
+                             "http_status"):
+                    if isinstance(_v, (int, float)) and \
+                            not isinstance(_v, bool):
+                        _bad = _bad or _v <= 0 or _v >= 400
+                    elif isinstance(_v, str):
+                        _bad = _bad or re.sub(
+                            r"[\s\-]+", "_", _v.strip().lower()
+                        ).strip("_.!?") in _words
+                    elif _v is not None:
+                        _bad = True
+                elif _nk in ("failed", "refused", "denied",
+                             "cancelled", "killed", "timeout",
+                             "timed_out", "blocked", "truncated",
+                             "incomplete", "pending", "unknown",
+                             "unverified", "rejected",
+                             "error_occurred", "has_failed") \
+                        and _flagged(_v):
+                    _bad = True
+                elif _nk in ("errno", "error_code", "failures",
+                             "failed_count", "error_count") \
+                        and _flagged(_v):
+                    _bad = True
+            if _bad:
+                return 0.0  # failed inference is not a wake
+            if not isinstance(self.model_name, str) \
+                    or not self.model_name:
+                return 0.0  # corrupt identity: no model's score
+            if self.model_name not in result:
+                return 0.0
+            value = _probability(result[self.model_name])
         else:
-            value = float(result)  # legacy float API
-        return value if math.isfinite(value) else 0.0
+            value = _probability(result)  # legacy float API
+        return value if value is not None else 0.0
 
     def detect(self, frame: bytes) -> bool:
-        return self.score(frame) >= self.threshold
+        # Revalidate at use: a mutated 0/negative threshold
+        # would wake on silence.
+        return self.score(frame) >= _threshold(self.threshold)
 
 
 class SileroVAD:
@@ -325,8 +566,9 @@ class SileroVAD:
 
     def __init__(self, model_path: Optional[str] = None,
                  threshold: float = 0.5, *, session=None) -> None:
-        self.model_path = model_path
-        self.threshold = threshold
+        self.model_path = model_path if isinstance(
+            model_path, str) else None
+        self.threshold = _threshold(threshold)
         self._session = session
         self._state = None
         self._context = None
@@ -349,18 +591,22 @@ class SileroVAD:
         Frames may be any length: split into 512 windows, zero-pad
         the tail. Empty frame is silence (0.0), never a crash."""
         import numpy as np
-        frame = bytes(frame or b"")
-        frame = frame[:len(frame) - (len(frame) % 2)]
+        frame = _audio_bytes(frame, cap=131072)  # <=128 windows/frame
         audio = (np.frombuffer(frame, dtype=np.int16)
                  .astype(np.float32) / 32768.0)
         if audio.size == 0:
             return 0.0
         session = self._load()
         if not hasattr(session, "run"):  # silero_vad pkg callable
-            return float(session(audio, 16000).item())
-        if self._state is None:
+            raw = session(audio, 16000)
+            raw = raw.item() if hasattr(raw, "item") else raw
+            value = _probability(raw)
+            return value if value is not None else 0.0
+        if self._state is None or \
+                getattr(self._state, "shape", None) != (2, 1, 128):
             self._state = np.zeros((2, 1, 128), dtype=np.float32)
-        if self._context is None:
+        if self._context is None or \
+                getattr(self._context, "shape", None) != (self.CONTEXT,):
             self._context = np.zeros(self.CONTEXT, dtype=np.float32)
         best = 0.0
         for start in range(0, audio.size, self.WINDOW):
@@ -373,11 +619,20 @@ class SileroVAD:
                       "sr": np.array(16000, dtype=np.int64)}
             out, self._state = session.run(None, inputs)[:2]
             self._context = chunk[-self.CONTEXT:].copy()
-            best = max(best, float(np.asarray(out).reshape(-1)[0]))
-        return max(0.0, min(1.0, best)) if math.isfinite(best) else 0.0
+            flat = np.asarray(out).reshape(-1)
+            if flat.size != 1:
+                return 0.0  # corrupt model contract, never speech
+            value = _probability(flat[0].item()
+                                 if hasattr(flat[0], "item")
+                                 else flat[0])
+            if value is None:
+                return 0.0
+            best = max(best, value)
+        return best
 
     def is_speech(self, frame: bytes) -> bool:
-        return self.probability(frame) >= self.threshold
+        return self.probability(frame) >= _threshold(
+            self.threshold)
 
     def reset(self) -> None:
         self._state = None
@@ -404,7 +659,7 @@ class WhisperCppSTT:
         Devanagari/repetition loops on the VM roundtrip, forcing
         en mangles Hindi words. "auto" lets whisper pick per
         utterance. Variants (hi-IN, Hindi, en-US) normalise."""
-        lang = (language or "en").strip().lower().replace("_", "-")
+        lang = (language if isinstance(language, str) and language else "en").strip().lower().replace("_", "-")
         if lang in ("hinglish", "hi-en", "en-hi", "auto"):
             return "auto"
         if lang.startswith("hi") or lang == "hindi":
@@ -417,11 +672,13 @@ class WhisperCppSTT:
                  binary: str = "whisper-cli", *,
                  runner=None, threads: Optional[int] = None,
                  tier: str = "") -> None:
-        self.model_path = model_path
-        self.binary = binary
+        self.model_path = model_path if isinstance(model_path, str) else None
+        self.binary = binary if isinstance(binary, str) and binary else "whisper-cli"
         self._runner = runner
-        self.threads = threads if threads else stt_threads()
-        self.tier = tier
+        threads_num = _strict_number(threads)
+        self.threads = (max(1, min(16, int(threads_num)))
+                        if threads_num is not None else stt_threads())
+        self.tier = tier if isinstance(tier, str) else ""
 
     @staticmethod
     def audio_ctx(seconds: float) -> int:
@@ -431,12 +688,19 @@ class WhisperCppSTT:
         base EN 2.69s -> 1.06s at -ac 384, long 7.5s exact at 512,
         too-small 256 truncates/loops on long audio. Formula:
         duration frames + 128 headroom, clamped 384..1500."""
-        return max(384, min(1500, int(seconds * 50) + 128))
+        secs = _strict_number(seconds)
+        if secs is None or secs < 0:
+            return 1500  # unknown duration: full context, never crash
+        return max(384, min(1500, int(secs * 50) + 128))
 
     def command(self, wav_path: str, language: str,
                 seconds: float = 0.0) -> list:
         lang = self.stt_language(language)
-        return [self.binary, "-m", str(self.model_path),
+        if not isinstance(self.model_path, str) or \
+                not self.model_path:
+            raise VoiceDependencyError(
+                "whisper model path is not configured")
+        return [self.binary, "-m", self.model_path,
                 "-f", wav_path, "-l", lang,
                 "-t", str(self.threads),
                 "-ac", str(self.audio_ctx(seconds)),
@@ -446,6 +710,13 @@ class WhisperCppSTT:
                 "--output-txt", "--output-file", wav_path + ".out"]
 
     def transcribe(self, audio: bytes, *, language: str = "en") -> str:
+        if not isinstance(audio, (bytes, bytearray, memoryview)):
+            raise VoiceDependencyError("STT audio must be PCM bytes")
+        audio = _audio_bytes(audio)
+        if len(audio) > MAX_AUDIO_BYTES:
+            raise VoiceDependencyError(
+                "utterance too long for STT (over 35s); refused, "
+                "not truncated into a partial command")
         if is_silence(audio):
             return ""   # never decode silence: hallucination + 50s
         if not self.model_path or not Path(self.model_path).is_file():
@@ -463,7 +734,11 @@ class WhisperCppSTT:
                                audio_stats(audio)["seconds"])
             if self._runner is not None:
                 out = self._runner(cmd)
-                return clean_transcript(str(out), audio)
+                if not isinstance(out, str):
+                    # str(None) == "None" was a fabricated command.
+                    raise VoiceDependencyError(
+                        "STT runner returned non-text transcript")
+                return clean_transcript(out, audio)
             try:
                 proc = subprocess.run(
                     cmd, capture_output=True, text=True,
@@ -473,49 +748,21 @@ class WhisperCppSTT:
                     f"{self.binary} not found; download the "
                     "whisper.cpp binary in voice setup "
                     "(whisper_cpp_binary, consent download)") from exc
+            except subprocess.TimeoutExpired as exc:
+                raise VoiceDependencyError(
+                    "whisper.cpp timed out; transcript unknown") from exc
             if proc.returncode != 0:
                 raise VoiceDependencyError(
-                    f"whisper.cpp failed: {proc.stderr[:300]}")
+                    "whisper.cpp failed: "
+                    + redact_bounded(proc.stderr or ""))
             txt = Path(wav_path + ".out.txt")
-            raw = (txt.read_text(encoding="utf-8")
-                   if txt.is_file() else proc.stdout)
+            if not txt.is_file():
+                # stdout is decoder logging, not a transcript.
+                raise VoiceDependencyError(
+                    "whisper.cpp produced no transcript file")
+            with txt.open(encoding="utf-8", errors="replace") as fh:
+                raw = fh.read(65536)  # bounded; clean caps further
             return clean_transcript(raw, audio)
-
-
-class FasterWhisperSTT:
-    """Fallback STT adapter (MIT). whisper.cpp is primary."""
-
-    def __init__(self, model_size: str = "small", device: str = "cpu",
-                 compute_type: str = "int8", *, model=None) -> None:
-        self.model_size = model_size
-        self.device = device
-        self.compute_type = compute_type
-        self._model = model
-
-    def _load(self):
-        if self._model is None:
-            mod = _lazy("faster_whisper", "faster-whisper")
-            self._model = mod.WhisperModel(
-                self.model_size, device=self.device,
-                compute_type=self.compute_type)
-        return self._model
-
-    def transcribe(self, audio: bytes, *, language: str = "en") -> str:
-        if is_silence(audio):
-            return ""
-        # Pass float32 samples directly: WAV-container path goes
-        # through PyAV decode_audio, whose API breaks across av
-        # versions (VM: av 19.1 rejects metadata_errors kwarg).
-        import numpy as np
-        samples = (np.frombuffer(audio, dtype=np.int16)
-                   .astype(np.float32) / 32768.0)
-        lang = WhisperCppSTT.stt_language(language)
-        segments, _info = self._load().transcribe(
-            samples, language=None if lang == "auto" else lang,
-            vad_filter=True, beam_size=1,
-            temperature=0, no_speech_threshold=0.6)
-        return clean_transcript(
-            " ".join(s.text.strip() for s in segments), audio)
 
 
 # -- TTS voices: atomic voice+language pairing ----------------------
@@ -550,9 +797,10 @@ _DEVANAGARI = re.compile(r"[\u0900-\u097F]")
 def voice_family(language: str = "", text: str = "") -> str:
     """hi only for Hindi/Marathi/Devanagari; Hinglish (roman) is en
     so it gets af_heart/en-us, never a Hindi-lang mismatch."""
-    if text and _DEVANAGARI.search(text):
+    if isinstance(text, str) and text and _DEVANAGARI.search(text):
         return "hi"
-    lang = (language or "").strip().lower().replace("_", "-")
+    lang = (language.strip().lower().replace("_", "-")
+            if isinstance(language, str) else "")
     if lang in _HINDI_LANGS or lang.startswith(("hi-", "mr-")):
         return "hi"
     return "en"
@@ -564,7 +812,8 @@ def resolve_voice(language: str = "en", selected: str = "",
     when its family matches the utterance; mismatched/unknown ids
     fall back to the normal default, never cross-paired."""
     fam = voice_family(language, text)
-    chosen = VOICE_BY_ID.get((selected or "").strip().lower())
+    chosen = VOICE_BY_ID.get(selected.strip().lower()) \
+        if isinstance(selected, str) else None
     if chosen is None or chosen["family"] != fam:
         chosen = VOICE_BY_ID[DEFAULT_VOICE[fam]]
     return dict(chosen)
@@ -572,10 +821,10 @@ def resolve_voice(language: str = "en", selected: str = "",
 
 _ABBREV = [(r"\bpls\b", "please"), (r"\bplz\b", "please"),
            (r"\bthx\b", "thanks"), (r"\bbtw\b", "by the way"),
-           (r"\bidk\b", "I do not know"), (r"\bapprox\.?\b", "approximately"),
-           (r"\bvs\.?\b", "versus"), (r"\be\.g\.?\b", "for example"),
-           (r"\bi\.e\.?\b", "that is"), (r"\bmr\.?\b", "mister"),
-           (r"\bdr\.?\b", "doctor"), (r"\bst\.?\b", "saint")]
+           (r"\bidk\b", "I do not know"), (r"\bapprox\.(?=\s|$)|\bapprox\b", "approximately"),
+           (r"\bvs\.(?=\s|$)|\bvs\b", "versus"), (r"\be\.g\.(?=\s|$)|\be\.g\b", "for example"),
+           (r"\bi\.e\.(?=\s|$)|\bi\.e\b", "that is"), (r"\bmr\.(?=\s|$)|\bmr\b", "mister"),
+           (r"\bdr\.(?=\s|$)|\bdr\b", "doctor"), (r"\bst\.(?=\s|$)|\bst\b", "saint")]
 
 
 def verbalize_for_speech(text: str, *, max_chars: int = 600) -> str:
@@ -585,24 +834,96 @@ def verbalize_for_speech(text: str, *, max_chars: int = 600) -> str:
     path must pass through here (KokoroTTS.synthesize does).
     General mechanisms only; exact spelling/code is a deliberate
     mode elsewhere, never a raw symbol dump."""
-    t = str(text or "")
+    if isinstance(max_chars, bool) or \
+            not isinstance(max_chars, int):
+        max_chars = 600
+    elif max_chars == 0:
+        return ""
+    elif max_chars < 0:
+        max_chars = 600  # pinned legacy: corrupt cap defaults
+    max_chars = min(max_chars, 10000)
+    if not isinstance(text, str):
+        return ""
+    # Bounded work + secrets never spoken: redact before any
+    # rendering (password/api-key/otp values, labelled or not).
+    t = redact_bounded(text[:20000], limit=20000)
     t = re.sub(r"```.*?```", " ", t, flags=re.S)
+    import html as _html
+    t = _html.unescape(t)
+    t = re.sub(r"<[^>]{1,200}>", " ", t)  # markup is not spoken
+    # Unescaping/markup removal can reassemble a secret the
+    # first redaction could not see ("password&#58; x",
+    # "pass<b>word</b>: x"): redact the rendered form too.
+    t = redact_bounded(t, limit=20000)
+    # Opaque identifiers are not narration.
+    t = re.sub(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"
+               r"-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+               "the number", t)
+    t = re.sub(r"\b[0-9a-fA-F]{32,}\b", "the number", t)
+    t = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "the address", t)
+    t = re.sub(r"\b(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b",
+               "the number", t)
+    # Card / phone / long digit runs are personal, not narration.
+    # Grouped forms (4111 1111..., 4111.1111..., 98765 43210)
+    # are the same numbers with separators, never spoken digits.
+    t = re.sub(r"\b(?:\d[ .,_:/-]?){9,18}\d\b", "the number", t)
+    # Spaced/hyphenated short codes are still codes, not narration.
+    t = re.sub(r"\b(?:\d[ -]){3,7}\d\b", "the number", t)
+    t = re.sub(r"\+\d{1,3}[ -]\d{4,5}[ -]\d{4,6}\b",
+               "the number", t)
+    # Parenthesised area-code forms are the same number.
+    t = re.sub(r"(?:\+\d{1,3}[ -]?)?\(\d{3,5}\)[ -]?\d{3,5}"
+               r"[ -]?\d{4}\b", "the number", t)
+    # UNC, home-relative, env-var and relative paths.
+    t = re.sub(r"\\\\[^\s]+", "the file", t)
+    t = re.sub(r"(?<!\w)~(?:/[\w.\-]+)+", "the file", t)
+    t = re.sub(r"%[A-Za-z_][\w]*%(?:\\[\w.\-]+)*", "the file", t)
+    t = re.sub(r"\$[A-Z_][A-Z0-9_]*(?:/[\w.\-]+)*", "the file", t)
+    t = re.sub(r"(?<!\w)(?:[\w.\-]+/){1,}[\w.\-]+\.[A-Za-z]{1,8}\b",
+               "the file", t)
     t = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", t)
     t = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", t)
-    t = re.sub(r"https?://\S+|www\.\S+", "the link", t)
+    t = re.sub(r"(?:https?|ftp|file|ws|wss)://\S+|www\.\S+",
+               "the link", t, flags=re.IGNORECASE)
+    t = re.sub(r"\b(?:mailto|tel|sms):\S+", "the link", t,
+               flags=re.IGNORECASE)
+    # Bare domain with a path is still a link, not narration.
+    t = re.sub(
+        r"\b(?:[\w-]+\.)+(?:com|in|org|net|io|ai|co|dev|app|"
+        r"edu|gov|info|me|tv|uk|us)(?:\.[\w-]+)?/\S*",
+        "the link", t, flags=re.IGNORECASE)
+    t = re.sub(r"\$\{[^}]+\}(?:/\S*)?", "the file", t)
+    t = re.sub(r"\$[A-Za-z_]\w*(?:/[\w.\-]+)*", "the file", t)
     t = re.sub(r"\b[\w.+-]+@[\w-]+\.[\w.]+\b", "the email address", t)
-    t = re.sub(r"[A-Za-z]:\\[\w .\\-]+", "the file", t)
+    t = re.sub(r"[A-Za-z]:[\\/](?:[^\s]+)", "the file", t)
     t = re.sub(r"(?<!\w)/(?:[\w.-]+/)+[\w.-]*", "the file", t)
     t = re.sub(r"`([^`]*)`", r"\1", t)
     t = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", t)
     t = re.sub(r"(?m)^\s*[-*+]\s+", "", t)
     t = re.sub(r"(?m)^\s*\d+[.)]\s+", "", t)
     t = re.sub(r"[*_~]{1,3}([^*_~]+)[*_~]{1,3}", r"\1", t)
+    # ISO dates read as dates, not three bare numbers (before
+    # kebab-identifier splitting would shred them)
+    t = re.sub(r"\b(\d{4})-(\d{2})-(\d{2})\b",
+               r"\3 \2 \1", t)
     # identifiers: snake/kebab/camel -> spoken words
     t = re.sub(r"\b\w+(?:[_-]\w+)+\b",
                lambda m: m.group(0).replace("_", " ").replace("-", " "), t)
     t = re.sub(r"\b[a-z]+(?:[A-Z][a-z]+)+\b",
                lambda m: re.sub(r"(?<=[a-z])(?=[A-Z])", " ", m.group(0)).lower(), t)
+    t = re.sub(r"\b[A-Z]{2,}(?=[A-Z][a-z])",
+               lambda m: m.group(0).lower() + " ", t)
+    # units a human says as words, never symbol names
+    t = re.sub(r"°\s*C\b", " degrees celsius", t)
+    t = re.sub(r"°\s*F\b", " degrees fahrenheit", t)
+    t = t.replace("°", " degrees ")
+    for _u, _w in (("km/h", "kilometres per hour"),
+                   ("m/s", "metres per second"),
+                   ("kmph", "kilometres per hour"),
+                   ("mph", "miles per hour")):
+        t = re.sub(rf"\b{_u}\b", _w, t)
+    # thousands separators are not spoken
+    t = re.sub(r"(?<=\d),(?=\d{3}\b)", "", t)
     # currency / percent / ranges / fractions / decimals / time
     t = t.replace("₹", " rupees ").replace("$", " dollars ")
     t = re.sub(r"\brs\.?\s*(?=\d)", "rupees ", t, flags=re.I)
@@ -634,7 +955,13 @@ def verbalize_for_speech(text: str, *, max_chars: int = 600) -> str:
     if len(t) > max_chars:
         cut = t[:max_chars]
         end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
-        t = cut[:end + 1] if end > 120 else cut.rsplit(" ", 1)[0] + "."
+        if end > min(120, max_chars // 2):
+            t = cut[:end + 1]
+        elif " " in cut:
+            t = cut.rsplit(" ", 1)[0].rstrip(" ,") + "."
+        else:
+            t = cut
+        t = t[:max_chars]
     return t
 
 
@@ -646,19 +973,25 @@ def normalize_pcm(samples, volume: float = 1.0):
     """Float samples -> int16 PCM, peak-normalised, volume applied,
     never clipping. Silence stays silence."""
     import numpy as np
-    x = np.asarray(samples, dtype=np.float32).reshape(-1)
+    try:
+        x = np.asarray(samples, dtype=np.float32).reshape(-1)
+    except (TypeError, ValueError):
+        return b""
     if x.size == 0:
         return b""
+    x = x[:16000 * 35]  # bounded synthesis, matches STT cap
     x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
     peak = float(np.max(np.abs(x))) or 0.0
     if peak >= 0.02:
-        # Consistent peak for quiet-but-real speech; near-silence
-        # stays quiet so noise is not pumped. Never clips.
         x = x * (0.89 / peak)
-    try:
-        vol = max(0.0, min(1.0, float(volume)))
-    except (TypeError, ValueError):
-        vol = 1.0
+    # Corrupt type (bool/str) mutes; non-finite keeps legacy
+    # fallback. True must never become full volume.
+    if isinstance(volume, bool) or not isinstance(
+            volume, (int, float)):
+        vol = 0.0
+    else:
+        # Non-finite volume mutes; it never defaults to full.
+        vol = _finite_clamp(volume, 0.0, 1.0, 0.0)
     return (np.clip(x * vol, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
 
 
@@ -669,11 +1002,17 @@ def resample_pcm16(audio: bytes, src_rate: int, dst_rate: int = 16000) -> bytes:
     >8kHz energy back into band (10kHz tone -> 6kHz at 62% RMS,
     harsh sibilants); FFT resampling removes it while preserving
     pitch and duration."""
-    if not audio or not src_rate or src_rate == dst_rate:
-        return audio
+    for rate in (src_rate, dst_rate):
+        if isinstance(rate, bool) or not isinstance(rate, int) \
+                or not 4000 <= rate <= 192000:
+            raise ValueError(f"invalid sample rate: {rate!r}")
+    if not isinstance(audio, (bytes, bytearray, memoryview)) \
+            or not audio:
+        return b""
+    if src_rate == dst_rate:
+        return _audio_bytes(audio, cap=MAX_AUDIO_BYTES * 12)
     import numpy as np
-    audio = bytes(audio)
-    audio = audio[:len(audio) - (len(audio) % 2)]
+    audio = _audio_bytes(audio, cap=192000 * 2 * 35)
     if not audio:
         return b""
     x = np.frombuffer(audio, dtype=np.int16).astype(np.float64)
@@ -704,30 +1043,28 @@ class KokoroTTS:
                  voices_path: Optional[str] = None, *,
                  engine=None, voice: str = "",
                  speed: float = 0.95, volume: float = 1.0) -> None:
-        self.language = language or "en"
-        self.model_path = model_path
-        self.voices_path = voices_path
+        self.language = language if isinstance(language, str) and language else "en"
+        self.model_path = model_path if isinstance(model_path, str) else None
+        self.voices_path = voices_path if isinstance(voices_path, str) else None
         self._engine = engine
-        self.voice = voice or ""
-        try:
-            speed_f = float(speed) if speed else 0.95
-        except (TypeError, ValueError):
-            speed_f = 0.95
-        try:
-            volume_f = float(volume)
-        except (TypeError, ValueError):
-            volume_f = 1.0
-        self.speed = max(0.5, min(2.0, speed_f))
-        self.volume = max(0.0, min(1.0, volume_f))
+        self.voice = voice if isinstance(voice, str) else ""
+        self.speed = _finite_clamp(
+            speed if _strict_number(speed) else 0.95, 0.5, 2.0, 0.95)
+        self.volume = _finite_clamp(volume, 0.0, 1.0, 0.0)
 
     def resolved(self, text: str = "") -> dict:
         return resolve_voice(self.language, self.voice, text)
 
     def settings_view(self) -> dict:
         r = self.resolved()
+        selected = self.voice.strip().lower() \
+            if isinstance(self.voice, str) else ""
         return {"voice": r["id"], "lang": r["lang"],
-                "selected": self.voice, "speed": self.speed,
-                "volume": self.volume,
+                # Only a catalog id is a setting; anything else
+                # is corrupt state and is never echoed back.
+                "selected": selected if selected in VOICE_BY_ID else "",
+                "speed": _finite_clamp(self.speed, 0.5, 2.0, 0.95),
+                "volume": _finite_clamp(self.volume, 0.0, 1.0, 0.0),
                 "catalog": [dict(v) for v in VOICE_CATALOG]}
 
     def _load(self):
@@ -760,21 +1097,35 @@ class KokoroTTS:
         except (TypeError, ValueError):
             accepts_speed = True
         if accepts_speed:
+            # Clamp at use, not only at construction: mutated
+            # speed (NaN/huge/string/bool) must never reach the
+            # engine raw.
             samples, rate = engine.create(
-                spoken, voice=r["id"], speed=self.speed, lang=r["lang"])
+                spoken, voice=r["id"],
+                speed=_finite_clamp(self.speed, 0.5, 2.0, 0.95),
+                lang=r["lang"])
         else:
             samples, rate = engine.create(
                 spoken, voice=r["id"], lang=r["lang"])
-        pcm = normalize_pcm(samples, self.volume)
-        try:
-            rate_i = int(float(rate)) if rate else 24000
-        except (TypeError, ValueError):
-            rate_i = 24000
-        return resample_pcm16(pcm, rate_i, self.OUTPUT_RATE)
+        # Unknown/corrupt rate: no audio is honest, garbled or
+        # 16000x-blown-up audio claiming success is not.
+        rate_num = _strict_number(rate)
+        if rate_num is None or rate_num != int(rate_num) \
+                or not 4000 <= rate_num <= 192000:
+            return b""
+        rate = int(rate_num)
+        pcm = normalize_pcm(
+            samples, _finite_clamp(self.volume, 0.0, 1.0, 0.0))
+        if not pcm:
+            return b""
+        return resample_pcm16(pcm, rate, self.OUTPUT_RATE)
 
 
 def sentence_chunks(text: str) -> Iterable[str]:
     import re
+    if not isinstance(text, str):
+        return []
+    text = text[:20000]
     # Protect abbreviations from splitting ("Mr. Sharma" was two
     # TTS chunks); Devanagari danda ends Hindi sentences.
     protected = re.sub(
@@ -783,8 +1134,7 @@ def sentence_chunks(text: str) -> Iterable[str]:
         flags=re.I)
     parts = re.split(r"(?<=[.!?।])\s+", protected)
     return [p.replace("\x00", " ").strip()
-            for p in parts if p.strip()]
-
+            for p in parts if p.strip()][:100]
 
 
 def resolve_whisper_binary(models_dir) -> Optional[str]:
@@ -794,6 +1144,9 @@ def resolve_whisper_binary(models_dir) -> Optional[str]:
     (whisper_cpp_binary, pinned sha256) into
     models/whisper.cpp/Release/whisper-cli.exe on Windows;
     a system whisper-cli on PATH is the fallback."""
+    if not isinstance(models_dir, (str, Path)):
+        return shutil.which("whisper-cli") or \
+            shutil.which("whisper-cli.exe")
     models_dir = Path(models_dir)
     for cand in (models_dir / "whisper.cpp" / "Release" / "whisper-cli.exe",
                  models_dir / "whisper.cpp" / "Release" / "whisper-cli",
@@ -813,8 +1166,11 @@ def build_voice_components(profile, models_dir, *,
     STT file = auto tier for these specs when present, else the
     fastest installed tier (never silently the 50s full model
     when a quantized tier is on disk)."""
-    models_dir = Path(models_dir)
-    specs = specs or detect_specs()
+    try:
+        models_dir = Path(models_dir)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("models_dir must be a path") from exc
+    specs = specs if isinstance(specs, dict) else detect_specs()
     override = (os.environ.get("JARVIS_STT_TIER", "")
                 or getattr(profile, "stt_tier", "") or "")
     chosen = choose_stt_tier(specs, override=override,
@@ -840,15 +1196,15 @@ def build_voice_components(profile, models_dir, *,
     from friday.voice.smart_turn import build_turn_detector
     turn = build_turn_detector(models_dir)
     status["smart_turn"] = "installed" if turn else "missing"
-    _settings = dict(getattr(profile, "settings", {}) or {})
+    _raw_settings = getattr(profile, "settings", {})
+    _settings = dict(_raw_settings) if isinstance(
+        _raw_settings, dict) else {}
 
-    def _setting_float(key, default):
-        try:
-            value = _settings.get(key, default)
-            return default if value is None else float(value)
-        except (TypeError, ValueError):
-            return default  # corrupt persisted setting must not
-            # crash autostart; fall back to the normal default
+    def _setting_float(key, default, lo, hi):
+        # Corrupt persisted setting must not crash autostart or
+        # report NaN/inf/unclamped values the TTS would not use.
+        return _finite_clamp(_settings.get(key, default),
+                             lo, hi, default)
     binary = resolve_whisper_binary(models_dir)
     status["stt_binary"] = "installed" if binary else "missing"
     components = {
@@ -865,26 +1221,26 @@ def build_voice_components(profile, models_dir, *,
         "tts": KokoroTTS(
             getattr(profile, "language", "en"),
             str(files["tts_model"]), str(files["tts_voices"]),
-            voice=str(_settings.get("voice.voice", "") or ""),
-            speed=_setting_float("voice.speed", 0.95) or 0.95,
-            volume=_setting_float("voice.volume", 1.0))
+            voice=(_settings.get("voice.voice") if isinstance(_settings.get("voice.voice"), str) else ""),
+            speed=_setting_float("voice.speed", 0.95, 0.5, 2.0),
+            volume=_setting_float("voice.volume", 1.0, 0.0, 1.0))
         if files["tts_model"].is_file()
         and files["tts_voices"].is_file() else None,
     }
     components["turn"] = turn
     return {"components": components, "files": status,
-            "pins": PINS, "stt_binary": binary,
+            "pins": dict(PINS), "stt_binary": binary,
             "stt_tier": active["tier"],
             "stt_tier_wanted": chosen["tier"],
             "stt_tier_reason": chosen.get("reason", ""),
-            "stt_threads": stt_threads(specs), "specs": specs,
+            "stt_threads": stt_threads(specs), "specs": dict(specs),
             "tts_settings": (components["tts"].settings_view()
                              if components.get("tts") else
                              {"voice": resolve_voice(
                                  getattr(profile, "language", "en"),
                                  str(_settings.get("voice.voice", "") or ""))["id"],
-                              "selected": str(_settings.get("voice.voice", "") or ""),
-                              "speed": _setting_float("voice.speed", 0.95) or 0.95,
-                              "volume": _setting_float("voice.volume", 1.0),
+                              "selected": (_settings.get("voice.voice").strip().lower() if isinstance(_settings.get("voice.voice"), str) and _settings.get("voice.voice").strip().lower() in VOICE_BY_ID else ""),
+                              "speed": _setting_float("voice.speed", 0.95, 0.5, 2.0),
+                              "volume": _setting_float("voice.volume", 1.0, 0.0, 1.0),
                               "catalog": [dict(v) for v in VOICE_CATALOG]}),
             "ready": all(v for k, v in components.items() if k != "turn") and bool(binary)}

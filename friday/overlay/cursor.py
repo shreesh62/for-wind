@@ -23,7 +23,7 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, List, Optional, Sequence
 
 from friday.overlay.animation import (
     PHASE_STYLES, click_pulse_frames, plan_path, trail_points)
@@ -33,6 +33,13 @@ from friday.overlay.geometry import (
 from friday.overlay.privacy import safe_text, step_label
 
 PHASES = tuple(PHASE_STYLES)
+
+# Phases that mean "work is happening here": they hold and
+# pulse until superseded instead of idle-hiding mid-step.
+WORKING_PHASES = frozenset({
+    "type", "click", "drag", "draw", "scroll", "key", "wait"})
+STATUS_PHASES = frozenset({
+    "success", "error", "approval", "blocked"})
 
 
 @dataclass
@@ -48,26 +55,110 @@ class OverlaySettings:
     capture_excluded: bool = True
     fps: int = 60
     idle_hide_s: float = 2.5
+    # Minimum time a terminal/status phase (success, error,
+    # approval, blocked) stays on screen after it lands.  Fast
+    # deterministic routines (open already-open apps, write a
+    # file) finish in well under a second; without a hold the
+    # cursor flashed and hid before the user -- or any honest
+    # observer polling the overlay -- could see the phase at
+    # all (PC smoke: phases=[] on T01/T10, seen on slow T02).
+    status_hold_s: float = 3.5
+    # Working phases (type/click/drag/draw/scroll/key/wait)
+    # stay visible and gently pulse for the whole step: a long
+    # file/media step settling into a static "type" frame hid
+    # after idle_hide_s and overlay frames froze while work
+    # was still running (frames 106->106 on the PC smoke).
+    # The terminal success/error intent supersedes it; the
+    # generous cap only stops a forgotten intent living forever.
+    working_hold_s: float = 180.0
     # Cap on how long an executor waits for the cursor to arrive
     # before acting.  The cursor keeps travelling visually if the
     # action is instant; it never delays work beyond this.
     max_arrival_wait_ms: float = 650.0
     fast_routines: bool = True
 
+    def __post_init__(self):
+        # Direct construction gets the same strict-bool /
+        # bounded-number treatment as from_dict: "false"/1
+        # never enable, NaN/inf never pin the overlay.
+        import math
+        for key in ("enabled", "show_labels", "show_trail",
+                    "show_highlight", "reduced_motion",
+                    "capture_excluded", "fast_routines"):
+            setattr(self, key, getattr(self, key) is True)
+        defaults = {"fps": (60, 15, 120),
+                    "idle_hide_s": (2.5, 0.5, 30.0),
+                    "status_hold_s": (3.5, 0.5, 30.0),
+                    "working_hold_s": (180.0, 5.0, 900.0),
+                    "max_arrival_wait_ms": (650.0, 0.0, 2000.0)}
+        for key, (default, lo, hi) in defaults.items():
+            value = getattr(self, key)
+            try:
+                _ok = not isinstance(value, bool) and \
+                    isinstance(value, (int, float)) and \
+                    math.isfinite(float(value))
+            except OverflowError:
+                _ok = False
+            if not _ok:
+                value = default
+            value = max(lo, min(hi, float(value)))
+            setattr(self, key, int(value) if key == "fps" else value)
+
     def to_dict(self) -> dict:
-        return dict(vars(self))
+        # Re-normalize a copy: post-construction mutation must
+        # not smuggle corrupt values into status/settings views.
+        clean = OverlaySettings()
+        for key in vars(clean):
+            setattr(clean, key, getattr(self, key, getattr(clean, key)))
+        clean.__post_init__()
+        return dict(vars(clean))
 
     @classmethod
     def from_dict(cls, data: Optional[dict]) -> "OverlaySettings":
         settings = cls()
+        defaults = cls()
+        if not isinstance(data, dict):
+            return settings
+        bool_fields = ("enabled", "show_labels", "show_trail",
+                       "show_highlight", "reduced_motion",
+                       "capture_excluded", "fast_routines")
         for key, value in (data or {}).items():
-            if hasattr(settings, key):
-                setattr(settings, key, value)
-        settings.fps = max(15, min(120, int(settings.fps or 60)))
-        settings.idle_hide_s = max(0.5, min(30.0,
-                                            float(settings.idle_hide_s)))
-        settings.max_arrival_wait_ms = max(
-            0.0, min(2000.0, float(settings.max_arrival_wait_ms)))
+            if not hasattr(settings, key):
+                continue
+            if key in bool_fields:
+                # Strict bool: "false"/1/None never enable; a
+                # corrupt value reads as off, not as the default.
+                setattr(settings, key, value is True)
+                continue
+            setattr(settings, key, value)
+        import math
+        def _num(value, default, lo, hi):
+            # Numeric settings must be numbers: "60"/True from a
+            # corrupt config fall back to the default, never coerce.
+            if isinstance(value, bool) or not isinstance(
+                    value, (int, float)):
+                return default
+            try:
+                number = float(value)
+            except (TypeError, ValueError, OverflowError):
+                return default
+            if not math.isfinite(number):
+                return default
+            return max(lo, min(hi, number))
+        settings.fps = int(_num(settings.fps, defaults.fps,
+                                15, 120))
+        settings.idle_hide_s = _num(
+            settings.idle_hide_s, defaults.idle_hide_s, 0.5, 30.0)
+        settings.status_hold_s = _num(
+            settings.status_hold_s, defaults.status_hold_s,
+            0.5, 30.0)
+        settings.working_hold_s = _num(
+            settings.working_hold_s, defaults.working_hold_s,
+            5.0, 900.0)
+        settings.max_arrival_wait_ms = _num(
+            settings.max_arrival_wait_ms,
+            defaults.max_arrival_wait_ms, 0.0, 2000.0)
+        settings.__post_init__()
         return settings
 
 
@@ -84,20 +175,35 @@ class CursorIntent:
     at: float = field(default_factory=time.time)
 
     def summary(self) -> dict:
-        style = PHASE_STYLES.get(self.phase, PHASE_STYLES["idle"])
+        phase = self.phase if isinstance(self.phase, str) \
+            and self.phase in PHASE_STYLES else "idle"
+        style = PHASE_STYLES[phase]
+        target = None
+        highlight = None
+        if isinstance(self.target_rect, Rect):
+            try:
+                centre = self.target_rect.center
+                import math as _math
+                if all(isinstance(v, (int, float))
+                       and not isinstance(v, bool)
+                       and _math.isfinite(float(v))
+                       for v in centre):
+                    target = {"x": round(float(centre[0]), 1),
+                              "y": round(float(centre[1]), 1)}
+                    highlight = self.target_rect.to_dict()
+            except Exception:
+                target = highlight = None
         return {
-            "visible": self.visible,
-            "phase": self.phase,
-            "label": self.label,
-            "reason": self.reason,
-            "delivery": self.delivery,
+            "visible": self.visible is True and target is not None,
+            "phase": phase,
+            "label": safe_text(self.label, limit=90),
+            "reason": safe_text(self.reason, limit=160),
+            "delivery": self.delivery if self.delivery in
+            ("background", "foreground", "none") else "none",
             "color": style["color"],
             "glyph": style["glyph"],
-            "target": ({"x": round(self.target_rect.center[0], 1),
-                        "y": round(self.target_rect.center[1], 1)}
-                       if self.target_rect else None),
-            "highlight": self.target_rect.to_dict()
-            if self.target_rect else None,
+            "target": target,
+            "highlight": highlight,
         }
 
 
@@ -111,9 +217,14 @@ class VirtualCursor:
                  monitors: Sequence[Monitor] = (),
                  on_intent: Optional[Callable[[CursorIntent], None]]
                  = None):
-        self.settings = settings or OverlaySettings()
+        self.settings = settings if settings is not None \
+            else OverlaySettings()
+        if not isinstance(self.settings, OverlaySettings):
+            self.settings = OverlaySettings()
+        if isinstance(self.settings, OverlaySettings):
+            self.settings.__post_init__()
         self._clock = clock
-        self.monitors = list(monitors)
+        self.monitors = list(monitors)[:64]
         self._on_intent = on_intent
         self._lock = threading.RLock()
         self.position: Optional[tuple] = None
@@ -126,26 +237,47 @@ class VirtualCursor:
         self._started_at: Optional[float] = None
         self._pulse: List[dict] = []
         self._last_activity = clock()
+        self._hold_until = 0.0
         self._visible = False
+        self._current_task_id = ""
         self.history: List[CursorIntent] = []
 
     # ------------------------------------------------------------ inputs
     def set_monitors(self, monitors: Sequence[Monitor]) -> None:
         with self._lock:
-            self.monitors = list(monitors)
+            # A failed re-enumeration (display change mid-flight,
+            # DPI context refusal) must not wipe known geometry:
+            # with no monitors every desktop-routine cursor
+            # intent loses its anchor and is never shown.
+            if isinstance(monitors, (list, tuple)) and \
+                    (monitors or not self.monitors):
+                self.monitors = list(monitors)[:64]
 
     def intent_for_geometry(self, task_id: str, phase: str,
                             geometry: Optional[TargetGeometry],
                             *, action: str = "", target: str = "",
+                            label: str = "",
                             delivery: str = "background",
                             fast: bool = False,
                             now_wall: Optional[float] = None,
                             current_layout_hash: str = "",
                             current_window_rect: Optional[Rect] = None,
                             current_scroll_css=None) -> CursorIntent:
-        """Resolve geometry to a screen target, or honestly refuse."""
-        label = step_label(action or phase, target)
-        if not self.settings.enabled:
+        """Resolve geometry to a screen target, or honestly refuse.
+
+        ``label`` is the caller's surface-resolved step label
+        (profile preferred app applied); without it the label is
+        built from action/target with known app names
+        canonicalised, never a raw launch token."""
+        label = safe_text(label, limit=90) if isinstance(
+            label, str) and label else step_label(
+                action or phase, target)
+        if phase not in PHASE_STYLES:
+            phase = "moving"
+        fast = fast is True
+        if delivery not in ("background", "foreground", "none"):
+            delivery = "none"
+        if self.settings.enabled is not True:
             return self._record(CursorIntent(
                 task_id, phase, label, delivery=delivery,
                 visible=False, reason="cursor overlay is off"))
@@ -177,42 +309,106 @@ class VirtualCursor:
                fast: bool = False) -> CursorIntent:
         if phase not in PHASE_STYLES:
             phase = "moving"
+        fast = fast is True
+        if delivery not in ("background", "foreground", "none"):
+            delivery = "none"
+        if target_rect is not None:
+            import math
+            try:
+                def _fin(v):
+                    return not isinstance(v, bool) and \
+                        isinstance(v, (int, float)) and \
+                        math.isfinite(float(v))
+                valid = all(_fin(v) for v in (
+                    target_rect.x, target_rect.y,
+                    target_rect.w, target_rect.h)) and \
+                    0 < target_rect.w <= 1_000_000 and \
+                    0 < target_rect.h <= 1_000_000 and \
+                    abs(target_rect.x) <= 1_000_000 and \
+                    abs(target_rect.y) <= 1_000_000
+            except Exception:
+                valid = False
+            if not valid:
+                target_rect = None
+            elif self.monitors and not any(
+                    m.rect.contains(target_rect.center)
+                    for m in self.monitors):
+                target_rect = None
         intent = CursorIntent(
             task_id=task_id, phase=phase,
             label=safe_text(label, limit=90),
             target_rect=target_rect, delivery=delivery,
-            visible=bool(self.settings.enabled and target_rect),
+            visible=self.settings.enabled is True
+            and target_rect is not None,
             reason="" if target_rect else
             "no visible target for this step; progress only",
             fast=fast)
-        if not self.settings.enabled:
+        if self.settings.enabled is not True:
             intent.reason = "cursor overlay is off"
         return self._record(intent)
 
     def _record(self, intent: CursorIntent) -> CursorIntent:
         with self._lock:
+            if isinstance(self.settings, OverlaySettings):
+                self.settings.__post_init__()
             self.history.append(intent)
             if len(self.history) > 200:
                 del self.history[:-200]
-            if intent.visible and intent.target_rect is not None:
+            if intent.visible is True and intent.target_rect is not None:
+                self._current_task_id = intent.task_id
                 self._begin_motion(intent)
-            elif intent.phase in ("success", "error", "approval",
-                                  "blocked", "wait"):
+                if intent.phase in STATUS_PHASES:
+                    self._hold_until = (
+                        self._clock()
+                        + self.settings.status_hold_s)
+                elif intent.phase in WORKING_PHASES:
+                    self._hold_until = (
+                        self._clock()
+                        + self.settings.working_hold_s)
+                else:
+                    self._hold_until = 0.0
+            elif intent.phase in STATUS_PHASES | {"wait"} and \
+                    (not self._current_task_id or
+                     intent.task_id == self._current_task_id):
                 # Status phases keep the cursor where it is (if it
-                # was shown) and just change glyph/label.
+                # was shown) and just change glyph/label.  A
+                # different task's status must not relabel the
+                # cursor another task is still using.
+                self._current_task_id = intent.task_id
                 self.phase = intent.phase
                 self.label = intent.label
                 self._last_activity = self._clock()
-                if intent.phase == "success":
+                if intent.phase in STATUS_PHASES:
+                    self._hold_until = (
+                        self._clock()
+                        + self.settings.status_hold_s)
+                elif intent.phase in WORKING_PHASES:
+                    self._hold_until = (
+                        self._clock()
+                        + self.settings.working_hold_s)
+                if intent.phase == "success" and self._visible \
+                        and self.position is not None:
                     self._pulse = click_pulse_frames(
-                        self.position or (0, 0),
+                        self.position,
                         fps=self.settings.fps,
-                        reduced_motion=self.settings.reduced_motion)
+                        reduced_motion=(self.settings.reduced_motion is True))
+                    self._pulse_started = self._clock()
+            elif intent.task_id == self._current_task_id and \
+                    intent.phase not in STATUS_PHASES:
+                # This task moved to work with no visible
+                # target: its old cursor/highlight is stale.
+                self._visible = False
+                self._frames = []
+                self._pulse = []
+                self.highlight = None
+                self.phase = "idle"
+                self.label = ""
             if self._on_intent:
                 try:
                     self._on_intent(intent)
-                except Exception:
-                    pass
+                    self.last_listener_error = ""
+                except Exception as exc:
+                    self.last_listener_error = type(exc).__name__
         return intent
 
     def _begin_motion(self, intent: CursorIntent) -> None:
@@ -226,8 +422,8 @@ class VirtualCursor:
             start, target,
             target_width_px=max(intent.target_rect.w, 24.0),
             fps=self.settings.fps,
-            fast=intent.fast and self.settings.fast_routines,
-            reduced_motion=self.settings.reduced_motion,
+            fast=intent.fast and (self.settings.fast_routines is True),
+            reduced_motion=(self.settings.reduced_motion is True),
             bounds=bounds)
         self._frames = [f.to_dict() for f in frames]
         self._frame_objects = frames
@@ -236,13 +432,19 @@ class VirtualCursor:
         self._duration_ms = frames[-1].t_ms if frames else 0.0
         self.phase = "moving" if len(frames) > 1 else intent.phase
         self._pending_phase = intent.phase
-        self.label = intent.label if self.settings.show_labels else ""
+        self.label = intent.label if (self.settings.show_labels is True) else ""
         self.highlight = intent.target_rect \
-            if self.settings.show_highlight else None
+            if (self.settings.show_highlight is True) else None
         self.delivery = intent.delivery
         self._visible = True
         self._last_activity = self._clock()
         self._pulse = []
+        self._pulse_started = None
+        # When travel is due to finish; arrival pulse is only
+        # played if a tick actually observes it promptly, never
+        # replayed seconds later on a settled status frame.
+        self._arrival_at = self._started_at + \
+            self._duration_ms / 1000.0
 
     def _home_position(self, target: tuple) -> tuple:
         """First appearance: start near the target (offset up-left,
@@ -269,8 +471,32 @@ class VirtualCursor:
                 return False
             if self._frames and self._frame_index < len(self._frames):
                 return True
+            if self._clock() < self._hold_until:
+                return True
             return (self._clock() - self._last_activity
                     < self.settings.idle_hide_s)
+
+    @property
+    def animating(self) -> bool:
+        """True only while frames/pulse are actually moving; a
+        settled cursor in its status hold needs no 60fps loop."""
+        with self._lock:
+            return bool(self._visible and (
+                (self._frames
+                 and self._frame_index < len(self._frames))
+                or self._pulse))
+
+    @property
+    def working(self) -> bool:
+        """True while a working phase is held on screen.  The
+        overlay polls these at a few Hz (pulse buckets), not
+        display rate and not blocked-on-queue."""
+        with self._lock:
+            phase = getattr(self, "_pending_phase", self.phase) \
+                if self._frames else self.phase
+            return bool(self._visible
+                        and phase in WORKING_PHASES
+                        and self._clock() < self._hold_until)
 
     def arrival_wait_ms(self) -> float:
         """How long an executor should let the cursor travel before
@@ -286,8 +512,22 @@ class VirtualCursor:
         by elapsed time; safe to call at any rate."""
         with self._lock:
             now = self._clock() if now is None else now
-            if not self._visible:
-                return {"visible": False, "phase": "idle"}
+            import math as _math
+            try:
+                _now_ok = not isinstance(now, bool) and isinstance(
+                    now, (int, float)) and _math.isfinite(float(now))
+            except OverflowError:
+                _now_ok = False
+            if not _now_ok or not self._visible:
+                # Hidden frame still reports the last known
+                # position/label: consumers must not KeyError
+                # or read a fabricated (0, 0).
+                return {"visible": False, "phase": "idle",
+                        "x": round(self.position[0], 2)
+                        if self.position else 0,
+                        "y": round(self.position[1], 2)
+                        if self.position else 0,
+                        "label": self.label, "trail": []}
             if self._frames and self._started_at is not None:
                 elapsed_ms = (now - self._started_at) * 1000.0
                 idx = 0
@@ -303,27 +543,37 @@ class VirtualCursor:
                     # Arrived: settle into the action phase.
                     self.phase = getattr(self, "_pending_phase",
                                          "hover")
-                    if self.phase == "click" and not self._pulse:
+                    arrival_at = getattr(
+                        self, "_arrival_at", now)
+                    if self.phase in ("click", "success") \
+                            and not self._pulse \
+                            and now - arrival_at < 0.5:
                         self._pulse = click_pulse_frames(
                             self.position, fps=self.settings.fps,
                             reduced_motion=
-                            self.settings.reduced_motion)
-                        self._pulse_started = now
+                            (self.settings.reduced_motion is True))
+                        self._pulse_started = arrival_at
                     self._frames = []
-                    self._last_activity = now
+                    self._last_activity = arrival_at
             idle_for = now - self._last_activity
-            if not self._frames and \
+            if not self._frames and now >= self._hold_until and \
                     idle_for >= self.settings.idle_hide_s and \
-                    self.phase not in ("approval", "blocked",
-                                       "error", "wait"):
+                    self.phase not in ("approval", "blocked"):
                 self._visible = False
                 self.phase = "idle"
                 self.highlight = None
-                return {"visible": False, "phase": "idle"}
+                return {"visible": False, "phase": "idle",
+                        "x": round(self.position[0], 2)
+                        if self.position else 0,
+                        "y": round(self.position[1], 2)
+                        if self.position else 0,
+                        "label": self.label, "trail": []}
             style = PHASE_STYLES.get(self.phase, PHASE_STYLES["idle"])
             pulse = None
             if self._pulse:
-                started = getattr(self, "_pulse_started", now)
+                started = getattr(self, "_pulse_started", None)
+                if started is None:
+                    started = now
                 elapsed_ms = (now - started) * 1000.0
                 for p in self._pulse:
                     if p["t_ms"] <= elapsed_ms:
@@ -331,9 +581,21 @@ class VirtualCursor:
                 if elapsed_ms > self._pulse[-1]["t_ms"]:
                     pulse = None
                     self._pulse = []
+            if pulse is None and not self._frames and \
+                    self.phase in WORKING_PHASES and \
+                    now < self._hold_until and \
+                    not (self.settings.reduced_motion is True):
+                # Working pulse, quantised to 4 buckets/sec so
+                # frames genuinely advance during a long step
+                # without a 60fps repaint of a huge highlight.
+                bucket = int(now * 4) % 4
+                pulse = {
+                    "t_ms": bucket * 250.0,
+                    "radius": 12.0 + bucket * 6.0,
+                    "opacity": round(0.85 - bucket * 0.18, 3)}
             trail = []
-            if self.settings.show_trail and \
-                    not self.settings.reduced_motion and \
+            if (self.settings.show_trail is True) and self._frames and \
+                    not (self.settings.reduced_motion is True) and \
                     getattr(self, "_frame_objects", None):
                 upto = self._frame_objects[:self._frame_index + 1]
                 trail = trail_points(upto)
@@ -357,8 +619,58 @@ class VirtualCursor:
                 ["angle_deg"] if self._frames else -35.0,
             }
 
-    def hide(self, *, phase: str = "idle") -> None:
+    def follow_point(self, x: float, y: float, *,
+                     phase: str = "draw", label: str = "",
+                     delivery: str = "foreground") -> None:
+        """Motor-layer sync: the virtual cursor sits exactly
+        where the real pointer is during a held-button stroke
+        or drag, sample by sample. No travel animation (the
+        stroke IS the motion); label/delivery stay honest --
+        foreground means the user's real pointer is there."""
         with self._lock:
+            if self.settings.enabled is not True:
+                return
+            import math
+            if isinstance(x, bool) or isinstance(y, bool) or \
+                    not isinstance(x, (int, float)) or \
+                    not isinstance(y, (int, float)):
+                self._visible = False
+                return
+            try:
+                point = (float(x), float(y))
+            except OverflowError:
+                self._visible = False
+                return
+            if not all(math.isfinite(v) for v in point):
+                self._visible = False
+                return
+            if delivery not in ("background", "foreground", "none"):
+                self._visible = False
+                return
+            if self.monitors and not any(
+                    m.rect.contains(point) for m in self.monitors):
+                self._visible = False
+                return
+            self.position = point
+            self.phase = phase if phase in PHASE_STYLES else "draw"
+            self.label = safe_text(label, limit=90) \
+                if label and (self.settings.show_labels is True) else ""
+            self.delivery = delivery
+            self.highlight = None
+            self._frame_objects = []
+            self._pulse = []
+            self._frames = []
+            self._visible = True
+            self._last_activity = self._clock()
+            self._hold_until = self._clock() + \
+                self.settings.working_hold_s \
+                if self.phase in WORKING_PHASES else 0.0
+
+    def hide(self, *, phase: str = "idle") -> None:
+        if phase not in PHASE_STYLES:
+            phase = "idle"
+        with self._lock:
+            self._hold_until = 0.0
             self._visible = False
             self._frames = []
             self._pulse = []
@@ -367,9 +679,50 @@ class VirtualCursor:
 
     def status(self) -> dict:
         with self._lock:
-            return {"enabled": self.settings.enabled,
-                    "visible": self._visible, "phase": self.phase,
-                    "label": self.label, "active": self.active,
-                    "position": self.position,
-                    "settings": self.settings.to_dict(),
-                    "monitors": [m.to_dict() for m in self.monitors]}
+            if isinstance(self.settings, OverlaySettings):
+                self.settings.__post_init__()
+            phase = self.phase if isinstance(self.phase, str) \
+                and self.phase in PHASE_STYLES else "idle"
+            pending = getattr(self, "_pending_phase", phase)
+            if not isinstance(pending, str) \
+                    or pending not in PHASE_STYLES:
+                pending = phase
+            position = None
+            if isinstance(self.position, (list, tuple)) \
+                    and len(self.position) == 2:
+                import math as _math
+                try:
+                    vals = [float(v) for v in self.position]
+                except (TypeError, ValueError, OverflowError):
+                    vals = []
+                if len(vals) == 2 and all(
+                        _math.isfinite(v) for v in vals) and all(
+                        isinstance(v, (int, float))
+                        and not isinstance(v, bool)
+                        for v in self.position):
+                    position = (vals[0], vals[1])
+            try:
+                hold = round(max(0.0, self._hold_until
+                                 - self._clock()), 2)
+                import math as _math
+                if not _math.isfinite(hold):
+                    hold = 0.0
+            except Exception:
+                hold = 0.0
+            monitors = self.monitors[:64] if isinstance(
+                self.monitors, (list, tuple)) else []
+            return {"enabled": self.settings.enabled is True,
+                    "visible": self._visible is True,
+                    "phase": phase,
+                    "label": safe_text(self.label, limit=90),
+                    "active": self.active,
+                    "working": self.working,
+                    "animating": self.animating,
+                    "pending_phase": pending,
+                    "hold_remaining_s": hold,
+                    "position": position,
+                    "settings": self.settings.to_dict()
+                    if isinstance(self.settings, OverlaySettings)
+                    else {},
+                    "monitors": [m.to_dict() for m in monitors
+                                 if hasattr(m, "to_dict")]}

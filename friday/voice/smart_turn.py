@@ -67,7 +67,11 @@ def log_mel(audio_int16: bytes):
     global _FILTERS
     if _FILTERS is None:
         _FILTERS = _mel_filters()
-    audio_int16 = bytes(audio_int16 or b"")
+    if not isinstance(audio_int16, (bytes, bytearray, memoryview)):
+        raise TypeError("smart-turn audio must be PCM bytes")
+    # Only the last 8s window is used; slice before copying so a
+    # huge buffer is never duplicated whole.
+    audio_int16 = bytes(audio_int16[-(WINDOW * 2 + 2):])
     audio_int16 = audio_int16[:len(audio_int16)
                               - (len(audio_int16) % 2)]
     samples = np.frombuffer(audio_int16, dtype=np.int16) \
@@ -91,8 +95,16 @@ def log_mel(audio_int16: bytes):
 class SmartTurnDetector:
     def __init__(self, model_path: str, *,
                  threshold: float = 0.5, session=None) -> None:
-        self.model_path = str(model_path)
-        self.threshold = threshold
+        self.model_path = model_path if isinstance(model_path, str) else ""
+        try:
+            _thr_ok = not isinstance(threshold, bool) and \
+                isinstance(threshold, (int, float)) and \
+                math.isfinite(float(threshold))
+        except OverflowError:
+            _thr_ok = False
+        if not _thr_ok:
+            threshold = 0.5
+        self.threshold = max(0.05, min(0.95, float(threshold)))
         self._session = session
         self.last_probability = None
 
@@ -109,17 +121,41 @@ class SmartTurnDetector:
 
     def probability(self, audio_int16: bytes) -> float:
         import numpy as np
-        if not audio_int16 or len(audio_int16) < 2:
-            self.last_probability = 1.0
-            return 1.0  # nothing said: turn is complete
+        if not isinstance(audio_int16, (bytes, bytearray,
+                                        memoryview)) \
+                or len(audio_int16) < 2:
+            # Unknown, not confident-complete. __call__ keeps the
+            # documented True fallback to VAD hysteresis.
+            self.last_probability = None
+            raise ValueError("smart-turn needs PCM audio")
         session = self._load()
         features = log_mel(audio_int16)[None, :, :]
-        logits = session.run(
-            None, {session.get_inputs()[0].name: features})[0]
-        value = float(np.asarray(logits).reshape(-1)[0])
+        _inputs = session.get_inputs()
+        if not _inputs:
+            self.last_probability = None
+            raise ValueError("smart-turn model has no inputs")
+        _out = session.run(None, {_inputs[0].name: features})
+        if not _out:
+            self.last_probability = None
+            raise ValueError("smart-turn returned no logits")
+        logits = _out[0]
+        flat = np.asarray(logits).reshape(-1)
+        if flat.size != 1:
+            # Extra logits are a different/corrupt model
+            # contract; reading only the first fabricates a
+            # completeness score from unknown output.
+            self.last_probability = None
+            raise ValueError("smart-turn returned bad logits")
+        raw = flat[0].item() if hasattr(flat[0], "item") else flat[0]
+        if isinstance(raw, bool) or not isinstance(
+                raw, (int, float)):
+            self.last_probability = None
+            raise ValueError("smart-turn returned non-numeric logit")
+        value = float(raw)
         if not math.isfinite(value):
-            self.last_probability = 1.0
-            return 1.0
+            self.last_probability = None
+            raise ValueError("smart-turn returned non-finite logit")
+        value = max(-60.0, min(60.0, value))
         # Stable sigmoid: exp(1000) overflowed for a strongly
         # incomplete turn and __call__ then returned True.
         if value >= 0:
@@ -131,11 +167,22 @@ class SmartTurnDetector:
 
     def __call__(self, audio_int16: bytes) -> bool:
         try:
-            return self.probability(audio_int16) >= self.threshold
+            # Revalidate at use: a mutated 0/negative/string
+            # threshold must not fabricate turn-complete.
+            thr = self.threshold
+            if isinstance(thr, bool) or not isinstance(
+                    thr, (int, float)) or \
+                    not math.isfinite(float(thr)):
+                thr = 0.5
+            thr = max(0.05, min(0.95, float(thr)))
+            return self.probability(audio_int16) >= thr
         except Exception:
             return True  # fall back to VAD hysteresis, never wedge
 
 
 def build_turn_detector(models_dir):
-    path = Path(models_dir) / "smart-turn-v3.2-cpu.onnx"
+    try:
+        path = Path(models_dir) / "smart-turn-v3.2-cpu.onnx"
+    except (TypeError, ValueError):
+        return None
     return SmartTurnDetector(str(path)) if path.is_file() else None

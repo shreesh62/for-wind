@@ -33,13 +33,13 @@ that idea, with JARVIS's own event schema.  No code was copied.
 """
 from __future__ import annotations
 
+import bisect
+import contextlib
 import itertools
-import json
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from friday.overlay.privacy import (
@@ -89,7 +89,12 @@ class StepView:
         elapsed = None
         if self.started_at is not None:
             end = self.finished_at or now
-            elapsed = round(max(0.0, end - self.started_at), 2)
+            import math
+            if all(isinstance(v, (int, float))
+                   and not isinstance(v, bool)
+                   and math.isfinite(float(v))
+                   for v in (end, self.started_at)):
+                elapsed = round(max(0.0, end - self.started_at), 2)
         return {"index": self.index, "label": self.label,
                 "action": self.action, "status": self.status,
                 "attempts": self.attempts,
@@ -127,14 +132,19 @@ class TaskView:
         return self.state in TERMINAL_STATES
 
     def steps_done(self) -> int:
-        return sum(1 for s in self.steps if s.status == "done")
+        # Skipped optional steps (a dialog that never appeared)
+        # are completed work, not missing progress.
+        return sum(1 for s in self.steps
+                   if s.status in ("done", "skipped"))
 
     def fraction(self) -> Optional[float]:
         """Verified-step fraction, or None when the total is not a
         real declared plan.  Never time-based, never invented."""
         if not self.steps_total_known or not self.steps:
             return None
-        if self.state == "done":
+        if self.state == "done" and all(
+                s.status in ("done", "skipped")
+                for s in self.steps):
             return 1.0
         return round(self.steps_done() / len(self.steps), 4)
 
@@ -142,29 +152,53 @@ class TaskView:
         now = time.time() if now is None else now
         start = self.started_at or self.created_at
         end = self.finished_at or now
+        # One pass over steps: this runs per task per snapshot
+        # poll, and previously scanned steps four times
+        # (current/next, completed, all, steps_done, fraction).
+        step_dicts = []
+        completed = []
+        done_count = 0
         current = None
         nxt = None
-        if self.current_step is not None and \
-                0 <= self.current_step < len(self.steps):
-            current = self.steps[self.current_step].to_dict(now)
-            for s in self.steps[self.current_step + 1:]:
-                if s.status == "pending":
-                    nxt = s.to_dict(now)
-                    break
-        completed = [s.to_dict(now) for s in self.steps
-                     if s.status in ("done", "failed", "skipped")]
+        cur = self.current_step if isinstance(
+            self.current_step, int) and not isinstance(
+            self.current_step, bool) \
+            and 0 <= self.current_step < len(self.steps) else None
+        for i, step in enumerate(self.steps):
+            d = step.to_dict(now)
+            step_dicts.append(d)
+            if step.status in ("done", "skipped"):
+                done_count += 1
+                completed.append(d)
+            elif step.status == "failed":
+                completed.append(d)
+            if cur is not None:
+                if i == cur:
+                    current = d
+                elif i > cur and nxt is None \
+                        and step.status == "pending":
+                    nxt = d
+        if not self.steps_total_known or not self.steps:
+            fraction = None
+        elif self.state == "done" and done_count == len(self.steps):
+            fraction = 1.0
+        else:
+            fraction = round(done_count / len(self.steps), 4)
         return {
             "id": self.id, "goal": self.goal, "lane": self.lane,
             "agent": self.agent, "kind": self.kind,
             "state": self.state, "detail": self.detail,
-            "steps": [s.to_dict(now) for s in self.steps],
-            "steps_done": self.steps_done(),
+            "steps": step_dicts,
+            "steps_done": done_count,
             "steps_total": len(self.steps)
             if self.steps_total_known else None,
-            "fraction": self.fraction(),
+            "fraction": fraction,
             "current_step": current, "next_step": nxt,
             "completed_steps": completed,
-            "elapsed_s": round(max(0.0, end - start), 2),
+            "elapsed_s": round(max(0.0, end - start), 2)
+            if all(isinstance(v, (int, float))
+                   and not isinstance(v, bool)
+                   for v in (end, start)) else 0.0,
             "created_at": self.created_at,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
@@ -183,7 +217,6 @@ class TaskView:
             or self.pause_requested,
             "last_seq": self.last_seq,
         }
-
 
 @dataclass
 class ProgressEvent:
@@ -213,37 +246,138 @@ class ProgressTracker:
         self._tasks: Dict[str, TaskView] = {}
         self._order: List[str] = []
         self._events: List[ProgressEvent] = []
-        self._max_events = max(100, max_events)
-        self._max_finished = max(1, max_finished)
+        def _cap(value, default, lo, hi):
+            if isinstance(value, bool) or not isinstance(
+                    value, (int, float)):
+                return default
+            import math
+            try:
+                if not math.isfinite(float(value)):
+                    return default
+            except OverflowError:
+                return default
+            return max(lo, min(hi, int(value)))
+        self._max_events = _cap(max_events, 2000, 100, 10000)
+        self._max_finished = _cap(max_finished, 30, 1, 1000)
         self._listeners: List[Callable[[ProgressEvent], None]] = []
-        if on_event:
+        if callable(on_event):
             self._listeners.append(on_event)
+        # Events queued for listener dispatch outside the state
+        # lock, in seq order (see _guard/_dispatch_pending).
+        self._pending_notify: List = []
+        self._dispatch_lock = threading.Lock()
+        self._dispatch_owner: Optional[int] = None
+
+    def _now(self) -> float:
+        """Corrupt clock is unknown time (0.0), never a crash
+        in snapshot/elapsed arithmetic."""
+        try:
+            value = self._clock()
+        except Exception:
+            return 0.0
+        if isinstance(value, bool) or not isinstance(
+                value, (int, float)):
+            return 0.0
+        try:
+            import math
+            return float(value) if math.isfinite(
+                float(value)) else 0.0
+        except OverflowError:
+            return 0.0
+
+    MAX_LISTENERS = 64
+    MAX_ACTIVE_TASKS = 500
+    MAX_STEPS = 1000
 
     # ---------------------------------------------------------- plumbing
-    def add_listener(self, fn) -> None:
+    def add_listener(self, fn) -> bool:
+        """Register a listener (deduped, capped). False if refused."""
+        if not callable(fn):
+            return False
         with self._lock:
+            if any(existing is fn for existing in self._listeners):
+                return True
+            if len(self._listeners) >= self.MAX_LISTENERS:
+                return False
             self._listeners.append(fn)
+            return True
+
+    @contextlib.contextmanager
+    def _guard(self):
+        """State lock + ordered listener dispatch after release.
+
+        Listeners used to run under the lock: a slow listener
+        stalled every executor, and one waiting on a thread that
+        needed the tracker deadlocked. Events are queued in seq
+        order while locked and dispatched by the outermost guard
+        exit, so ordering is preserved without holding the lock.
+        A listener that re-enters the tracker queues its events
+        behind the current batch instead of recursing.
+        """
+        outermost = not self._lock._is_owned() \
+            if hasattr(self._lock, "_is_owned") else True
+        with self._lock:
+            yield
+        if outermost:
+            self._dispatch_pending()
+
+    def _dispatch_pending(self) -> None:
+        ident = threading.get_ident()
+        if self._dispatch_owner == ident:
+            return  # outer dispatch loop will pick these up
+        if not self._dispatch_lock.acquire(blocking=False):
+            return  # another thread is dispatching; it drains
+            # until the queue is empty, including our events
+        self._dispatch_owner = ident
+        try:
+            while True:
+                with self._lock:
+                    batch, self._pending_notify = \
+                        self._pending_notify, []
+                if not batch:
+                    return
+                for event, listeners in batch:
+                    for fn in listeners:
+                        try:
+                            fn(event)
+                        except Exception as exc:
+                            # Broken listener must not break
+                            # execution, but failure is named.
+                            self.last_listener_error = \
+                                type(exc).__name__
+        finally:
+            self._dispatch_owner = None
+            self._dispatch_lock.release()
+            # Race: events queued between the empty check and
+            # releasing the dispatch lock would otherwise wait
+            # for the next emit. Re-check once.
+            with self._lock:
+                leftover = bool(self._pending_notify)
+            if leftover:
+                self._dispatch_pending()
 
     def _emit_locked(self, kind: str, task: TaskView,
                      data: Optional[dict] = None) -> ProgressEvent:
         event = ProgressEvent(seq=next(self._seq), kind=kind,
-                              task_id=task.id, at=self._clock(),
+                              task_id=task.id, at=self._now(),
                               data=data or {})
         task.last_seq = event.seq
         self._events.append(event)
         if len(self._events) > self._max_events:
             del self._events[:len(self._events) - self._max_events]
-        listeners = list(self._listeners)
-        # Notify outside the lock would reorder under concurrency;
-        # listeners must be fast and non-blocking (queue puts).
-        for fn in listeners:
-            try:
-                fn(event)
-            except Exception:
-                pass  # a broken UI listener never breaks execution
+        # Queue for dispatch outside the lock (see _guard): seq
+        # order is preserved, listeners cannot stall or deadlock
+        # state mutation. Bounded by the event ring's own churn:
+        # dispatch runs on every outermost guard exit.
+        self._pending_notify.append((event, list(self._listeners)))
+        if len(self._pending_notify) > self._max_events:
+            del self._pending_notify[
+                :len(self._pending_notify) - self._max_events]
         return event
 
     def _task(self, task_id: str) -> Optional[TaskView]:
+        if not isinstance(task_id, str):
+            return None  # unhashable/corrupt id is unknown
         return self._tasks.get(task_id)
 
     def _set_state(self, task: TaskView, state: str) -> bool:
@@ -251,16 +385,20 @@ class ProgressTracker:
             return False  # terminal is sticky
         task.state = state
         if state in TERMINAL_STATES and task.finished_at is None:
-            task.finished_at = self._clock()
+            task.finished_at = self._now()
         return True
 
     def _prune_finished_locked(self) -> None:
         finished = [tid for tid in self._order
                     if self._tasks[tid].terminal]
         excess = len(finished) - self._max_finished
-        for tid in finished[:max(0, excess)]:
+        if excess <= 0:
+            return
+        drop = set(finished[:excess])
+        for tid in drop:
             del self._tasks[tid]
-            self._order.remove(tid)
+        self._order = [tid for tid in self._order
+                       if tid not in drop]
 
     def _refresh_queue_positions_locked(self) -> None:
         queued = [self._tasks[tid] for tid in self._order
@@ -277,17 +415,42 @@ class ProgressTracker:
                     lane: str = "foreground", agent: str = "JARVIS",
                     kind: str = "operator",
                     state: str = "queued") -> str:
-        with self._lock:
-            tid = task_id or uuid.uuid4().hex[:12]
+        with self._guard():
+            if isinstance(task_id, str) and task_id:
+                # Identity is exact or refused: truncating /
+                # redacting an id collides distinct tasks
+                # into one card past the cap.
+                if len(task_id) > 128 or \
+                        safe_text(task_id, limit=128) != task_id:
+                    return ""
+                tid = task_id
+            else:
+                tid = uuid.uuid4().hex[:12]
             if tid in self._tasks:
-                return tid
+                # Idempotent only for the same task; reusing an id
+                # for different work must not fabricate creation.
+                _old = self._tasks[tid]
+                return tid if _old.goal == safe_goal(goal) \
+                    and _old.lane == (lane if lane in LANES
+                                      else "foreground") \
+                    and _old.kind == (safe_text(kind, limit=24)
+                                      or "operator") \
+                    and _old.agent == (safe_text(agent, limit=32)
+                                       or "JARVIS") else ""
+            active = sum(1 for t in self._tasks.values()
+                         if not t.terminal)
+            if active >= self.MAX_ACTIVE_TASKS:
+                # Refuse rather than grow without bound; callers
+                # already tolerate unknown ids on later updates.
+                return ""
             task = TaskView(
                 id=tid, goal=safe_goal(goal),
                 lane=lane if lane in LANES else "foreground",
                 agent=safe_text(agent, limit=32) or "JARVIS",
                 kind=safe_text(kind, limit=24) or "operator",
-                state=state if state in TASK_STATES else "queued",
-                created_at=self._clock())
+                # Creation cannot fabricate a terminal outcome.
+                state=state if state in ACTIVE_STATES else "queued",
+                created_at=self._now())
             if task.state not in ("queued", "waiting_approval"):
                 task.started_at = task.created_at
             self._tasks[tid] = task
@@ -299,20 +462,26 @@ class ProgressTracker:
             return tid
 
     def get(self, task_id: str) -> Optional[dict]:
-        with self._lock:
+        with self._guard():
             task = self._task(task_id)
-            return task.to_dict(self._clock()) if task else None
+            return task.to_dict(self._now()) if task else None
 
     def task_started(self, task_id: str, *, detail: str = "") -> None:
-        with self._lock:
+        with self._guard():
             task = self._task(task_id)
             if not task or task.terminal:
                 return
+            clean_detail = safe_text(detail) if detail else ""
+            if task.started_at is not None and \
+                    task.state == "running" and \
+                    (not clean_detail
+                     or clean_detail == task.detail):
+                return  # idempotent re-start: no event churn
             if task.started_at is None:
-                task.started_at = self._clock()
+                task.started_at = self._now()
             self._set_state(task, "running")
-            if detail:
-                task.detail = safe_text(detail)
+            if clean_detail:
+                task.detail = clean_detail
             self._refresh_queue_positions_locked()
             self._emit_locked("task_started", task,
                               {"detail": task.detail})
@@ -323,13 +492,19 @@ class ProgressTracker:
         """Declare the real step list.  ``steps`` items:
         {action, target, label?, typed_chars?}.  Labels are built
         here so typed content can never leak through a caller."""
-        with self._lock:
+        with self._guard():
             task = self._task(task_id)
             if not task or task.terminal:
                 return
+            if not isinstance(steps, (list, tuple)):
+                return
+            raw_steps = list(steps)
+            truncated = len(raw_steps) > self.MAX_STEPS
             views = []
-            for i, s in enumerate(steps):
-                action = str(s.get("action") or "")
+            for i, s in enumerate(raw_steps[:self.MAX_STEPS]):
+                if not isinstance(s, dict):
+                    s = {"action": ""}  # never str() a corrupt step
+                action = safe_text(s.get("action") or "", limit=32)
                 label = s.get("label") or step_label(
                     action, s.get("target", ""),
                     typed_chars=s.get("typed_chars"))
@@ -338,36 +513,72 @@ class ProgressTracker:
                     action=action))
             # Preserve already-finished steps if a re-plan extends
             # the list mid-task (repair tails).
-            done = [s for s in task.steps
-                    if s.status in ("done", "failed", "skipped")]
-            if done and len(views) >= len(done):
-                for i, s in enumerate(done):
-                    views[i] = s
+            for old in task.steps:
+                if old.status in ("done", "failed", "skipped") \
+                        and 0 <= old.index < len(views) and \
+                        views[old.index].label == old.label and \
+                        views[old.index].action == old.action:
+                    # Only the same step keeps its outcome; a
+                    # re-plan replacing it is new work, not
+                    # already-done work.
+                    views[old.index] = old
+            # A re-plan that drops declared steps (shorter
+            # list, or a finished step past the new end) makes
+            # the total unknown: fraction over the truncated
+            # remainder would fabricate completion.
+            _dropped = len(views) < len(task.steps) or any(
+                old.status in ("done", "failed", "skipped")
+                and old.index >= len(views)
+                for old in task.steps)
             task.steps = views
-            task.steps_total_known = bool(total_known and views)
+            task.steps_total_known = (
+                total_known is True and bool(views)
+                and not truncated and not _dropped)
             if task.state in ("queued", "planning"):
                 self._set_state(task, "running")
                 if task.started_at is None:
-                    task.started_at = self._clock()
+                    task.started_at = self._now()
             self._emit_locked("plan_ready", task, {
                 "steps": [s.label for s in views],
-                "steps_total": len(views) if total_known else None})
+                "steps_total": len(views)
+                if task.steps_total_known else None})
 
     def step_started(self, task_id: str, index: int, *,
                      action: str = "", target: str = "",
                      label: str = "",
                      typed_chars: Optional[int] = None,
                      attempt: int = 1) -> None:
-        with self._lock:
+        with self._guard():
             task = self._task(task_id)
             if not task or task.terminal:
                 return
+            # MAX_STEPS is the memory bound plan_ready already
+            # enforces; a sparse index must not materialise
+            # 10k placeholder StepViews (and a ~1.5MB snapshot).
+            if isinstance(index, bool) or not isinstance(
+                    index, int) or not 0 <= index < self.MAX_STEPS:
+                return
+            if isinstance(attempt, bool) or not isinstance(
+                    attempt, (int, float)):
+                attempt = 1
+            else:
+                try:
+                    import math as _math
+                    attempt = max(1, min(1000, int(attempt))) \
+                        if _math.isfinite(float(attempt)) else 1
+                except OverflowError:
+                    attempt = 1000 if attempt > 0 else 1
+            if task.steps_total_known and \
+                    index >= len(task.steps):
+                return  # beyond the declared plan: no new total
             while len(task.steps) <= index:
                 task.steps.append(StepView(
                     index=len(task.steps), label="Working"))
             step = task.steps[index]
+            if step.status in ("done", "skipped"):
+                return  # landed/skipped work is not restarted
             if action:
-                step.action = action
+                step.action = safe_text(action, limit=32)
             step.label = safe_text(
                 label or step_label(action or step.action, target,
                                     typed_chars=typed_chars),
@@ -375,7 +586,7 @@ class ProgressTracker:
             step.status = "current"
             step.attempts = max(step.attempts, attempt)
             if step.started_at is None or attempt > 1:
-                step.started_at = self._clock()
+                step.started_at = self._now()
             step.finished_at = None
             task.current_step = index
             task.detail = step.label
@@ -388,28 +599,84 @@ class ProgressTracker:
     def cursor_intent(self, task_id: str, intent: dict) -> None:
         """Record where the virtual cursor is going (or why it is
         not: ``visible: false`` + reason = progress-only honesty)."""
-        with self._lock:
+        with self._guard():
             task = self._task(task_id)
             if not task:
                 return
+            if not isinstance(intent, dict):
+                return
+            if task.terminal and intent.get("phase") not in (
+                    "success", "error"):
+                # Terminal status may still be shown; stale
+                # work phases may not resurrect the cursor.
+                return
+            def _clean_geometry(value):
+                if not isinstance(value, dict):
+                    return None
+                out = {}
+                for key in ("x", "y", "w", "h"):
+                    if key not in value:
+                        continue
+                    if isinstance(value[key], bool) or not isinstance(
+                            value[key], (int, float)):
+                        return None
+                    try:
+                        number = float(value[key])
+                    except OverflowError:
+                        return None
+                    if key in ("w", "h") and number < 0:
+                        return None
+                    if abs(number) > 1_000_000:
+                        return None  # corrupt geometry
+                    import math
+                    if not math.isfinite(number):
+                        return None
+                    out[key] = round(number, 2)
+                return out or None
             clean = {
-                "visible": bool(intent.get("visible")),
+                "visible": intent.get("visible") is True,
                 "phase": safe_text(intent.get("phase", ""), limit=24),
                 "label": safe_text(intent.get("label", ""), limit=90),
                 "reason": safe_text(intent.get("reason", ""),
                                     limit=160),
                 "delivery": safe_text(intent.get("delivery", ""),
                                       limit=32),
-                "target": intent.get("target"),
-                "highlight": intent.get("highlight"),
+                "target": _clean_geometry(intent.get("target")),
+                "highlight": _clean_geometry(
+                    intent.get("highlight")),
             }
+            prev = task.cursor or {}
+            # Dedupe only a truly identical intent: the same
+            # phase/label at a *new* target (status dock ->
+            # real editor window) is new evidence and must
+            # land as its own event, or the anchored move is
+            # invisible to every observer of the event stream.
+            if prev.get("visible") == clean["visible"] and \
+                    prev.get("phase") == clean["phase"] and \
+                    prev.get("label") == clean["label"] and \
+                    prev.get("target") == clean["target"] and \
+                    prev.get("highlight") == clean["highlight"] and \
+                    prev.get("reason") == clean["reason"] and \
+                    prev.get("delivery") == clean["delivery"]:
+                task.cursor = clean
+                return  # same phase+label consecutively: update, no dup event
             task.cursor = clean
             self._emit_locked("cursor_intent", task, clean)
 
     def step_verifying(self, task_id: str, index: int) -> None:
-        with self._lock:
+        with self._guard():
             task = self._task(task_id)
-            if not task or task.terminal:
+            if not task or task.terminal or \
+                    isinstance(index, bool) or \
+                    not isinstance(index, int) or \
+                    not 0 <= index < len(task.steps):
+                return
+            if task.steps[index].status in (
+                    "done", "failed", "skipped"):
+                return  # terminal step is not re-verified
+            if task.state == "verifying" and \
+                    task.detail == "Checking it worked" and \
+                    task.current_step == index:
                 return
             self._set_state(task, "verifying")
             task.detail = "Checking it worked"
@@ -419,23 +686,31 @@ class ProgressTracker:
     def step_done(self, task_id: str, index: int, *,
                   evidence: str = "", delivery: str = "",
                   effect: str = "") -> None:
-        with self._lock:
+        with self._guard():
             task = self._task(task_id)
             if not task or task.terminal:
                 return
-            if 0 <= index < len(task.steps):
+            if isinstance(index, bool) or \
+                    not isinstance(index, int) or \
+                    not 0 <= index < len(task.steps):
+                return  # no step, no fabricated step_done event
+            if task.steps[index].status in (
+                    "done", "skipped", "failed"):
+                return  # terminal step outcome is sticky
+            label = evidence_label(evidence)
+            if True:
                 step = task.steps[index]
                 step.status = "done"
-                step.evidence = evidence_label(evidence)
+                step.evidence = label
                 step.delivery = safe_text(delivery, limit=32)
                 step.effect = safe_text(effect, limit=24)
-                step.finished_at = self._clock()
+                step.finished_at = self._now()
             if task.evidence == "" and evidence:
-                task.evidence = evidence_label(evidence)
+                task.evidence = label
             self._set_state(task, "running")
             self._emit_locked("step_done", task, {
                 "index": index,
-                "evidence": evidence_label(evidence),
+                "evidence": label,
                 "steps_done": task.steps_done(),
                 "steps_total": len(task.steps)
                 if task.steps_total_known else None})
@@ -443,108 +718,197 @@ class ProgressTracker:
     def step_failed(self, task_id: str, index: int, *,
                     evidence: str = "", will_retry: bool = False,
                     repairing: bool = False) -> None:
-        with self._lock:
+        with self._guard():
             task = self._task(task_id)
             if not task or task.terminal:
                 return
-            if 0 <= index < len(task.steps):
+            will_retry = will_retry is True
+            repairing = repairing is True
+            if isinstance(index, bool) or \
+                    not isinstance(index, int) or \
+                    not 0 <= index < len(task.steps):
+                return
+            if task.steps[index].status in ("done", "skipped"):
+                return  # a landed step cannot later fail/retry
+            if task.steps[index].status == "failed" \
+                    and not will_retry and not repairing:
+                return
+            label = evidence_label(evidence)
+            if True:
                 step = task.steps[index]
-                step.evidence = evidence_label(evidence)
+                step.evidence = label
                 if not will_retry and not repairing:
                     step.status = "failed"
-                    step.finished_at = self._clock()
+                    step.finished_at = self._now()
             state = "repairing" if repairing else \
                 "retrying" if will_retry else "running"
             self._set_state(task, state)
             task.detail = ("Fixing that and trying another way"
                            if repairing else
-                           "Trying again" if will_retry else
-                           evidence_label(evidence))
+                           "Trying again" if will_retry else label)
             self._emit_locked(
                 "repair" if repairing else
                 "retry" if will_retry else "step_failed",
-                task, {"index": index,
-                       "evidence": evidence_label(evidence)})
+                task, {"index": index, "evidence": label})
+
+    def step_skipped(self, task_id: str, index: int, *,
+                     evidence: str = "") -> None:
+        with self._guard():
+            task = self._task(task_id)
+            if not task or task.terminal:
+                return
+            if isinstance(index, bool) or \
+                    not isinstance(index, int) or \
+                    not 0 <= index < len(task.steps):
+                return
+            if task.steps[index].status in (
+                    "done", "skipped", "failed"):
+                return
+            label = evidence_label(evidence)
+            if True:
+                step = task.steps[index]
+                step.status = "skipped"
+                step.evidence = label
+                step.finished_at = self._now()
+            self._set_state(task, "running")
+            self._emit_locked("step_failed", task, {
+                "index": index, "skipped": True,
+                "evidence": label})
 
     def waiting_approval(self, task_id: str, *,
                          approval_id: str = "",
                          detail: str = "") -> None:
-        with self._lock:
+        with self._guard():
             task = self._task(task_id)
             if not task or task.terminal:
                 return
-            task.approval_id = approval_id
-            task.detail = safe_text(detail) or \
+            clean_detail = safe_text(detail) or \
                 "Waiting for your approval"
+            approval_id = approval_id if isinstance(
+                approval_id, str) and len(approval_id) <= 256 \
+                and safe_text(approval_id, limit=256) == approval_id \
+                else ""  # truncated id collides approvals
+            if task.state == "waiting_approval" and \
+                    task.approval_id == approval_id and \
+                    task.detail == clean_detail:
+                return
+            task.approval_id = approval_id
+            task.detail = clean_detail
             self._set_state(task, "waiting_approval")
             self._emit_locked("waiting_approval", task, {
                 "approval_id": approval_id, "detail": task.detail})
 
     def approval_decided(self, task_id: str, *,
                          approved: bool) -> None:
-        with self._lock:
+        with self._guard():
             task = self._task(task_id)
-            if not task or task.terminal:
+            if not task or task.terminal or \
+                    task.state != "waiting_approval":
                 return
+            approved = approved is True
             task.approval_id = ""
             self._set_state(task, "running" if approved else "denied")
             if approved and task.started_at is None:
-                task.started_at = self._clock()
+                task.started_at = self._now()
             self._emit_locked("approval_decided", task,
                               {"approved": approved})
             if not approved:
                 self._prune_finished_locked()
 
     def blocked(self, task_id: str, *, detail: str) -> None:
-        with self._lock:
+        with self._guard():
             task = self._task(task_id)
             if not task or task.terminal:
                 return
-            task.detail = safe_text(detail)
+            clean_detail = safe_text(detail)
+            if task.state == "blocked" and \
+                    task.detail == clean_detail:
+                return
+            task.detail = clean_detail
             self._set_state(task, "blocked")
             self._emit_locked("blocked", task,
                               {"detail": task.detail})
 
     def note(self, task_id: str, detail: str, *,
              state: str = "") -> None:
-        with self._lock:
+        with self._guard():
             task = self._task(task_id)
             if not task or task.terminal:
                 return
-            task.detail = safe_text(detail)
-            if state in TASK_STATES:
-                self._set_state(task, state)
+            clean_detail = safe_text(detail)
+            target_state = state if state in ACTIVE_STATES \
+                and state not in (
+                    "queued", "waiting_approval",
+                    "cancelling") else task.state
+            if task.detail == clean_detail and \
+                    task.state == target_state:
+                return  # repeated identical note: no churn
+            task.detail = clean_detail
+            if target_state != task.state:
+                self._set_state(task, target_state)
             self._emit_locked("note", task,
                               {"detail": task.detail,
                                "state": task.state})
 
     # ---------------------------------------------- cancel/pause/resume
     def request_cancel(self, task_id: str) -> bool:
-        with self._lock:
+        with self._guard():
             task = self._task(task_id)
             if not task or task.terminal:
                 return False
+            if task.cancel_requested is True:
+                return True  # already requested; no dup event
             task.cancel_requested = True
             task.pause_requested = False
+            self._emit_locked("cancel_requested", task, {})
+            if task.state in ("queued", "waiting_approval",
+                              "blocked", "paused"):
+                # No executor is running this task (it never
+                # started, or it is parked on a human), so nobody
+                # will ever confirm a cooperative cancel: leaving
+                # it "cancelling" wedges the card non-terminal
+                # forever and masks every later task's card.
+                # Cancel is terminal right here.
+                if isinstance(task.current_step, int) and \
+                        not isinstance(task.current_step, bool) and \
+                        0 <= task.current_step < len(task.steps):
+                    step = task.steps[task.current_step]
+                    if step.status == "current":
+                        step.status = "failed"
+                        step.finished_at = self._now()
+                task.current_step = None
+                task.error = "cancelled before it ran"
+                task.detail = task.error
+                self._set_state(task, "killed")
+                self._emit_locked("task_killed", task,
+                                  {"error": task.error})
+                self._refresh_queue_positions_locked()
+                self._prune_finished_locked()
+                return True
             self._set_state(task, "cancelling")
             task.detail = "Stopping after the current step"
-            self._emit_locked("cancel_requested", task, {})
             return True
 
     def request_pause(self, task_id: str) -> bool:
-        with self._lock:
+        with self._guard():
             task = self._task(task_id)
-            if not task or task.terminal or task.cancel_requested:
+            if not task or task.terminal \
+                    or task.cancel_requested is True:
                 return False
+            if task.pause_requested is True:
+                return True
             task.pause_requested = True
             self._emit_locked("paused", task,
                               {"detail": "Pause requested"})
             return True
 
     def request_resume(self, task_id: str) -> bool:
-        with self._lock:
+        with self._guard():
             task = self._task(task_id)
-            if not task or task.terminal:
+            if not task or task.terminal or \
+                    task.cancel_requested is True or not (
+                        task.state == "paused"
+                        or task.pause_requested is True):
                 return False
             task.pause_requested = False
             if task.state == "paused":
@@ -555,40 +919,78 @@ class ProgressTracker:
 
     def mark_paused(self, task_id: str) -> None:
         """Executor confirmation that it is actually holding."""
-        with self._lock:
+        with self._guard():
             task = self._task(task_id)
             if not task or task.terminal:
+                return
+            # Pause loops poll every ~50ms and confirm each
+            # pass; only the transition is an event, otherwise
+            # a paused task emits 20 events/s forever, churning
+            # the ring and waking every listener/overlay.
+            if task.state == "paused" and task.detail == "Paused":
                 return
             self._set_state(task, "paused")
             task.detail = "Paused"
             self._emit_locked("paused", task, {"detail": "Paused"})
 
     def control_flags(self, task_id: str) -> Dict[str, bool]:
-        with self._lock:
+        with self._guard():
             task = self._task(task_id)
             if not task:
                 return {"cancel": False, "pause": False}
-            return {"cancel": task.cancel_requested,
-                    "pause": task.pause_requested}
+            return {"cancel": task.cancel_requested is True,
+                    "pause": task.pause_requested is True}
 
     # ------------------------------------------------------------ finish
     def task_done(self, task_id: str, *, detail: str = "",
                   evidence: str = "", verified: bool = True) -> None:
-        with self._lock:
+        verified = verified is True
+        with self._guard():
             task = self._task(task_id)
             if not task or task.terminal:
                 return
+            if task.state in ("waiting_approval", "blocked",
+                              "paused", "cancelling") or \
+                    task.pause_requested is True:
+                # Parked on a human / pause / cancel: a done
+                # claim cannot bypass that gate.
+                return
+            if task.cancel_requested is True or any(
+                    step.status == "failed" for step in task.steps):
+                verified = False
             for step in task.steps:
                 if step.status == "current":
                     step.status = "done" if verified else "skipped"
-                    step.finished_at = self._clock()
+                    step.finished_at = self._now()
+                elif verified and step.status == "pending":
+                    # Verified completion means the declared plan
+                    # ran; a terminal card must not sit at a stale
+                    # fraction (0/1 steps) because a step_done
+                    # event was coalesced on a fast routine.
+                    # Unverified completion keeps pending steps
+                    # pending: that work was not proved.
+                    step.status = "done"
+                    step.finished_at = self._now()
             task.current_step = None
             if detail:
                 task.detail = safe_text(detail)
             if evidence:
                 task.evidence = evidence_label(evidence)
-            self._set_state(task, "done" if verified
-                            else "unverified")
+            if task.cancel_requested is True:
+                # A cancel request is not completion.
+                self._set_state(task, "killed")
+                task.error = task.error or "cancelled"
+                task.detail = task.error
+                verified = False
+            elif any(step.status == "failed"
+                     for step in task.steps):
+                # Verified done beside a failed step is
+                # contradictory: unverified, never done.
+                self._set_state(task, "unverified")
+                verified = False
+            else:
+                self._set_state(task, "done" if verified
+                                else "unverified")
             self._emit_locked("task_done", task, {
                 "detail": task.detail, "verified": verified,
                 "steps_done": task.steps_done(),
@@ -599,7 +1001,7 @@ class ProgressTracker:
 
     def task_error(self, task_id: str, *, error: str = "",
                    state: str = "error") -> None:
-        with self._lock:
+        with self._guard():
             task = self._task(task_id)
             if not task or task.terminal:
                 return
@@ -607,12 +1009,13 @@ class ProgressTracker:
                 state = "error"
             task.error = safe_text(error)
             task.detail = task.error
-            if task.current_step is not None and \
-                    task.current_step < len(task.steps):
+            if isinstance(task.current_step, int) and \
+                    not isinstance(task.current_step, bool) and \
+                    0 <= task.current_step < len(task.steps):
                 step = task.steps[task.current_step]
                 if step.status == "current":
                     step.status = "failed"
-                    step.finished_at = self._clock()
+                    step.finished_at = self._now()
                     step.evidence = step.evidence or task.error
             self._set_state(task, state)
             kind = {"error": "task_error", "denied": "task_denied",
@@ -624,9 +1027,18 @@ class ProgressTracker:
     # ------------------------------------------------------------- reads
     def events_since(self, since_seq: int = 0, *,
                      limit: int = 500) -> dict:
-        with self._lock:
-            events = [e.to_dict() for e in self._events
-                      if e.seq > since_seq][:limit]
+        with self._guard():
+            if isinstance(since_seq, bool) or \
+                    not isinstance(since_seq, int) or \
+                    isinstance(limit, bool) or \
+                    not isinstance(limit, int):
+                since_seq, limit = 0, 500
+            since_seq = max(0, min(since_seq, 10 ** 15))
+            limit = max(0, min(5000, limit))
+            start = bisect.bisect_right(
+                self._events, since_seq, key=lambda e: e.seq)
+            events = [e.to_dict()
+                      for e in self._events[start:start + limit]]
             oldest = self._events[0].seq if self._events else 0
             return {"schema": SCHEMA, "events": events,
                     "latest_seq": self._events[-1].seq
@@ -637,15 +1049,29 @@ class ProgressTracker:
                                 and since_seq < oldest - 1)}
 
     def snapshot(self, *, include_finished: int = 8) -> dict:
-        with self._lock:
-            now = self._clock()
+        with self._guard():
+            now = self._now()
             tasks = [self._tasks[tid] for tid in self._order]
             active = [t for t in tasks if not t.terminal]
             finished = [t for t in tasks if t.terminal]
             # Active first (oldest first: queue order), then most
             # recently finished, capped so the UI stays uncluttered.
-            finished.sort(key=lambda t: t.finished_at or 0,
-                          reverse=True)
+            finished.sort(
+                key=lambda t: t.finished_at
+                if isinstance(t.finished_at, (int, float))
+                and not isinstance(t.finished_at, bool) else 0,
+                reverse=True)
+            import math as _math
+            try:
+                _ok = not isinstance(include_finished, bool) and \
+                    isinstance(include_finished, (int, float)) and \
+                    _math.isfinite(float(include_finished))
+            except OverflowError:
+                _ok = False
+            if not _ok:
+                include_finished = 8
+            include_finished = 8 if include_finished < 0 else \
+                min(100, int(include_finished))
             shown = active + finished[:include_finished]
             return {
                 "schema": SCHEMA,
@@ -662,26 +1088,37 @@ class ProgressTracker:
             }
 
     def orb_state_locked(self) -> str:
-        states = [self._tasks[tid].state for tid in self._order
-                   if not self._tasks[tid].terminal]
-        if any(s == "waiting_approval" for s in states):
+        waiting = acting = blocked = False
+        all_background = True
+        any_active = False
+        for tid in self._order:
+            task = self._tasks[tid]
+            if task.terminal:
+                continue
+            any_active = True
+            if task.lane != "background":
+                all_background = False
+            if task.state == "waiting_approval":
+                waiting = True
+            elif task.state in ("running", "verifying", "retrying",
+                                "repairing", "planning",
+                                "cancelling"):
+                acting = True
+            elif task.state == "blocked":
+                blocked = True
+        if waiting:
             return "waiting"
-        if any(s in ("running", "verifying", "retrying",
-                     "repairing", "planning", "cancelling")
-               for s in states):
-            lanes = [self._tasks[tid].lane for tid in self._order
-                     if not self._tasks[tid].terminal]
-            if lanes and all(lane == "background" for lane in lanes):
-                return "background_busy"
-            return "acting"
-        if any(s == "blocked" for s in states):
+        if acting:
+            return "background_busy" if any_active \
+                and all_background else "acting"
+        if blocked:
             return "waiting"
         return "idle"
 
     # ------------------------------------------------- restart / restore
     def export_state(self) -> dict:
-        with self._lock:
-            now = self._clock()
+        with self._guard():
+            now = self._now()
             return {"schema": SCHEMA,
                     "tasks": [self._tasks[tid].to_dict(now)
                               for tid in self._order]}
@@ -692,44 +1129,134 @@ class ProgressTracker:
         JARVIS was down, and the card must not claim otherwise.
         Queued/waiting tasks survive as-is."""
         restored = 0
-        with self._lock:
-            for raw in (data or {}).get("tasks", []):
-                tid = str(raw.get("id") or "")
-                if not tid or tid in self._tasks:
+        with self._guard():
+            raw_tasks = (data or {}).get("tasks", []) \
+                if isinstance(data, dict) else []
+            if not isinstance(raw_tasks, list):
+                raw_tasks = []
+            for raw in raw_tasks[:self.MAX_ACTIVE_TASKS]:
+                if not isinstance(raw, dict):
                     continue
-                state = str(raw.get("state") or "queued")
+                # Only a real, bounded string id restores:
+                # str()-coercing or truncating an id can leak
+                # object text and collide two distinct tasks
+                # into one identity past the cap.
+                tid = raw.get("id")
+                if not isinstance(tid, str) or not tid \
+                        or len(tid) > 128 or tid in self._tasks:
+                    continue
+                state = raw.get("state") if isinstance(
+                    raw.get("state"), str) else "queued"
+                def _time(value, default=None):
+                    if isinstance(value, bool) or \
+                            not isinstance(value, (int, float)):
+                        return default
+                    try:
+                        number = float(value)
+                    except OverflowError:
+                        return default
+                    import math
+                    return number if math.isfinite(number) \
+                        else default
+                lane = raw.get("lane", "foreground")
                 task = TaskView(
                     id=tid, goal=safe_goal(raw.get("goal", "")),
-                    lane=raw.get("lane", "foreground"),
-                    agent=raw.get("agent", "JARVIS"),
-                    kind=raw.get("kind", "operator"),
+                    lane=lane if lane in LANES else "foreground",
+                    agent=safe_text(raw.get("agent", "JARVIS"),
+                                    limit=32) or "JARVIS",
+                    kind=safe_text(raw.get("kind", "operator"),
+                                   limit=24) or "operator",
                     state=state if state in TASK_STATES else "queued",
                     detail=safe_text(raw.get("detail", "")),
-                    created_at=float(raw.get("created_at")
-                                     or self._clock()),
-                    started_at=raw.get("started_at"),
-                    finished_at=raw.get("finished_at"),
-                    approval_id=raw.get("approval_id", ""))
-                for s in raw.get("steps", []):
-                    task.steps.append(StepView(
-                        index=int(s.get("index", len(task.steps))),
-                        label=safe_text(s.get("label", ""), limit=90),
-                        action=s.get("action", ""),
-                        status=s.get("status", "pending")
-                        if s.get("status") in (
-                            "pending", "done", "failed", "skipped")
-                        else "pending",
-                        attempts=int(s.get("attempts", 0)),
-                        evidence=evidence_label(s.get("evidence", ""))))
-                task.steps_total_known = raw.get("steps_total") \
-                    is not None
+                    created_at=_time(raw.get("created_at"),
+                                     self._now()),
+                    started_at=_time(raw.get("started_at")),
+                    finished_at=_time(raw.get("finished_at")),
+                    approval_id=(raw.get("approval_id")
+                                 if isinstance(
+                                     raw.get("approval_id"), str)
+                                 and len(raw.get(
+                                     "approval_id")) <= 256
+                                 and safe_text(
+                                     raw.get("approval_id"),
+                                     limit=256)
+                                 == raw.get("approval_id")
+                                 else ""))
+                raw_steps = raw.get("steps", [])
+                # Any dropped/truncated/duplicate step means the
+                # restored list is partial: steps_total must stay
+                # unknown rather than match the truncated length.
+                steps_complete = isinstance(raw_steps, list) \
+                    and len(raw_steps) <= self.MAX_STEPS
+                if isinstance(raw_steps, list):
+                    seen_indexes = set()
+                    for s in raw_steps[:self.MAX_STEPS]:
+                        if not isinstance(s, dict):
+                            steps_complete = False
+                            continue
+                        if isinstance(s.get("index"), bool) or \
+                                isinstance(s.get("attempts"), bool):
+                            steps_complete = False
+                            continue
+                        index = s.get("index", len(task.steps))
+                        attempts = s.get("attempts", 0)
+                        if isinstance(index, bool) or not isinstance(
+                                index, int) or isinstance(
+                                attempts, bool) or not isinstance(
+                                attempts, int):
+                            # "3"/3.9 are corrupt identity, not
+                            # step 3.
+                            steps_complete = False
+                            continue
+                        if not 0 <= index < self.MAX_STEPS \
+                                or index in seen_indexes:
+                            steps_complete = False
+                            continue
+                        seen_indexes.add(index)
+                        task.steps.append(StepView(
+                            index=index,
+                            label=safe_text(s.get("label", ""),
+                                            limit=90),
+                            action=safe_text(s.get("action", ""),
+                                             limit=32),
+                            status=s.get("status", "pending")
+                            if s.get("status") in (
+                                "pending", "done", "failed",
+                                "skipped") else "pending",
+                            attempts=max(0, min(1000, attempts)),
+                            evidence=evidence_label(
+                                s.get("evidence", ""))))
+                _st = raw.get("steps_total")
+                task.steps_total_known = bool(
+                    steps_complete and task.steps
+                    and isinstance(_st, int)
+                    and not isinstance(_st, bool)
+                    and _st == len(task.steps)
+                    and [s.index for s in task.steps]
+                    == list(range(len(task.steps))))
+                task.cancel_requested = \
+                    raw.get("cancel_requested") is True
+                task.pause_requested = \
+                    raw.get("pause_requested") is True
+                if task.state == "done" and (
+                        task.cancel_requested or any(
+                            s.status not in ("done", "skipped")
+                            for s in task.steps)):
+                    # Done beside failed/pending/cancelled
+                    # work is contradictory, never restored
+                    # as done.
+                    task.state = "unverified"
+                if task.terminal and task.finished_at is None:
+                    task.finished_at = self._now()
                 if task.state in ACTIVE_STATES and task.state not in (
-                        "queued", "waiting_approval", "paused",
-                        "blocked"):
+                        "queued", "waiting_approval"):
+                    # Paused/blocked/cancelling executors are
+                    # gone after a restart too; leaving those
+                    # cards active wedges them forever.
                     task.state = "interrupted"
                     task.detail = ("Interrupted by a restart; "
                                    "not completed")
-                    task.finished_at = self._clock()
+                    task.finished_at = self._now()
                 self._tasks[tid] = task
                 self._order.append(tid)
                 restored += 1
@@ -738,28 +1265,3 @@ class ProgressTracker:
         return restored
 
 
-def load_fixtures(path: Optional[Path] = None) -> List[dict]:
-    """Shared protocol fixtures (daemon/frontend/tests contract)."""
-    fixture = path or Path(__file__).with_name("fixtures.jsonl")
-    rows = []
-    for line in fixture.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line:
-            rows.append(json.loads(line))
-    return rows
-
-
-def validate_event_dict(row: dict) -> List[str]:
-    """Contract check used by tests and the harness; returns problems."""
-    problems = []
-    if row.get("schema") != SCHEMA:
-        problems.append(f"schema {row.get('schema')!r} != {SCHEMA!r}")
-    if row.get("kind") not in EVENT_KINDS:
-        problems.append(f"unknown kind {row.get('kind')!r}")
-    if not isinstance(row.get("seq"), int) or row["seq"] < 1:
-        problems.append("seq must be a positive int")
-    if not row.get("task_id"):
-        problems.append("task_id required")
-    if not isinstance(row.get("data"), dict):
-        problems.append("data must be an object")
-    return problems

@@ -27,12 +27,81 @@ Design:
 
 from __future__ import annotations
 
+import base64
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
-from friday.memory.interfaces import MemoryEntry, MemoryStore, MemoryTier
+from friday.memory.interfaces import (
+    MemoryEntry, MemoryStore, MemoryTier, error_note,
+    finite_float, safe_count, safe_int)
 from friday.memory.stores import JSONFileStore
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _encode_key(key: Any) -> str:
+    raw = str(key).encode("utf-8", "surrogatepass")
+    return "pref_" + base64.urlsafe_b64encode(
+        raw).decode("ascii").rstrip("=")
+
+
+def _decode_key(stored: Any) -> str:
+    text = str(stored or "")
+    if text.startswith("pref_"):
+        body = text[5:]
+        try:
+            return base64.urlsafe_b64decode(
+                body + "=" * (-len(body) % 4)).decode(
+                    "utf-8", "surrogatepass")
+        except Exception:
+            return text
+    return text  # legacy raw key
+
+
+def _validate_value(value: Any, depth: int = 0,
+                    budget: list = None) -> None:
+    """Finite, bounded, JSON-shaped preference value.
+
+    json.dumps(default=str) silently stringified arbitrary
+    objects, a huge int crashed with a digit-limit error,
+    and a deeply nested value could crash later loads.
+    """
+    if budget is None:
+        budget = [10000]
+    budget[0] -= 1
+    if budget[0] < 0 or depth > 32:
+        raise ValueError("preference value too deeply nested")
+    if value is None or isinstance(value, (str, bool)):
+        if isinstance(value, str) and len(value) > 20000:
+            raise ValueError("preference value too large")
+        return
+    if isinstance(value, int):
+        if value.bit_length() > 4096:
+            raise ValueError("preference value integer too large")
+        return
+    if isinstance(value, float):
+        import math as _math
+        if not _math.isfinite(value):
+            raise ValueError("preference value must be finite")
+        return
+    if isinstance(value, dict):
+        if len(value) > 1000:
+            raise ValueError("preference value too large")
+        for k, v in value.items():
+            if not isinstance(k, str) or len(k) > 500:
+                raise ValueError(
+                    "preference value keys must be bounded strings")
+            _validate_value(v, depth + 1, budget)
+        return
+    if isinstance(value, (list, tuple)):
+        if len(value) > 1000:
+            raise ValueError("preference value too large")
+        for v in value:
+            _validate_value(v, depth + 1, budget)
+        return
+    raise TypeError("preference value is not JSON-shaped")
 
 
 @dataclass
@@ -60,21 +129,50 @@ class PreferenceRecord:
     provenance: str = ""                # how this preference was learned (explicit/repeated/inferred)
 
     def __post_init__(self):
+        self.key = "" if self.key is None else str(self.key)
+        self.description = str(self.description or "")[:4000]
+        self.timestamp = finite_float(self.timestamp, 0.0)
         if not self.timestamp:
             self.timestamp = time.time()
+        self.context_scope = str(self.context_scope or "")[:500]
+        self.preference_class = str(
+            self.preference_class or "contextual")[:100]
+        # Corrupt confidence is unknown (0), not a fabricated
+        # medium 0.5; the field default applies when omitted.
+        self.confidence = finite_float(self.confidence, 0.0,
+                                       lo=0.0, hi=1.0)
+        self.reuse_count = safe_int(self.reuse_count, 0, lo=0,
+                                    hi=10 ** 9)
+        self.last_verified = finite_float(self.last_verified, 0.0)
+        if self.last_verified > time.time() + 300.0:
+            # A future verification is corrupt, not freshly
+            # verified forever; cap at now.
+            self.last_verified = time.time()
+        self.corrections = safe_int(self.corrections, 0, lo=0,
+                                    hi=10 ** 9)
+        self.superseded_by = str(self.superseded_by or "")[:500]
+        self.provenance = str(self.provenance or "")[:1000]
 
     def to_memory_entry(self) -> MemoryEntry:
+        # The key is an identifier, not a value: a numeric
+        # decision id ("0000000000000") embedded raw in
+        # content/metadata reads as a card-like digit run
+        # to the store's secret screen, which refused the
+        # record and silently lost provenance.  Store the
+        # key encoded (decoded on read, legacy raw keys
+        # still readable) and keep raw key/value out of
+        # the screened content; metadata carries them.
         content = (
-            f"Preference {self.key}={self.value}"
+            "Preference record"
             + (f" ({self.description})" if self.description else "")
         )
         return MemoryEntry(
             content=content,
             tier=MemoryTier.PREFERENCE,
             timestamp=self.timestamp,
-            tags=["preference", self.key],
+            tags=["preference", _encode_key(self.key)],
             metadata={
-                "key": self.key,
+                "key": _encode_key(self.key),
                 "value": self.value,
                 "description": self.description,
                 "context_scope": self.context_scope,
@@ -99,6 +197,7 @@ class PreferenceMemory:
     ) -> None:
         self._store: MemoryStore = JSONFileStore(store_path, max_entries=max_entries)
         self._kernel: Any = None
+        self.last_error = ""
 
     # --------------------------------------------------------------- wiring
 
@@ -122,7 +221,7 @@ class PreferenceMemory:
         """
         try:
             payload = getattr(event, "payload", {}) or {}
-            if not payload:
+            if not isinstance(payload, dict) or not payload:
                 return  # malformed / empty event — nothing to remember
             key = payload.get("key", "") or ""
             if not key or "value" not in payload:
@@ -132,12 +231,20 @@ class PreferenceMemory:
                 value=payload["value"],
                 description=str(payload.get("description", "") or ""),
             )
-        except Exception:  # noqa: BLE001 — memory must never break the bus
+        except Exception as exc:  # noqa: BLE001 - never break bus
+            self.last_error = error_note(
+                exc, "preference memory event failed")
             return
 
     # ---------------------------------------------------------------- record
 
-    def record_preference(self, key: str, value: Any, description: str = "") -> str:
+    def record_preference(
+            self, key: str, value: Any, description: str = "",
+            *, context_scope: str = "",
+            preference_class: str = "contextual",
+            confidence: float = 0.5, provenance: str = "",
+            reuse_count: int = 0, corrections: int = 0,
+            superseded_by: str = "") -> str:
         """Record a preference; UPSERT by ``key`` (newer supersedes). Returns entry id.
 
         Deletes any existing store entry whose metadata ``key`` matches, then stores
@@ -145,51 +252,207 @@ class PreferenceMemory:
         wins. Keys and descriptions are normalized to strings; JSON-projectable
         values are preserved exactly (including ``False``, ``0``, and ``None``).
         """
+        if key is None or not str(key).strip():
+            raise ValueError("preference key must not be empty")
         key = str(key)
-        description = str(description)
-        # Remove any prior record for this key (upsert — newest supersedes).
-        for entry in self._store.list_recent(limit=self._store.count() or 1):
-            if str(entry.metadata.get("key", "")) == key:
-                self._store.delete(entry.entry_id)
-        record = PreferenceRecord(key=key, value=value, description=description)
-        return self._store.store(record.to_memory_entry())
+        if len(key) > 500:
+            raise ValueError("preference key too long")
+        description = "" if description is None else str(description)
+        record = PreferenceRecord(
+            key=key, value=value, description=description,
+            context_scope=context_scope,
+            preference_class=preference_class,
+            confidence=confidence, provenance=provenance,
+            reuse_count=reuse_count, corrections=corrections,
+            superseded_by=superseded_by)
+        # Atomic upsert: the old delete-first loop erased the
+        # current preference when the new value then failed to
+        # store (non-serializable, oversized description), and
+        # a huge value bloated every whole-file save. The store
+        # validates/serializes before any row is dropped.
+        _validate_value(value)
+        import json as _json
+        try:
+            _encoded = _json.dumps(value, allow_nan=False)
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise ValueError(
+                "preference value is not JSON-shaped") from exc
+        if len(_encoded) > 20000:
+            raise ValueError("preference value too large")
+        return self._store.upsert_matching(
+            record.to_memory_entry(),
+            lambda e: isinstance(e.metadata, dict)
+            and _decode_key(e.metadata.get("key", "")) == key)
+
+    def _scan_all(self):
+        """All rows incl. expired, for supersession shadowing."""
+        _total = len(getattr(self._store, "_entries", [])
+                     or []) or self._store.count() or 1
+        try:
+            return self._store.list_recent(
+                limit=_total, include_expired=True)
+        except TypeError:
+            return self._store.list_recent(
+                limit=self._store.count() or 1)
 
     # ----------------------------------------------------------------- query
 
     def get(self, key: str) -> Optional[PreferenceRecord]:
         """Return the current record for ``key`` or ``None``."""
+        if key is None:
+            return None
         key = str(key)
-        for entry in self._store.list_recent(limit=self._store.count() or 1):
-            if str(entry.metadata.get("key", "")) == key:
-                return self._entry_to_record(entry)
+        for entry in self._scan_all():
+            meta = entry.metadata if isinstance(
+                entry.metadata, dict) else {}
+            if _decode_key(meta.get("key", "")) == key:
+                record = self._entry_to_record(entry)
+                # A superseded/expired newest record is
+                # history, not current, and shadows older rows.
+                if record.superseded_by or (
+                        entry.expires_at is not None
+                        and time.time() > entry.expires_at):
+                    return None
+                return record
         return None
 
     def all(self) -> List[PreferenceRecord]:
-        """Return all current preference records."""
-        return [
-            self._entry_to_record(entry)
-            for entry in self._store.list_recent(limit=self._store.count() or 1)
-        ]
+        """Return all current preference records.
+
+        Legacy duplicate rows for one key: only the newest is
+        current; older duplicates must not read as live values.
+        """
+        out: List[PreferenceRecord] = []
+        seen = set()
+        for entry in self._scan_all():
+            if entry.expires_at is not None and \
+                    time.time() > entry.expires_at:
+                # Expired newest shadows older duplicates but
+                # is not itself current.
+                record = self._entry_to_record(entry)
+                seen.add(record.key)
+                continue
+            record = self._entry_to_record(entry)
+            if record.key in seen:
+                continue
+            # Mark seen BEFORE the superseded check: a
+            # superseded newest row otherwise let an older
+            # duplicate resurrect as the current value.
+            seen.add(record.key)
+            if record.superseded_by:
+                continue
+            out.append(record)
+        return out
 
     def retrieve(self, query: str, top_k: int = 5) -> List[MemoryEntry]:
         """Uniform retrieval surface (for the Retrieval Router): relevance-ranked
-        preference entries for ``query``. Delegates to the backing store."""
-        return self._store.retrieve(query, top_k=top_k)
+        preference entries for ``query``.  Exact key/value
+        matches win (content no longer embeds the raw
+        key/value); otherwise delegates to the backing store."""
+        q = str(query or "").lower()
+        if q:
+            # Tokenised relevance across key/value/
+            # description: content no longer embeds the raw
+            # key/value, so a natural multi-token query
+            # ("browser chrome", "which browser") must match
+            # on content tokens split across fields, not as
+            # one exact substring of a single field.  An
+            # exact phrase in a field still wins outright.
+            _stop = {"which", "what", "who", "when", "where",
+                     "why", "how", "the", "a", "an", "is",
+                     "are", "my", "mera", "meri", "mere",
+                     "kya", "hai", "hain", "ka", "ki", "ke",
+                     "ko", "mein", "me", "do", "does", "did",
+                     "i", "you", "preference", "preferred"}
+            q_tokens = set(_TOKEN_RE.findall(q))
+            q_content = q_tokens - _stop
+            if q_content:
+                q_tokens = q_content
+            # Keys whose newest row is superseded are history:
+            # older duplicates must not resurface in retrieve.
+            _dead_keys = set()
+            _seen_keys = set()
+            for _e in self._scan_all():
+                _m = _e.metadata if isinstance(
+                    _e.metadata, dict) else {}
+                _k = _decode_key(_m.get("key", ""))
+                if _k in _seen_keys:
+                    continue
+                _seen_keys.add(_k)
+                if _m.get("superseded_by") or (
+                        _e.expires_at is not None
+                        and time.time() > _e.expires_at):
+                    _dead_keys.add(_k)
+            scored = []
+            for entry in self._store.list_recent(
+                    limit=self._store.count() or 1):
+                m = entry.metadata if isinstance(
+                    entry.metadata, dict) else {}
+                fields = (
+                    _decode_key(m.get("key", "")).lower(),
+                    str(m.get("value", "")).lower(),
+                    str(m.get("description", "")).lower(),
+                    str(m.get("context_scope", "")).lower())
+                field_tokens = set()
+                for f in fields:
+                    field_tokens |= set(_TOKEN_RE.findall(f))
+                overlap = len(q_tokens & field_tokens)
+                phrase = any(q in f for f in fields if f)
+                if _decode_key(m.get("key", "")) in _dead_keys:
+                    continue
+                if m.get("superseded_by"):
+                    continue
+                if phrase or overlap:
+                    scored.append(
+                        ((5 if phrase else 0) + overlap,
+                         entry))
+            if scored:
+                scored.sort(key=lambda s: s[0], reverse=True)
+                out = []
+                seen_keys = set()
+                for _, e in scored:
+                    m = e.metadata if isinstance(
+                        e.metadata, dict) else {}
+                    decoded = _decode_key(m.get("key", ""))
+                    if decoded in seen_keys:
+                        continue
+                    seen_keys.add(decoded)
+                    out.append(e)
+                return out[:safe_count(top_k, 0)]
+        _dead = set()
+        _seen = set()
+        for _e in self._scan_all():
+            _m = _e.metadata if isinstance(
+                _e.metadata, dict) else {}
+            _k = _decode_key(_m.get("key", ""))
+            if _k in _seen:
+                continue
+            _seen.add(_k)
+            if _m.get("superseded_by") or (
+                    _e.expires_at is not None
+                    and time.time() > _e.expires_at):
+                _dead.add(_k)
+        return [e for e in self._store.retrieve(query, top_k=top_k)
+                if not (isinstance(e.metadata, dict)
+                        and (e.metadata.get("superseded_by")
+                             or _decode_key(
+                                 e.metadata.get("key", ""))
+                             in _dead))]
 
     @staticmethod
     def _entry_to_record(entry: MemoryEntry) -> PreferenceRecord:
-        m = entry.metadata
+        m = entry.metadata if isinstance(entry.metadata, dict) else {}
         return PreferenceRecord(
-            key=m.get("key", ""),
+            key=_decode_key(m.get("key", "")),
             value=m.get("value", ""),
             description=m.get("description", ""),
             timestamp=entry.timestamp,
             context_scope=m.get("context_scope", ""),
             preference_class=m.get("preference_class", "contextual"),
-            confidence=float(m.get("confidence", 0.5)),
-            reuse_count=int(m.get("reuse_count", 0)),
-            last_verified=float(m.get("last_verified", 0.0)),
-            corrections=int(m.get("corrections", 0)),
+            confidence=m.get("confidence", 0.5),
+            reuse_count=m.get("reuse_count", 0),
+            last_verified=m.get("last_verified", 0.0),
+            corrections=m.get("corrections", 0),
             superseded_by=m.get("superseded_by", ""),
             provenance=m.get("provenance", ""),
         )

@@ -11,6 +11,7 @@ Simple questions never touch the agent pipeline.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from enum import IntEnum, Enum
 from typing import List, Optional, Set
@@ -45,8 +46,75 @@ class ClassificationResult:
     wake_word_override: Optional[str] = None  # "jarvis" or "friday"
 
     def __post_init__(self):
-        if self.detected_intents is None:
-            self.detected_intents = []
+        # Corrupt classification fields fail to safe defaults:
+        # bogus mode/complexity, NaN confidence and a string
+        # intents (char-iterable) must not steer routing.
+        mode = self.mode
+        if isinstance(mode, str) and not isinstance(mode, RequestMode):
+            try:
+                mode = RequestMode(_normalise(mode))
+            except ValueError:
+                mode = RequestMode.JARVIS
+        elif not isinstance(mode, RequestMode):
+            mode = RequestMode.JARVIS
+        self.mode = mode
+        complexity = self.complexity
+        if isinstance(complexity, str):
+            try:
+                complexity = ComplexityLevel[
+                    _normalise(complexity).upper()
+                    .replace("-", "_").replace(" ", "_")]
+            except KeyError:
+                complexity = ComplexityLevel.SIMPLE_QUESTION
+        elif isinstance(complexity, bool) or not isinstance(
+                complexity, (int, ComplexityLevel)):
+            complexity = ComplexityLevel.SIMPLE_QUESTION
+        else:
+            try:
+                complexity = ComplexityLevel(int(complexity))
+            except ValueError:
+                complexity = ComplexityLevel.SIMPLE_QUESTION
+        self.complexity = complexity
+        confidence = self.confidence
+        if isinstance(confidence, bool) \
+                or not isinstance(confidence, (int, float)):
+            # True/"0.9" are not a measured confidence.
+            confidence = 0.0
+        try:
+            confidence = float(confidence)
+        except (TypeError, ValueError, OverflowError):
+            confidence = 0.0
+        import math as _math
+        self.confidence = confidence if _math.isfinite(confidence) \
+            and 0.0 <= confidence <= 1.0 else 0.0
+        self.reasoning = self.reasoning[:500] \
+            if isinstance(self.reasoning, str) else ""
+        intents = self.detected_intents
+        cleaned = [_normalise(i)[:64] for i in intents[:32]
+                   if isinstance(i, str) and i.strip()] \
+            if isinstance(intents, (list, tuple)) else []
+        # The same intent repeated (or re-cased) is one piece
+        # of evidence, not several.
+        self.detected_intents = list(dict.fromkeys(cleaned))
+        wake = self.wake_word_override
+        if isinstance(wake, str):
+            wake = "".join(
+                ch for ch in unicodedata.normalize("NFKC", wake)
+                if unicodedata.category(ch) != "Cf").strip().lower()
+        self.wake_word_override = wake \
+            if wake in ("jarvis", "friday") else None
+
+    def __repr__(self) -> str:
+        return (f"ClassificationResult(mode={self.mode!r}, "
+                f"complexity={self.complexity!r}, "
+                f"confidence={self.confidence!r}, "
+                f"intents={len(self.detected_intents or [])})")
+
+
+def _normalise(value: str) -> str:
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKC", value)
+        if unicodedata.category(ch) != "Cf").strip().lower()
 
 
 # --- Keyword sets for classification ---
@@ -124,18 +192,33 @@ class RequestClassifier:
         Returns:
             ClassificationResult with mode, complexity, and reasoning
         """
-        text_lower = text.strip().lower()
-        words = set(text_lower.split())
+        if not isinstance(text, str):
+            text = ""
+        # Bounded: classification is a <1ms heuristic, not a
+        # place to lower/split an unbounded prompt.
+        if len(text) > 20000:
+            # Classifying a truncated prefix could miss an
+            # action tail; unknown, never confident.
+            return ClassificationResult(
+                mode=RequestMode.JARVIS,
+                complexity=ComplexityLevel.SIMPLE_QUESTION,
+                confidence=0.0,
+                reasoning="Request too long to classify safely")
+        text_lower = _normalise(text)
+        words = set(re.findall(r"[a-z0-9]+", text_lower))
 
         # Wake word override
-        if wake_word:
-            if wake_word.lower() == "friday":
-                return self._classify_as_friday(text_lower, words, wake_word)
-            elif wake_word.lower() == "jarvis":
-                return self._classify_as_jarvis(text_lower, words, wake_word)
+        if isinstance(wake_word, str) and wake_word.strip():
+            wake = _normalise(wake_word)
+            if wake == "friday":
+                return self._classify_as_friday(text_lower, words, wake)
+            elif wake == "jarvis":
+                return self._classify_as_jarvis(text_lower, words, wake)
 
-        # Check if it's clearly a question (Level 0 → JARVIS)
-        if self._is_question(text_lower):
+        # A question followed by an imperative clause is an
+        # action request with a question head, not a pure
+        # question: the tail must not be dropped.
+        if self._is_question(text_lower) and not self._has_action_tail(text_lower):
             return ClassificationResult(
                 mode=RequestMode.JARVIS,
                 complexity=ComplexityLevel.SIMPLE_QUESTION,
@@ -234,6 +317,16 @@ class RequestClassifier:
             reasoning="JARVIS wake word override",
             wake_word_override=wake_word,
         )
+
+    def _has_action_tail(self, text: str) -> bool:
+        segments = re.split(r"[?.!;]+", text)
+        for segment in segments[1:]:
+            words = re.findall(r"[a-z0-9]+", segment)
+            while words and words[0] in ("please", "and", "then", "also"):
+                words.pop(0)
+            if words and words[0] in _ACTION_VERBS:
+                return True
+        return False
 
     def _is_question(self, text: str) -> bool:
         """Determine if text is a question."""

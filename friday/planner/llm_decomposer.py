@@ -13,13 +13,11 @@ requirements, not templates.
 
 from __future__ import annotations
 
-import asyncio
 import json
-import concurrent.futures
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import List
 
-from friday.tools.registry import ToolCapability, ToolRegistry
+from friday.tools.registry import ToolCapability
 
 
 # The available capabilities the LLM can choose from
@@ -60,6 +58,16 @@ class DecomposedStep:
     description: str
     depends_on_previous: bool = True
 
+    def __post_init__(self):
+        for attr, cap in (("capability", 60), ("target", 2000),
+                          ("description", 2000)):
+            value = getattr(self, attr)
+            setattr(self, attr, value[:cap]
+                    if isinstance(value, str) else "")
+        # Only exact False drops the dependency; corrupt values
+        # keep the safe ordering instead of running ahead.
+        self.depends_on_previous = self.depends_on_previous is not False
+
 
 @dataclass
 class DecompositionResult:
@@ -69,6 +77,23 @@ class DecompositionResult:
     steps: List[DecomposedStep] = field(default_factory=list)
     reasoning: str = ""
     from_llm: bool = False
+    incomplete: bool = False
+
+    def __post_init__(self):
+        from friday.planner._constraints import redacted_bounded
+        self.goal = redacted_bounded(self.goal, 4000)
+        _raw = self.steps if isinstance(
+            self.steps, (list, tuple)) else None
+        self.steps = [s for s in _raw
+                      if isinstance(s, DecomposedStep)][:16] \
+            if _raw is not None else []
+        # Duplicate step objects would execute twice; the kept
+        # set is not a clean plan.
+        self.incomplete = self.incomplete is not False or _raw is None or (
+            _raw is not None and len(self.steps) != len(_raw)) or \
+            len({id(s) for s in self.steps}) != len(self.steps)
+        self.reasoning = redacted_bounded(self.reasoning, 1000)
+        self.from_llm = self.from_llm is True
 
 
 class LLMDecomposer:
@@ -126,9 +151,13 @@ class LLMDecomposer:
         '"description": "Operate WhatsApp to send the message"}]\n\n'
         "Example — 'Open Instagram, log in if needed, and log out':\n"
         '[{"capability": "OPERATE_WEBSITE", '
-        '"target": "Open instagram.com, log in if needed (username: X, password: Y), '
-        'then find and click logout", '
+        '"target": "Open instagram.com, log in if needed using the "'
+        '"existing signed-in session, then find and click logout", '
         '"description": "Agentically operate Instagram for login and logout"}]\n\n'
+        "NEVER put passwords, tokens or other secrets in a step target "
+        "or description; refer to the existing signed-in session. "
+        "Respect every prohibition in the goal ('do not email', 'do "
+        "not pay') as a hard constraint.\n\n"
         "CRITICAL: For ANY goal that involves interacting with a website (clicking buttons, "
         "filling forms, navigating menus, logging in/out, posting, sending messages), use "
         "OPERATE_WEBSITE with the full sub-goal as the target. Do NOT decompose site "
@@ -150,6 +179,10 @@ class LLMDecomposer:
         Returns:
             DecompositionResult with capability-based steps
         """
+        from friday.planner._constraints import bounded_goal
+        goal = bounded_goal(goal, 4000)
+        context = bounded_goal(context, 4000)
+        self.last_llm_error = ""
         if not self._router:
             return self._fallback_decompose(goal)
 
@@ -169,80 +202,209 @@ class LLMDecomposer:
                 system_prompt=self.SYSTEM_PROMPT,
             )
 
-            steps = self._parse_response(response.text)
+            # ok+error / truncated / unknown finish is not a
+            # usable decomposition (missing finish is pinned ok).
+            _finish = getattr(response, "finish_reason", None)
+            from friday.planner._constraints import explicit_failure
+            if explicit_failure(response) or (
+                    isinstance(_finish, str) and _finish
+                    and _finish not in ("stop", "end_turn",
+                                        "stop_sequence")):
+                raise RuntimeError("model response incomplete/error")
+            steps = self._parse_response(
+                response.text if isinstance(
+                    getattr(response, "text", None), str) else "")
             if steps:
+                truncated = getattr(self, "_parse_truncated", False)
                 return DecompositionResult(
                     goal=goal,
                     steps=steps,
-                    reasoning=f"LLM decomposed into {len(steps)} steps",
+                    reasoning=f"LLM decomposed into {len(steps)} steps"
+                    + (" (truncated; plan incomplete)"
+                       if truncated else ""),
                     from_llm=True,
+                    incomplete=truncated is True,
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            self.last_llm_error = type(exc).__name__
 
-        return self._fallback_decompose(goal)
+        result = self._fallback_decompose(goal)
+        result.incomplete = True
+        if getattr(self, "last_llm_error", ""):
+            result.reasoning = (
+                f"LLM decomposition failed "
+                f"({self.last_llm_error}); " + result.reasoning)
+        return result
 
-    def decompose_sync(self, goal: str, context: str = "") -> DecompositionResult:
-        """Synchronous wrapper for decompose."""
+    def decompose_sync(self, goal: str, context: str = "",
+                       timeout_s: float = 45.0) -> DecompositionResult:
+        """Synchronous wrapper for decompose, hard-bounded.
+
+        Previously the no-loop path had no timeout at all and
+        the running-loop path used ``with ThreadPoolExecutor``
+        whose shutdown(wait=True) re-blocked past the 45s
+        result timeout until the model call finished. Both
+        paths now share the bounded worker; a timeout degrades
+        to the honest fallback decomposition."""
+        from friday.bounded_async import run_async_bounded
         try:
-            loop = asyncio.get_running_loop()
-            with concurrent.futures.ThreadPoolExecutor() as pool:
-                future = pool.submit(asyncio.run, self.decompose(goal, context))
-                return future.result(timeout=45)
-        except RuntimeError:
-            return asyncio.run(self.decompose(goal, context))
+            return run_async_bounded(
+                lambda: self.decompose(goal, context),
+                timeout=timeout_s)
+        except TimeoutError:
+            self.last_llm_error = "TimeoutError"
+            result = self._fallback_decompose(goal)
+            # Same honesty as the async fallback: a timed-out
+            # decomposition is not a complete plan.
+            result.incomplete = True
+            result.reasoning = (
+                "LLM decomposition timed out; " + result.reasoning)
+            return result
+
+    # Capabilities that act on a named target; an empty target is
+    # malformed output, not a step to improvise at execution time.
+    _TARGET_REQUIRED = {
+        "open_application", "navigate_url", "read_file", "search_web",
+        "extract_web_content", "generate_text", "create_file",
+        "edit_file", "move_file", "delete_file", "create_document",
+        "send_message", "send_email", "click_element", "type_text",
+        "run_command", "download_file", "upload_file",
+        "operate_website",
+    }
+    _CONSEQUENTIAL = {
+        "send_message", "send_email", "delete_file", "move_file",
+        "run_command", "upload_file", "operate_website",
+    }
 
     def _parse_response(self, text: str) -> List[DecomposedStep]:
-        """Parse LLM JSON response into steps."""
+        """Parse LLM JSON response into steps.
+
+        Unknown capabilities are dropped, never reinterpreted as
+        OPEN_APPLICATION (an invented tool must not become an app
+        launch). Non-string fields, empty targets, secret-bearing
+        steps and duplicate consequential steps are dropped too."""
+        from friday.planner._constraints import as_text
+        from friday.secrets_text import contains_secret
+        self._parse_truncated = False
+        if not isinstance(text, str) or len(text) > 200_000:
+            self._parse_truncated = True
+            return []
         try:
-            # Find JSON array in response
             start = text.find("[")
             end = text.rfind("]") + 1
             if start < 0 or end <= start:
                 return []
-
             data = json.loads(text[start:end])
+            if not isinstance(data, list):
+                return []
             steps = []
+            seen = set()
             for item in data:
                 if not isinstance(item, dict):
+                    self._parse_truncated = True
                     continue
-                cap = item.get("capability", "").upper()
-                # Validate capability exists
+                from friday.planner._constraints import \
+                    explicit_failure
+                if explicit_failure(item):
+                    self._parse_truncated = True
+                    continue
+                _t_raw = item.get("target", "")
+                _d_raw = item.get("description", "")
+                if (isinstance(_t_raw, str) and len(_t_raw) > 2000) or \
+                        (isinstance(_d_raw, str)
+                         and len(_d_raw) > 2000):
+                    # A truncated target/description can name a
+                    # different recipient/message: drop + flag.
+                    self._parse_truncated = True
+                    continue
+                cap_raw = as_text(item.get("capability", ""), 60)
+                target = as_text(_t_raw, 2000)
+                description = as_text(_d_raw, 2000)
+                if cap_raw is None or target is None \
+                        or description is None:
+                    self._parse_truncated = True
+                    continue
+                cap = cap_raw.strip().lower()
                 try:
-                    ToolCapability(cap.lower())
+                    ToolCapability(cap)
                 except ValueError:
-                    cap = "OPEN_APPLICATION"  # fallback
-
+                    # A dropped step means the kept subset is not
+                    # the plan the model proposed.
+                    self._parse_truncated = True
+                    continue
+                target = target.strip()
+                if cap in self._TARGET_REQUIRED and not target:
+                    self._parse_truncated = True
+                    continue
+                if contains_secret(target) or contains_secret(description):
+                    self._parse_truncated = True
+                    continue
+                key = (cap, target.lower())
+                exact_key = (cap, target.lower(),
+                             description.strip().lower())
+                if exact_key in seen:
+                    # An exact duplicate step (any capability,
+                    # e.g. create_file twice) is duplicate work.
+                    self._parse_truncated = True
+                    continue
+                if key in seen and cap in self._CONSEQUENTIAL:
+                    # Never double-send/delete/run, but a second
+                    # distinct message to the same target was
+                    # dropped: the kept plan is incomplete.
+                    self._parse_truncated = True
+                    continue
+                seen.add(key)
+                seen.add(exact_key)
+                if len(steps) >= 16:
+                    self._parse_truncated = True
+                    break
                 steps.append(DecomposedStep(
-                    capability=cap.lower(),
-                    target=item.get("target", ""),
-                    description=item.get("description", ""),
-                ))
-
-            return steps if steps else []
+                    capability=cap, target=target,
+                    description=description.strip()))
+            return steps
         except (json.JSONDecodeError, ValueError):
             return []
 
     def _fallback_decompose(self, goal: str) -> DecompositionResult:
-        """Fallback when LLM is unavailable — minimal generic decomposition."""
+        """Fallback when LLM is unavailable — minimal generic decomposition.
+
+        The fallback is only honest for information goals. Searching
+        the verbatim goal for a send/delete/run goal (or one carrying
+        a secret) would leak the goal to a search engine and still
+        not do the task, so those get a verify-only plan that says
+        decomposition was unavailable instead of pretending."""
+        from friday.planner._constraints import (
+            bounded_goal, categories_in, positive_text)
+        from friday.planner.query_extractor import extract_search_query
+        from friday.secrets_text import contains_secret
+        goal = bounded_goal(goal, 4000)
+        positive = positive_text(goal)
+        cats = categories_in(positive)
+        if contains_secret(goal) or cats & {
+                "communicate", "delete", "payment", "run", "post",
+                "call"}:
+            return DecompositionResult(
+                goal=goal,
+                steps=[DecomposedStep(
+                    capability="verify_result", target="goal",
+                    description="Verify goal progress")],
+                reasoning="Fallback decomposition (LLM unavailable); "
+                          "goal needs model decomposition, not search",
+                from_llm=False)
+        query = extract_search_query(positive) or "goal"
         return DecompositionResult(
             goal=goal,
             steps=[
                 DecomposedStep(
-                    capability="search_web",
-                    target=goal,
-                    description=f"Search for information about: {goal}",
-                ),
+                    capability="search_web", target=query,
+                    description=f"Search for information about: {query}"),
                 DecomposedStep(
                     capability="extract_web_content",
                     target="search results",
-                    description="Read and extract relevant information",
-                ),
+                    description="Read and extract relevant information"),
                 DecomposedStep(
-                    capability="verify_result",
-                    target=goal,
-                    description="Verify goal progress",
-                ),
+                    capability="verify_result", target="goal",
+                    description="Verify goal progress"),
             ],
             reasoning="Fallback decomposition (LLM unavailable)",
             from_llm=False,

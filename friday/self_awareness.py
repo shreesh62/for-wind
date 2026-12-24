@@ -9,9 +9,10 @@ cannot do are said plainly with the nearest real alternative.
 """
 from __future__ import annotations
 
+import math
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -39,7 +40,9 @@ CAPABILITIES: List[Dict[str, str]] = [
      "needs": "voice_listening toggle + voice models installed"},
     {"id": "models", "can": "Think with free-tier/local models, "
      "routed per task with privacy and quota rules",
-     "needs": "a provider key pasted in Settings, or a local model"},
+     "needs": "a free provider key tested green in the Model "
+     "providers section, or a detected local chat model "
+     "(embedding/reranker-only does not count)"},
     {"id": "escalation", "can": "Hand off to a big AI via its "
      "sanctioned CLI only when own models realistically cannot",
      "needs": "vendor CLI installed/signed in; never secret data"},
@@ -61,7 +64,8 @@ LIMITS: List[str] = [
     "capped standing rule.",
     "Secret data never leaves this machine: no cloud model, no "
     "big-AI escalation.",
-    "With no model key and no local model I can still answer from "
+    "With no green cloud key and no detected local chat "
+    "model I can still answer from "
     "memory/profile and run known routines, but I cannot reason "
     "about novel tasks.",
     "While the laptop is off, only queued prepare/research work "
@@ -71,14 +75,19 @@ LIMITS: List[str] = [
 ]
 
 _ANSWER_PATTERNS = [
-    (r"^(hi|hello|hey|namaste|yo)\b", "greeting"),
+    (r"^(hi|hello|hey|namaste|नमस्ते|yo|good (morning|afternoon|evening|"
+     r"night)|suprabhat|shubh (prabhat|ratri)|bye|alvida|"
+     r"see you)( jarvis| bhai| dost| yaar)?[!. ]*$", "greeting"),
     (r"who are you|what are you|your name|tum kaun ho|तुम कौन हो|"
      r"aap kaun ho|आप कौन हो|tu kon aahes|tu kon ahes|"
      r"तू कोण आहेस|tumhi kon aahat|तुम्ही कोण आहात|"
-     r"are you (jarvis|friday|self.?aware|alive|conscious)",
+     r"are you (jarvis|friday|self.?aware|alive|conscious)|"
+     r"tumhe kisne banaya|who (made|created|built) you|"
+     r"kisne banaya (tumhe|tujhe)",
      "identity"),
     (r"what can you do|what do you do|your (capabilities|abilities|"
-     r"powers|features)|help me$|^help$|tum kya kar sakte ho|"
+     r"powers|features)|help me$|^help$|madad karo$|"
+     r"tum kya( kya)? kar sakte ho|"
      r"तुम क्या कर सकते हो|tu kay karu shaktos|तू काय करू शकतोस",
      "capabilities"),
     (r"what (can'?t|cannot) you do|your limits|limitations", "limits"),
@@ -91,8 +100,11 @@ _ANSWER_PATTERNS = [
     (r"what do you (remember|know) about me|my name|who am i",
      "memory_self"),
     (r"how are you|how do you feel|kaise ho|कैसे हो|"
+     r"kya kar rahe ho|what are you doing|"
      r"kasa aahes|कसा आहेस", "status"),
-    (r"thank(s| you)", "thanks"),
+    (r"^(thank(s| you)|shukriya|dhanyavaad|dhanyavad|"
+     r"धन्यवाद|शुक्रिया|bahut shukriya|thanks a lot)"
+     r"( jarvis| bhai| dost| yaar| so much)?[!. ]*$", "thanks"),
 ]
 _ACT_HINTS = re.compile(
     r"\b(open|close|send|email|message|book|buy|pay|download|"
@@ -119,9 +131,61 @@ class Decision:
     answer: str = ""
     reason: str = ""
 
+    def __post_init__(self) -> None:
+        # Unknown mode is clarify, never a fabricated act/answer;
+        # text fields are redacted/bounded so repr/to_dict leak
+        # no secret riding in a decision.
+        if self.mode not in ("answer", "act", "clarify"):
+            self.mode = "clarify"
+        for name, limit in (("intent", 100), ("answer", 4000),
+                            ("reason", 1000)):
+            value = getattr(self, name)
+            if not isinstance(value, str):
+                value = ""
+            try:
+                from friday.secrets_text import redact
+                value = redact(value)[:limit]
+            except Exception:  # noqa: BLE001
+                value = "[withheld]"
+            setattr(self, name, value)
+
     def to_dict(self) -> dict:
-        return {"mode": self.mode, "intent": self.intent,
-                "answer": self.answer, "reason": self.reason}
+        # Re-sanitise: fields are mutable after construction.
+        clean = Decision(self.mode, self.intent, self.answer, self.reason)
+        return {"mode": clean.mode, "intent": clean.intent,
+                "answer": clean.answer, "reason": clean.reason}
+
+
+def _clean_wiring_key(key: str) -> str:
+    """Wiring keys: overlong/secret keys hash, never truncate into
+    an alias that overwrites a different wiring fact."""
+    try:
+        from friday.secrets_text import redact
+        clean = redact(key)
+    except Exception:  # noqa: BLE001
+        clean = ""
+    if len(key) <= 50 and clean == key:
+        return key
+    import hashlib
+    return "id-sha256:" + hashlib.sha256(
+        key.encode("utf-8")).hexdigest()[:32]
+
+
+def _clean_wiring_value(value: Any) -> Any:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        # A huge int is corrupt wiring, not a JSON-safe fact.
+        return value if value.bit_length() <= 127 else None
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str) and len(value) <= 100:
+        try:
+            from friday.secrets_text import redact
+            return redact(value)[:100]
+        except Exception:  # noqa: BLE001
+            return None
+    return None
 
 
 def capability_registry(profile: Any = None,
@@ -131,38 +195,80 @@ def capability_registry(profile: Any = None,
     """Derived from actual wiring when provided: unavailable
     capabilities are marked ready=False with the exact gap."""
     toggles = {}
+    toggles_error = ""
+    profile_supplied = profile is not None
     if profile is not None:
         try:
             from friday.profile.model import TOGGLES
-            toggles = {k: bool(profile.is_enabled(k)) for k in TOGGLES}
-        except Exception:
+            toggles = {k: profile.is_enabled(k) is True for k in TOGGLES}
+        except Exception as exc:
             toggles = {}
-    providers = router_providers or []
-    keyed = [p.get("id") for p in providers
-             if (p.get("key") or {}).get("saved")
-             or (p.get("key") or {}).get("state") == "local"]
-    wiring = wiring or {}
+            toggles_error = type(exc).__name__
+    providers = router_providers if isinstance(
+        router_providers, list) else []
+    # Keyed CHAT providers only: a seeded state="local", an
+    # unprobed local endpoint, or an embed/rerank-only local
+    # model is not a ready chat model.
+    from friday.router.providers import row_keyed_chat
+    def _clean_name(value):
+        try:
+            from friday.secrets_text import redact
+            return redact(str(value or "")[:4000])[:50]
+        except Exception:  # noqa: BLE001
+            return "[withheld]"
+
+    # Duplicate provider rows are one provider, counted once.
+    keyed = list(dict.fromkeys(
+        _clean_name(p.get("id")) for p in providers[:100]
+        if isinstance(p, dict) and row_keyed_chat(p)
+        and not p.get("config_error")
+        and (p.get("key") if isinstance(p.get("key"), dict)
+             else {}).get("state") != "not_ready"
+        and p.get("id")))
+    wiring = wiring if isinstance(wiring, dict) else {}
+    surface_attached = surface_attached is True
+    # A supplied profile with its toggle off (or unreadable)
+    # is not ready, surface or not; no profile supplied keeps
+    # the wiring-only reading.
+    def _toggle_ready(name):
+        return not profile_supplied or (
+            not toggles_error and toggles.get(name) is True)
+
     ready_map = {
-        "browser": surface_attached,
-        "desktop": surface_attached,
-        "memory": True,
-        "schedule": True,
-        "voice": bool(wiring.get("voice_ready")),
+        "browser": surface_attached and _toggle_ready("browser"),
+        "desktop": surface_attached
+        and _toggle_ready("system_control"),
+        "signin": surface_attached and _toggle_ready("browser"),
+        # Memory is local by design (needs nothing): missing
+        # wiring keeps it ready, but a present corrupt/False
+        # value is not ready.
+        "memory": "memory_ready" not in wiring
+        or wiring.get("memory_ready") is True,
+        "schedule": wiring.get("schedule_ready") is True
+        or toggles.get("proactive_scheduled") is True,
+        "voice": wiring.get("voice_ready") is True,
         "models": bool(keyed),
-        "escalation": wiring.get("escalation_lane") is not None,
-        "self_repair": bool(wiring.get("repair", True)),
+        "escalation": wiring.get("escalation_lane") is True or
+        wiring.get("escalation_lane") in (
+            "cli", "gui", "background", "sanctioned CLI handoff"),
+        "self_repair": wiring.get("repair") is True,
         "background": surface_attached,
-        "cloud_queue": bool(wiring.get("cloud_configured")),
+        "cloud_queue": wiring.get("cloud_configured") is True,
     }
     capabilities = [{**c, "ready": ready_map.get(c["id"], False)}
                     for c in CAPABILITIES]
     return {
-        "assistant": getattr(profile, "assistant_name", "Jarvis"),
-        "user": getattr(profile, "user_name", ""),
+        "assistant": _clean_name(getattr(
+            profile, "assistant_name", "Jarvis") or "Jarvis"),
+        "user": _clean_name(getattr(profile, "user_name", "")),
         "capabilities": capabilities,
-        "wiring": wiring,
-        "limits": LIMITS,
+        "wiring": {_clean_wiring_key(k): _clean_wiring_value(v)
+                   for k, v in list(wiring.items())[:20]
+                   if isinstance(k, str)
+                   and _clean_wiring_value(v) is not None},
+        "limits": list(LIMITS),
         "toggles": toggles,
+        "toggles_error": toggles_error,
         "surface_attached": surface_attached,
         "model_providers_ready": keyed,
         "honest_state": (
@@ -179,7 +285,7 @@ def decide(text: str, *, profile: Any = None, memory: Any = None,
     """Speak vs act. Answering is the default for questions about
     JARVIS itself, time, greetings and memory; acting is for tasks
     that change or fetch something on the laptop/web."""
-    raw = (text or "").strip()
+    raw = text.strip()[:4000] if isinstance(text, str) else ""
     # Keep the question mark: stripping it first made the
     # general-question branch below dead code, so every
     # question without a canned pattern became a laptop task.
@@ -189,8 +295,23 @@ def decide(text: str, *, profile: Any = None, memory: Any = None,
     if not low:
         return Decision("clarify", "empty", "",
                         "empty command: nothing to answer or do")
-    name = getattr(profile, "assistant_name", "Jarvis") or "Jarvis"
-    user = getattr(profile, "user_name", "") or ""
+    # Profile names ride into spoken/displayed answers:
+    # redact like every other name surface.
+    def _safe_name(value, fallback=""):
+        try:
+            from friday.secrets_text import redact
+            return redact(str(value or "")[:4000])[:50] \
+                or fallback
+        except Exception:  # noqa: BLE001
+            return fallback
+    name = _safe_name(
+        getattr(profile, "assistant_name", "Jarvis"), "Jarvis")
+    user = _safe_name(getattr(profile, "user_name", ""))
+    # An explicit laptop action wins over a greeting/thanks/identity
+    # phrase riding along in the same command ("thanks, open chrome").
+    if _ACT_HINTS.search(low):
+        return Decision("act", "task", "",
+                        "explicit laptop action in command")
     for pattern, intent in _ANSWER_PATTERNS:
         if re.search(pattern, low):
             return Decision(
@@ -229,24 +350,46 @@ def _answer(intent, name, user, profile, memory, providers,
         return "\n".join(lines)
     if intent == "limits":
         return "\n".join("- " + item for item in LIMITS)
+    try:
+        now_value = float(now) if now is not None else None
+    except (TypeError, ValueError, OverflowError):
+        now_value = None
+    stamp = now_value if isinstance(now, (int, float)) \
+        and not isinstance(now, bool) and now_value is not None \
+        and math.isfinite(now_value) \
+        and 0 < now_value < 4102444800 else time.time()
     if intent == "time":
-        dt = datetime.fromtimestamp(now or time.time())
+        dt = datetime.fromtimestamp(stamp)
         return dt.strftime("It's %I:%M %p.")
     if intent == "date":
-        dt = datetime.fromtimestamp(now or time.time())
+        dt = datetime.fromtimestamp(stamp)
         return dt.strftime("Today is %A, %d %B %Y.")
     if intent == "memory_self":
         facts: List[str] = []
+        facts_error = ""
         if memory is not None:
             try:
-                facts = [i["text"] for i in
-                         memory.list_items("fact", limit=10)]
-            except Exception:
                 facts = []
+                for item in list(memory.list_items(
+                        "fact", limit=10))[:10]:
+                    if isinstance(item, dict) and isinstance(
+                            item.get("text"), str):
+                        try:
+                            from friday.secrets_text import redact
+                            facts.append(redact(item["text"])[:200])
+                        except Exception:  # noqa: BLE001
+                            pass
+            except Exception as exc:
+                facts = []
+                facts_error = type(exc).__name__
         who = (f"You're {user}. " if user and user != "default"
                else "")
         if facts:
             return who + "Here's what I remember: " + "; ".join(facts)
+        if facts_error:
+            return (who + "I could not read my stored facts "
+                    f"just now ({facts_error}), so I do not "
+                    "know whether any are saved.")
         return (who + "I don't have stored facts about you yet. "
                 "Tell me something to remember, or import your "
                 "memory from another AI in the panel.")

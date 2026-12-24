@@ -15,9 +15,11 @@ then the tools handle which environment to use.
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 
 class ToolCapability(str, Enum):
@@ -87,16 +89,29 @@ class Tool:
     """
 
     name: str
-    description: str
-    capabilities: List[ToolCapability]
-    handler: Optional[Callable] = None  # async callable(params) -> ActionResult
+    # Description/requires are free text a registrant may have
+    # pasted a credential into: never in repr/log output.
+    description: str = field(repr=False)
+    capabilities: List[ToolCapability] = field(repr=True)
+    handler: Optional[Callable] = field(
+        default=None, repr=False)  # async callable(params) -> ActionResult
     environment: str = "any"  # browser, desktop, filesystem, system, any
-    requires: List[str] = field(default_factory=list)  # what must be true to use this
+    requires: List[str] = field(
+        default_factory=list, repr=False)  # what must be true to use this
     priority: int = 5  # Higher = preferred when multiple tools have same capability
 
     @property
     def capability_names(self) -> List[str]:
-        return [c.value for c in self.capabilities]
+        # A tool mutated after registration must not crash the
+        # planner's capability listing.
+        caps = self.capabilities
+        if not isinstance(caps, (list, tuple)) \
+                or len(caps) > 32 or any(
+                    not isinstance(c, ToolCapability) for c in caps):
+            # Overflow/invalid entries are unknown, not a clean
+            # truncated capability list.
+            return []
+        return list(dict.fromkeys(c.value for c in caps))
 
 
 class ToolRegistry:
@@ -119,16 +134,196 @@ class ToolRegistry:
         # Returns: [browser_read_page]
     """
 
+    MAX_TOOLS = 1000
+
     def __init__(self) -> None:
         self._tools: Dict[str, Tool] = {}
+        # Validated snapshot per tool: identity is preserved
+        # (callers hold the registered object), but a mutation
+        # after registration is restored on every read, so it
+        # cannot rewrite what was reviewed at the boundary.
+        self._snapshots: Dict[str, tuple] = {}
+
+    @staticmethod
+    def _validate(tool: Tool) -> None:
+        # Registration is the trust boundary: a malformed or
+        # hijacking tool must fail here, not crash/fabricate
+        # later in the planner (NaN priority, string
+        # capabilities, non-callable handler, unbounded text).
+        # Validation computes into locals and only assigns on
+        # success, so a refused registration does not mutate
+        # the caller's tool.
+        if not isinstance(tool, Tool):
+            raise TypeError("register expects a Tool")
+        def _text(value, field_name, limit, *, allow_empty=False):
+            if not isinstance(value, str) or len(value) > limit \
+                    or any(ord(c) < 32 or ord(c) == 127
+                           or unicodedata.category(c) == "Cf"
+                           or 0xD800 <= ord(c) <= 0xDFFF
+                           for c in value) \
+                    or (not allow_empty and not value.strip()):
+                raise ValueError(f"tool {field_name} is malformed")
+            return value.strip()
+        name = _text(tool.name, "name", 128)
+        if not re.fullmatch(
+                r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*", name):
+            # Tool names are planner identifiers: a homoglyph
+            # spelling (file.delet + Cyrillic e) must not shadow
+            # the reviewed tool it renders as, and a secret-shaped
+            # name must not echo into listings/reprs.
+            raise ValueError("tool name must be an ASCII identifier")
+        description = _text(tool.description, "description", 2000,
+                            allow_empty=True)
+        environment = _text(
+            tool.environment, "environment", 64).lower()
+        if not re.fullmatch(
+                r"[a-z0-9]+(?:[._-][a-z0-9]+)*", environment):
+            # Environment is an identifier echoed in reprs: a
+            # secret-shaped or homoglyph spelling must not ride
+            # into listings or shadow a reviewed environment.
+            raise ValueError(
+                "tool environment must be an ASCII identifier")
+        if not isinstance(tool.capabilities, (list, tuple)) \
+                or not 1 <= len(tool.capabilities) <= 32 \
+                or any(not isinstance(c, ToolCapability)
+                       for c in tool.capabilities):
+            raise ValueError(
+                "tool capabilities must be 1..32 ToolCapability "
+                "values")
+        capabilities = list(dict.fromkeys(tool.capabilities))
+        if tool.handler is not None and not callable(tool.handler):
+            raise ValueError("tool handler must be callable or None")
+        if not isinstance(tool.requires, (list, tuple)) \
+                or len(tool.requires) > 32:
+            raise ValueError("tool requires must be a bounded list")
+        requires = list(dict.fromkeys(
+            _text(r, "requires entry", 128) for r in tool.requires))
+        if isinstance(tool.priority, bool) \
+                or not isinstance(tool.priority, int) \
+                or not -100 <= tool.priority <= 100:
+            raise ValueError(
+                "tool priority must be an int in -100..100")
+        tool.name = name
+        tool.description = description
+        tool.environment = environment
+        tool.capabilities = capabilities
+        tool.requires = requires
 
     def register(self, tool: Tool) -> None:
-        """Register a tool."""
-        self._tools[tool.name] = tool
+        """Register a tool.
 
-    def unregister(self, name: str) -> None:
-        """Remove a tool."""
-        self._tools.pop(name, None)
+        Re-registering the identical tool is an idempotent
+        no-op; a different tool under an existing name is a
+        hijack and is refused, never a silent overwrite.
+        """
+        self._validate(tool)
+        # Tool names are identifiers: "File.Delete" must not
+        # shadow "file.delete" as a second registration.
+        key = tool.name.casefold()
+        if not isinstance(self._tools, dict):
+            self._tools = {}
+        if not isinstance(self._snapshots, dict):
+            self._snapshots = {}
+        existing = self._tools.get(key)
+        if existing is not None and (
+                not isinstance(existing, Tool)
+                or self._restore(key, existing) is None):
+            # Corrupt prior entry is not a registration to
+            # hijack or preserve; it is dropped, then the new
+            # validated tool registers cleanly.
+            self._tools.pop(key, None)
+            self._snapshots.pop(key, None)
+            existing = None
+        if existing is not None:
+            if existing is tool or (
+                    existing.description == tool.description
+                    and existing.capabilities == tool.capabilities
+                    and existing.handler is tool.handler
+                    and existing.environment == tool.environment
+                    and existing.requires == tool.requires
+                    and existing.priority == tool.priority):
+                return
+            raise ValueError(
+                f"duplicate tool registration refused: "
+                f"{tool.name} already registered")
+        cap = self.MAX_TOOLS if isinstance(self.MAX_TOOLS, int) \
+            and not isinstance(self.MAX_TOOLS, bool) \
+            and 1 <= self.MAX_TOOLS <= 10000 else 1000
+        if len(self._tools) >= cap:
+            raise ValueError("tool registry is full")
+        self._tools[key] = tool
+        self._snapshots[key] = (
+            tool.name, tool.description, tuple(tool.capabilities),
+            tool.handler, tool.environment, tuple(tool.requires),
+            tool.priority)
+
+    def _restore(self, key: str, tool: Tool):
+        """Restored tool, or None when the snapshot is corrupt:
+        a mutated snapshot must not crash the planner or
+        resurrect an unreviewed registration."""
+        if not isinstance(self._snapshots, dict):
+            return None
+        snap = self._snapshots.get(key)
+        if snap is None:
+            return None
+        if not isinstance(snap, (list, tuple)) or len(snap) != 7:
+            return None
+        (name, description, caps, handler,
+         environment, requires, priority) = snap
+        if not isinstance(name, str) \
+                or name.casefold() != key \
+                or not isinstance(description, str) \
+                or not isinstance(caps, (list, tuple)) \
+                or not 1 <= len(caps) <= 32 \
+                or any(not isinstance(c, ToolCapability)
+                       for c in caps) \
+                or (handler is not None and not callable(handler)) \
+                or not isinstance(environment, str) \
+                or not isinstance(requires, (list, tuple)) \
+                or len(requires) > 32 \
+                or any(not isinstance(r, str) for r in requires) \
+                or isinstance(priority, bool) \
+                or not isinstance(priority, int) \
+                or not -100 <= priority <= 100:
+            return None
+        # Content, not just shape: a mutated snapshot carrying
+        # an unbounded/secret-shaped description, environment
+        # or requires entry is unreviewed, never restored.
+        probe = Tool(name, description, list(caps), handler,
+                     environment, list(requires), priority)
+        try:
+            self._validate(probe)
+        except (TypeError, ValueError):
+            return None
+        (tool.name, tool.description, tool.handler,
+         tool.environment, tool.priority) = (
+            probe.name, probe.description, probe.handler,
+            probe.environment, probe.priority)
+        tool.capabilities = list(probe.capabilities)
+        tool.requires = list(probe.requires)
+        return tool
+
+    def _restore_all(self) -> None:
+        if not isinstance(self._tools, dict):
+            self._tools = {}
+            return
+        for key, tool in list(self._tools.items()):
+            if not isinstance(tool, Tool) \
+                    or self._restore(key, tool) is None:
+                # Corrupt entry/snapshot: drop it rather than
+                # listing a tool nobody reviewed.
+                self._tools.pop(key, None)
+
+    def unregister(self, name: str) -> bool:
+        """Remove a tool; True iff one was actually removed."""
+        if isinstance(name, str) and len(name) <= 200 \
+                and name.strip().isascii() \
+                and isinstance(self._tools, dict) \
+                and isinstance(self._snapshots, dict):
+            key = name.strip().casefold()
+            self._snapshots.pop(key, None)
+            return self._tools.pop(key, None) is not None
+        return False
 
     def find_tools(
         self,
@@ -144,34 +339,81 @@ class ToolRegistry:
         Returns:
             Tools sorted by priority (highest first)
         """
+        # Unknown capability/environment spellings fail closed:
+        # a string that merely equals an enum value is not a
+        # capability the planner proved.
+        if not isinstance(capability, ToolCapability):
+            return []
+        if environment is not None:
+            if not isinstance(environment, str) \
+                    or not environment.strip() \
+                    or len(environment) > 64:
+                return []
+            environment = environment.strip().lower()
+            if environment == "any":
+                environment = None
+        self._restore_all()
         matches = []
         for tool in self._tools.values():
-            if capability in tool.capabilities:
-                if environment and tool.environment not in (environment, "any"):
+            if not isinstance(tool, Tool):
+                continue
+            caps = tool.capabilities
+            if isinstance(caps, (list, tuple)) \
+                    and capability in caps[:32]:
+                tool_env = tool.environment.strip().lower() \
+                    if isinstance(tool.environment, str) \
+                    and len(tool.environment) <= 64 else ""
+                if environment and tool_env not in (
+                        environment, "any"):
                     continue
                 matches.append(tool)
-        matches.sort(key=lambda t: t.priority, reverse=True)
+        def _priority(tool):
+            value = tool.priority
+            return value if isinstance(value, int) \
+                and not isinstance(value, bool) \
+                and -100 <= value <= 100 else -10 ** 9
+        matches.sort(key=_priority, reverse=True)
         return matches
 
     def find_by_name(self, name: str) -> Optional[Tool]:
         """Find a tool by name."""
-        return self._tools.get(name)
+        # ASCII only: casefold maps ligatures/long-s/Kelvin
+        # spellings onto a registered name they are not.
+        if not isinstance(name, str) or len(name) > 200 \
+                or not name.strip().isascii() \
+                or not isinstance(self._tools, dict):
+            return None
+        key = name.strip().casefold()
+        tool = self._tools.get(key)
+        return self._restore(key, tool) if isinstance(
+            tool, Tool) else None
 
     def list_all(self) -> List[Tool]:
         """List all registered tools."""
-        return list(self._tools.values())
+        self._restore_all()
+        return [t for t in self._tools.values()
+                if isinstance(t, Tool)]
 
     def list_capabilities(self) -> Dict[str, List[str]]:
         """Map each capability to the tools that provide it."""
+        self._restore_all()
         cap_map: Dict[str, List[str]] = {}
         for tool in self._tools.values():
-            for cap in tool.capabilities:
-                cap_map.setdefault(cap.value, []).append(tool.name)
+            if not isinstance(tool, Tool) \
+                    or not isinstance(tool.name, str) \
+                    or not tool.name.strip() or len(tool.name) > 128:
+                continue
+            for cap_name in tool.capability_names:
+                cap_map.setdefault(cap_name, []).append(tool.name)
         return cap_map
 
     @property
     def tool_count(self) -> int:
-        return len(self._tools)
+        if not isinstance(self._tools, dict):
+            return 0
+        self._restore_all()
+        return sum(1 for t in self._tools.values()
+                   if isinstance(t, Tool))
 
 
 def build_default_registry() -> ToolRegistry:

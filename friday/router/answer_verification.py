@@ -18,6 +18,7 @@ stated is treated as a leak and removed.
 """
 from __future__ import annotations
 
+import logging
 import math
 import re
 from dataclasses import dataclass, field
@@ -29,26 +30,45 @@ _NUM = r"-?\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|-?\d+(?:\.\d+)?"
 _AMOUNT_RE = re.compile(
     r"(?P<num>" + _NUM + r")\s*(?P<mult>k|lakh|lac|crore)?\b",
     re.IGNORECASE)
+logger = logging.getLogger(__name__)
+
 _MULT = {"k": Decimal(1000), "lakh": Decimal(100000),
          "lac": Decimal(100000), "crore": Decimal(10000000)}
 
 
 def parse_number(raw: str) -> Optional[Decimal]:
-    try:
-        return Decimal(raw.replace(",", ""))
-    except (InvalidOperation, AttributeError):
+    if not isinstance(raw, str) or len(raw) > 40:
+        # Huge digit strings are a Decimal DoS / int-string
+        # conversion crash, not a money figure.
         return None
+    try:
+        value = Decimal(raw.replace(",", ""))
+    except (InvalidOperation, AttributeError, ValueError):
+        return None
+    if not value.is_finite():
+        return None
+    # 1e999 / 1e-999 are finite Decimals whose formatting
+    # expands to a thousand-digit string: bound magnitude.
+    if value and not -6 <= value.adjusted() <= 18:
+        return None
+    return value
 
 
 def _amounts(text: str) -> List[Tuple[Decimal, int, int]]:
     out = []
-    for m in _AMOUNT_RE.finditer(text or ""):
+    if not isinstance(text, str):
+        return out
+    for m in _AMOUNT_RE.finditer(text[:50000]):
+        if len(out) >= 500:
+            break
         value = parse_number(m.group("num"))
         if value is None:
             continue
         mult = _MULT.get((m.group("mult") or "").lower())
         if mult:
             value *= mult
+        if value and not -6 <= value.adjusted() <= 18:
+            continue  # multiplier must not mint an absurd fact
         out.append((value, m.start(), m.end()))
     return out
 
@@ -58,6 +78,9 @@ def numbers_in(text: str) -> List[Decimal]:
 
 
 def _fmt(value: Decimal) -> str:
+    if not isinstance(value, Decimal) or not value.is_finite() \
+            or (value and abs(value.adjusted()) > 18):
+        return "0"
     if value == value.to_integral_value():
         return f"{int(value):,}"
     return f"{value:,.2f}"
@@ -86,6 +109,38 @@ def _labelled(text: str, labels: Sequence[str],
     return best[1] if best else None
 
 
+def _labelled_all(text: str, labels: Sequence[str],
+                  window: int = 48) -> List[Decimal]:
+    """Every distinct labelled claim, not only the nearest:
+    'total 1,100. Actually total 9,999' contains a wrong
+    claim the first-match check used to wave through."""
+    low = (text or "").lower()
+    amounts = _amounts(text)
+    claimed: List[Decimal] = []
+    seen_spans = set()
+    for label in labels:
+        if not isinstance(label, str) or not label:
+            continue
+        pattern = (re.escape(label) if not label[0].isalnum()
+                   else r"\b" + re.escape(label) + r"\b")
+        for m in re.finditer(pattern, low):
+            best = None
+            for value, start, end in amounts:
+                if m.end() <= start <= m.end() + window:
+                    dist = start - m.end()
+                elif m.start() - window <= end <= m.start():
+                    dist = window + (m.start() - end)
+                else:
+                    continue
+                if best is None or dist < best[0]:
+                    best = (dist, value, start, end)
+            if best is not None \
+                    and (best[2], best[3]) not in seen_spans:
+                seen_spans.add((best[2], best[3]))
+                claimed.append(best[1])
+    return claimed
+
+
 @dataclass
 class Solution:
     kind: str
@@ -94,6 +149,29 @@ class Solution:
     rendered: str
     # fact -> labels a model might use for it in prose
     labels: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
+
+    def __post_init__(self):
+        self.kind = self.kind[:64] if isinstance(self.kind, str) else ""
+        facts = {}
+        if isinstance(self.facts, dict):
+            for k, v in list(self.facts.items())[:64]:
+                if isinstance(k, str) and isinstance(v, Decimal) \
+                        and v.is_finite() and (not v or -6 <= v.adjusted() <= 18):
+                    facts[k[:64]] = v
+        self.facts = facts
+        self.key_facts = list(dict.fromkeys(
+            k for k in self.key_facts[:64]
+            if isinstance(k, str) and k in facts)) \
+            if isinstance(self.key_facts, (list, tuple)) else []
+        self.rendered = self.rendered[:20000] \
+            if isinstance(self.rendered, str) else ""
+        labels = {}
+        if isinstance(self.labels, dict):
+            for k, v in list(self.labels.items())[:64]:
+                if isinstance(k, str) and isinstance(v, (list, tuple)):
+                    labels[k[:64]] = tuple(
+                        x[:64] for x in v[:8] if isinstance(x, str) and x)
+        self.labels = labels
 
 
 @dataclass
@@ -105,6 +183,38 @@ class Verification:
     kind: str = ""
     facts: Dict[str, Decimal] = field(default_factory=dict)
     mismatches: List[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        truncated = isinstance(self.text, str) \
+            and len(self.text) > 100000
+        self.text = self.text[:100000] if isinstance(self.text, str) else ""
+        # Only a real True is verified/checked/corrected. A
+        # truncated text is not verified whole, and verified
+        # + corrected is contradictory (corrected wins).
+        self.checked = self.checked is True
+        self.corrected = self.corrected is True
+        self.verified = self.verified is True and self.checked \
+            and not self.corrected and not truncated
+        self.kind = self.kind[:64] if isinstance(self.kind, str) else ""
+        self.facts = {k[:64]: v for k, v in list(self.facts.items())[:64]
+                      if isinstance(k, str) and isinstance(v, Decimal)
+                      and v.is_finite()
+                      and (not v or -6 <= v.adjusted() <= 18)} \
+            if isinstance(self.facts, dict) else {}
+        from friday.secrets_text import redact as _redact
+        self.kind = _redact(self.kind[:20000])[:64]
+        self.mismatches = list(dict.fromkeys(
+            _redact(m[:20000])[:300] for m in self.mismatches[:32]
+            if isinstance(m, str))) \
+            if isinstance(self.mismatches, (list, tuple)) else []
+
+    def __repr__(self) -> str:
+        return (f"Verification(checked={self.checked is True!r}, "
+                f"verified={self.verified is True!r}, "
+                f"corrected={self.corrected is True!r}, "
+                f"text_len={len(self.text) if isinstance(self.text, str) else 0}, "
+                f"mismatches="
+                f"{len(self.mismatches) if isinstance(self.mismatches, (list, tuple)) else 0})")
 
 
 # ---------------------------------------------------------------- solvers
@@ -155,6 +265,8 @@ def solve_finance(text: str) -> Optional[Solution]:
              + f" = {_fmt(total_expenses)}",
              f"- Left after expenses: {_fmt(left)}"]
     keys = ["total_expenses", "left"]
+    if save_pct is not None and not 0 <= save_pct <= 100:
+        save_pct = None  # >100% of income is a misparse, not a target
     if save_pct is not None:
         savings = (income * save_pct / Decimal(100)).quantize(
             Decimal("0.01"))
@@ -200,6 +312,11 @@ def solve_business(text: str) -> Optional[Solution]:
     units = parse_number(units_match.group(1))
     if not units or units <= 0 or price <= 0:
         return None
+    if variable < 0 or fixed < 0:
+        # Negative costs are a misparse, not economics: they
+        # produced break-even of -6 customers presented as
+        # computed truth. Decline to solve instead.
+        return None
     revenue = price * units
     variable_total = variable * units
     contribution = price - variable
@@ -230,7 +347,8 @@ def solve_business(text: str) -> Optional[Solution]:
     else:
         lines.append("- Break-even: impossible, contribution per "
                      "customer is not positive")
-    if alt_price is not None and alt_price != price:
+    if alt_price is not None and alt_price > 0 \
+            and alt_price != price:
         alt_profit = (alt_price - variable) * units - fixed
         facts["alt_price_profit"] = alt_profit
         lines.append(f"- At price {_fmt(alt_price)}: profit = "
@@ -344,10 +462,13 @@ def solve_quote(text: str) -> Optional[Solution]:
     low = text.lower()
     if not re.search(r"\b(quote|invoice|bill|subtotal)\b", low):
         return None
+    if re.search(r"\b(tax|gst|vat)\b[^\d]{0,12}\d+(?:\.\d+)?"
+                 r"\s*(?:%|percent\b)", low):
+        return None  # percent tax is not a currency amount
     subtotal = _labelled(text, ("subtotal", "sub-total"))
     tax = _labelled(text, ("tax", "gst", "vat"))
-    if subtotal is None or tax is None:
-        return None
+    if subtotal is None or tax is None or subtotal < 0 or tax < 0:
+        return None  # negative tax / tax percent is not a currency tax
     correct = subtotal + tax
     claimed = _labelled(text, ("total",))
     lines = [f"- Subtotal {_fmt(subtotal)} + tax {_fmt(tax)} = "
@@ -364,18 +485,49 @@ def solve_quote(text: str) -> Optional[Solution]:
 
 
 def solve_arithmetic(text: str) -> Optional[Solution]:
+    if not isinstance(text, str) or len(text) > 20000:
+        return None
     low = text.lower()
     if not re.search(r"\b(calculate|what is|how much is|compute|"
                      r"percent of|minus|plus)\b", low) \
             and not re.search(r"\d\s*[+\-*/x]\s*\d", text):
         return None
+    # Chained percent folds right-to-left; fraction-of multiplies.
+    _chain = re.findall(
+        r"(\d+(?:\.\d+)?)\s*(?:%|percent)\s+of\s+", low)
+    _tail = re.search(r"(?:%|percent)\s+of\s+(" + _NUM + r")\s*$",
+                      low.strip(" ?"))
+    if len(_chain) >= 2 and _tail:
+        result = parse_number(_tail.group(1))
+        for pct_s in reversed(_chain):
+            result = parse_number(pct_s) * result / Decimal(100)
+        rendered = " of ".join(
+            [f"{p}%" for p in _chain]
+            + [_fmt(parse_number(_tail.group(1)))])
+        return Solution("arithmetic", {"result": result}, ["result"],
+                        f"Computed: {rendered} = {_fmt(result)}",
+                        labels={"result": ("result", "equals", "=")})
+    _frac = re.search(r"(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)"
+                      r"\s+of\s+(" + _NUM + r")", low)
+    if _frac and parse_number(_frac.group(2)):
+        result = (parse_number(_frac.group(1))
+                  / parse_number(_frac.group(2))
+                  * parse_number(_frac.group(3)))
+        return Solution(
+            "arithmetic", {"result": result}, ["result"],
+            f"Computed: {_frac.group(1)}/{_frac.group(2)} of "
+            f"{_fmt(parse_number(_frac.group(3)))} = {_fmt(result)}",
+            labels={"result": ("result", "equals", "=")})
     pct = re.search(r"(\d+(?:\.\d+)?)\s*(?:%|percent)\s+of\s+("
                     + _NUM + r")", low)
     if pct:
-        result = (parse_number(pct.group(1))
-                  * parse_number(pct.group(2)) / Decimal(100))
+        _pct_value = parse_number(pct.group(1))
+        _base_value = parse_number(pct.group(2))
+        if _pct_value is None or _base_value is None:
+            return None
+        result = (_pct_value * _base_value / Decimal(100))
         rendered = (f"{pct.group(1)}% of "
-                    f"{_fmt(parse_number(pct.group(2)))} = "
+                    f"{_fmt(_base_value)} = "
                     f"{_fmt(result)}")
         return Solution("arithmetic", {"result": result}, ["result"],
                         "Computed: " + rendered,
@@ -388,6 +540,12 @@ def solve_arithmetic(text: str) -> Optional[Solution]:
                   r"-?\d[\d,]*(?:\.\d+)?)+", expr)
     if not m:
         return None
+    # Parentheses/exponents change the value; evaluating the
+    # inner fragment as the whole expression fabricates truth.
+    _before = expr[:m.start()].rstrip()
+    _after = expr[m.end():].lstrip()
+    if _before.endswith("(") or _after.startswith((")", "^", "**")):
+        return None
     tokens = re.findall(r"-?\d[\d,]*(?:\.\d+)?|[+\-*/x]", m.group(0))
     # A leading '-' belongs to the first number only.
     values: List[Decimal] = []
@@ -397,7 +555,8 @@ def solve_arithmetic(text: str) -> Optional[Solution]:
             ops.append("*" if tok == "x" else tok)
         else:
             values.append(parse_number(tok))
-    if len(values) < 2 or len(ops) != len(values) - 1:
+    if len(values) < 2 or len(ops) != len(values) - 1 \
+            or any(v is None for v in values):
         return None
     # * and / before + and - (Decimal throughout).
     stack, pending = [values[0]], []
@@ -421,11 +580,15 @@ def solve_arithmetic(text: str) -> Optional[Solution]:
 
 
 def solve(question: str) -> Optional[Solution]:
+    if not isinstance(question, str) or len(question) > 20000:
+        return None
     for solver in (solve_business, solve_finance, solve_shopping,
                    solve_quote, solve_arithmetic):
         try:
             solution = solver(question or "")
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - try next solver
+            logger.warning("answer solver %s failed: %s",
+                           solver.__name__, type(exc).__name__)
             solution = None
         if solution is not None:
             return solution
@@ -441,15 +604,25 @@ def _budget_leaks(question: str, answer: str) -> List[Decimal]:
     """Budget figures in the answer the question never stated."""
     stated = numbers_in(question)
     leaks = []
+    import unicodedata as _ud
+    answer = "".join(
+        ch for ch in _ud.normalize("NFKC", answer or "")
+        if _ud.category(ch) != "Cf")
     hits = list(re.finditer(
-        r"(?i)\bbudget\b[^0-9]{0,24}(" + _NUM + r")", answer or ""))
+        r"(?i)\bbudget\b[^0-9]{0,24}(" + _NUM + r")"
+        r"\s*(k|lakh|lac|crore)?\b", answer))
     hits += list(re.finditer(
-        r"(?i)(" + _NUM + r")\s*(?:rupees?|rs\.?)?\s*budget\b",
-        answer or ""))
+        r"(?i)(" + _NUM + r")\s*(k|lakh|lac|crore)?\s*"
+        r"(?:rupees?|rs\.?)?\s*budget\b", answer))
     for m in hits:
         value = parse_number(m.group(1))
+        mult = _MULT.get((m.group(2) or "").lower())
+        if value is not None and mult:
+            value *= mult
         if value is not None and not any(
-                _close(value, s) for s in stated):
+                _close(value, s) for s in stated) \
+                and not any(_close(value, leak)
+                            for leak in leaks):
             leaks.append(value)
     return leaks
 
@@ -457,6 +630,14 @@ def _budget_leaks(question: str, answer: str) -> List[Decimal]:
 def verify_answer(question: str, answer: str) -> Verification:
     """Check a model answer; replace it when its figures are wrong,
     incomplete, or carry a leaked budget from another subtask."""
+    if not isinstance(answer, str):
+        answer = ""
+    truncated = len(answer) > 100000
+    answer = answer[:100000]
+    if not isinstance(question, str):
+        question = ""
+    truncated = truncated or len(question) > 20000
+    question = question[:20000]
     solution = solve(question)
     leaks = _budget_leaks(question, answer)
     if solution is None:
@@ -474,37 +655,47 @@ def verify_answer(question: str, answer: str) -> Verification:
                             mismatches=[f"leaked budget {_fmt(leak)}"
                                         for leak in leaks])
     mismatches: List[str] = []
-    answer_numbers = numbers_in(answer)
+    if truncated:
+        mismatches.append("input truncated; figures not verified whole")
+    # Each answer number is evidence for one fact: one
+    # mention of 25,000 cannot verify two distinct facts
+    # that happen to share the value.
+    remaining = list(numbers_in(answer))
     for key in solution.key_facts:
         fact = solution.facts[key]
-        present = any(_close(n, fact) for n in answer_numbers)
-        if not present and fact < 0 and "loss" in answer.lower():
-            present = any(_close(n, -fact) for n in answer_numbers)
+        present = False
+        for index, number in enumerate(remaining):
+            if _close(number, fact) or (
+                    fact < 0 and "loss" in answer.lower()
+                    and _close(number, -fact)):
+                remaining.pop(index)
+                present = True
+                break
         if not present:
             mismatches.append(f"{key}={_fmt(fact)} missing/wrong")
     for key, labels in solution.labels.items():
         if key not in solution.facts:
             continue
-        claimed = _labelled(answer, labels)
-        if claimed is None:
-            continue
-        fact = solution.facts[key]
-        # 'loss of 1,000' is profit -1,000, not a mismatch.
-        if key == "profit" and fact < 0 and _close(claimed, -fact) \
-                and "loss" in answer.lower():
-            continue
-        if key == "profit" and "alt_price_profit" in solution.facts \
-                and _close(claimed,
-                           solution.facts["alt_price_profit"]):
-            continue    # claim is about the alternate price
-        if key == "break_even_customers" and _close(
-                claimed, solution.facts.get("break_even_exact",
-                                            fact)):
-            continue
-        if not _close(claimed, fact):
-            mismatches.append(
-                f"{key}: model said {_fmt(claimed)}, "
-                f"computed {_fmt(fact)}")
+        for claimed in _labelled_all(answer, labels):
+            fact = solution.facts[key]
+            # 'loss of 1,000' is profit -1,000, not a mismatch.
+            if key == "profit" and fact < 0 \
+                    and _close(claimed, -fact) \
+                    and "loss" in answer.lower():
+                continue
+            if key == "profit" \
+                    and "alt_price_profit" in solution.facts \
+                    and _close(claimed,
+                               solution.facts["alt_price_profit"]):
+                continue    # claim is about the alternate price
+            if key == "break_even_customers" and _close(
+                    claimed, solution.facts.get(
+                        "break_even_exact", fact)):
+                continue
+            if not _close(claimed, fact):
+                mismatches.append(
+                    f"{key}: model said {_fmt(claimed)}, "
+                    f"computed {_fmt(fact)}")
     for leak in leaks:
         mismatches.append(f"leaked budget {_fmt(leak)}")
     if not mismatches:
@@ -556,6 +747,15 @@ class Subtask:
     text: str
     domain: Optional[str] = None
 
+    def __post_init__(self):
+        self.text = self.text[:20000] if isinstance(self.text, str) else ""
+        self.domain = self.domain[:64] \
+            if isinstance(self.domain, str) and self.domain else None
+
+    def __repr__(self) -> str:
+        return (f"Subtask(domain={self.domain[:64] if isinstance(self.domain, str) and self.domain.isalpha() else None!r}, "
+                f"text_len={len(self.text) if isinstance(self.text, str) else 0})")
+
 
 def split_subtasks(text: str) -> List[Subtask]:
     """Split an explicitly multi-task prompt into isolated subtasks.
@@ -563,15 +763,40 @@ def split_subtasks(text: str) -> List[Subtask]:
     Conservative: explicit markers, or sentence groups whose domains
     clearly differ. Action instructions (remind/send/book) are never
     split away from their task by this layer."""
-    if not text or len(text) < 80 or _ACTION.search(text):
+    if not isinstance(text, str):
+        return [Subtask("", None)]
+    if not text or len(text) < 80 or len(text) > 20000 \
+            or _ACTION.search(text):
         return [Subtask(text, _domain(text or ""))]
     parts = re.split(
         r"(?i)(?=\b(?:also|separately|second task|another task|"
         r"task\s*2|part\s*2)\b)", text)
-    parts = [p.strip(" ,;") for p in parts if len(p.strip()) >= 25]
+    # Short parts merge into a neighbour, never drop: dropped
+    # text is a subtask nobody answers.
+    merged_parts: List[str] = []
+    for part in parts:
+        part = part.strip(" ,;")
+        if not part:
+            continue
+        if len(part) < 25 and merged_parts:
+            merged_parts[-1] = merged_parts[-1] + " " + part
+        elif len(part) < 25 and len(parts) > 1:
+            merged_parts.append(part)
+        else:
+            merged_parts.append(part)
+    if len(merged_parts) >= 2 and len(merged_parts[0]) < 25:
+        merged_parts[1] = merged_parts[0] + " " + merged_parts[1]
+        merged_parts = merged_parts[1:]
+    parts = merged_parts
     if len(parts) >= 2:
         domains = [_domain(p) for p in parts]
         if len({d for d in domains if d}) >= 2:
+            # Bounded provider calls: each subtask is a model
+            # call, so an unbounded split burns quota. Excess
+            # parts merge into the last subtask, not dropped.
+            if len(parts) > 6:
+                parts = parts[:5] + [" ".join(parts[5:])]
+                domains = domains[:5] + [_domain(parts[-1])]
             return [Subtask(p, d) for p, d in zip(parts, domains)]
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text)
                  if s.strip()]
@@ -584,12 +809,24 @@ def split_subtasks(text: str) -> List[Subtask]:
             groups.append((domain, [sentence]))
     real = [(d, " ".join(s)) for d, s in groups
             if d and len(" ".join(s)) >= 25]
+    # Splitting must account for every sentence: a dropped
+    # domainless/short group is text nobody answers, so the
+    # conservative outcome is one subtask.
+    if len(real) != len(groups):
+        return [Subtask(text, _domain(text))]
     if len(real) >= 2 and len({d for d, _ in real}) >= 2:
+        if len(real) > 6:
+            real = real[:5] + [(real[5][0],
+                                " ".join(t for _d, t in real[5:]))]
         return [Subtask(t, d) for d, t in real]
     return [Subtask(text, _domain(text))]
 
 
 def isolated_prompt(subtask: Subtask) -> str:
+    if not isinstance(subtask, Subtask):
+        subtask = Subtask("")
+    else:
+        subtask.__post_init__()
     return (
         "Answer ONLY the subtask below. The constraints stated in "
         "it are the only constraints: do not import budgets, "

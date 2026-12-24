@@ -22,16 +22,19 @@ from friday.profile.model import (
     StandingRule,
 )
 from friday.profile.registry import (
+    REMOVED_SETTINGS,
     SettingSpec,
     SettingsRegistry,
     core_registry,
+    migrate_settings,
 )
-from friday.profile.store import GuestProfile, ProfileStore
+from friday.profile.store import ProfileStore
 
 __all__ = [
     "PRESETS", "TOGGLES", "AutonomyLevel", "Profile", "StandingRule",
-    "ProfileStore", "GuestProfile",
+    "ProfileStore", 
     "SettingSpec", "SettingsRegistry", "core_registry",
+    "REMOVED_SETTINGS", "migrate_settings",
     "ProfileGate", "ProfileDecision",
     "CredentialBroker", "CredentialHandle", "InMemoryBackend",
     "KeyringBackend", "FastPathRouter", "FastResult",

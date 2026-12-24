@@ -16,10 +16,29 @@ Design invariants:
 
 from __future__ import annotations
 
+import math
+
+def _is_finite(value) -> bool:
+    """math.isfinite without OverflowError on huge ints."""
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
 from typing import Any, Optional
 
 from friday.events.event import make_event
 from friday.verification.evidence_law import ExecutionEvidence
+
+
+def _clean(value, limit):
+    if not isinstance(value, str):
+        return ""
+    try:
+        from friday.secrets_text import redact
+        return redact(value)[:limit]
+    except Exception:
+        return "[withheld]"
 
 
 def _summarize_evidence(evidence: Optional[ExecutionEvidence]) -> dict:
@@ -35,12 +54,37 @@ def _summarize_evidence(evidence: Optional[ExecutionEvidence]) -> dict:
         return {"artifact_count": 0, "kinds": {}}
     kinds: dict = {}
     try:
-        for art in getattr(evidence, "artifacts", []) or []:
-            if getattr(art, "is_real", False):
-                key = getattr(getattr(art, "kind", None), "value", str(getattr(art, "kind", "")))
+        artifacts = getattr(evidence, "artifacts", [])
+        if not isinstance(artifacts, (list, tuple)):
+            return {"artifact_count": None, "kinds": {},
+                    "summary_error": "artifacts not a list"}
+        if len(artifacts) > 1000:
+            # A truncated count would read as exact.
+            return {"artifact_count": None, "kinds": {},
+                    "summary_error": "artifacts truncated"}
+        _seen = set()
+        for art in list(artifacts)[:1000]:
+            if getattr(art, "is_real", False) is True:
+                raw_key = getattr(getattr(art, "kind", None), "value", "")
+                # The same artifact recorded twice is one
+                # piece of evidence, not two.
+                _identity = (
+                    raw_key if isinstance(raw_key, str) else "",
+                    str(getattr(art, "detail", "")).strip().lower()
+                    .split("#", 1)[0].rstrip("/"),
+                    str(getattr(art, "source", "")).strip().lower()
+                    .split("#", 1)[0].rstrip("/"))
+                if _identity in _seen:
+                    continue
+                _seen.add(_identity)
+                key = _clean(raw_key, 64) or "unknown"
+                if key not in kinds and len(kinds) >= 63:
+                    key = "other"
                 kinds[key] = kinds.get(key, 0) + 1
-    except Exception:  # noqa: BLE001 - summary is best-effort, never raises
-        return {"artifact_count": 0, "kinds": {}}
+    except Exception as exc:
+        # Unknown evidence is not zero artifacts.
+        return {"artifact_count": None, "kinds": {},
+                "summary_error": type(exc).__name__}
     return {"artifact_count": sum(kinds.values()), "kinds": kinds}
 
 
@@ -52,6 +96,8 @@ class VerificationEventPublisher:
 
     def __init__(self, kernel: Any = None) -> None:
         self._kernel = kernel
+        self.last_publish_error = ""
+        self._fallback_tick = 0
 
     def attach(self, kernel: Any) -> None:
         """Attach a kernel; subsequent ``publish_verdict`` calls emit events."""
@@ -73,7 +119,7 @@ class VerificationEventPublisher:
         environment: str = "",
         reversible: bool = True,
         blocked: bool = False,
-        competence: float = 1.0,
+        competence: float = 1.0,  # pinned: recovery alternatives gate on this
     ) -> bool:
         """Emit one ``verification.completed`` event for a requirement verdict.
 
@@ -89,33 +135,50 @@ class VerificationEventPublisher:
         if kernel is None:
             return False
         try:
-            tick = 0
             try:
-                tick = int(kernel.health().get("tick", 0))
-            except Exception:  # noqa: BLE001 - health must never break publishing
-                tick = 0
+                raw_tick = kernel.health().get("tick", 0)
+                if isinstance(raw_tick, bool) or not isinstance(
+                        raw_tick, int) or not 0 <= raw_tick <= 2 ** 53:
+                    raise ValueError("tick invalid")
+                tick = raw_tick
+                self._fallback_tick = max(self._fallback_tick, tick)
+            except Exception as exc:
+                self.last_publish_error = (
+                    f"health:{type(exc).__name__}")
+                self._fallback_tick += 1
+                tick = self._fallback_tick
             event = make_event(
                 event_type=self.EVENT_TYPE,
                 source=self.SOURCE,
                 logical_time=tick + 1,
                 payload={
-                    "goal_id": goal_id,
-                    "satisfied": bool(satisfied),
-                    "requirement": requirement,
+                    "goal_id": _clean(goal_id, 200),
+                    "satisfied": satisfied is True
+                    and blocked is not True,
+                    "requirement": _clean(requirement, 1000),
                     # JSON-safe summary only (see _summarize_evidence). The live
                     # evidence object is intentionally omitted to keep events
                     # replay-serializable; subscribers build an empty bundle when
                     # a real one is absent.
                     "evidence": None,
                     "evidence_summary": _summarize_evidence(evidence),
-                    "capability": capability,
-                    "environment": environment,
-                    "reversible": bool(reversible),
-                    "blocked": bool(blocked),
-                    "competence": float(competence),
+                    "capability": _clean(capability, 100),
+                    "environment": _clean(environment, 100),
+                    "reversible": reversible is True,
+                    "blocked": blocked is True,
+                    # Out-of-range competence (e.g. 150) is corrupt,
+                    # not perfect competence for recovery gating.
+                    "competence": float(competence) if isinstance(
+                        competence, (int, float)) and not isinstance(
+                        competence, bool) and _is_finite(competence)
+                    and 0.0 <= competence <= 1.0 else 0.0,
                 },
             )
             kernel.publish_event(event)
+            self.last_publish_error = ""
             return True
-        except Exception:  # noqa: BLE001 - telemetry must never break the verdict path
+        except Exception as exc:
+            # False alone conflates "no kernel" with a lost
+            # verdict event that recovery never sees.
+            self.last_publish_error = type(exc).__name__
             return False

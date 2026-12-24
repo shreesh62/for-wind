@@ -17,7 +17,10 @@ import logging
 import threading
 
 log = logging.getLogger("jarvis.voice")
-from typing import Callable, Iterable, List, Optional
+from typing import Iterable, List, Optional
+
+from friday.voice.interfaces import redact_bounded
+from friday.voice.pipeline import _explicit_failure
 
 SAMPLE_RATE = 16000
 FRAME_SAMPLES = 512
@@ -39,7 +42,42 @@ class VoiceLoop:
         self.overflows = 0
         self.speaker = None  # InterruptibleSpeaker once attached
         self._was_speaking = False
+        self._start_lock = threading.Lock()
         self.attach_speaker()
+
+    def _kill_tripped(self) -> bool:
+        """Only a real False is clear; corrupt/unknown and
+        contradictory (tripped=False beside killed=True)
+        kill state fail closed."""
+        if self.kill is None:
+            return False
+        try:
+            if isinstance(self.kill, bool):
+                return self.kill is not False
+            if callable(self.kill):
+                return self.kill() is not False
+            seen = False
+            for attr in ("tripped", "killed", "is_set",
+                         "paused", "kill_unknown",
+                         "paused_unknown", "unknown",
+                         "stopped", "halted", "cancelled",
+                         "canceled"):
+                if hasattr(self.kill, attr):
+                    seen = True
+                    value = getattr(self.kill, attr)
+                    if callable(value):
+                        value = value()
+                    if value is not False:
+                        return True
+            return not seen
+        except Exception:
+            return True
+
+    def _enabled(self) -> bool:
+        try:
+            return self.pipeline.enabled is True
+        except Exception:
+            return False
 
     # -- interruptible playback --------------------------------------
     def attach_speaker(self):
@@ -63,9 +101,14 @@ class VoiceLoop:
         return self.speaker
 
     def _enqueue_audio(self, audio: bytes) -> bool:
-        if not audio:
+        if not isinstance(audio, (bytes, bytearray, memoryview)) \
+                or not audio or len(audio) > 2_000_000:
             return False
-        accepted = self.speaker.say(audio)  # bytes pass through
+        if self._kill_tripped() or not self._enabled():
+            return False
+        # Only a real True is accepted; a corrupt/truthy-string
+        # speaker result must not read as heard.
+        accepted = self.speaker.say(bytes(audio)) is True
         if not accepted:
             # Speaker cap dropped a sentence the pipeline thinks
             # was spoken; surface it instead of silent loss.
@@ -74,10 +117,24 @@ class VoiceLoop:
         return accepted
 
     def _play_chunked(self, audio, stop_event) -> None:
-        if not audio:
-            return
+        if not isinstance(audio, (bytes, bytearray, memoryview)) \
+                or not audio or len(audio) > 2_000_000:
+            raise ValueError("no usable audio to play")
+        # Kill/opt-in are re-checked at play time, not only at
+        # enqueue: a chunk queued before the kill must not sound.
+        if self._kill_tripped() or not self._enabled():
+            raise ValueError("voice killed/off; chunk not played")
+        if stop_event is not None:
+            _stopped = stop_event.is_set()
+            if _stopped is True:
+                return
+            if _stopped is not False:
+                raise ValueError(
+                    "stop state unknown; chunk not played")
         if self._play_factory is not None:
-            self._play_factory(audio)
+            result = self._play_factory(bytes(audio))
+            if _explicit_failure(result):
+                raise ValueError("playback refused audio")
             return
         import sounddevice as sd  # lazy, PC only
         import numpy as np
@@ -96,9 +153,9 @@ class VoiceLoop:
                 stream.write(samples[i:i + step])
 
     def _feed_one(self, frame: bytes) -> Optional[str]:
-        was = bool(getattr(self.pipeline, "_speaking", False))
+        was = getattr(self.pipeline, "_speaking", False) is True
         text = self.pipeline.feed_frame(frame)
-        now = bool(getattr(self.pipeline, "_speaking", False))
+        now = getattr(self.pipeline, "_speaking", False) is True
         if was and not now and self.speaker is not None \
                 and self.speaker.speaking:
             # Barge-in (or reply ended early): cut queued audio.
@@ -108,33 +165,62 @@ class VoiceLoop:
     # -- fake-frame path (tests + any frame source) ------------------
     def feed_frames(self, frames: Iterable[bytes]) -> List[str]:
         out = []
+        if isinstance(frames, (str, bytes, dict, set,
+                               frozenset)) or frames is None:
+            return out
         for frame in frames:
-            if self._stop.is_set() or (
-                    self.kill is not None
-                    and getattr(self.kill, "tripped", False)):
+            # Toggle-off and kill stop every frame source, not
+            # just the real mic path.
+            if self._stop.is_set() or self._kill_tripped() \
+                    or not self._enabled():
                 break
+            if not isinstance(frame, (bytes, bytearray,
+                                      memoryview)):
+                continue
             self.frames_fed += 1
-            text = self._feed_one(frame)
-            if text:
-                self.commands.append(text)
+            text = self._feed_one(bytes(frame[:8192]))
+            if isinstance(text, str) and text:
+                text = text[:2000]
+                # Stored history is redacted; the caller/brain
+                # already received the transcript itself.
+                self.commands.append(redact_bounded(text, 500))
                 del self.commands[:-50]  # bounded continuous use
                 out.append(text)
         return out
 
-    def play(self, audio: bytes) -> None:
+    def play(self, audio: bytes) -> bool:
+        if not isinstance(audio, (bytes, bytearray, memoryview)) \
+                or not audio or len(audio) > 2_000_000 \
+                or self._kill_tripped() or not self._enabled():
+            return False
+        audio = bytes(audio)
+        audio = audio[:len(audio) - (len(audio) % 2)]
+        if not audio:
+            return False
         if self._play_factory is not None:
-            self._play_factory(audio)
-            return
+            result = self._play_factory(audio)
+            return not _explicit_failure(result)
         import sounddevice as sd  # lazy, PC only
         import numpy as np
         samples = np.frombuffer(audio, dtype=np.int16)
         sd.play(samples, samplerate=SAMPLE_RATE, blocking=True)
+        return True
 
     # -- real sounddevice loop ----------------------------------------
     def start(self) -> dict:
+        with self._start_lock:
+            return self._start_locked()
+
+    def _start_locked(self) -> dict:
         if self._thread and self._thread.is_alive():
-            return {"status": "already_running"}
-        if not self.pipeline.enabled:
+            if self._stop.is_set():
+                return {"status": "stopping", "running": True}
+            return {"status": "already_running", "running": True}
+        if self._kill_tripped():
+            log.info("voice loop start skipped kill_tripped")
+            return {"status": "kill_tripped", "running": False,
+                    "detail": "kill switch is tripped"}
+        if not self._enabled():
             log.info("voice loop start skipped toggle_off")
             return {"status": "toggle_off",
                     "detail": "voice_listening toggle is off"}
@@ -144,7 +230,9 @@ class VoiceLoop:
             # could never wake/transcribe.
             comps = self.pipeline.status().get("components", {})
             missing = [k for k in ("wake", "vad", "stt", "tts")
-                       if not comps.get(k)]
+                       if not isinstance(comps.get(k), str)
+                       or comps.get(k).strip().lower()
+                       in ("", "false", "0", "none")]
             if missing:
                 log.info("voice loop start skipped models_missing %s",
                          missing)
@@ -159,14 +247,19 @@ class VoiceLoop:
         self.frames_fed = 0
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="jarvis-voice-loop")
+        self.error = ""
         self._thread.start()
         log.info("voice loop started")
-        return {"status": "started"}
+        return {"status": "started", "running": True}
 
     def _run(self) -> None:
         try:
             if self._stream_factory is not None:
                 frames = self._stream_factory()
+                if isinstance(frames, (str, bytes, dict)) \
+                        or frames is None:
+                    raise ValueError(
+                        "stream factory returned no frame iterable")
                 self.feed_frames(frames)
                 return
             import sounddevice as sd
@@ -174,13 +267,10 @@ class VoiceLoop:
                     samplerate=SAMPLE_RATE, channels=1,
                     dtype="int16", blocksize=FRAME_SAMPLES) as stream:
                 while not self._stop.is_set():
-                    if self.kill is not None and getattr(
-                            self.kill, "tripped", False):
-                        break
-                    if not self.pipeline.enabled:
+                    if self._kill_tripped() or not self._enabled():
                         break
                     data, overflow = stream.read(FRAME_SAMPLES)
-                    if overflow:
+                    if overflow is True:
                         self.overflows += 1
                         if self.overflows in (1, 10, 100) or \
                                 self.overflows % 1000 == 0:
@@ -189,36 +279,61 @@ class VoiceLoop:
                                 "(frames lost while STT/brain/TTS "
                                 "blocked the mic thread)",
                                 self.overflows)
-                    text = self._feed_one(bytes(data))
+                    text = self._feed_one(bytes(data[:8192]))
                     self.frames_fed += 1
-                    if text:
-                        self.commands.append(text)
+                    if isinstance(text, str) and text:
+                        self.commands.append(
+                            redact_bounded(text, 500))
                         del self.commands[:-50]
         except Exception as exc:  # mic absent is data, not crash
-            self.error = f"{type(exc).__name__}: {exc}"
-            log.exception("voice loop error: %s", self.error)
+            self.error = (f"{type(exc).__name__}: "
+                          + redact_bounded(str(exc)))
+            log.warning("voice loop error: %s", self.error)
 
     def stop(self) -> dict:
         self._stop.set()
-        if self.speaker is not None:
-            self.speaker.interrupt()
-        if hasattr(self.pipeline, "reset_transient"):
-            self.pipeline.reset_transient()
-        log.info("voice loop stopped frames=%d overflows=%d",
-                 self.frames_fed, self.overflows)
-        return {"status": "stopped", "frames_fed": self.frames_fed,
-                "commands": list(self.commands), "error": self.error,
+        try:
+            if self.speaker is not None:
+                self.speaker.interrupt()
+        except Exception as exc:  # stop must still reset
+            self.error = (f"{type(exc).__name__}: "
+                          + redact_bounded(str(exc)))
+        try:
+            if hasattr(self.pipeline, "reset_transient"):
+                self.pipeline.reset_transient()
+        except Exception as exc:
+            self.error = (f"{type(exc).__name__}: "
+                          + redact_bounded(str(exc)))
+        thread = self._thread
+        if thread is not None and thread.is_alive() \
+                and thread is not threading.current_thread():
+            thread.join(0.05)  # brief: report, never hang the panel
+        running = bool(thread and thread.is_alive())
+        log.info("voice loop stop frames=%d overflows=%d running=%s",
+                 self.frames_fed, self.overflows, running)
+        return {"status": "stopping" if running else "stopped",
+                "running": running,
+                "frames_fed": self.frames_fed,
+                "commands": list(self.commands),
+                "error": redact_bounded(self.error),
                 "overflows": self.overflows}
 
     def status(self) -> dict:
         return {"running": bool(self._thread
                                 and self._thread.is_alive()),
                 "frames_fed": self.frames_fed,
-                "commands": list(self.commands)[-10:],
-                "error": self.error,
+                "commands": [redact_bounded(c, 500)
+                             for c in (list(self.commands)[-10:]
+                                       if isinstance(
+                                           self.commands,
+                                           (list, tuple))
+                                       else [])],
+                "error": redact_bounded(self.error),
                 "overflows": self.overflows,
                 "speaker_speaking": bool(
-                    self.speaker and self.speaker.speaking),
-                "speaker_errors": list(
-                    getattr(self.speaker, "errors", []))[-5:],
+                    self.speaker and self.speaker.speaking is True),
+                "speaker_errors": [redact_bounded(e)
+                                   for e in list(getattr(
+                                       self.speaker, "errors",
+                                       []))[-5:]],
                 "pipeline": self.pipeline.status()}

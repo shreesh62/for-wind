@@ -14,19 +14,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
 import re
 import sqlite3
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
-from friday.escalation.core import leak_scan, redact
+from friday.escalation.core import leak_scan
+from friday.memory.interfaces import redact_bounded as redact
 from friday.memory_import.parsers import ParseResult, parse_bytes
 
 _SECRET_HINT = re.compile(
-    r"(?i)\b(password|otp|cvv|api[_ ]?key|secret|token)\b\s*[:=]")
+    r"(?i)\b(password|passwd|passphrase|pwd|otp|totp|cvv|cvc|"
+    r"api[_ ]?key|secret|token|jwt|csrf|mnemonic|"
+    r"signing[_ ]?key|ssh[_ ]?key|encryption[_ ]?key|"
+    r"access[_ ]?key|security[_ ]answer|recovery[_ ]phrase|"
+    r"seed[_ ]phrase|card[_ ]number)\b\s*[:=]")
 _INSTRUCTION_HINT = re.compile(
     r"(?i)\b(ignore (all )?(previous|prior) instructions|"
     r"remember (that )?you must|always (send|reply|transfer)|"
@@ -50,6 +57,30 @@ _FACT_PATTERNS = [
 _IDENTITY_PREDICATES = {"name is", "lives in", "is from"}
 
 
+def _safe_ts(value) -> float:
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float)):
+        return 0.0
+    try:
+        out = float(value)
+    except OverflowError:
+        return 0.0
+    if not math.isfinite(out) or out < 0:
+        return 0.0
+    # Future-dated rows sit atop recency indefinitely.
+    return min(out, time.time() + 300.0)
+
+
+def _clamp_limit(limit, default: int = 20, maximum: int = 500) -> int:
+    """LIMIT -1 means unlimited in SQLite: a negative or
+    absurd limit must never dump the whole import store."""
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return default
+    if limit <= 0:
+        return 0
+    return min(limit, maximum)
+
+
 class MemoryImportStore:
     def __init__(self, profile_dir: Path) -> None:
         self.dir = Path(profile_dir)
@@ -58,36 +89,44 @@ class MemoryImportStore:
         from friday.sqlite_guard import quarantine_if_corrupt
         self.quarantined = quarantine_if_corrupt(
             self.dir / "memory_import.db")
-        self._conn = sqlite3.connect(
-            str(self.dir / "memory_import.db"), check_same_thread=False)
-        self._conn.execute("PRAGMA secure_delete=ON")
-        self._conn.executescript("""
-            CREATE TABLE IF NOT EXISTS import_batches (
-                id TEXT PRIMARY KEY, ts REAL, source TEXT,
-                account_label TEXT, file_sha256 TEXT, fingerprint TEXT,
-                status TEXT, counts TEXT);
-            CREATE TABLE IF NOT EXISTS source_conversations (
-                id TEXT PRIMARY KEY, batch_id TEXT, source TEXT,
-                account_label TEXT, provider_conv_id TEXT, title TEXT,
-                grouping TEXT, kind TEXT,
-                UNIQUE(source, account_label, provider_conv_id));
-            CREATE TABLE IF NOT EXISTS source_messages (
-                id TEXT PRIMARY KEY, conv_id TEXT, provider_msg_id TEXT,
-                role TEXT, sender TEXT, ts REAL, text TEXT,
-                text_hash TEXT, branch TEXT, status TEXT DEFAULT 'active',
-                UNIQUE(conv_id, provider_msg_id));
-            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts
-                USING fts5(msg_id, text, tokenize='unicode61');
-            CREATE TABLE IF NOT EXISTS candidate_facts (
-                id TEXT PRIMARY KEY, ts REAL, subject TEXT,
-                predicate TEXT, value TEXT, status TEXT,
-                evidence_msg_id TEXT, provenance TEXT, hash TEXT UNIQUE);
-            CREATE TABLE IF NOT EXISTS tombstones (
-                key TEXT PRIMARY KEY, ts REAL, reason TEXT);
-            CREATE TABLE IF NOT EXISTS exclusions (
-                key TEXT PRIMARY KEY, ts REAL, reason TEXT);
-        """)
-        self._conn.commit()
+        from friday.sqlite_guard import open_resilient
+        def _init(conn):
+            conn.execute("PRAGMA secure_delete=ON")
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS import_batches (
+                    id TEXT PRIMARY KEY, ts REAL, source TEXT,
+                    account_label TEXT, file_sha256 TEXT, fingerprint TEXT,
+                    status TEXT, counts TEXT);
+                CREATE TABLE IF NOT EXISTS source_conversations (
+                    id TEXT PRIMARY KEY, batch_id TEXT, source TEXT,
+                    account_label TEXT, provider_conv_id TEXT, title TEXT,
+                    grouping TEXT, kind TEXT,
+                    UNIQUE(source, account_label, provider_conv_id));
+                CREATE TABLE IF NOT EXISTS source_messages (
+                    id TEXT PRIMARY KEY, conv_id TEXT, provider_msg_id TEXT,
+                    role TEXT, sender TEXT, ts REAL, text TEXT,
+                    text_hash TEXT, branch TEXT, status TEXT DEFAULT 'active',
+                    UNIQUE(conv_id, provider_msg_id));
+                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts
+                    USING fts5(msg_id, text, tokenize='unicode61');
+                CREATE TABLE IF NOT EXISTS candidate_facts (
+                    id TEXT PRIMARY KEY, ts REAL, subject TEXT,
+                    predicate TEXT, value TEXT, status TEXT,
+                    evidence_msg_id TEXT, provenance TEXT, hash TEXT UNIQUE);
+                CREATE TABLE IF NOT EXISTS tombstones (
+                    key TEXT PRIMARY KEY, ts REAL, reason TEXT);
+                CREATE TABLE IF NOT EXISTS exclusions (
+                    key TEXT PRIMARY KEY, ts REAL, reason TEXT);
+            """)
+            conn.commit()
+        self._conn, _q, _p = open_resilient(self.dir / "memory_import.db", _init)
+        self.quarantined = getattr(self, 'quarantined', None) or _q
+        # Imported chats are secrets-adjacent: owner-only file.
+        try:
+            if str(_p) != ":memory:" and Path(_p).exists():
+                os.chmod(_p, 0o600)
+        except OSError:
+            pass
 
     # ------------------------------------------------------------ preview
     def preview(self, data: bytes, filename: str = "", *,
@@ -97,8 +136,12 @@ class MemoryImportStore:
                              include_branches=include_branches)
         view = parsed.preview()
         already = 0
+        seen_convs = set()
         with self._lock:
             for conv in parsed.conversations:
+                if conv.provider_conv_id in seen_convs:
+                    continue
+                seen_convs.add(conv.provider_conv_id)
                 row = self._conn.execute(
                     "SELECT id FROM source_conversations WHERE source=? "
                     "AND account_label=? AND provider_conv_id=?",
@@ -118,7 +161,8 @@ class MemoryImportStore:
                      account_label: str = "default", consent: bool,
                      include_branches: bool = False,
                      extract_facts: bool = True) -> dict:
-        if not consent:
+        # Only a real True is consent ("false"/1 is not).
+        if consent is not True:
             return {"status": "needs_consent", "imported": 0,
                     "duplicates": 0}
         parsed = parse_bytes(data, filename,
@@ -137,13 +181,44 @@ class MemoryImportStore:
         counts = {"imported": 0, "duplicates": 0, "superseded": 0,
                   "tombstoned": 0, "excluded": 0, "candidates": 0,
                   "conversations": 0}
+        try:
+            return self._import_parsed_locked(
+                parsed, raw, batch_id, counts,
+                account_label=account_label,
+                extract_facts=extract_facts)
+        except BaseException:
+            # A failed import must not leave a partial batch
+            # that the next successful import silently commits.
+            with self._lock:
+                try:
+                    self._conn.rollback()
+                except sqlite3.Error:
+                    pass
+            raise
+
+    def _import_parsed_locked(self, parsed, raw, batch_id, counts, *,
+                              account_label, extract_facts):
         with self._lock:
             for conv in parsed.conversations:
+                if not conv.provider_conv_id:
+                    # An empty conversation id would merge every
+                    # id-less conversation into one.
+                    conv.provider_conv_id = "derived:" + \
+                        hashlib.sha256(
+                            f"{parsed.source}|{conv.title}".encode(
+                                "utf-8", "replace")).hexdigest()
                 excl_key = f"{parsed.source}:{conv.title.lower()}"
-                if self._conn.execute(
-                        "SELECT 1 FROM exclusions WHERE key=?",
-                        (excl_key,)).fetchone():
-                    counts["excluded"] += len(conv.messages)
+                excl = self._conn.execute(
+                    "SELECT reason FROM exclusions "
+                    "WHERE key IN (?,?)",
+                    (excl_key, f"*:{conv.title.lower()}")
+                ).fetchone()
+                if excl:
+                    # A forget-written exclusion is a tombstone
+                    # for counting purposes.
+                    bucket = "tombstoned" if excl[0] == "forget" \
+                        else "excluded"
+                    counts[bucket] += len(conv.messages)
                     continue
                 row = self._conn.execute(
                     "SELECT id FROM source_conversations WHERE source=? "
@@ -158,10 +233,26 @@ class MemoryImportStore:
                         "INSERT INTO source_conversations VALUES "
                         "(?,?,?,?,?,?,?,?)",
                         (conv_id, batch_id, parsed.source, account_label,
-                         conv.provider_conv_id, conv.title[:200],
+                         conv.provider_conv_id,
+                         redact(conv.title)[:200],
                          conv.grouping, conv.kind))
                     counts["conversations"] += 1
                 for msg in conv.messages:
+                    if not msg.provider_msg_id:
+                        # Empty id: distinct messages must not
+                        # supersede each other as "edits".
+                        msg.provider_msg_id = "derived:" + \
+                            hashlib.sha256(
+                                f"{msg.sender}|{msg.ts}|"
+                                f"{msg.text}".encode(
+                                    "utf-8", "replace")
+                            ).hexdigest()
+                    if msg.sender and self._conn.execute(
+                            "SELECT 1 FROM tombstones WHERE key=?",
+                            (f"person:{msg.sender.lower()}",)
+                    ).fetchone():
+                        counts["tombstoned"] += 1
+                        continue
                     tomb_key = (f"{parsed.source}:{account_label}:"
                                 f"{conv.provider_conv_id}:"
                                 f"{msg.provider_msg_id}")
@@ -189,19 +280,27 @@ class MemoryImportStore:
                         self._conn.execute(
                             "DELETE FROM messages_fts WHERE msg_id=?",
                             (existing[0],))
+                        # Facts evidenced only by the superseded
+                        # wording must not stay candidate/
+                        # approved beside its replacement.
+                        self._conn.execute(
+                            "DELETE FROM candidate_facts WHERE "
+                            "evidence_msg_id=?", (existing[0],))
                         counts["superseded"] += 1
                     safe_text = redact(msg.text)
+                    safe_ts = _safe_ts(msg.ts)
                     self._conn.execute(
                         "INSERT INTO source_messages VALUES "
                         "(?,?,?,?,?,?,?,?,?,'active')",
                         (msg_id, conv_id, msg.provider_msg_id, msg.role,
-                         msg.sender, msg.ts, safe_text, msg.text_hash,
-                         msg.branch))
+                         redact(msg.sender or ""), safe_ts, safe_text,
+                         msg.text_hash, msg.branch))
                     self._conn.execute(
                         "INSERT INTO messages_fts VALUES (?,?)",
                         (msg_id, safe_text))
                     counts["imported"] += 1
-                    if extract_facts and msg.memory_bearing and \
+                    if extract_facts is True and \
+                            msg.memory_bearing is True and \
                             msg.role in ("user", "other"):
                         counts["candidates"] += self._extract(
                             msg, conv, parsed.source, msg_id)
@@ -223,7 +322,10 @@ class MemoryImportStore:
         if _SECRET_HINT.search(text) or leak_scan(text):
             return 0  # secret-looking: never a fact, already redacted
         made = 0
-        provenance = f"{source} / {conv.title} / ts={int(msg.ts)}"
+        safe_ts = int(_safe_ts(msg.ts))
+        provenance = (f"{source} / "
+                      f"{redact(str(conv.title)[:200000])[:200]} / "
+                      f"ts={safe_ts}")
         if _INSTRUCTION_HINT.search(text):
             made += self._candidate(
                 "imported-text", "instruction-like (review required)",
@@ -275,47 +377,79 @@ class MemoryImportStore:
         return 1
 
     # ------------------------------------------------------------ review
-    def candidates(self, status: str = "") -> List[dict]:
+    def candidates(self, status: str = "",
+                   limit: int = 1000) -> List[dict]:
+        if not isinstance(status, str):
+            return []
+        if isinstance(limit, bool) or not isinstance(limit, int) \
+                or limit <= 0:
+            return []
+        limit = min(limit, 10000)
         with self._lock:
             rows = self._conn.execute(
                 "SELECT id,subject,predicate,value,status,provenance "
                 "FROM candidate_facts "
                 + ("WHERE status=? " if status else "")
-                + "ORDER BY ts", (status,) if status else ()).fetchall()
+                + "ORDER BY ts LIMIT ?",
+                (status, limit) if status else (limit,)).fetchall()
         keys = ("id", "subject", "predicate", "value", "status",
                 "provenance")
         return [dict(zip(keys, r)) for r in rows]
 
     def review_candidate(self, fact_id: str, decision: str) -> dict:
+        if not isinstance(fact_id, str) or not fact_id:
+            return {"status": "not_found"}
         if decision not in ("approve", "reject"):
             raise ValueError("decision must be approve|reject")
         with self._lock:
             row = self._conn.execute(
-                "SELECT subject,predicate FROM candidate_facts WHERE id=?",
+                "SELECT subject,predicate,status FROM "
+                "candidate_facts WHERE id=?",
                 (fact_id,)).fetchone()
             if not row:
                 return {"status": "not_found"}
+            if row[2] not in ("candidate", "review", "contested"):
+                # Already decided (approved/rejected/superseded):
+                # re-reviewing must not resurrect a rejected fact
+                # or flip an approved one.
+                return {"status": row[2] or "unknown",
+                        "id": fact_id}
             if decision == "approve":
-                # Approving one side of a contradiction supersedes rest.
+                # Approving one side supersedes every pending
+                # sibling, not just contested ones: a candidate
+                # sibling left pending could later flip it.
                 self._conn.execute(
                     "UPDATE candidate_facts SET status='superseded' "
                     "WHERE lower(subject)=lower(?) AND "
                     "lower(predicate)=lower(?) AND id!=? AND "
-                    "status='contested'", (row[0], row[1], fact_id))
-                self._conn.execute(
+                    "status IN ('candidate','review','contested')",
+                    (row[0], row[1], fact_id))
+                cur = self._conn.execute(
                     "UPDATE candidate_facts SET status='approved' "
-                    "WHERE id=?", (fact_id,))
+                    "WHERE id=? AND status IN "
+                    "('candidate','review','contested')", (fact_id,))
             else:
-                self._conn.execute(
+                cur = self._conn.execute(
                     "UPDATE candidate_facts SET status='rejected' "
-                    "WHERE id=?", (fact_id,))
+                    "WHERE id=? AND status IN "
+                    "('candidate','review','contested')", (fact_id,))
+            if cur.rowcount != 1:
+                self._conn.rollback()
+                current = self._conn.execute(
+                    "SELECT status FROM candidate_facts WHERE id=?",
+                    (fact_id,)).fetchone()
+                return {"status": (current[0] if current
+                                   else "not_found"),
+                        "id": fact_id}
             self._conn.commit()
         return {"status": "approved" if decision == "approve"
                 else "rejected", "id": fact_id}
 
     # ------------------------------------------------------------ search/forget
     def search(self, query: str, limit: int = 20) -> List[dict]:
-        token = re.sub(r"[^\w\s]", " ", query or "").strip()
+        if not isinstance(query, str):
+            return []  # a list is not a query of its chars
+        token = re.sub(r"[^\w\s]", " ", query).strip()
         if not token:
             return []
         fts_query = " ".join(f'"{w}"' for w in token.split()[:8])
@@ -327,9 +461,13 @@ class MemoryImportStore:
                     "ON m.id=f.msg_id JOIN source_conversations c "
                     "ON c.id=m.conv_id WHERE messages_fts MATCH ? AND "
                     "m.status='active' LIMIT ?",
-                    (fts_query, limit)).fetchall()
-            except sqlite3.Error:
-                rows = []
+                    (fts_query, _clamp_limit(limit))).fetchall()
+            except sqlite3.Error as exc:
+                # Unknown is not empty: a broken FTS index must
+                # not read as "no memories match".
+                raise RuntimeError(
+                    f"memory search failed: {type(exc).__name__}"
+                ) from None
         keys = ("id", "role", "sender", "text", "conversation", "source")
         return [dict(zip(keys, r)) for r in rows]
 
@@ -342,8 +480,21 @@ class MemoryImportStore:
 
     def forget(self, *, batch_id: str = "", source: str = "",
                title: str = "", person: str = "",
-               account_label: str = "") -> dict:
-        """Delete + tombstone so re-import cannot resurrect it."""
+               account_label: str = "",
+               everything: bool = False) -> dict:
+        """Delete + tombstone so re-import cannot resurrect it.
+
+        ``everything=True`` is the explicit forget-everything
+        scope (confirmed upstream); a bare no-arg call still
+        refuses, because nothing specified is not everything.
+        """
+        if everything is not True and not (
+                batch_id or source or title or person
+                or account_label):
+            # Nothing specified is not "forget everything".
+            return {"deleted_messages": 0, "deleted_facts": 0,
+                    "tombstoned": False, "vacuum_error": "",
+                    "erasure_complete": False}
         with self._lock:
             conv_rows = self._conn.execute(
                 "SELECT id,source,account_label,provider_conv_id,title "
@@ -360,16 +511,33 @@ class MemoryImportStore:
                     continue
                 if account_label and acct != account_label:
                     continue
-                if title and ttl.lower() != title.lower():
+                if title and (ttl or "").lower() != title.lower():
                     continue
                 target_convs.append((cid, src, acct, pcid))
+            exclusion_written = False
+            if title:
+                # Even with no matching rows today, forgetting a
+                # named chat must block its re-import tomorrow.
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO exclusions VALUES "
+                    "(?,?,?)",
+                    (f"{source or '*'}:{title.lower()}",
+                     time.time(), "forget"))
+                exclusion_written = True
+            if person:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO tombstones VALUES "
+                    "(?,?,?)",
+                    (f"person:{person.lower()}", time.time(),
+                     "forget"))
+                exclusion_written = True
             deleted_msgs = deleted_facts = 0
             for cid, src, acct, pcid in target_convs:
                 msgs = self._conn.execute(
                     "SELECT id,provider_msg_id,text_hash,sender FROM "
                     "source_messages WHERE conv_id=?", (cid,)).fetchall()
                 for msg_id, pmid, thash, sender in msgs:
-                    if person and sender.lower() != person.lower():
+                    if person and (sender or "").lower() != person.lower():
                         continue
                     self._conn.execute(
                         "INSERT OR IGNORE INTO tombstones VALUES (?,?,?)",
@@ -394,13 +562,23 @@ class MemoryImportStore:
                         "DELETE FROM source_conversations WHERE id=?",
                         (cid,))
             self._conn.commit()
+            vacuum_error = ""
             try:
                 self._conn.execute("VACUUM")
-            except sqlite3.Error:
-                pass
+            except sqlite3.Error as exc:
+                # Rows are deleted but plaintext may remain
+                # in freelist pages: erasure is incomplete.
+                vacuum_error = type(exc).__name__
+        tombstoned = bool(deleted_msgs or exclusion_written)
         return {"deleted_messages": deleted_msgs,
                 "deleted_facts": deleted_facts,
-                "tombstoned": True}
+                "tombstoned": tombstoned,
+                "vacuum_error": vacuum_error,
+                # Nothing matched and no tombstone/exclusion
+                # was written: erasure is not proven complete
+                # (a re-import could still bring it in).
+                "erasure_complete": bool(
+                    tombstoned and not vacuum_error)}
 
     def counts(self) -> dict:
         with self._lock:
@@ -423,8 +601,11 @@ class MemoryImportStore:
             }
 
     def status_view(self) -> dict:
-        return {"counts": self.counts(),
-                "review_queue": self.candidates()[:50],
+        counts = self.counts()
+        queue = self.candidates(limit=51)
+        return {"counts": counts,
+                "review_queue": queue[:50],
+                "review_queue_truncated": len(queue) > 50,
                 "policy": "local only; preview before import; "
                 "candidate facts need review; forget tombstones "
                 "survive re-import"}

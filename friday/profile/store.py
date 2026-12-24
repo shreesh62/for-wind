@@ -11,17 +11,35 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-import tempfile
+import re
 import tomllib
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from friday.profile.model import Profile, slugify
+from friday.exc_note import exc_note
 
 PROFILE_FILE = "profile.toml"
 ACTIVE_FILE = "active-profile.txt"
-_SECRET_HINTS = ("password", "secret", "token", "api_key", "apikey", "credential")
+_SECRET_HINTS = ("password", "passwd", "secret", "token",
+                 "apikey", "credential", "privatekey",
+                 "authorization", "cookie", "bearer",
+                 "passphrase", "passcode", "passkey",
+                 "mnemonic", "seedphrase")
+_SECRET_PAIRS = frozenset((
+    ("api", "key"), ("access", "key"), ("signing", "key"),
+    ("encryption", "key"), ("master", "key"),
+    ("verification", "code"), ("recovery", "code"),
+    ("reset", "code"), ("security", "code"), ("mfa", "code"),
+    ("totp", "code"), ("backup", "code"), ("time", "code"),
+    ("seed", "phrase"), ("card", "number"),
+    ("security", "answer"), ("recovery", "phrase"),
+    ("two", "factor"), ("factor", "code"),
+    ("decryption", "key"), ("recovery", "key"),
+    ("security", "key"), ("backup", "key"),
+    ("license", "key"), ("ssh", "key"), ("hmac", "key"),
+    ("restore", "code"), ("confirmation", "code"),
+    ("activation", "code")))
 
 
 def default_profiles_root() -> Path:
@@ -33,22 +51,39 @@ def default_profiles_root() -> Path:
 
 
 # -- minimal TOML writer for our schema (str/int/float/bool/list/dict) ----
+_TOML_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+
+
 def _toml_key(k: str) -> str:
     # Dotted setting keys (voice.speed) must be quoted or TOML would
     # read them back as nested tables.
-    import re
-    return k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else json.dumps(k)
+    return k if _TOML_BARE_KEY.fullmatch(k) else json.dumps(k)
 
 
 def _toml_value(v: Any) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
-    if isinstance(v, (int, float)):
+    if isinstance(v, int):
+        if abs(v) > 2 ** 63 - 1:
+            raise ValueError("integer out of TOML 64-bit range")
+        return repr(v)
+    if isinstance(v, float):
+        import math
+        if not math.isfinite(v):
+            # Writing nan/inf produces a profile the settings
+            # registry then rejects on every resolve.
+            raise ValueError("cannot serialise non-finite float to TOML")
         return repr(v)
     if isinstance(v, str):
         return json.dumps(v, ensure_ascii=False)
     if isinstance(v, (list, tuple)):
         return "[" + ", ".join(_toml_value(x) for x in v) + "]"
+    if isinstance(v, dict):
+        # Inline table: nested dicts inside lists (e.g. custom
+        # provider entries) round-trip instead of crashing.
+        return "{" + ", ".join(
+            f"{_toml_key(str(k))} = {_toml_value(val)}"
+            for k, val in v.items()) + "}"
     raise TypeError(f"cannot serialise {type(v).__name__} to TOML")
 
 
@@ -59,7 +94,8 @@ def dumps_toml(data: Dict[str, Any]) -> str:
     def emit(prefix: str, table: Dict[str, Any]) -> None:
         scalars = {k: v for k, v in table.items()
                    if not isinstance(v, dict)
-                   and not (isinstance(v, list) and v and isinstance(v[0], dict))}
+                   and not (isinstance(v, list) and v
+                            and all(isinstance(x, dict) for x in v))}
         if prefix:
             tables.append(f"\n[{prefix}]")
             for k, v in scalars.items():
@@ -68,12 +104,15 @@ def dumps_toml(data: Dict[str, Any]) -> str:
             for k, v in scalars.items():
                 lines.append(f"{_toml_key(k)} = {_toml_value(v)}")
         for k, v in table.items():
-            safe_k = str(k).replace("\n", " ").replace("]", "")
-            key = f"{prefix}.{_toml_key(safe_k)}" if prefix \
-                else _toml_key(safe_k)
+            # Quote unusual keys properly; mangling "]"/newline
+            # out of a key silently renames it and can collide
+            # two distinct tables into one duplicate header.
+            key = f"{prefix}.{_toml_key(str(k))}" if prefix \
+                else _toml_key(str(k))
             if isinstance(v, dict):
                 emit(key, v)
-            elif isinstance(v, list) and v and isinstance(v[0], dict):
+            elif isinstance(v, list) and v and all(
+                    isinstance(x, dict) for x in v):
                 for item in v:
                     tables.append(f"\n[[{key}]]")
                     for ik, iv in item.items():
@@ -83,13 +122,85 @@ def dumps_toml(data: Dict[str, Any]) -> str:
     return "\n".join(lines + tables).strip() + "\n"
 
 
-def _strip_secrets(obj: Any) -> Any:
-    """Defence in depth for export: drop anything that looks like a secret."""
+def _strip_secrets(obj: Any, _depth: int = 0) -> Any:
+    """Defence in depth for export/import: drop secret-named
+    keys and redact secret-looking string values hiding under
+    innocent keys (a key pasted into a free-text setting)."""
+    if _depth > 8:
+        return "[redacted]"
     if isinstance(obj, dict):
-        return {k: _strip_secrets(v) for k, v in obj.items()
-                if not any(h in k.lower() for h in _SECRET_HINTS)}
-    if isinstance(obj, list):
-        return [_strip_secrets(v) for v in obj]
+        def _secret_key(k) -> bool:
+            if isinstance(k, str):
+                from friday.secrets_text import contains_secret
+                if contains_secret(k):
+                    return True
+            # Tokenised incl. CamelCase/kebab (sessionId,
+            # api-key, signingKey, verificationCode): strong
+            # tokens and secret pairs, author/pinned innocent.
+            import unicodedata as _ud
+            _confusable = str.maketrans({
+                "а": "a", "е": "e", "о": "o", "р": "p",
+                "с": "c", "у": "y", "х": "x", "і": "i",
+                "ј": "j", "ѕ": "s", "һ": "h", "т": "t",
+                "м": "m", "в": "b", "к": "k", "н": "h",
+                "ο": "o", "α": "a", "ε": "e", "ι": "i",
+                "κ": "k", "ν": "v", "ρ": "p", "τ": "t",
+                "χ": "x", "υ": "u", "μ": "u", "η": "n",
+                "А": "A", "Е": "E", "О": "O", "Р": "P",
+                "С": "C", "У": "Y", "Х": "X", "І": "I",
+                "Ј": "J", "Ѕ": "S", "Һ": "H", "Т": "T",
+                "М": "M", "В": "B", "К": "K", "Н": "H",
+                "Ο": "O", "Α": "A", "Ε": "E", "Ι": "I",
+                "Κ": "K", "Ν": "V", "Ρ": "P", "Τ": "T",
+                "Χ": "X", "Υ": "U", "Μ": "U", "Η": "N"})
+            folded = "".join(
+                ch for ch in _ud.normalize("NFKC", str(k))
+                if _ud.category(ch) != "Cf"
+            ).translate(_confusable)
+            split = re.sub(
+                r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])",
+                "_", folded)
+            tokens = re.findall(r"[a-z]+", split.lower())
+            if set(tokens) & {"session", "cookie", "otp",
+                              "pin", "bearer", "auth",
+                              "passwd", "credential",
+                              "credentials", "private",
+                              "cvv", "cvc", "ssn", "iban",
+                              "jwt", "totp",
+                              "signature", "pwd", "passkey",
+                              "mnemonic"}:
+                return True
+            _vocab = {w for pair in _SECRET_PAIRS
+                      for w in pair}
+            singular = [t[:-1] if t.endswith("s")
+                        and t[:-1] in _vocab else t
+                        for t in tokens]
+            if any(pair in _SECRET_PAIRS
+                   for pair in zip(singular, singular[1:])):
+                return True
+            lowered = re.sub(r"[^a-z0-9]", "", folded.lower())
+            if "2fa" in lowered or "twofactor" in lowered:
+                return True
+            return any(h in lowered for h in _SECRET_HINTS)
+        return {k: _strip_secrets(v, _depth + 1)
+                for k, v in list(obj.items())[:512]
+                if not _secret_key(k)}
+    if isinstance(obj, (list, tuple)):
+        return [_strip_secrets(v, _depth + 1)
+                for v in obj[:512]]
+    if isinstance(obj, str):
+        try:
+            from friday.escalation.core import redact
+            return re.sub(
+                r"(?:sk-[A-Za-z0-9_-]{8,}"
+                r"|gh[pousr]_[A-Za-z0-9]{8,}"
+                r"|AKIA[0-9A-Z]{12,}"
+                r"|xox[baprs]-[A-Za-z0-9-]{8,})",
+                "[redacted]", redact(obj))
+        except Exception:
+            # Fail closed: an unredactable string never exports
+            # verbatim on the hope it was innocent.
+            return "[redacted]"
     return obj
 
 
@@ -97,38 +208,148 @@ class ProfileStore:
     """Create / load / save / export / import profiles under one root."""
 
     def __init__(self, root: Optional[Path] = None) -> None:
-        self.root = Path(root) if root else default_profiles_root()
+        # JARVIS_PROFILE_DIR (set by `jarvis-daemon run
+        # --profile-dir`, e.g. from autostart) pins one exact
+        # profile folder. It was previously set but consumed
+        # nowhere, so the server booted the active profile
+        # instead of the requested one. Only a rootless store
+        # honours it: an explicitly injected root (tests,
+        # dry-run temp store) stays isolated from the env.
+        self.pin_error = ""
+        self._pinned_slug: Optional[str] = None
+        pin = os.environ.get("JARVIS_PROFILE_DIR", "").strip()
+        if root is None and pin:
+            pin_path = Path(pin)
+            self.root = pin_path.parent
+            if (pin_path / PROFILE_FILE).is_file():
+                self._pinned_slug = pin_path.name
+            else:
+                # Never silently boot a different person:
+                # record the broken pin for the panel's
+                # degraded notices; the daemon CLI refuses
+                # this case before serving at all.
+                self.pin_error = (
+                    f"JARVIS_PROFILE_DIR={pin} has no "
+                    f"{PROFILE_FILE}; pin ignored")
+        else:
+            self.root = Path(root) if root \
+                else default_profiles_root()
 
     def profile_dir(self, name: str) -> Path:
         return self.root / slugify(name)
 
+    def _collision_dir(self, name: str) -> Path:
+        import hashlib
+        digest = hashlib.sha256(
+            name.encode()).hexdigest()[:8]
+        return self.root / f"{slugify(name)}-{digest}"
+
+    def _identity_in(self, folder: Path):
+        target = folder / PROFILE_FILE
+        if not target.is_file():
+            return None
+        return self._load_file(target).user_name
+
+    def _folder_for_identity(self, name: str,
+                             for_save: bool = False) -> Path:
+        """Folder that actually holds ``name``'s profile.
+
+        Slug-colliding names ("A B" / "a-b") share a slug:
+        the second lives in a hashed folder. Load/save by
+        display name must resolve that folder, never read
+        or overwrite the first person's profile.toml."""
+        slug_dir = self.profile_dir(name)
+        hashed = self._collision_dir(name)
+        if hashed != slug_dir and \
+                (hashed / PROFILE_FILE).is_file():
+            if self._identity_in(hashed) == name:
+                return hashed
+            raise ValueError(
+                "profile folder identity mismatch; refusing "
+                "to load or overwrite another profile")
+        if (slug_dir / PROFILE_FILE).is_file():
+            try:
+                identity = self._identity_in(slug_dir)
+            except Exception:
+                return slug_dir  # corrupt: caller surfaces it
+            if identity is not None and identity != name \
+                    and slugify(identity) == slugify(name):
+                # Slug folder is a different person whose
+                # name collides; this name's home is hashed.
+                # But a folder-slug reference (list/switch/
+                # active pointer name the folder, e.g.
+                # "friend-two" for "Friend Two") with no
+                # hashed profile yet names THIS folder --
+                # resolving it to a nonexistent hashed folder
+                # made the active pointer unreadable and an
+                # unrelated save undo the switch.  Saving a
+                # slug-form display name still goes hashed,
+                # never overwriting the slug folder's owner.
+                if for_save or name != slugify(name):
+                    return hashed
+                return slug_dir
+        return slug_dir
+
     def exists(self, name: str) -> bool:
-        return (self.profile_dir(name) / PROFILE_FILE).is_file()
+        if (self.profile_dir(name) / PROFILE_FILE).is_file():
+            return True
+        if isinstance(name, str) and name:
+            return (self._collision_dir(name)
+                    / PROFILE_FILE).is_file()
+        return False
 
     def active_profile(self) -> Optional[str]:
-        """Slug recorded at last save; survives rename + restart."""
+        """Pinned profile if JARVIS_PROFILE_DIR named one,
+        else the slug recorded at last save; survives rename
+        + restart."""
+        if self._pinned_slug and self.exists(self._pinned_slug):
+            return self._pinned_slug
         try:
-            slug = (self.root / ACTIVE_FILE).read_text(
+            from friday.bounded_io import read_text_capped
+            slug = read_text_capped(
+                self.root / ACTIVE_FILE, 4096,
                 encoding="utf-8").strip()
-        except OSError:
+        except (OSError, ValueError):
             return None
-        return slug if slug and self.exists(slug) else None
+        return slugify(slug) if slug and self.exists(slug) else None
 
     def set_active(self, name: str) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
-        tmp = self.root / (ACTIVE_FILE + ".tmp")
-        tmp.write_text(slugify(name), encoding="utf-8")
-        os.replace(tmp, self.root / ACTIVE_FILE)
+        if not isinstance(name, str) or not self.exists(name):
+            # Never point the active pointer at a profile that
+            # does not exist (next boot boots nobody/wrong one).
+            raise ValueError("no such profile to activate")
+        from friday.atomic_io import write_text_atomic
+        # Pointer names the folder: a slug-colliding profile
+        # lives in its hashed folder, not the shared slug.
+        folder = self._folder_for_identity(name)
+        write_text_atomic(self.root / ACTIVE_FILE, folder.name)
 
     def list_profiles(self) -> List[str]:
         if not self.root.is_dir():
             return []
-        return sorted(p.name for p in self.root.iterdir()
-                      if (p / PROFILE_FILE).is_file())
+        return sorted(
+            p.name for p in self.root.iterdir()
+            if not p.is_symlink()
+            and (p / PROFILE_FILE).is_file())[:256]
 
-    def create(self, profile: Profile, *, overwrite: bool = False) -> Path:
+    def create(self, profile: Profile, *, overwrite: bool = False,
+               make_active: bool = None) -> Path:
+        """Create a profile folder.
+
+        Creating/importing a second profile must not steal the
+        active pointer from the profile already in use (the next
+        restart would boot the wrong person, with their keys and
+        memory).  ``make_active=None`` claims the pointer only
+        when no profile is active yet (fresh install)."""
+        if not isinstance(overwrite, bool) or (
+                make_active is not None
+                and not isinstance(make_active, bool)):
+            raise ValueError(
+                "overwrite/make_active must be booleans")
         name = profile.user_name or "default"
         path = self.profile_dir(name)
+        claim = make_active if make_active is not None else \
+            self.active_profile() is None
         if self.exists(name) and not overwrite:
             # Slug collision ("A B" vs "a-b"): different person gets
             # a hashed folder instead of merging profiles.
@@ -138,64 +359,129 @@ class ProfileStore:
                 existing = None
             if existing is not None and \
                     existing.user_name != profile.user_name:
-                import hashlib
-                digest = hashlib.sha256(
-                    name.encode()).hexdigest()[:8]
-                path = self.root / f"{slugify(name)}-{digest}"
+                problems = profile.validate()
+                if problems:
+                    raise ValueError(
+                        "invalid profile: " + "; ".join(problems))
+                path = self._collision_dir(name)
+                if (path / PROFILE_FILE).is_file():
+                    raise FileExistsError(
+                        f"profile already exists: {name}")
                 path.mkdir(parents=True, exist_ok=True)
                 (path / "memory").mkdir(exist_ok=True)
-                target = path / PROFILE_FILE
-                target.write_text(dumps_toml(profile.to_dict()),
-                                  encoding="utf-8")
+                from friday.atomic_io import write_text_atomic
+                write_text_atomic(path / PROFILE_FILE,
+                                  dumps_toml(profile.to_dict()))
+                if claim:
+                    self.set_active(path.name)
                 return path
             raise FileExistsError(f"profile already exists: {name}")
         path.mkdir(parents=True, exist_ok=True)
         (path / "memory").mkdir(exist_ok=True)
-        self.save(profile)
+        self.save(profile, set_active=claim)
         return path
 
-    def save(self, profile: Profile) -> Path:
+    def save(self, profile: Profile, *,
+             set_active: bool = True) -> Path:
+        if not isinstance(set_active, bool):
+            raise ValueError("set_active must be a boolean")
         problems = profile.validate()
         if problems:
             raise ValueError("invalid profile: " + "; ".join(problems))
-        path = self.profile_dir(profile.user_name or "default")
+        path = self._folder_for_identity(
+            profile.user_name or "default", for_save=True)
         path.mkdir(parents=True, exist_ok=True)
+        (path / "memory").mkdir(exist_ok=True)
         target = path / PROFILE_FILE
-        # Atomic write: a crash mid-save must not corrupt the profile.
-        fd, tmp = tempfile.mkstemp(dir=str(path), suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(dumps_toml(profile.to_dict()))
-            os.replace(tmp, target)
+        # Atomic write: a crash mid-save must not corrupt the
+        # profile, and concurrent saves must not collide on
+        # Windows sharing rules (see friday.atomic_io).
+        from friday.atomic_io import write_text_atomic
+        write_text_atomic(target, dumps_toml(profile.to_dict()))
+        if set_active:
             self.set_active(profile.user_name or "default")
-        except BaseException:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-            raise
         return target
 
     def load(self, name: str) -> Profile:
+        if isinstance(name, str) and name:
+            folder = self._folder_for_identity(name)
+            if (folder / PROFILE_FILE).is_file():
+                profile = self._load_file(
+                    folder / PROFILE_FILE)
+                # The file inside must be who was asked for
+                # (by display name, by slug, or by folder
+                # name for hashed collision folders): a
+                # swapped/corrupt file must not boot another
+                # person's profile, keys and memory included.
+                if profile.user_name != name and \
+                        slugify(profile.user_name) != \
+                        slugify(name) and \
+                        folder.name != name:
+                    raise ValueError(
+                        "profile folder identity mismatch; "
+                        "refusing to load another profile")
+                return profile
         target = self.profile_dir(name) / PROFILE_FILE
         if not target.is_file():
-            # Hashed collision folder fallback.
-            cands = sorted(self.root.glob(slugify(name) + "-*")) \
-                if self.root.is_dir() else []
+            # Hashed collision folder fallback (slug-<8 hex>).
+            # A bare slug-* glob also matches a *different*
+            # person whose name merely starts with this slug
+            # ("A" loading "A B"'s profile, keys and memory
+            # included), so verify the identity inside.
+            import re as _re
+            pattern = _re.compile(
+                _re.escape(slugify(name)) + r"-[0-9a-f]{8}$")
+            cands = sorted(
+                c for c in (self.root.iterdir()
+                            if self.root.is_dir() else [])
+                if pattern.match(c.name)
+                and (c / PROFILE_FILE).is_file())
             for cand in cands:
-                if (cand / PROFILE_FILE).is_file():
-                    target = cand / PROFILE_FILE
-                    break
-            else:
-                raise FileNotFoundError(f"no such profile: {name}")
-        raw = target.read_bytes()
+                try:
+                    probe = self._load_file(cand / PROFILE_FILE)
+                except Exception:
+                    continue
+                if slugify(probe.user_name) == slugify(name):
+                    return probe
+            raise FileNotFoundError(f"no such profile: {name}")
+        return self._load_file(target)
+
+    def _load_file(self, target: Path) -> Profile:
+        # A symlinked profile.toml (or profile folder) can
+        # point at another person's profile outside the root:
+        # list_profiles already excludes symlinked folders;
+        # loading must not follow them either.
+        if target.is_symlink() or target.parent.is_symlink():
+            raise ValueError(
+                "profile.toml is a symlink; refusing to load "
+                "a profile from outside the profiles root")
+        from friday.bounded_io import (
+            OversizedFileError, read_bytes_capped)
+        try:
+            raw = read_bytes_capped(target, 1024 * 1024)
+        except OversizedFileError as exc:
+            raise ValueError(
+                "profile.toml exceeds 1 MiB; refusing to load "
+                "(quarantine + restore needed)") from exc
         if not raw.strip():
             raise ValueError(
                 "profile.toml is empty/truncated; refusing silent "
                 "identity reset (quarantine + restore needed)")
         try:
-            data = tomllib.loads(raw.decode("utf-8"))
+            # utf-8-sig: a profile saved by a Windows editor
+            # with a BOM is not corrupt and must not be
+            # quarantined as if it were.
+            data = tomllib.loads(raw.decode("utf-8-sig"))
         except Exception as exc:
-            raise ValueError(f"profile.toml corrupt: {exc}") from exc
-        if not (data.get("identity") or {}).get("user_name"):
+            raise ValueError(f"profile.toml corrupt: {exc_note(exc)}") from exc
+        identity = data.get("identity")
+        if identity is not None and not isinstance(identity, dict):
+            raise ValueError(
+                "profile.toml identity is not a table; refusing "
+                "silent reset")
+        _name = (identity or {}).get("user_name") \
+            or data.get("user_name")
+        if not (isinstance(_name, str) and _name.strip()):
             raise ValueError(
                 "profile.toml has no identity; refusing silent reset")
         return Profile.from_dict(data)
@@ -206,9 +492,14 @@ class ProfileStore:
         if not target.is_file():
             return None
         import time as _time
+        import uuid as _uuid
+        # Unique: two corruptions in the same second must not
+        # overwrite the first quarantined copy (recovery data).
         dest = target.with_name(
-            f"profile.toml.corrupt-{int(_time.time())}")
-        os.replace(target, dest)
+            f"profile.toml.corrupt-{int(_time.time())}-"
+            f"{_uuid.uuid4().hex[:8]}")
+        from friday.atomic_io import replace_atomic
+        replace_atomic(target, dest)
         return dest
 
     def export_profile(self, name: str, dest: Path) -> Path:
@@ -216,15 +507,56 @@ class ProfileStore:
         profile = self.load(name)
         data = _strip_secrets(profile.to_dict())
         dest = Path(dest)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(dumps_toml(data), encoding="utf-8")
+        # Exporting onto a live profile.toml (or anywhere inside
+        # the profiles root) would overwrite the real profile
+        # with its secret-stripped export, standing rules and
+        # all; a symlinked dest is resolved before judging.
+        try:
+            resolved = dest.resolve()
+            root_resolved = self.root.resolve()
+        except OSError:
+            resolved, root_resolved = dest, self.root
+        try:
+            rel_parts = resolved.relative_to(
+                root_resolved).parts
+        except ValueError:
+            rel_parts = ()
+        if resolved.name == PROFILE_FILE and rel_parts or \
+                rel_parts == (ACTIVE_FILE,) or len(rel_parts) >= 2:
+            raise ValueError(
+                "export destination is inside a live profile; "
+                "refusing to overwrite it with its own export")
+        from friday.atomic_io import write_text_atomic
+        # Atomic + owner-only: exports are secrets-adjacent even
+        # after stripping, and a torn export must not truncate
+        # whatever file was at dest before.
+        write_text_atomic(dest, dumps_toml(data), mode=0o600)
         return dest
 
     def import_profile(self, src: Path, *, overwrite: bool = False) -> Profile:
-        with open(src, "rb") as fh:
-            profile = Profile.from_dict(_strip_secrets(tomllib.load(fh)))
-        # Imported profiles never self-grant authority (B-H10).
-        stripped = []
+        from friday.bounded_io import (
+            OversizedFileError, read_bytes_capped)
+        try:
+            raw = read_bytes_capped(Path(src), 1024 * 1024)
+        except OversizedFileError as exc:
+            raise ValueError(
+                "imported profile exceeds 1 MiB; refusing") from exc
+        try:
+            parsed = tomllib.loads(raw.decode("utf-8-sig"))
+        except Exception as exc:
+            raise ValueError(
+                f"imported profile is not valid TOML: "
+                f"{exc_note(exc)}") from exc
+        # Imported profiles never self-grant authority
+        # (B-H10): standing rules are stripped BEFORE
+        # validation, so a rule naming a retired/unknown
+        # toggle cannot make the whole import fail (or,
+        # worse, be honoured).
+        _parsed = _strip_secrets(parsed)
+        _had_rules = bool(_parsed.pop("standing_rules", None))
+        profile = Profile.from_dict(_parsed)
+        stripped = ["standing rules removed"] if _had_rules \
+            else []
         if profile.autonomy_preset == "limitless":
             profile.autonomy_preset = "balanced"
             stripped.append("limitless preset -> balanced")
@@ -238,8 +570,81 @@ class ProfileStore:
                 stripped.append(f"{toggle} capped at ask")
         settings = dict(profile.settings or {})
         for key in list(settings):
-            if key.startswith(("terminal.", "cloud.", "escalation.",
-                               "browser.")):
+            # Consent and privacy choices are per-install, like
+            # the mic opt-in above: an imported file must not
+            # claim onboarding done, accept GUI-observation
+            # risk, enable people/domain learning, grant extra
+            # file roots, or pin personal data to a cloud
+            # provider on this machine.
+            # Normalise spelling variants (spaces, zero-width,
+            # fullwidth dot, _/- separators) so an imported
+            # " router .allow_..." or "cloud_queue_enabled"
+            # cannot slip authority past the exact-key strip.
+            import unicodedata as _ud
+            _confusable = str.maketrans({
+                "а": "a", "е": "e", "о": "o", "р": "p",
+                "с": "c", "у": "y", "х": "x", "і": "i",
+                "А": "A", "Е": "E", "О": "O", "Р": "P",
+                "С": "C", "У": "Y", "Х": "X", "І": "I",
+                "ο": "o", "α": "a", "ε": "e", "ι": "i",
+                "Ο": "O", "Α": "A", "Ε": "E", "Ι": "I"})
+            lowered_key = "".join(
+                ch for ch in _ud.normalize(
+                    "NFKC", key if isinstance(key, str) else "")
+                if _ud.category(ch) != "Cf").translate(
+                    _confusable)
+            # CamelCase spellings (routerAllowPersonalGemini,
+            # cloudQueueEnabled, brainPersonalProvider) name
+            # the same authority as the dotted registry key.
+            lowered_key = re.sub(
+                r"(?<=[a-z0-9])(?=[A-Z])"
+                r"|(?<=[A-Z])(?=[A-Z][a-z])", ".", lowered_key)
+            lowered_key = re.sub(
+                r"[\s_\-/]+", ".",
+                lowered_key.strip().lower()).strip(".")
+            # A nested table ([settings.router] ...) is the
+            # authority namespace itself, not an innocent
+            # preference named "router".
+            if isinstance(settings.get(key), dict) and \
+                    lowered_key in (
+                        "terminal", "cloud", "escalation",
+                        "browser", "router", "repair",
+                        "people", "apps", "files",
+                        "perception", "desktop", "hardening",
+                        "gui", "consent", "onboarding",
+                        "background", "models", "daemon",
+                        "scheduler", "autonomy", "security",
+                        "privacy", "provider", "providers",
+                        "api", "auth", "quota", "payments",
+                        "brain", "memory", "voice"):
+                del settings[key]
+                stripped.append(f"setting {key} removed")
+                continue
+            if lowered_key.startswith((
+                    "terminal.", "cloud.", "escalation.",
+                    "browser.", "router.", "repair.",
+                    "people.", "memory.domain.",
+                    "apps.", "files.", "perception.",
+                    "desktop.", "hardening.", "gui.",
+                    "consent.", "onboarding.", "background.",
+                    "models.", "daemon.", "scheduler.",
+                    "autonomy.", "security.", "privacy.",
+                    "provider.", "providers.", "api.",
+                    "auth.", "quota.", "payments.",
+                    "voice.listening")) or \
+                    "onboard" in lowered_key or \
+                    lowered_key in (
+                        "brain.personal.daily.quota",
+                        "brain.public.daily.quota",
+                        "payments.exact.approval") or \
+                    lowered_key in (
+                        "onboarded", "onboarding.completed",
+                        "memory.import.enabled",
+                        "memory.learn.preferences",
+                        "brain.personal.provider",
+                        "brain.personal.model",
+                        "brain.public.provider",
+                        "brain.public.model"):
                 del settings[key]
                 stripped.append(f"setting {key} removed")
         profile.settings = settings
@@ -248,21 +653,3 @@ class ProfileStore:
         return profile
 
 
-class GuestProfile:
-    """Ephemeral profile in a temp folder; deleted on close. For trying
-    JARVIS (or a friend trying yours) without touching real data."""
-
-    def __init__(self, profile: Optional[Profile] = None) -> None:
-        self._tmp = tempfile.mkdtemp(prefix="jarvis-guest-")
-        self.store = ProfileStore(Path(self._tmp))
-        self.profile = profile or Profile(user_name="Guest")
-        self.store.create(self.profile)
-
-    def close(self) -> None:
-        shutil.rmtree(self._tmp, ignore_errors=True)
-
-    def __enter__(self) -> "GuestProfile":
-        return self
-
-    def __exit__(self, *exc: Any) -> None:
-        self.close()

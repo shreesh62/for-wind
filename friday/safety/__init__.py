@@ -19,6 +19,7 @@ from friday.safety.action_gate import (
     GateDecision,
     classify_capability,
 )
+from friday.safety.frozen_gates import AuthorizedEntry, ForbiddenEntry, PlannedAction, Scope, classify_v13, scope_from_goal
 from friday.safety.policy import SafetyPolicy
 from friday.safety.vault import SecretVault
 
@@ -34,4 +35,12 @@ __all__ = [
     "ActionGate",
     "GateDecision",
     "classify_capability",
+    "AuthorizedEntry",
+    "ForbiddenEntry",
+    "PlannedAction",
+    "Scope",
+    "classify_v13",
+
+    "scope_from_goal",
+
 ]

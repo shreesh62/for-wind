@@ -19,11 +19,47 @@ No new dependencies.
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import time
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
+
+
+def _finite(value: Any, default: float,
+            lo: Optional[float] = None,
+            hi: Optional[float] = None) -> float:
+    """Finite, clamped number or a safe default.
+
+    Buddy values come from hardware probes and settings; a
+    NaN/inf/bool/string must neither crash cap computation
+    nor silently disable a budget (NaN comparisons are all
+    False, so a NaN unload timer would keep a model resident
+    forever and a NaN CPU signal would never defer)."""
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(number):
+        return default
+    if lo is not None:
+        number = max(lo, number)
+    if hi is not None:
+        number = min(hi, number)
+    return number
+
+
+def _clock(value: Optional[float]) -> float:
+    """A usable wall-clock reading: invalid injected times
+    fall back to the real clock instead of poisoning
+    residency arithmetic."""
+    if value is None:
+        return time.time()
+    return _finite(value, time.time())
 
 
 def is_windows() -> bool:
@@ -42,15 +78,60 @@ class BuddyBudgets:
     battery_defer_below_percent: int = 30
     user_cpu_defer_percent: float = 70.0
 
+    def __post_init__(self) -> None:
+        self._sanitize()
+
+    def _sanitize(self) -> None:
+        """Clamp every budget to a sane range; invalid values
+        fall back to the shipped defaults.  Called at use
+        sites too, since the dataclass is mutable."""
+        self.idle_cpu_percent_one_core = _finite(
+            self.idle_cpu_percent_one_core, 5.0, 0.0, 100.0)
+        self.idle_ram_mb = int(_finite(
+            self.idle_ram_mb, 300, 0, 1_000_000))
+        self.active_cpu_percent_one_core = _finite(
+            self.active_cpu_percent_one_core, 10.0, 0.0, 100.0)
+        self.active_ram_mb = int(_finite(
+            self.active_ram_mb, 500, 0, 1_000_000))
+        self.background_cpu_rate_percent = int(_finite(
+            self.background_cpu_rate_percent, 25, 1, 100))
+        # A negative/NaN unload timer thrashes or never
+        # unloads, so it defaults; 0 is an explicit
+        # unload-when-idle choice and is honoured.
+        unload = _finite(self.local_idle_unload_s, -1.0)
+        self.local_idle_unload_s = min(unload, 86400.0) \
+            if unload >= 0 else 180.0
+        # A negative reserve would hand the display's VRAM
+        # to the model; invalid reserves default instead.
+        reserve = _finite(self.vram_reserve_mb, -1.0)
+        self.vram_reserve_mb = int(min(reserve, 1_000_000)) \
+            if reserve >= 0 else 1536
+        self.battery_defer_below_percent = int(_finite(
+            self.battery_defer_below_percent, 30, 0, 100))
+        self.user_cpu_defer_percent = _finite(
+            self.user_cpu_defer_percent, 70.0, 0.0, 100.0)
+
+    @staticmethod
+    def _within(cpu_percent: float, ram_mb: float,
+                cpu_cap: float, ram_cap: float) -> bool:
+        cpu = _finite(cpu_percent, -1.0)
+        ram = _finite(ram_mb, -1.0)
+        return 0.0 <= cpu <= cpu_cap and 0.0 <= ram <= ram_cap
+
     def check_idle(self, cpu_percent: float, ram_mb: float) -> bool:
-        return (cpu_percent <= self.idle_cpu_percent_one_core
-                and ram_mb <= self.idle_ram_mb)
+        self._sanitize()
+        return self._within(cpu_percent, ram_mb,
+                            self.idle_cpu_percent_one_core,
+                            self.idle_ram_mb)
 
     def check_active(self, cpu_percent: float, ram_mb: float) -> bool:
-        return (cpu_percent <= self.active_cpu_percent_one_core
-                and ram_mb <= self.active_ram_mb)
+        self._sanitize()
+        return self._within(cpu_percent, ram_mb,
+                            self.active_cpu_percent_one_core,
+                            self.active_ram_mb)
 
     def to_dict(self) -> dict:
+        self._sanitize()
         return vars(self).copy()
 
 
@@ -67,35 +148,140 @@ class Presence:
     plugged_in: bool = True
 
 
+def _signal(value: Any) -> Optional[bool]:
+    """Tri-state presence signal.
+
+    Recognised spellings ("false"/0, "true"/1) parse as the
+    bool they name; anything else present-but-corrupt
+    (None, "yes-ish" junk, containers) is unknown, never
+    silently idle. Background work defers on unknown.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        import unicodedata as _ud
+        word = "".join(
+            ch for ch in _ud.normalize("NFKC", value)
+            if _ud.category(ch) != "Cf").strip().lower()
+        if word in ("true", "yes", "on", "1"):
+            return True
+        if word in ("false", "no", "off", "0"):
+            return False
+    return None
+
+
 @dataclass
 class DeferDecision:
     defer: bool
     reasons: List[str] = field(default_factory=list)
 
+    def __post_init__(self):
+        if isinstance(self.reasons, str):
+            raw = []  # pinned: bare string is corrupt, not a reason
+        elif isinstance(self.reasons, (list, tuple)):
+            raw = self.reasons
+        elif self.reasons is None:
+            raw = []
+        else:
+            # A generator/other iterable of reasons is evidence,
+            # not an empty list: materialise bounded, or defer
+            # unknown when it cannot be read.
+            try:
+                import itertools as _it
+                raw = list(_it.islice(iter(self.reasons), 10001))
+            except TypeError:
+                raw = ["background deferred (reason unknown)"]
+        # Duplicate reasons are one piece of evidence, and a
+        # reasons list beside defer=False is contradictory:
+        # the reasons win, never a fabricated "run now". Scan
+        # past blank/corrupt heads (a real reason at index 17
+        # is still evidence) within a hard bound; an over-long
+        # list is unknown, so it defers rather than truncating
+        # to a clean run-now. Redact a wider window than shown.
+        from friday.secrets_text import redact as _redact
+        cleaned = []
+        for reason in raw[:10000]:
+            if isinstance(reason, str) and reason.strip():
+                text = _redact(reason[:20000])[:200]
+                if text not in cleaned:
+                    cleaned.append(text)
+                if len(cleaned) >= 16:
+                    break
+        self.reasons = cleaned
+        self.defer = self.defer is True or bool(self.reasons) \
+            or len(raw) > 10000
+        if self.defer and not self.reasons:
+            self.reasons = ["background deferred (reason unknown)"]
+
+    def __repr__(self) -> str:
+        self.__post_init__()
+        return (f"DeferDecision(defer={self.defer!r}, "
+                f"reasons={self.reasons!r})")
+
     def to_dict(self) -> dict:
-        return {"defer": self.defer, "reasons": self.reasons}
+        self.__post_init__()
+        return {"defer": self.defer, "reasons": list(self.reasons)}
 
 
 def background_decision(presence: Presence,
                         budgets: Optional[BuddyBudgets] = None
                         ) -> DeferDecision:
     """Should background work (canary/consolidation/poll) wait?"""
-    b = budgets or BuddyBudgets()
+    b = budgets if isinstance(budgets, BuddyBudgets) \
+        else BuddyBudgets()
+    b._sanitize()
+    if not isinstance(presence, Presence):
+        return DeferDecision(
+            defer=True, reasons=["presence unknown"])
     reasons: List[str] = []
-    if presence.on_battery and presence.battery_percent is not None \
-            and presence.battery_percent < b.battery_defer_below_percent:
-        reasons.append(
-            f"battery {presence.battery_percent}% below "
-            f"{b.battery_defer_below_percent}%")
-    if presence.thermal_throttling:
-        reasons.append("thermal throttling")
-    if presence.fullscreen_app:
-        reasons.append("fullscreen app in use")
-    if presence.meeting_or_mic:
-        reasons.append("meeting/microphone in use")
-    if presence.user_cpu_percent > b.user_cpu_defer_percent:
-        reasons.append(
-            f"user CPU {presence.user_cpu_percent:.0f}% sustained")
+    # Recognised "false"/0 signals are clear (pinned), but a
+    # corrupt/unknown signal ("true" read by identity checks
+    # as not-True, 1, None) is not evidence the human is
+    # idle: it defers exactly like an unknown CPU probe.
+    # Explicit not-plugged-in is a real signal even when a
+    # probe left on_battery at its False default.
+    on_battery = _signal(presence.on_battery)
+    plugged_in = _signal(presence.plugged_in)
+    if on_battery is None or plugged_in is None:
+        reasons.append("power source unknown")
+    if on_battery is True or plugged_in is False:
+        # Unknown level on battery defers: None is not a
+        # full battery.
+        # Over-100 clamps to full (pinned router21 semantics).
+        battery = _finite(presence.battery_percent, -1.0,
+                          0.0, 100.0)
+        if battery < 0:
+            reasons.append("battery level unknown on battery")
+        elif battery < b.battery_defer_below_percent:
+            reasons.append(
+                f"battery {battery:.0f}% below "
+                f"{b.battery_defer_below_percent}%")
+    for value, label, unknown in (
+            (presence.thermal_throttling, "thermal throttling",
+             "thermal state unknown"),
+            (presence.fullscreen_app, "fullscreen app in use",
+             "fullscreen state unknown"),
+            (presence.meeting_or_mic, "meeting/microphone in use",
+             "meeting/microphone state unknown")):
+        signal = _signal(value)
+        if signal is True:
+            reasons.append(label)
+        elif signal is None:
+            reasons.append(unknown)
+    recent = _finite(presence.user_input_recent_s, -1.0)
+    if recent < 0:
+        reasons.append("recent user input unknown")
+    elif recent < 30.0:
+        reasons.append("user input in the last 30s")
+    cpu = _finite(presence.user_cpu_percent, -1.0)
+    if cpu < 0:
+        # A broken CPU probe is not evidence the machine is
+        # idle; background work waits.
+        reasons.append("user CPU unknown")
+    elif cpu > b.user_cpu_defer_percent:
+        reasons.append(f"user CPU {cpu:.0f}% sustained")
     return DeferDecision(defer=bool(reasons), reasons=reasons)
 
 
@@ -109,18 +295,44 @@ class LocalModelCaps:
     parallel: int = 1
     max_loaded: int = 1
 
+    def __post_init__(self) -> None:
+        self._sanitize()
+
+    def _sanitize(self) -> None:
+        """Caps handed to llama.cpp/Ollama must be real,
+        positive and bounded: a negative thread count, a NaN
+        unload timer or max_loaded=0 either crashes the
+        runtime or silently breaks the one-resident rule."""
+        self.threads = int(_finite(self.threads, 1, 1, 1024))
+        self.max_ram_mb = int(_finite(
+            self.max_ram_mb, 0, 0, 10_000_000))
+        self.max_vram_mb = int(_finite(
+            self.max_vram_mb, 0, 0, 10_000_000))
+        self.context_tokens = int(_finite(
+            self.context_tokens, 8192, 1, 2 ** 24))
+        unload = _finite(self.idle_unload_s, -1.0)
+        self.idle_unload_s = min(unload, 86400.0) \
+            if unload >= 0 else 180.0
+        self.parallel = int(_finite(self.parallel, 1, 1, 64))
+        # One LLM resident is the buddy rule, not a default
+        # a corrupt cap may raise.
+        self.max_loaded = 1
+
     def llama_cpp_args(self) -> List[str]:
+        self._sanitize()
         return ["--threads", str(self.threads),
                 "--ctx-size", str(self.context_tokens),
                 "--sleep-idle-seconds", str(int(self.idle_unload_s)),
                 "--parallel", str(self.parallel)]
 
     def ollama_env(self) -> dict:
+        self._sanitize()
         return {"OLLAMA_MAX_LOADED_MODELS": str(self.max_loaded),
                 "OLLAMA_NUM_PARALLEL": str(self.parallel),
                 "OLLAMA_KEEP_ALIVE": f"{int(self.idle_unload_s)}s"}
 
     def to_dict(self) -> dict:
+        self._sanitize()
         return vars(self).copy()
 
 
@@ -129,50 +341,34 @@ def local_model_caps(*, physical_cores: Optional[int] = None,
                      budgets: Optional[BuddyBudgets] = None
                      ) -> LocalModelCaps:
     """Size local inference to leave the machine to the human."""
-    b = budgets or BuddyBudgets()
-    cores = physical_cores or os.cpu_count() or 4
+    b = budgets if isinstance(budgets, BuddyBudgets) \
+        else BuddyBudgets()
+    b._sanitize()
+    cores_value = _finite(physical_cores, -1.0)
+    cores = int(cores_value) if cores_value >= 1 \
+        else (os.cpu_count() or 4)
     threads = max(1, cores // 2)
-    if ram_gb <= 8:
+    # Unknown/invalid RAM sizes conservatively (small tier):
+    # overcommitting a small machine is the harmful direction.
+    ram = _finite(ram_gb, -1.0)
+    if ram <= 0:
+        ram = 8.0
+    ram = min(ram, 1_000_000.0)  # huge finite RAM overflowed int(inf)
+    if ram <= 8:
         ram_fraction, context = 0.50, 8192
-    elif ram_gb <= 16:
+    elif ram <= 16:
         ram_fraction, context = 0.60, 16384
     else:
         ram_fraction, context = 0.70, 32768
-    max_ram = int(ram_gb * 1024 * ram_fraction)
-    max_vram = max(0, vram_mb - b.vram_reserve_mb) if vram_mb else 0
-    unload = b.local_idle_unload_s if ram_gb <= 16 else 300.0
+    max_ram = int(ram * 1024 * ram_fraction)
+    vram = _finite(vram_mb, 0.0, 0.0, 10_000_000)
+    max_vram = max(0, int(vram) - b.vram_reserve_mb) \
+        if vram else 0
+    unload = b.local_idle_unload_s if ram <= 16 else 300.0
     return LocalModelCaps(threads=threads, max_ram_mb=max_ram,
                           max_vram_mb=max_vram,
                           context_tokens=context,
                           idle_unload_s=unload)
-
-
-class LocalModelResidency:
-    """One LLM resident; unload when idle past the cap."""
-
-    def __init__(self, caps: LocalModelCaps) -> None:
-        self.caps = caps
-        self.loaded_model: Optional[str] = None
-        self.last_used_at: float = 0.0
-
-    def touch(self, model: str, now: Optional[float] = None) -> str:
-        now = time.time() if now is None else now
-        evicted = ""
-        if self.loaded_model and self.loaded_model != model:
-            evicted = self.loaded_model   # max_loaded = 1
-        self.loaded_model = model
-        self.last_used_at = now
-        return evicted
-
-    def should_unload(self, now: Optional[float] = None) -> bool:
-        now = time.time() if now is None else now
-        return bool(self.loaded_model
-                    and now - self.last_used_at
-                    >= self.caps.idle_unload_s)
-
-    def unload(self) -> Optional[str]:
-        model, self.loaded_model = self.loaded_model, None
-        return model
 
 
 class WindowsQoS:
@@ -188,7 +384,45 @@ class WindowsQoS:
 
     def _call(self, name: str, *args) -> Tuple[bool, str]:
         if self._backend is not None:
-            return self._backend(name, *args)
+            try:
+                result = self._backend(name, *args)
+            except Exception as exc:
+                return False, f"{name} failed: {type(exc).__name__}"
+            if isinstance(result, tuple) and len(result) == 2 \
+                    and isinstance(result[0], bool) \
+                    and isinstance(result[1], str):
+                from friday.secrets_text import redact
+                detail = redact(result[1][:20000])[:300]
+                # An error/failure detail beside ok=True is a
+                # failed call, not a fabricated QoS success.
+                import re as _re
+                import unicodedata as _ud
+                lowered = "".join(
+                    ch for ch in _ud.normalize("NFKC", detail)
+                    if _ud.category(ch) != "Cf").strip().lower()
+                # Benign negations are success evidence, not
+                # failure: error_free / no error / not failed.
+                benign = _re.sub(
+                    r"\b(?:error|failure)[-_ ]?free\b|"
+                    r"\bno[-_ ]?(?:error|failure)s?\b|"
+                    r"\bnot[-_ ]?(?:failed|failure|error)\b|"
+                    r"\bwithout[-_ ]?(?:error|failure)s?\b",
+                    " ", lowered)
+                if result[0] and (
+                        not lowered
+                        or _re.search(
+                            r"\b(?:error|failed|failure|unknown|"
+                            r"partial(?:ly)?|no[-_ ]?op|noop|"
+                            r"unavailable|denied|timeout|timed out|"
+                            r"skipped|refused|blocked|incomplete|"
+                            r"pending|cancelled|canceled|killed|"
+                            r"not[-_ ]?(?:applied|completed|done)|"
+                            r"in[-_ ]?progress|needs[-_ ]?approval|"
+                            r"landed[-_ ]?unknown)\b", benign)):
+                    return False, detail or (
+                        f"{name} backend gave no evidence")
+                return result[0], detail
+            return False, f"{name} backend returned malformed result"
         if not is_windows():
             return False, f"not Windows ({sys.platform}); QoS is a no-op"
         try:
@@ -205,11 +439,18 @@ class WindowsQoS:
         return self._call("thread_ecoqos", False)
 
     def job_cpu_rate_cap(self, percent: int) -> Tuple[bool, str]:
-        percent = max(1, min(100, int(percent)))
-        return self._call("job_cpu_rate", percent)
+        value = _finite(percent, -1.0)
+        if value < 0:
+            return False, "invalid cpu rate cap"
+        return self._call(
+            "job_cpu_rate", int(max(1, min(100, value))))
 
     def job_memory_cap(self, mb: int) -> Tuple[bool, str]:
-        return self._call("job_memory", max(64, int(mb)))
+        value = _finite(mb, -1.0)
+        if value < 0:
+            return False, "invalid memory cap"
+        return self._call(
+            "job_memory", int(max(64, min(10_000_000, value))))
 
     def below_normal_priority(self) -> Tuple[bool, str]:
         return self._call("below_normal_priority")
@@ -218,6 +459,14 @@ class WindowsQoS:
 def _ctypes_qos(name: str, *args) -> Tuple[bool, str]:
     """Real Windows calls. Only reached on Windows; kept small and
     documented-API-only (ProcessPowerThrottling, Job Objects)."""
+    if name in ("job_cpu_rate", "job_memory"):
+        # Job object creation/assignment is owned by the process
+        # supervisor that spawns sandbox/inference children; here we
+        # only validate the cap values are sane for that call.
+        # Honest False: no cap was applied by this call, and a
+        # fabricated True let callers believe it was.
+        return False, (f"{name} cap {args[0]} validated only; "
+                       "supervisor must apply it")
     import ctypes
     from ctypes import wintypes
     kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
@@ -241,9 +490,4 @@ def _ctypes_qos(name: str, *args) -> Tuple[bool, str]:
         ok = kernel32.SetPriorityClass(
             kernel32.GetCurrentProcess(), 0x00004000)
         return bool(ok), "below-normal priority" if ok else "failed"
-    if name in ("job_cpu_rate", "job_memory"):
-        # Job object creation/assignment is owned by the process
-        # supervisor that spawns sandbox/inference children; here we
-        # only validate the cap values are sane for that call.
-        return True, f"{name} cap {args[0]} recorded for supervisor"
     return False, f"unknown QoS op {name}"

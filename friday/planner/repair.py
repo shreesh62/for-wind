@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List, Optional
+from typing import List
 
 from friday.verification.evidence_law import (
     EvidenceKind,
@@ -55,6 +55,18 @@ class RepairAction:
     target: str
     description: str
 
+    def __post_init__(self):
+        if isinstance(self.capability, str) and not isinstance(
+                self.capability, ToolCapability):
+            try:
+                self.capability = ToolCapability(self.capability)
+            except ValueError:
+                pass
+        from friday.planner._constraints import redacted_bounded
+        for attr in ("target", "description"):
+            value = getattr(self, attr)
+            setattr(self, attr, redacted_bounded(value, 2000))
+
 
 @dataclass
 class RepairDiagnosis:
@@ -67,6 +79,39 @@ class RepairDiagnosis:
     repairable: bool = True
     note: str = ""
 
+    def __post_init__(self):
+        from friday.planner._constraints import redacted_bounded
+        self.requirement = redacted_bounded(self.requirement, 500)
+        _raw_actions = self.actions if isinstance(
+            self.actions, (list, tuple)) else None
+        _valid_actions = [a for a in _raw_actions
+                          if isinstance(a, RepairAction)
+                          and isinstance(a.capability, ToolCapability)] \
+            if _raw_actions is not None else []
+        # Identical repair actions run once, never twice.
+        _seen = set()
+        self.actions = []
+        for a in _valid_actions:
+            _key = (a.capability, a.target, a.description)
+            if _key not in _seen:
+                _seen.add(_key)
+                self.actions.append(a)
+        self.actions = self.actions[:20]
+        # A truncated/invalid repair plan is not the plan that
+        # was diagnosed: dropping actions (or a corrupt
+        # kind/cause/capability) must not dispatch a partial repair.
+        _complete = _raw_actions is not None and \
+            len(_raw_actions) <= 20 and \
+            len(_valid_actions) == len(_raw_actions) and \
+            len(self.actions) == len(_seen) and \
+            isinstance(self.kind, RequirementKind) and \
+            isinstance(self.cause, RepairCause)
+        # Only exact True is repairable; corrupt values must not
+        # dispatch repair side effects.
+        self.repairable = self.repairable is True and \
+            bool(self.actions) and _complete
+        self.note = redacted_bounded(self.note, 1000)
+
 
 class RepairDiagnoser:
     """Diagnoses unmet requirements and proposes minimal, targeted repairs."""
@@ -78,19 +123,66 @@ class RepairDiagnoser:
         *,
         blocked: bool = False,
     ) -> RepairDiagnosis:
+        if not isinstance(requirement_description, str):
+            requirement_description = ""
+        # Requirement text becomes search/file targets and log
+        # lines: bound it and never carry a secret into a target.
+        from friday.planner._constraints import redacted_bounded
+        requirement_description = redacted_bounded(
+            requirement_description, 500)
+        if evidence is None or not hasattr(evidence, "has"):
+            evidence = ExecutionEvidence()
         kind = classify_requirement(requirement_description)
 
-        if blocked:
+        # Unknown blocked state never reads as a clean surface.
+        if blocked is not False:
             return RepairDiagnosis(
                 requirement=requirement_description, kind=kind,
                 cause=RepairCause.BLOCKED, repairable=False,
                 note="Blocked by captcha/verification — needs human or session change",
             )
 
-        has_info = evidence.has(EvidenceKind.GATHERED_INFO)
-        has_content = evidence.has(EvidenceKind.GENERATED_CONTENT)
-        has_file = evidence.has(EvidenceKind.FILE_ARTIFACT)
-        has_nav = evidence.has(EvidenceKind.NAVIGATION)
+        # Only exact True/False is evidence; "false"/1/a raising
+        # evidence store is UNKNOWN, and unknown must not dispatch
+        # a repair that duplicates possibly-finished work.
+        def _has(kind):
+            try:
+                value = evidence.has(kind)
+            except Exception:  # noqa: BLE001 - unknown evidence
+                return None
+            return value if value is True or value is False else None
+        _evidence = {kind: _has(kind) for kind in (
+            EvidenceKind.GATHERED_INFO,
+            EvidenceKind.GENERATED_CONTENT,
+            EvidenceKind.FILE_ARTIFACT,
+            EvidenceKind.NAVIGATION,
+            EvidenceKind.DELIVERY_CONFIRMATION)}
+        if any(value is None for value in _evidence.values()):
+            return RepairDiagnosis(
+                requirement=requirement_description, kind=kind,
+                cause=RepairCause.UNKNOWN, repairable=False,
+                note="Evidence state is unknown/corrupt; refusing "
+                     "to dispatch a repair that might duplicate "
+                     "finished work")
+        has_info = _evidence[EvidenceKind.GATHERED_INFO]
+        has_content = _evidence[EvidenceKind.GENERATED_CONTENT]
+
+        # Evidence already proves this kind: re-running gather/
+        # produce/file/navigate would duplicate finished work.
+        proven = {
+            RequirementKind.GATHER: has_info,
+            RequirementKind.PRODUCE: has_content,
+            RequirementKind.FILE: _evidence[EvidenceKind.FILE_ARTIFACT],
+            RequirementKind.NAVIGATE: _evidence[EvidenceKind.NAVIGATION],
+            RequirementKind.DELIVER:
+                _evidence[EvidenceKind.DELIVERY_CONFIRMATION],
+        }
+        if proven.get(kind):
+            return RepairDiagnosis(
+                requirement=requirement_description, kind=kind,
+                cause=RepairCause.UNKNOWN, repairable=False,
+                note="Evidence already proves this requirement kind; "
+                     "no repair action would add anything")
 
         if kind == RequirementKind.GATHER:
             # Nothing real was gathered → try searching/reading again.

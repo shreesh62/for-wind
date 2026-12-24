@@ -13,7 +13,8 @@ This module observes the full machine environment:
 
 from __future__ import annotations
 
-import os
+import math
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -33,6 +34,22 @@ except (ImportError, KeyError, OSError):
     PYAUTOGUI_AVAILABLE = False
 
 
+def _clean_text(value, cap=512):
+    if not isinstance(value, str):
+        return ""
+    try:
+        from friday.browser_unknown import _bounded_note
+        return _bounded_note(value, cap)
+    except Exception:
+        return value[:cap]
+
+
+def _clean_pid(value):
+    return value if isinstance(value, int) \
+        and not isinstance(value, bool) \
+        and 0 <= value <= 2 ** 31 else 0
+
+
 @dataclass
 class RunningApp:
     """A running application."""
@@ -41,6 +58,12 @@ class RunningApp:
     pid: int
     window_title: str = ""
     is_foreground: bool = False
+
+    def __post_init__(self) -> None:
+        self.name = _clean_text(self.name, 256)
+        self.pid = _clean_pid(self.pid)
+        self.window_title = _clean_text(self.window_title)
+        self.is_foreground = self.is_foreground is True
 
 
 @dataclass
@@ -52,6 +75,12 @@ class OpenWindow:
     is_minimized: bool = False
     is_foreground: bool = False
 
+    def __post_init__(self) -> None:
+        self.title = _clean_text(self.title)
+        self.app_name = _clean_text(self.app_name, 256)
+        self.is_minimized = self.is_minimized is True
+        self.is_foreground = self.is_foreground is True
+
 
 @dataclass
 class BrowserTab:
@@ -60,6 +89,13 @@ class BrowserTab:
     url: str
     title: str
     active: bool = False
+
+    def __post_init__(self) -> None:
+        # URL evidence: userinfo/query/path-params withheld,
+        # host/path identity retained for tab matching.
+        self.url = _clean_text(self.url, 2048)
+        self.title = _clean_text(self.title)
+        self.active = self.active is True
 
 
 @dataclass
@@ -80,36 +116,154 @@ class EnvironmentState:
     foreground_window: Optional[str] = None
     foreground_app: Optional[str] = None
 
+    def __post_init__(self) -> None:
+        stamp = self.timestamp
+        self.timestamp = float(stamp) if isinstance(
+            stamp, (int, float)) and not isinstance(stamp, bool) \
+            and (0 <= stamp <= 4102444800 if isinstance(stamp, int)
+                 else math.isfinite(stamp)
+                 and 0.0 <= stamp <= 4102444800) else 0.0
+        for name, kind in (("running_apps", RunningApp),
+                           ("open_windows", OpenWindow),
+                           ("browser_tabs", BrowserTab)):
+            value = getattr(self, name)
+            setattr(self, name, [v for v in list(value)[:512]
+                                 if isinstance(v, kind)]
+                    if isinstance(value, (list, tuple)) else [])
+        for name in ("foreground_window", "foreground_app"):
+            value = getattr(self, name)
+            setattr(self, name, _clean_text(value, 512)
+                    if isinstance(value, str) and value else None)
+
     def is_app_running(self, app_name: str) -> bool:
-        """Check if an app is currently running."""
-        target = app_name.lower()
-        return any(target in app.name.lower() for app in self.running_apps)
+        """Check if an app is running (exact process identity:
+        "chrome" must not match "notchrome.exe")."""
+        target = app_name.strip().lower() \
+            if isinstance(app_name, str) else ""
+        if not target:
+            return False
+        stem = target.removesuffix(".exe")
+        # Common process-name aliases for the same application
+        # identity (substring matching used to cover these).
+        aliases = {"edge": {"edge", "msedge"},
+                   "terminal": {"terminal", "windowsterminal", "wt"},
+                   "word": {"word", "winword"},
+                   "vscode": {"vscode", "code"}}
+        # Alias groups are symmetric: "edge" finds msedge
+        # and "msedge" finds edge; a full path names its
+        # basename process identity.
+        stems = {stem}
+        for canonical, group in aliases.items():
+            if stem == canonical or stem in group:
+                stems |= group | {canonical}
+        def _stem_of(name):
+            base = name.strip().lower().replace(
+                "\\", "/").rsplit("/", 1)[-1]
+            return base.removesuffix(".exe")
+        return any(
+            isinstance(app.name, str)
+            and _stem_of(app.name) in stems
+            for app in self.running_apps
+            if isinstance(app, RunningApp))
 
     def is_window_open(self, title_substring: str) -> bool:
         """Check if a window with the given title is open."""
-        target = title_substring.lower()
-        return any(target in w.title.lower() for w in self.open_windows)
+        target = title_substring.strip().lower() \
+            if isinstance(title_substring, str) else ""
+        if not target:
+            return False
+        return any(target in w.title.lower()
+                   for w in self.open_windows
+                   if isinstance(w, OpenWindow)
+                   and isinstance(w.title, str))
 
     def find_window(self, title_substring: str) -> Optional[OpenWindow]:
-        """Find a window by title substring."""
-        target = title_substring.lower()
+        """Find a window: exact title wins; duplicate exact or
+        duplicate substring matches are ambiguous, not first."""
+        target = title_substring.strip().lower() \
+            if isinstance(title_substring, str) else ""
+        if not target:
+            return None
+        exact, partial = [], []
         for w in self.open_windows:
-            if target in w.title.lower():
-                return w
-        return None
+            if not isinstance(w, OpenWindow) \
+                    or not isinstance(w.title, str):
+                continue
+            lowered = w.title.strip().lower()
+            if lowered == target:
+                exact.append(w)
+            elif target in lowered:
+                partial.append(w)
+        if len(exact) == 1:
+            return exact[0]
+        if exact:
+            return None
+        return partial[0] if len(partial) == 1 else None
+
+    @staticmethod
+    def _tab_host(url) -> str:
+        if not isinstance(url, str):
+            return ""
+        match = re.match(
+            r"(?:[a-z][a-z0-9+.-]*:)?//([^/?#]+)", url.strip(),
+            re.IGNORECASE)
+        if not match:
+            return ""
+        host = match.group(1).rsplit("@", 1)[-1].strip().lower()
+        if host.startswith("["):
+            end = host.find("]")
+            host = host[:end + 1] if end > 0 else ""
+        else:
+            host = host.split(":")[0]
+        try:
+            from urllib.parse import unquote
+            host = unquote(host)
+        except Exception:
+            pass
+        return host.rstrip(".")
+
+    def _tab_matches(self, tab, target: str) -> bool:
+        """Host identity, not substring: "instagram" matches
+        instagram.com, never evil.example/instagram-login or
+        notinstagram.com.  A dotted target matches that host or
+        a subdomain of it."""
+        host = self._tab_host(getattr(tab, "url", ""))
+        if not host:
+            return False
+        if "." in target:
+            return host == target or host.endswith("." + target)
+        # A bare TLD ("com") is not a site identity.
+        return target in host.split(".")[:-1]
 
     def is_tab_open(self, url_substring: str) -> bool:
-        """Check if a browser tab with the URL is already open."""
-        target = url_substring.lower()
-        return any(target in tab.url.lower() for tab in self.browser_tabs)
+        """Check if a tab for the named site/host is open."""
+        target = url_substring.strip().lower() \
+            if isinstance(url_substring, str) else ""
+        # A full URL target names its host, not a substring.
+        target = self._tab_host(target) or \
+            target.split("/")[0].split("?")[0].rstrip(".")
+        if not target:
+            return False
+        return any(self._tab_matches(tab, target)
+                   for tab in self.browser_tabs
+                   if isinstance(tab, BrowserTab))
 
     def find_tab(self, url_or_title: str) -> Optional[BrowserTab]:
-        """Find a browser tab by URL or title."""
-        target = url_or_title.lower()
-        for tab in self.browser_tabs:
-            if target in tab.url.lower() or target in tab.title.lower():
-                return tab
-        return None
+        """Find a tab by host identity or exact title; duplicate
+        matches are ambiguous, never first-match."""
+        target = url_or_title.strip().lower() \
+            if isinstance(url_or_title, str) else ""
+        if not target:
+            return None
+        # A full URL names its host, like is_tab_open.
+        host_target = self._tab_host(target)
+        matches = [tab for tab in self.browser_tabs
+                   if isinstance(tab, BrowserTab) and (
+                       self._tab_matches(
+                           tab, (host_target or target).rstrip("."))
+                       or (isinstance(tab.title, str)
+                           and tab.title.strip().lower() == target))]
+        return matches[0] if len(matches) == 1 else None
 
     def get_reusable_state(self, goal_keywords: List[str]) -> Dict[str, bool]:
         """Determine what's already available for a given goal.
@@ -117,8 +271,12 @@ class EnvironmentState:
         Returns a dict of what can be reused vs needs opening.
         """
         state = {}
-        for kw in goal_keywords:
-            kw_lower = kw.lower()
+        if not isinstance(goal_keywords, (list, tuple)):
+            return {}
+        for kw in list(goal_keywords)[:64]:
+            if not isinstance(kw, str) or not kw.strip() \
+                    or len(kw) > 128:
+                continue
             state[f"app_{kw}_running"] = self.is_app_running(kw)
             state[f"window_{kw}_open"] = self.is_window_open(kw)
             state[f"tab_{kw}_open"] = self.is_tab_open(kw)
@@ -145,9 +303,15 @@ class EnvironmentObserver:
     def __init__(self, browser_session=None) -> None:
         """Initialize with optional browser session for tab info."""
         self._browser_session = browser_session
+        self.last_apps_error = ""
+        self.last_windows_error = ""
 
     def snapshot(self) -> EnvironmentState:
         """Capture the current environment state."""
+        # A clean snapshot must not carry a prior snapshot's
+        # errors as if they described this one.
+        self.last_apps_error = ""
+        self.last_windows_error = ""
         env = EnvironmentState(timestamp=time.time())
 
         # Get running apps
@@ -156,12 +320,18 @@ class EnvironmentObserver:
         # Get open windows
         env.open_windows = self._get_open_windows()
 
-        # Determine foreground
-        if env.open_windows:
-            fg = next((w for w in env.open_windows if w.is_foreground), None)
-            if fg:
-                env.foreground_window = fg.title
-                env.foreground_app = fg.app_name
+        # Determine foreground: duplicate foreground claims
+        # are ambiguous identity, never first-match.
+        foreground = [w for w in env.open_windows
+                      if isinstance(w, OpenWindow)
+                      and w.is_foreground is True]
+        if len(foreground) == 1:
+            env.foreground_window = foreground[0].title
+            env.foreground_app = foreground[0].app_name or None
+        elif len(foreground) > 1:
+            self.last_windows_error = (
+                f"foreground window ambiguous: "
+                f"{len(foreground)} windows claim foreground")
 
         # Browser tabs (if session connected)
         # This would use DevTools CDP to list all tabs
@@ -172,12 +342,20 @@ class EnvironmentObserver:
     def _get_running_apps(self) -> List[RunningApp]:
         """Get list of running user applications."""
         if not PSUTIL_AVAILABLE:
+            self.last_apps_error = "psutil unavailable; apps unknown"
             return []
 
         apps = []
         seen = set()
+        examined = 0
         try:
             for proc in psutil.process_iter(['name', 'pid']):
+                examined += 1
+                if examined > 20000:
+                    self.last_apps_error = (
+                        "running apps partial: enumeration "
+                        "truncated")
+                    break
                 try:
                     name = proc.info['name'] or ""
                     if not name or name in seen:
@@ -185,32 +363,60 @@ class EnvironmentObserver:
                     # Filter to user-facing apps (skip system processes)
                     if self._is_user_app(name):
                         seen.add(name)
+                        if len(apps) >= 512:
+                            self.last_apps_error = (
+                                "running apps truncated at 512")
+                            break
                         apps.append(RunningApp(
                             name=name,
                             pid=proc.info['pid'],
                         ))
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    # An unreadable process row is a partial
+                    # inventory, never verified-absent.
+                    self.last_apps_error = (
+                        "running apps partial: unreadable "
+                        "process row(s)")
                     continue
-        except Exception:
-            pass
+        except Exception as exc:
+            self.last_apps_error = type(exc).__name__
         return apps
 
     def _get_open_windows(self) -> List[OpenWindow]:
         """Get all open windows with titles."""
         if not PYAUTOGUI_AVAILABLE:
+            self.last_windows_error = "pyautogui unavailable; windows unknown"
             return []
 
         windows = []
+        examined = 0
         try:
             for win in pyautogui.getAllWindows():
-                if win.title and len(win.title.strip()) > 0:
+                examined += 1
+                if examined > 20000:
+                    self.last_windows_error = (
+                        "open windows partial: enumeration "
+                        "truncated")
+                    break
+                title = getattr(win, "title", None)
+                if not isinstance(title, str):
+                    self.last_windows_error = (
+                        "open windows partial: malformed title row")
+                    continue
+                if title and len(title.strip()) > 0:
+                    if len(windows) >= 512:
+                        self.last_windows_error = (
+                            "open windows truncated at 512")
+                        break
                     windows.append(OpenWindow(
-                        title=win.title,
-                        is_minimized=win.isMinimized if hasattr(win, 'isMinimized') else False,
-                        is_foreground=win.isActive if hasattr(win, 'isActive') else False,
+                        title=title,
+                        # Corrupt minimized flag is not
+                        # "usable window": fail closed.
+                        is_minimized=(win.isMinimized is not False) if hasattr(win, 'isMinimized') else False,
+                        is_foreground=(win.isActive is True) if hasattr(win, 'isActive') else False,
                     ))
-        except Exception:
-            pass
+        except Exception as exc:
+            self.last_windows_error = type(exc).__name__
         return windows
 
     def _is_user_app(self, name: str) -> bool:
@@ -224,4 +430,4 @@ class EnvironmentObserver:
             "python.exe", "calc.exe", "mspaint.exe",
             "outlook.exe", "teams.exe",
         }
-        return name.lower() in user_apps
+        return isinstance(name, str) and name.lower() in user_apps

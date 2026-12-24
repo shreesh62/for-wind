@@ -13,7 +13,9 @@ import threading
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
+from friday.exc_note import exc_note
 from friday.human.executor import KillSwitch
+from friday.secrets_text import redact as _redact
 from friday.windows.matrix import (
     HumanLane, LadderResult, RouteDecision, WindowsPlanner,
     walk_ladder)
@@ -31,22 +33,47 @@ class WindowsTaskResult:
     foreground_disturbed: bool = False
 
     def to_dict(self) -> dict:
-        return {"goal": self.goal, "ok": self.ok,
-                "route": self.route.to_dict() if self.route else None,
-                "evidence": self.evidence,
-                "attempts": self.attempts,
-                "human_lane": (self.human_lane.to_dict()
-                               if self.human_lane else None),
-                "foreground_disturbed": self.foreground_disturbed}
+        def _text(value, limit):
+            return _redact(value)[:limit] \
+                if isinstance(value, str) else ""
+        route = None
+        if isinstance(self.route, RouteDecision):
+            try:
+                route = self.route.to_dict()
+            except Exception:
+                route = None
+        lane = None
+        if isinstance(self.human_lane, HumanLane):
+            try:
+                lane = self.human_lane.to_dict()
+            except Exception:
+                lane = None
+        attempts = self.attempts if isinstance(
+            self.attempts, (list, tuple)) else []
+        return {"goal": _text(self.goal, 500),
+                "ok": self.ok is True,
+                "route": route,
+                "evidence": _text(self.evidence, 1000),
+                "attempts": [_text(a, 200)
+                             for a in list(attempts)[:50]],
+                "human_lane": lane,
+                "foreground_disturbed":
+                    self.foreground_disturbed is True}
 
 
 class WindowsOperator:
     def __init__(self, planner: Optional[WindowsPlanner] = None,
                  kill_switch: Optional[KillSwitch] = None,
                  announce: Optional[Callable[[str], None]] = None):
-        self.planner = planner or WindowsPlanner()
-        self.kill_switch = kill_switch or KillSwitch()
-        self.announce = announce or (lambda msg: None)
+        # Only None defaults: a corrupt falsy kill switch /
+        # announcer must not be silently replaced by a fresh
+        # untripped switch / silent announcer.
+        self.planner = planner if planner is not None \
+            else WindowsPlanner()
+        self.kill_switch = kill_switch if kill_switch is not None \
+            else KillSwitch()
+        self.announce = announce if announce is not None \
+            else (lambda msg: None)
         self._foreground = threading.Lock()
 
     def run(self, goal: str,
@@ -57,25 +84,61 @@ class WindowsOperator:
             foreground_after: Optional[Callable[[], int]] = None,
             background_only: bool = False
             ) -> WindowsTaskResult:
-        if self.kill_switch.tripped:
+        if not isinstance(goal, str) or not goal.strip() \
+                or len(goal) > 20000:
+            return WindowsTaskResult(
+                goal[:200] if isinstance(goal, str) else "",
+                False, evidence="invalid goal; nothing run")
+        if not isinstance(attempts, dict) or len(attempts) > 64:
+            return WindowsTaskResult(
+                goal, False,
+                evidence="invalid attempts; nothing run")
+        # Malformed flags are unknown, hence treated as the
+        # restrictive value, never as permission.
+        locked = locked is not False
+        captcha = captcha is not False
+        payment = payment is not False
+        elevated_target = elevated_target is not False
+        # Corrupt background_only is restrictive (background
+        # only), never permission to steal foreground.
+        background_only = background_only is not False
+        if getattr(self.kill_switch, "tripped", True) is not False:
             return WindowsTaskResult(
                 goal, False, evidence="kill switch engaged; stopped")
-        route = self.planner.route(
-            goal, locked=locked, captcha=captcha, payment=payment,
-            elevated_target=elevated_target)
+        try:
+            route = self.planner.route(
+                goal, locked=locked, captcha=captcha, payment=payment,
+                elevated_target=elevated_target)
+        except Exception as exc:  # noqa: BLE001
+            return WindowsTaskResult(
+                goal, False,
+                evidence=f"planner failed: {type(exc).__name__}; "
+                         "nothing run")
         if route is None:
             return WindowsTaskResult(
                 goal, False,
                 evidence="no matrix entry; human operator/planner "
                          "handles novel goals")
-        if route.route in ("denied", "ask"):
+        route_kind = getattr(route, "route", None)
+        reason = getattr(route, "reason", "")
+        reason = reason if isinstance(reason, str) else ""
+        if route_kind in ("denied", "ask"):
             return WindowsTaskResult(goal, False, route=route,
-                                     evidence=route.reason)
-        if route.route == "human_lane":
-            self.announce(f"waiting for you: {route.reason}")
+                                     evidence=reason)
+        if route_kind == "human_lane":
+            try:
+                self.announce(f"waiting for you: {reason}")
+            except Exception:  # noqa: BLE001
+                pass
             return WindowsTaskResult(
-                goal, False, route=route, evidence=route.reason,
-                human_lane=route.human_lane)
+                goal, False, route=route, evidence=reason,
+                human_lane=getattr(route, "human_lane", None))
+        if route_kind not in ("official", "gui"):
+            # An unknown route kind is not permission to walk
+            # the ladder with whatever attempts were supplied.
+            return WindowsTaskResult(
+                goal, False, route=route,
+                evidence=f"unknown route {route_kind!r}; nothing run")
         # Foreground rung is announced and serialised, never silent.
         if background_only and Rung.FOREGROUND in attempts:
             attempts = {r: f for r, f in attempts.items()
@@ -85,20 +148,52 @@ class WindowsOperator:
             if rung is Rung.FOREGROUND:
                 def _fg(fn=fn):
                     with self._foreground:
+                        # Announced, never silent: if the
+                        # announcement itself fails, the
+                        # foreground attempt does not run.
                         self.announce("using foreground input")
+                        if getattr(self.kill_switch, "tripped",
+                                   True) is not False:
+                            raise RuntimeError(
+                                "kill switch engaged")
                         return fn()
                 wrapped[rung] = _fg
             else:
                 wrapped[rung] = fn
-        result: LadderResult = walk_ladder(
-            wrapped, should_stop=lambda: self.kill_switch.tripped)
-        if self.kill_switch.tripped and not result.ok:
+        # Only callable attempts on known rungs.
+        wrapped = {r: f for r, f in wrapped.items()
+                   if isinstance(r, Rung) and callable(f)}
+        if not wrapped:
             return WindowsTaskResult(
                 goal, False, route=route,
-                evidence="kill switch engaged mid-task; stopped",
-                attempts=result.attempts,
-                human_lane=result.human_lane)
-        if result.rung is Rung.FOREGROUND:
+                evidence="no callable attempts; nothing run")
+        result: LadderResult = walk_ladder(
+            wrapped,
+            should_stop=lambda: getattr(
+                self.kill_switch, "tripped", True) is not False)
+        result_ok = getattr(result, "ok", None) is True
+        result_attempts = getattr(result, "attempts", [])
+        if not isinstance(result_attempts, (list, tuple)):
+            result_attempts = []
+        result_attempts = [_redact(a)[:200]
+                           if isinstance(a, str) else ""
+                           for a in list(result_attempts)[:50]]
+        result_evidence = getattr(result, "evidence", "")
+        if not isinstance(result_evidence, str):
+            result_evidence = ""
+        result_evidence = _redact(result_evidence)[:1000]
+        result_rung = getattr(result, "rung", None)
+        result_lane = getattr(result, "human_lane", None)
+        if getattr(self.kill_switch, "tripped", True) is not False:
+            # Kill engaged during the task: even a claimed-ok
+            # ladder result is not reported as success.
+            return WindowsTaskResult(
+                goal, False, route=route,
+                evidence="kill switch engaged mid-task; stopped "
+                         "(outcome not trusted as success)",
+                attempts=result_attempts,
+                human_lane=result_lane)
+        if result_rung is Rung.FOREGROUND:
             # Announced and serialised, but the foreground WAS
             # used: report disturbance honestly, never claim zero.
             disturbed = True
@@ -109,29 +204,39 @@ class WindowsOperator:
                 evidence="background disturbance unverified: no "
                 "foreground snapshot source attached; result not "
                 "trusted as background-safe",
-                attempts=result.attempts,
-                human_lane=result.human_lane,
+                attempts=result_attempts,
+                human_lane=result_lane,
                 foreground_disturbed=False)
         else:
             try:
-                disturbed = foreground_after() != foreground_before
-            except Exception:
+                _after = foreground_after()
+                if not isinstance(_after, int) \
+                        or isinstance(_after, bool) \
+                        or not isinstance(foreground_before, int) \
+                        or isinstance(foreground_before, bool) \
+                        or _after <= 0 or foreground_before <= 0:
+                    # 0/negative = no/unknown foreground window:
+                    # unknown never reads as undisturbed.
+                    raise TypeError("foreground snapshot unknown")
+                disturbed = _after != foreground_before
+            except Exception as exc:
                 return WindowsTaskResult(
                     goal, False, route=route,
                     evidence="background disturbance unverified: "
-                    "foreground snapshot failed after the task; "
+                    f"foreground snapshot failed ({exc_note(exc)}) "
+                    "after the task; "
                     "result not trusted as background-safe",
-                    attempts=result.attempts,
-                    human_lane=result.human_lane,
+                    attempts=result_attempts,
+                    human_lane=result_lane,
                     foreground_disturbed=False)
-        foreground_used = result.rung is Rung.FOREGROUND
+        foreground_used = result_rung is Rung.FOREGROUND
         return WindowsTaskResult(
-            goal, result.ok and (foreground_used or not disturbed),
+            goal, result_ok and (foreground_used or not disturbed),
             route=route,
-            evidence=(result.evidence if foreground_used
+            evidence=(result_evidence if foreground_used
                       or not disturbed else
                       "background lane disturbed foreground: bug, "
                       "result rejected"),
-            attempts=result.attempts,
-            human_lane=result.human_lane,
+            attempts=result_attempts,
+            human_lane=result_lane,
             foreground_disturbed=disturbed)

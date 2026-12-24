@@ -25,6 +25,8 @@ unbounded shell. Rules:
 """
 from __future__ import annotations
 
+import logging
+import math
 import os
 import platform
 import re
@@ -36,16 +38,39 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Dict, List, Optional, Sequence
+from friday.exc_note import exc_note
+
+log = logging.getLogger("jarvis.terminal")
+
+
+def _exc_note(exc) -> str:
+    return exc_note(exc)
+
 
 SAFE_READ = "safe_read"
 APPROVAL = "approval"
 REFUSED = "refused"
 
 _SECRET_NAME = re.compile(
-    r"(^\.env($|\.|rc$)|^\.npmrc$|^\.netrc$|credentials|secret|"
+    r"(^\.env($|\.|rc$)|\.env$|^\.npmrc$|^\.netrc$|credentials?(?!\.helper\b)|"
+    # Benign concept compounds (secret-recipe.txt,
+    # password-manager-guide.txt) name a document.
+    r"secret(?![-_](?:recipe|sauce|ingredient|"
+    r"ingredients|plan|mission|project|level|room|"
+    r"weapon)(?:[-_.]|$))|"
+    r"password(?![-_](?:manager|guide|policy|reset|"
+    r"field|fields)(?:[-_.]|$))|"
     r"\.pem$|\.key$|id_rsa|id_ed25519|\.pfx$|\.p12$|token|"
+    r"(^|[._-])(passwd|shadow)([._-]|$)|"
+    r"(^|[._-])(service[-_]?account|private[-_]?key|"
+    r"keyfile|key[-_]?file|adminsdk)([._-]|$)|"
+    r"(^|[._-])((?:signing|encryption|decryption|"
+    r"master|license|licence|activation|session|"
+    r"access|auth|api|ssh|gpg|pgp)[-_]?key|"
+    r"keypair|key[-_]?pair|keyring|key[-_]?ring)"
+    r"([._-]|$)|"
     r"^auth\.json$|^\.aws$|^\.ssh$|::\$DATA)", re.IGNORECASE)
 _SECRET_PARTS = {".aws", ".ssh", ".gnupg"}
 _CHAIN_TOKENS = {";", "&&", "||", "|", ">", ">>", "<", "<<", "&",
@@ -94,66 +119,390 @@ _PS_READ_CMDLETS = re.compile(
     r"^(Get|Test|Resolve|Measure|Select|Where|Sort|Format|ConvertTo)-"
     r"[A-Za-z]+$|^Out-String$", re.IGNORECASE)
 _METADATA_HOSTS = {"169.254.169.254", "metadata.google.internal",
-                   "100.100.100.200"}
+                   "metadata.google.com", "100.100.100.200"}
+_INTRANET_SUFFIXES = (".local", ".internal", ".home", ".corp",
+                      ".intranet", ".private", ".localdomain",
+                      ".home.arpa")
+# Allowlisted names with no executable on Windows (cmd.exe
+# builtins) or POSIX (type/copy/move/ren/ver): implemented
+# natively in _run_builtin when PATH has no real binary.
+_NATIVE_BUILTINS = {"dir", "ls", "mkdir", "echo", "type", "cat",
+                    "head", "tail", "wc", "pwd", "ver", "copy",
+                    "cp", "move", "mv", "ren", "rename", "touch"}
+
+
+_POSIX_SYS_ROOTS = ("/usr/bin", "/usr/local/bin", "/bin",
+                    "/sbin", "/usr/sbin")
+
+
+def _norm_platform(name) -> str:
+    name = str(name or sys.platform).lower()
+    return "win32" if name.startswith(("win", "cygwin")) else "posix"
+
+
+def _pure_norm(raw: str, plat: str) -> str:
+    """Normalise a path in the target platform's flavour.
+
+    Host Path.resolve() mangles foreign spellings (on Windows
+    /bin/echo becomes C:\\bin\\echo; on POSIX a Windows path
+    becomes one relative segment), so trust decisions for a
+    simulated/other platform must be made on the target
+    spelling, with .. collapsed lexically."""
+    cls = PureWindowsPath if plat == "win32" else PurePosixPath
+    parts = []
+    for part in cls(str(raw).replace("\\", "/")).parts:
+        part = part.replace("\\", "/").strip("/") or part
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts and parts[-1] not in ("..",) and \
+                    not parts[-1].endswith(":") and \
+                    parts[-1] not in ("/", "\\"):
+                parts.pop()
+            continue
+        parts.append(part)
+    joined = "/".join(parts)
+    if plat == "posix" and str(raw).replace("\\", "/").startswith("/"):
+        joined = "/" + joined
+    return joined
+
+
+def _in_system_dir(norm: str, plat: str, environ) -> bool:
+    """Is a normalised program path inside a system directory
+    of the target platform?  POSIX roots are only system dirs
+    on POSIX; on Windows /bin is an ordinary folder anyone can
+    plant a binary in, so it earns no trust.  Windows roots
+    come from the environment (SystemRoot/ProgramFiles, any
+    drive), never a hard-coded C:."""
+    low = norm.lower().strip("/")
+    if plat == "posix":
+        return any(low == r.strip("/") or
+                   low.startswith(r.strip("/") + "/")
+                   for r in _POSIX_SYS_ROOTS)
+    env = {str(k).lower(): str(v) for k, v in
+           dict(environ or {}).items() if v}
+    roots = []
+    for key in ("systemroot", "windir"):
+        if env.get(key):
+            roots.append(_pure_norm(env[key], plat).lower()
+                         .strip("/") + "/system32")
+    for key in ("programfiles", "programfiles(x86)",
+                "programw6432"):
+        if env.get(key):
+            roots.append(_pure_norm(env[key], plat).lower()
+                         .strip("/"))
+    if roots:
+        return any(low == r or low.startswith(r + "/")
+                   for r in roots)
+    # No environment to consult: any drive's standard layout.
+    return bool(re.match(
+        r"^(?:[a-z]:/)?(?:windows/system32|program files"
+        r"(?: \(x86\))?)(?:/|$)", low))
 
 
 @dataclass
 class Classification:
     level: str                 # safe_read | approval | refused
-    category: str = ""
-    reason: str = ""
+    category: str = field(default="", repr=False)
+    reason: str = field(default="", repr=False)
 
     def to_dict(self) -> dict:
-        return vars(self).copy()
+        # Unknown level serialises as refused, never as a
+        # permissive spelling; text fields are bounded and
+        # redacted (reasons can embed raw argv values).
+        from friday.secrets_text import redact
+        import unicodedata as _ud
+
+        def _clean(value):
+            return "".join(
+                c for c in value[:5000]
+                if ord(c) >= 32 and ord(c) != 127
+                and _ud.category(c) != "Cf") \
+                if isinstance(value, str) else ""
+        level = self.level if self.level in (
+            SAFE_READ, APPROVAL, REFUSED) else REFUSED
+        # Redact a wider window than is emitted, so a secret
+        # straddling the emit cap is recognised whole.
+        return {
+            "level": level,
+            "category": redact(_clean(self.category))[:100],
+            "reason": redact(_clean(self.reason))[:1000],
+            "truncated": (
+                (isinstance(self.category, str)
+                 and len(self.category) > 100)
+                or (isinstance(self.reason, str)
+                    and len(self.reason) > 1000)),
+        }
 
 
 @dataclass
 class CommandResult:
-    argv: List[str]
-    ok: bool
-    returncode: Optional[int]
-    stdout: str = ""
-    stderr: str = ""
+    # argv/output/detail can carry secrets: never in repr.
+    argv: List[str] = field(repr=False)
+    ok: bool = False
+    returncode: Optional[int] = None
+    stdout: str = field(default="", repr=False)
+    stderr: str = field(default="", repr=False)
     duration_s: float = 0.0
     timed_out: bool = False
     truncated: bool = False
     classification: str = SAFE_READ
-    category: str = ""
-    detail: str = ""
-    cwd: str = ""
+    category: str = field(default="", repr=False)
+    detail: str = field(default="", repr=False)
+    cwd: str = field(default="", repr=False)
 
     def to_dict(self) -> dict:
-        return vars(self).copy()
+        # Serialisation must not fabricate success: ok is only a
+        # real True with a zero/unknown-free returncode and no
+        # timeout; strict-bool flags; bounded text/argv; finite
+        # duration; unknown classification reads as refused.
+        rc = self.returncode if isinstance(self.returncode, int) \
+            and not isinstance(self.returncode, bool) \
+            and -100000 <= self.returncode <= 100000 else None
+        timed_out = self.timed_out is True
+        classification = self.classification if \
+            self.classification in (SAFE_READ, APPROVAL, REFUSED) \
+            else REFUSED
+        # A refused/unknown classification never serialises ok,
+        # whatever returncode was mutated in beside it.
+        _detail = self.detail.strip().lower() \
+            if isinstance(self.detail, str) else ""
+        _failed = _detail.startswith((
+            "failed", "failure", "error", "killed", "timed out",
+            "spawn failed", "needs approval", "refused",
+            "kill switch", "classification failed",
+            "audit failed", "invalid", "not installed",
+            "unsuccessful", "did not", "not run",
+            "write may have partially", "path outside",
+            "terminal concurrency", "output hard cap",
+            "cwd does not exist", "cwd escapes")) or \
+            " failed" in _detail or "partially applied" in _detail
+        ok = self.ok is True and not timed_out and not _failed \
+            and classification != REFUSED and (
+                rc == 0 or rc is None)
+        duration = self.duration_s if isinstance(
+            self.duration_s, (int, float)) and not isinstance(
+            self.duration_s, bool) and 0 <= self.duration_s <= 86400 \
+            and (not isinstance(self.duration_s, float)
+                 or math.isfinite(self.duration_s)) else 0.0
+        from friday.secrets_text import redact
+        argv = [redact(a[:5000])[:500] for a in self.argv[:256]
+                if isinstance(a, str)] \
+            if isinstance(self.argv, (list, tuple)) else []
+        def _text(value, cap):
+            # Every serialised text field is redacted, stdout
+            # included: a labelled secret in command output
+            # must not ride into panel/log serialisation.
+            # redact() is superlinear on glued text, so large
+            # output is redacted in windows around secret-shaped
+            # triggers instead of whole (a 200k glued blob must
+            # not hang serialisation); trigger-dense output
+            # falls back to a bounded redacted prefix.
+            if not isinstance(value, str):
+                return ""
+            text = value[:cap]
+            if len(text) <= 4000:
+                return redact(text)
+            trigger = re.compile(
+                r"(password|passwd|passcode|secret|token|"
+                r"api[_ -]?key|bearer|otp|cvv|credential|"
+                r"authorization|cookie|session|private[_ -]?key|"
+                r"aadhaar|passport|BEGIN [A-Z ]*PRIVATE|"
+                r"sk-[A-Za-z0-9]|ghp_|glpat-|hf_|npm_|xox[baprs]-|"
+                r"AIza|ya29\.|whsec_|rk_live_|eyJ[A-Za-z0-9_-]{10,}|"
+                r"AKIA|://[^/@\s]+:[^/@\s]+@|"
+                r"\d{4}[\s-]\d{4}[\s-]\d{4})",
+                re.IGNORECASE)
+            spans = []
+            for match in trigger.finditer(text):
+                start = max(0, match.start() - 100)
+                end = min(len(text), match.start() + 1000)
+                if spans and start <= spans[-1][1]:
+                    spans[-1] = (spans[-1][0],
+                                 max(spans[-1][1], end))
+                else:
+                    spans.append((start, end))
+                if sum(b - a for a, b in spans) > 20000:
+                    return redact(text[:4000]) + \
+                        "\n[output withheld: secret-shaped]"
+            if not spans:
+                return text
+            out, pos = [], 0
+            for start, end in spans:
+                if end < len(text) and not text[end].isspace() \
+                        and not text[end - 1].isspace():
+                    # The window cuts through a glued token: the
+                    # continuation may be the tail of the very
+                    # secret being redacted. Withhold a bounded
+                    # secret-value run (4k) past the window, then
+                    # resume: benign glued tails survive, secret
+                    # tails up to the bound never emit.
+                    out.append(text[pos:start])
+                    out.append(redact(text[start:end]))
+                    j = end
+                    while j < len(text) and j < end + 4096 \
+                            and not text[j].isspace():
+                        j += 1
+                    out.append("[withheld]")
+                    pos = j
+                    continue
+                out.append(text[pos:start])
+                out.append(redact(text[start:end]))
+                pos = end
+            out.append(text[pos:])
+            return "".join(out)
+        return {
+            "argv": argv,
+            "ok": ok,
+            "returncode": rc,
+            "stdout": _text(self.stdout, 200000),
+            "stderr": _text(self.stderr, 200000),
+            "duration_s": float(duration),
+            "timed_out": timed_out,
+            # Strict-bool pinned: the serialisation caps are
+            # display bounds, not a truncation verdict.
+            "truncated": self.truncated is True,
+            "classification": classification,
+            "category": _text(self.category, 100),
+            "detail": _text(self.detail, 2000),
+            "cwd": _text(self.cwd, 4096),
+        }
 
 
 def _prog(argv0: str) -> str:
-    name = Path(argv0).name.lower()
+    # Split on both separators: host Path.name keeps a foreign
+    # spelling whole (D:\\Windows\\echo.exe on POSIX), which
+    # would misname the program on either host.
+    name = str(argv0).replace("\\", "/").rstrip("/") \
+        .rsplit("/", 1)[-1].lower()
     for suffix in (".exe", ".bat", ".cmd", ".ps1"):
         if name.endswith(suffix):
             name = name[:-len(suffix)]
     return name
 
 
-def parse_command_string(text: str) -> List[str]:
+def _is_long_abbrev(arg: str, options) -> bool:
+    """True when arg's long-option name is an unambiguous-style
+    abbreviation of a dangerous option (GNU/curl/pip-style
+    parsers accept --pref for --prefix, --out for --output):
+    the abbreviation is that option, not a benign unknown."""
+    if not arg.startswith("--") or len(arg) < 5:
+        return False
+    name = arg[2:].split("=", 1)[0]
+    if len(name) < 3:
+        return False
+    return any(opt.startswith(name) for opt in options)
+
+
+def _has_ads(value: str) -> bool:
+    """Windows alternate-data-stream spelling (file.txt:stream).
+
+    A drive prefix (C:) and a URL scheme are not ADS; every
+    other colon inside a path segment is.  Callers apply this
+    only to path operands, never to patterns/git refs.
+    """
+    if not isinstance(value, str) or "://" in value:
+        return False
+    for segment in value.replace("\\", "/").split("/"):
+        if ":" not in segment:
+            continue
+        if re.fullmatch(r"[A-Za-z]:", segment):
+            continue
+        return True
+    return False
+
+
+def _split_windows_argv(text: str) -> List[str]:
+    """CommandLineToArgvW/MSVC tokenising for typed commands.
+
+    ``shlex.split(posix=False)`` keeps the quote characters in
+    argv, so every quoted argument on
+    Windows arrived wrapped in literal quotes.  The real Windows
+    rules: whitespace delimits outside quotes, a double quote
+    toggles quoted mode and is not itself data, a run of
+    backslashes before a quote halves (an odd run leaves one
+    literal quote), and backslashes anywhere else are literal
+    path separators.  An unterminated quote is refused rather
+    than guessed at.
+    """
+    argv: List[str] = []
+    cur: List[str] = []
+    started = False
+    in_quotes = False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            j = i
+            while j < n and text[j] == "\\":
+                j += 1
+            run = j - i
+            if j < n and text[j] == '"':
+                cur.append("\\" * (run // 2))
+                started = True
+                if run % 2:
+                    cur.append('"')
+                else:
+                    in_quotes = not in_quotes
+                i = j + 1
+            else:
+                cur.append("\\" * run)
+                started = True
+                i = j
+        elif ch == '"':
+            in_quotes = not in_quotes
+            started = True
+            i += 1
+        elif ch in " \t" and not in_quotes:
+            if started:
+                argv.append("".join(cur))
+                cur, started = [], False
+            i += 1
+        else:
+            cur.append(ch)
+            started = True
+            i += 1
+    if in_quotes:
+        raise ValueError("unterminated quote in command")
+    if started:
+        argv.append("".join(cur))
+    return argv
+
+
+def parse_command_string(text: str, *,
+                         windows: Optional[bool] = None) -> List[str]:
     """Tokenise a typed command; refuse shell chaining/injection."""
-    if not text or not text.strip():
+    if not isinstance(text, str) or not text.strip():
         raise ValueError("empty command")
+    if len(text) > 8192:
+        raise ValueError("command too long")
+    if windows is not None and not isinstance(windows, bool):
+        raise ValueError("windows flag must be a bool")
+    if any((ord(c) < 32 and c != "\t") or ord(c) == 127
+           or 0xD800 <= ord(c) <= 0xDFFF for c in text):
+        raise ValueError("command has control characters")
     if any(tok in text for tok in ("\n", "\r", "`", "$(", "${")):
         raise ValueError(
             "command chaining/substitution refused: run one "
             "allowlisted command at a time")
+    if windows is None:
+        windows = os.name == "nt"
     try:
-        argv = shlex.split(text, posix=(os.name != "nt"))
+        argv = (_split_windows_argv(text) if windows
+                else shlex.split(text, posix=True))
     except ValueError as exc:
-        raise ValueError(f"unparseable command: {exc}")
+        raise ValueError(
+            "unparseable command: " + _exc_note(exc)) from exc
     for tok in argv:
         if tok in _CHAIN_TOKENS or ">" in tok or "<" in tok \
                 or tok.endswith((";", "&")) and tok not in ("&",):
             raise ValueError(
                 f"shell metacharacter {tok!r} refused: no chaining, "
                 "piping or redirection through JARVIS terminal")
-    if argv and argv[0] in ("sudo", "runas", "su", "doas"):
+    if argv and _prog(argv[0]) in ("sudo", "runas", "su", "doas"):
         raise ValueError("elevation is a human lane, never automated")
+    if len(argv) > 256 or any(len(a) > 8192 for a in argv):
+        raise ValueError("command argv too large")
     return argv
 
 
@@ -165,68 +514,165 @@ class TerminalRunner:
                  max_output_chars: int = 20000,
                  kill_check: Optional[Callable[[], bool]] = None,
                  audit: Optional[Callable[[dict], None]] = None,
-                 popen_factory: Optional[Callable] = None) -> None:
+                 popen_factory: Optional[Callable] = None,
+                 platform_name: Optional[str] = None,
+                 environ: Optional[dict] = None) -> None:
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
-        self.default_timeout_s = default_timeout_s
-        self.max_output_chars = max_output_chars
+        # Corrupt default timeout falls back to a bounded
+        # default; an explicit bad timeout at run() refuses.
+        self.default_timeout_s = (
+            float(default_timeout_s)
+            if isinstance(default_timeout_s, (int, float))
+            and not isinstance(default_timeout_s, bool)
+            and 0 < default_timeout_s <= 3600
+            and (not isinstance(default_timeout_s, float)
+                 or math.isfinite(default_timeout_s))
+            else 60.0)
+
+        def _bounded_int(value, default, low, high):
+            if isinstance(value, bool):
+                return default
+            try:
+                number = int(value)
+            except (TypeError, ValueError, OverflowError):
+                return default
+            return max(low, min(high, number))
+
+        # Corrupt/huge bounds must not unbound RAM or process
+        # fan-out; cap<=0 also broke _cap (text[-0:] is the
+        # whole string, so a "0 cap" returned everything).
+        self.max_output_chars = _bounded_int(
+            max_output_chars, 20000, 100, 200000)
         self.kill_check = kill_check or (lambda: False)
         self.audit = audit
         self._popen = popen_factory or subprocess.Popen
-        self._sem = threading.BoundedSemaphore(max(1, int(max_concurrent)))
+        self._sem = threading.BoundedSemaphore(
+            _bounded_int(max_concurrent, 4, 1, 16))
+        # Target platform for argv0 trust: defaults to the host;
+        # injectable so Windows behaviour is provable on POSIX
+        # and vice versa without host-path mangling.
+        self.platform_name = _norm_platform(platform_name)
+        self._environ = dict(os.environ if environ is None
+                             else environ)
         self.history: List[dict] = []
+        self.last_audit_error = ""
+        self.last_confine_error = ""
+        self.last_processes_error = ""
+        self.last_kill_error = ""
+        self.last_classify_error = ""
 
     # -- classification -------------------------------------------------
     def classify(self, argv: Sequence[str]) -> Classification:
-        if not argv or any(not isinstance(a, str) or not a
-                           for a in argv):
+        if isinstance(argv, (str, bytes)) or not isinstance(
+                argv, (list, tuple)) or not argv or any(
+                not isinstance(a, str) or not a for a in argv):
             return Classification(REFUSED, "invalid",
                                   "argv list of non-empty strings "
                                   "required")
+        if len(argv) > 256 or any(len(a) > 8192 for a in argv) \
+                or sum(len(a) for a in argv) > 65536:
+            return Classification(REFUSED, "invalid",
+                                  "argv too large")
         if any("\x00" in a for a in argv):
             return Classification(REFUSED, "invalid", "NUL in argv")
         prog = _prog(argv[0])
         args = list(argv[1:])
-        joined = " ".join(args)
+        # Shell operator tokens as argv elements: inert for this
+        # runner (no shell), but classifying ["echo","hi",">",
+        # "f.txt"] safe_read invites any lane that shell-joins
+        # argv to write a file ungated.  Standalone/attached
+        # redirection and chaining operators are refused here
+        # exactly as parse_command_string refuses them in typed
+        # form.  Metacharacters inside a larger argument (a git
+        # commit message, a PowerShell script string, a grep
+        # pattern) are data and keep their existing lanes.
+        _pattern_positions = set()
+        if prog in ("grep", "rg", "findstr"):
+            _seen_pattern = False
+            for _i, _a in enumerate(args):
+                if _a in ("-e", "--regexp", "-f", "--file") \
+                        and _i + 1 < len(args):
+                    _pattern_positions.add(_i + 1)
+                    _seen_pattern = True
+                elif not _a.startswith("-") and not _seen_pattern:
+                    _pattern_positions.add(_i)
+                    _seen_pattern = True
+        for _i, _a in enumerate(args):
+            if _i in _pattern_positions:
+                continue
+            if _a in _CHAIN_TOKENS or re.fullmatch(
+                    r"(?:\d*>>?|\d*<<?<?|&>>?)(?:\S+)?"
+                    r"|\d*>&\d+|>&\d+", _a):
+                return Classification(
+                    REFUSED, "shell_metachar",
+                    f"shell operator {_a!r} refused: no chaining, "
+                    "piping or redirection through JARVIS "
+                    "terminal")
         # argv0 trust: a path-like argv0 must resolve to the program
         # it claims to be; workspace scripts are code execution.
         if "/" in argv[0] or "\\" in argv[0]:
-            _p0 = Path(argv[0])
-            _resolved = (_p0 if _p0.is_absolute()
-                         else self.root / _p0)
-            try:
-                _real = _resolved.resolve()
-            except Exception:
-                _real = _resolved
-            if _real.exists() and _prog(str(_real)) != prog:
-                return Classification(
-                    REFUSED, "argv0_spoof",
-                    f"argv0 {argv[0]!r} resolves to {_real.name!r}, "
-                    "not the allowlisted program it claims")
-            if self.root in _real.parents or _real.parent == self.root:
+            plat = self.platform_name
+            host = _norm_platform(sys.platform)
+            raw0 = argv[0]
+            cls = PureWindowsPath if plat == "win32" \
+                else PurePosixPath
+            _rooted = raw0.replace("\\", "/").startswith("/")
+            if not _rooted and not cls(
+                    raw0.replace("\\", "/")).is_absolute():
+                raw0 = str(self.root).replace("\\", "/") \
+                    + "/" + raw0.replace("\\", "/")
+            norm = _pure_norm(raw0, plat)
+            _in_sys = _in_system_dir(norm, plat, self._environ)
+            _root_norm = _pure_norm(str(self.root), plat)
+            _in_workspace = norm.lower() == _root_norm.lower() \
+                or norm.lower().startswith(
+                    _root_norm.lower().rstrip("/") + "/")
+            if plat == host:
+                # Same platform: resolve symlinks for the spoof
+                # check; a differently-named binary outside
+                # system dirs is a spoof, inside them it is the
+                # OS's own aliasing (python3 -> python3.12).
+                _p0 = Path(argv[0])
+                _resolved = (_p0 if _p0.is_absolute()
+                             else self.root / _p0)
+                try:
+                    _real = _resolved.resolve()
+                except Exception as exc:
+                    # Unresolvable argv0 cannot prove it is
+                    # the allowlisted program it claims.
+                    return Classification(
+                        APPROVAL, "argv0_unresolved",
+                        f"argv0 {argv[0]!r} could not be "
+                        f"resolved ({_exc_note(exc)}); "
+                        "identity unproven")
+                if (_real.exists() or _resolved.is_symlink()) and \
+                        _prog(str(_real)) != prog and not _in_sys:
+                    return Classification(
+                        REFUSED, "argv0_spoof",
+                        f"argv0 {argv[0]!r} resolves to "
+                        f"{_real.name!r}, not the allowlisted "
+                        "program it claims")
+                _in_workspace = _in_workspace or \
+                    self.root in _real.parents or \
+                    _real.parent == self.root
+            if _in_workspace:
                 return Classification(
                     APPROVAL, "workspace_program",
                     "running a workspace program executes code")
-            if _real.exists():
-                # A same-named binary outside the workspace/system
-                # dirs (e.g. /tmp/evil/git) is arbitrary code, not
-                # the allowlisted program: approval, never safe_read.
-                _sys_roots = ("/usr/bin", "/usr/local/bin", "/bin",
-                              "/sbin", "/usr/sbin")
-                _low = str(_real).replace("\\", "/").lower()
-                _win_sys = ("c:/windows/system32" in _low
-                            or "c:/program files" in _low
-                            or "c:/program files (x86)" in _low)
-                _claimed = str(_p0).replace("\\", "/")
-                if not _win_sys and not any(
-                        str(_real.parent) == r
-                        or str(_real).startswith(r + "/")
-                        or _claimed.startswith(r + "/")
-                        for r in _sys_roots):
-                    return Classification(
-                        APPROVAL, "external_program",
-                        "running a program by path outside system "
-                        "directories executes code")
+            # A same-named binary outside the workspace/system
+            # dirs (e.g. /tmp/evil/git, or /bin/echo on Windows
+            # where /bin is not a system dir) is arbitrary code,
+            # not the allowlisted program: approval, never
+            # safe_read.  Existence is irrelevant -- only the
+            # resolved location on the target platform is
+            # trusted, never the claimed spelling
+            # (/usr/bin/../tmp/git resolves outside).
+            if not _in_sys:
+                return Classification(
+                    APPROVAL, "external_program",
+                    "running a program by path outside system "
+                    "directories executes code")
         # Secret paths never ride along as arguments (incl. --file=).
         _prev = ""
         for arg in args:
@@ -236,7 +682,8 @@ class TerminalRunner:
                 continue
             _val = arg.split("=", 1)[1] if arg.startswith("-") \
                 and "=" in arg else arg
-            _parts = set(Path(_val.replace("\\", "/")).parts)
+            _parts = {part.casefold() for part in
+                      Path(_val.replace("\\", "/")).parts}
             base = Path(_val.replace("\\", "/")).name
             if (_SECRET_NAME.search(base)
                     or _parts & _SECRET_PARTS) and not (
@@ -263,6 +710,24 @@ class TerminalRunner:
         if prog in ("pip", "pip3"):
             sub = args[0] if args else ""
             if sub in _PIP_READ:
+                if any(a.startswith((
+                        "--path", "--target", "--root", "--prefix"))
+                        or _is_long_abbrev(a, (
+                            "path", "target", "root", "prefix",
+                            "outdated", "uptodate"))
+                        or a in ("-g", "--global")
+                        or ("=" in a and a.split("=", 1)[1].startswith(
+                            ("/", "~", "../", "\\")))
+                        for a in args):
+                    return Classification(
+                        APPROVAL, "package_path",
+                        "pip path option can read outside the "
+                        "workspace; needs approval")
+                if any(a in ("--outdated", "--uptodate")
+                       for a in args):
+                    return Classification(
+                        APPROVAL, "package_network",
+                        "pip --outdated contacts a package index")
                 return Classification(SAFE_READ, "package")
             if sub in _PKG_WRITE["pip"]:
                 return Classification(APPROVAL, "package_install",
@@ -272,6 +737,20 @@ class TerminalRunner:
                                   f"pip {sub} not allowlisted")
         if prog in _PKG_READ or prog in _PKG_WRITE:
             sub = args[0] if args else ""
+            if any(a.startswith((
+                    "--prefix", "--manifest-path", "--target",
+                    "--root", "--cwd", "--path", "-C"))
+                    or _is_long_abbrev(a, (
+                        "prefix", "manifest-path", "target",
+                        "root", "cwd", "path"))
+                    or a in ("-g", "--global")
+                    or ("=" in a and a.split("=", 1)[1].startswith(
+                        ("/", "~", "../", "\\")))
+                    for a in args):
+                return Classification(
+                    APPROVAL, "package_path",
+                    f"{prog} path option can read outside the "
+                    "workspace; needs approval")
             if (prog, sub) in (("cargo", "metadata"),
                                ("npm", "view"), ("npm", "outdated"),
                                ("winget", "search"),
@@ -299,9 +778,11 @@ class TerminalRunner:
                 bad = self._path_args_ok("cat", args)
                 if bad:
                     return bad
-            if prog == "ffprobe" or not args or args[0] in (
+            if prog == "ffprobe":
+                return Classification(SAFE_READ, "media")
+            if not args or (len(args) == 1 and args[0] in (
                     "-version", "-h", "-help", "-encoders",
-                    "-decoders", "-formats", "-filters"):
+                    "-decoders", "-formats", "-filters")):
                 return Classification(SAFE_READ, "media")
             return Classification(APPROVAL, "media_write",
                                   "ffmpeg writes output files")
@@ -315,27 +796,11 @@ class TerminalRunner:
                 "no free-form shell: name the allowlisted command "
                 "directly (or a PowerShell template)")
         if prog in ("ping", "ping6"):
-            if any(a in ("-f", "--flood") for a in args):
-                return Classification(REFUSED, "network",
-                                      "ping flood refused")
-            for i, a in enumerate(args):
-                if a in ("-c", "-n", "--count") and i + 1 < len(args):
-                    try:
-                        if int(args[i + 1]) > 10:
-                            return Classification(
-                                REFUSED, "network",
-                                "ping count capped at 10")
-                    except ValueError:
-                        return Classification(REFUSED, "network",
-                                              "bad ping count")
-                if a.startswith("-c") and a[2:].isdigit() and \
-                        int(a[2:]) > 10:
-                    return Classification(REFUSED, "network",
-                                          "ping count capped at 10")
-            return Classification(SAFE_READ, "network",
-                                  "reachability probe, count capped")
+            return self._classify_ping(args)
+        if prog == "ps":
+            return self._classify_ps(args)
         if prog in ("curl", "wget"):
-            return self._classify_fetch(args)
+            return self._classify_fetch(prog, args)
         if prog in ("pytest",):
             return Classification(APPROVAL, "test_run",
                                   "tests execute project code")
@@ -344,30 +809,48 @@ class TerminalRunner:
                 REFUSED, "env",
                 "environment dump refused (may hold secrets)")
         if prog == "find":
+            if any(a in ("-printf", "-fprintf", "-fprint",
+                         "-fprint0", "-fls") for a in args):
+                return Classification(
+                    APPROVAL, "find",
+                    "find -printf/-fprint formats/writes file "
+                    "metadata implicitly; needs approval")
             if any(a in ("-exec", "-execdir", "-delete", "-fprintf",
                          "-fprint", "-fprint0", "-fls", "-ok",
                          "-okdir") for a in args):
                 return Classification(
                     REFUSED, "find",
                     "find action flags execute/delete/write: refused")
+            if any(a in ("-L", "-H") for a in args):
+                return Classification(
+                    APPROVAL, "find",
+                    "find following symlinks can leave the "
+                    "workspace; needs approval")
+            # Paths can appear after the expression too
+            # ("find -name x /etc"): every absolute/parent
+            # operand anywhere is confined, not just leading
+            # ones a flag-first spelling could hide behind.
             _paths = []
             for a in args:
                 if a.startswith("-") or a in ("(", ")", "!"):
+                    continue
+                if a.startswith(("/", "\\", "../")) or a == ".." \
+                        or re.match(r"^[A-Za-z]:[\\/]", a):
+                    _paths.append(a)
+                elif not _paths and a in (".", "./"):
+                    _paths.append(a)
+            # Leading relative paths before any flag.
+            for a in args:
+                if a.startswith("-") or a in ("(", ")", "!"):
                     break
-                _paths.append(a)
+                if a not in _paths:
+                    _paths.append(a)
             bad = self._path_args_ok("find", _paths or ["."])
             if bad:
                 return bad
             return Classification(SAFE_READ, "file_read")
         if prog in ("grep", "rg", "findstr"):
-            if any(a == "--pre" or a.startswith("--pre=")
-                   or a == "--pre-glob" for a in args):
-                return Classification(REFUSED, "search",
-                                      "search preprocessor executes code")
-            bad = self._path_args_ok(prog, args)
-            if bad:
-                return bad
-            return Classification(SAFE_READ, "file_read")
+            return self._classify_search(prog, args)
         if prog == "date" and args and not all(
                 a.startswith("+") or a in ("-u", "--utc", "-R",
                                            "--rfc-email", "-I",
@@ -394,18 +877,182 @@ class TerminalRunner:
                 APPROVAL, "network_write",
                 "ipconfig release/renew/flush changes network "
                 "state")
+        if prog == "ifconfig" and not (
+                len(args) <= 1 and all(
+                    a in ("-a", "-s", "--all")
+                    or re.fullmatch(r"[A-Za-z0-9_.-]+", a)
+                    for a in args)):
+            return Classification(
+                APPROVAL, "network_write",
+                "ifconfig with address/state arguments changes "
+                "network state")
+        if prog in ("tasklist", "systeminfo") and any(
+                a.lower() in ("/s", "/u", "/p")
+                or a.lower().startswith(("/s:", "/u:", "/p:"))
+                for a in args):
+            return Classification(
+                APPROVAL, "process_info",
+                f"{prog} remote-system form contacts another "
+                "machine with credentials; needs approval")
+        if prog == "tasklist" and any(
+                a.lower() in ("/v", "/svc", "/m") or
+                a.lower().startswith(("/svc", "/m:"))
+                for a in args):
+            return Classification(
+                APPROVAL, "process_info",
+                "tasklist verbose/service/module forms can leak "
+                "window titles and loaded modules")
+        if prog == "where" and any(
+                a.lower() == "/r" for a in args):
+            return Classification(
+                APPROVAL, "file_list",
+                "where /r searches a directory tree implicitly")
+        if prog == "whoami" and args:
+            return Classification(
+                APPROVAL, "system_info",
+                "whoami with arguments lists groups/SIDs")
+        if prog == "wc" and any(
+                a.startswith("--files0-from") for a in args):
+            return Classification(
+                APPROVAL, "file_read",
+                "wc --files0-from reads an implicit file list")
         if prog in _READ_UTILS or prog in _CONTENT_UTILS:
             if prog in ("ls", "dir", "du", "tree", "cat", "head",
-                        "tail", "wc", "type", "less", "more"):
+                        "tail", "wc", "type", "less", "more",
+                        "df"):
                 bad = self._path_args_ok(prog, args)
                 if bad:
                     return bad
+            # Bounded, non-leaking forms only: pagers wait for a
+            # human, tail --follow never ends, recursive listings
+            # traverse without bound. Those are approval, never
+            # safe_read; the plain forms stay autonomous.
+            if prog in ("less", "more"):
+                return Classification(
+                    APPROVAL, "pager",
+                    "interactive pager needs approval; use "
+                    "head/tail/cat for a bounded read")
+            if prog == "tail" and any(
+                    a in ("-f", "-F", "--follow")
+                    or a.startswith("--follow=")
+                    or re.fullmatch(r"-[a-zA-Z]*[fF][a-zA-Z]*", a)
+                    for a in args):
+                return Classification(
+                    APPROVAL, "file_read",
+                    "tail --follow is unbounded; needs approval")
+            if prog in ("head", "tail"):
+                for i, a in enumerate(args):
+                    value = None
+                    if a in ("-n", "--lines", "-c", "--bytes") \
+                            and i + 1 < len(args):
+                        value = args[i + 1]
+                    elif re.fullmatch(r"-\d+", a):
+                        value = a[1:]
+                    elif re.fullmatch(
+                            r"(?:--lines|--bytes|-n|-c)=?-?\d+", a):
+                        value = re.sub(
+                            r"^(?:--lines|--bytes|-n|-c)=?", "", a)
+                    elif re.fullmatch(r"-[nc]-?\d+", a):
+                        value = a[2:]
+                    if value is not None:
+                        try:
+                            if int(value) <= 0 or \
+                                    int(value) > 100000:
+                                return Classification(
+                                    APPROVAL, "file_read",
+                                    "head/tail count outside "
+                                    "1..100000 needs approval "
+                                    "(zero/negative semantics "
+                                    "differ by platform)")
+                        except ValueError:
+                            return Classification(
+                                APPROVAL, "file_read",
+                                "unparseable head/tail count")
+            if prog == "ls" and any(
+                    a in ("-R", "--recursive")
+                    or re.fullmatch(r"-[a-zA-Z]*R[a-zA-Z]*", a)
+                    for a in args):
+                return Classification(
+                    APPROVAL, "file_list",
+                    "recursive listing is unbounded; needs "
+                    "approval")
+            if prog == "dir" and any(
+                    a.lower() == "/s" for a in args):
+                return Classification(
+                    APPROVAL, "file_list",
+                    "recursive listing is unbounded; needs "
+                    "approval")
+            if prog == "tree":
+                depth = None
+                for i, a in enumerate(args):
+                    if a == "-L" and i + 1 < len(args):
+                        depth = args[i + 1]
+                    elif a.startswith("-L") and a[2:].isdigit():
+                        depth = a[2:]
+                try:
+                    bounded = depth is not None \
+                        and 0 < int(depth) <= 3
+                except ValueError:
+                    bounded = False
+                if not bounded:
+                    return Classification(
+                        APPROVAL, "file_list",
+                        "tree without a small -L depth is an "
+                        "unbounded recursive listing")
+            if prog == "du" and not any(
+                    a in ("-s", "--summarize")
+                    or re.fullmatch(r"-[a-zA-Z]*s[a-zA-Z]*", a)
+                    for a in args):
+                return Classification(
+                    APPROVAL, "file_list",
+                    "du without -s traverses and lists every "
+                    "directory; needs approval")
             return Classification(SAFE_READ, "file_read"
                                   if prog in _CONTENT_UTILS
                                   else "system_info")
         if prog in ("mkdir", "touch", "cp", "copy", "mv", "move",
-                    "ren", "rename", "tar", "zip", "unzip",
-                    "7z", "robocopy", "xcopy"):
+                    "ren", "rename"):
+            # Approval is not a licence to write anywhere: the
+            # simple file ops stay inside the workspace root
+            # whether they run as a real binary or the native
+            # builtin lane.
+            for arg in args:
+                if arg.startswith(("-", "/")) and \
+                        re.fullmatch(r"[-/][a-zA-Z-]+(:.*)?", arg):
+                    continue
+                if arg.startswith("-") and "=" in arg:
+                    # --target-directory=/elsewhere writes there:
+                    # the flag value is a path operand.
+                    value = arg.split("=", 1)[1]
+                    if "/" in value or "\\" in value:
+                        if _has_ads(value) or \
+                                not self._confined(value):
+                            return Classification(
+                                REFUSED, "path_escape",
+                                f"path outside workspace root "
+                                f"refused: {value!r}")
+                    continue
+                if re.fullmatch(r"-t.+", arg):
+                    value = arg[2:]
+                    if _has_ads(value) or not self._confined(value):
+                        return Classification(
+                            REFUSED, "path_escape",
+                            f"path outside workspace root "
+                            f"refused: {value!r}")
+                    continue
+                if _has_ads(arg):
+                    return Classification(
+                        REFUSED, "ads_path",
+                        "alternate data stream paths refused")
+                if not self._confined(arg):
+                    return Classification(
+                        REFUSED, "path_escape",
+                        f"path outside workspace root refused: "
+                        f"{arg!r}")
+            return Classification(APPROVAL, "file_write",
+                                  "file changes need approval")
+        if prog in ("tar", "zip", "unzip", "7z", "robocopy",
+                    "xcopy"):
             return Classification(APPROVAL, "file_write",
                                   "file changes need approval")
         if prog in ("rm", "del", "erase", "rmdir", "rd", "shred",
@@ -422,36 +1069,99 @@ class TerminalRunner:
             f"{prog!r} is not on the terminal allowlist; use the "
             "operator lane or add it deliberately with a category")
 
+    @staticmethod
+    def _home_spelling(arg: str) -> bool:
+        """Home/env spellings no lane here expands (~, %VAR%,
+        $VAR): the runner would touch a literal workspace
+        segment of that name while the approver reads a home
+        path -- an identity mismatch, never confined."""
+        return bool(re.match(
+            r"^(?:~(?:[/\\]|$|[A-Za-z0-9_.-]+[/\\])"
+            r"|%[A-Za-z_][A-Za-z0-9_]*%"
+            r"|\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[^}]+\}))", arg))
+
     def _confined(self, arg: str) -> bool:
         if arg in (".", "./", "-"):
             return True
+        if not isinstance(arg, str) or self._home_spelling(arg):
+            return False
+        # Foreign-platform absolute spellings (drive, UNC,
+        # rooted backslash) resolve as relative segments on
+        # this host, so host resolution would call them
+        # confined while the target platform reads them as
+        # absolute paths outside the root.
+        if re.match(r"^[A-Za-z]:", arg) or arg.startswith(
+                ("\\\\", "\\")):
+            if self.platform_name != _norm_platform(sys.platform):
+                return False
         if arg.startswith(("\\.\\", "/dev/")):
             return arg == "/dev/null"
         p = Path(arg.replace("\\", "/"))
         target = (p if p.is_absolute() else self.root / p)
         try:
             target = target.resolve()
-        except Exception:
+        except Exception as exc:
+            self.last_confine_error = (
+                f"path {arg!r} could not be resolved: "
+                + _exc_note(exc))
             return False
         return target == self.root or self.root in target.parents
 
     def _path_args_ok(self, prog: str, args: List[str]):
-        """None if ok, else Classification. File args confined."""
+        """None if ok, else Classification. File args confined.
+
+        Content readers additionally refuse wildcard operands:
+        no shell expands them here, but Windows content tools
+        (type/findstr) expand wildcards themselves, turning one
+        named file into an implicit set that can include secret
+        files the approver never saw. Name files explicitly.
+        """
         skip_first = prog in ("grep", "rg", "findstr")
+        content = prog in _CONTENT_UTILS
         seen_pattern = False
+        operands = 0
         i = 0
         while i < len(args):
             arg = args[i]
             i += 1
             if arg == "--":
                 continue
+            if prog in ("dir", "type", "findstr", "tree") and \
+                    re.fullmatch(r"/[a-zA-Z](:.*)?", arg):
+                continue  # cmd.exe flag (/b, /s, /a:d), not a path
             if arg.startswith("-") and arg != "-":
+                attached = re.fullmatch(r"-[a-zA-Z]*f(.+)", arg) \
+                    if prog in ("grep", "rg") else None
+                if attached:
+                    val = attached.group(1)
+                    seen_pattern = True
+                    if _has_ads(val) or _SECRET_NAME.search(
+                            Path(val.replace("\\", "/")).name):
+                        return Classification(
+                            REFUSED, "secret_path",
+                            "pattern file is secret-looking or "
+                            "an alternate data stream")
+                    if content and any(c in val for c in "*?"):
+                        return Classification(
+                            REFUSED, "wildcard_content",
+                            "wildcard pattern file refused: name "
+                            "files explicitly")
+                    if not self._confined(val):
+                        return Classification(
+                            REFUSED, "path_escape",
+                            f"pattern file outside workspace: {val!r}")
+                    continue
                 if arg in ("-f", "--file", "--exclude-from",
                            "--ignore-file", "--files-from") \
                         and i < len(args):
                     val = args[i]
                     i += 1
                     seen_pattern = True
+                    if content and any(c in val for c in "*?"):
+                        return Classification(
+                            REFUSED, "wildcard_content",
+                            "wildcard pattern file refused: name "
+                            "files explicitly")
                     if not self._confined(val):
                         return Classification(
                             REFUSED, "path_escape",
@@ -472,24 +1182,473 @@ class TerminalRunner:
             if skip_first and not seen_pattern:
                 seen_pattern = True
                 continue
+            operands += 1
+            if content and operands > 50:
+                return Classification(
+                    APPROVAL, "file_read",
+                    "reading over 50 files at once needs approval")
+            if content and arg == "-":
+                return Classification(
+                    APPROVAL, "file_read",
+                    "reading stdin is implicit input; name a file")
+            if content and any(c in arg for c in "*?"):
+                return Classification(
+                    REFUSED, "wildcard_content",
+                    f"wildcard content operand {arg!r} refused: "
+                    "name files explicitly")
             if "://" in arg:
                 return Classification(REFUSED, "url",
                                       "URL file arguments refused")
+            if _has_ads(arg):
+                return Classification(
+                    REFUSED, "ads_path",
+                    "alternate data stream paths refused")
             if not self._confined(arg):
                 return Classification(
                     REFUSED, "path_escape",
                     f"path outside workspace root refused: {arg!r}")
         return None
 
+    def _classify_ping(self, args: List[str]) -> Classification:
+        """Bounded reachability probe only.
+
+        Windows ``ping -t`` runs until interrupted and POSIX ping
+        without a count runs forever; the runner injects a small
+        count at execution when none is given, and continuous /
+        flood / oversized forms are approval or refused here.
+        """
+        hosts = []
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            i += 1
+            if arg == "-n" and self.platform_name != "win32":
+                continue  # POSIX numeric output, not a count
+            value = None
+            flag = arg
+            for prefix in ("--count=", "-c", "-n"):
+                if arg.startswith(prefix) and len(arg) > len(prefix):
+                    flag, value = prefix.rstrip("="), \
+                        arg[len(prefix):]
+                    break
+            if flag in ("-c", "-n", "--count"):
+                if value is None:
+                    if i >= len(args):
+                        return Classification(
+                            REFUSED, "network", "missing ping count")
+                    value = args[i]
+                    i += 1
+                try:
+                    count = int(value)
+                except ValueError:
+                    return Classification(
+                        REFUSED, "network", "bad ping count")
+                if not 1 <= count <= 10:
+                    return Classification(
+                        REFUSED, "network",
+                        "ping count capped at 10")
+                continue
+            if arg in ("-f", "--flood"):
+                return Classification(REFUSED, "network",
+                                      "ping flood refused")
+            if arg == "-t" or arg.startswith("-t") \
+                    and arg[2:].isdigit():
+                return Classification(
+                    APPROVAL, "network",
+                    "ping -t is continuous on Windows (TTL on "
+                    "POSIX); unbounded probes need approval")
+            if arg in ("-4", "-6", "-q", "-v", "-n") or \
+                    arg in ("--ipv4", "--ipv6"):
+                continue
+            # Bounded numeric options, separate or attached.
+            match = re.fullmatch(r"(-[iWsWl])(.+)?", arg)
+            if match:
+                opt, attached = match.group(1), match.group(2)
+                if attached is None:
+                    if i >= len(args):
+                        return Classification(
+                            REFUSED, "network",
+                            f"missing value for ping {opt}")
+                    attached = args[i]
+                    i += 1
+                try:
+                    number = float(attached)
+                    if not math.isfinite(number) or number < 0 \
+                            or number > 10 ** 9:
+                        raise ValueError("ping value out of range")
+                except ValueError:
+                    return Classification(
+                        REFUSED, "network",
+                        f"bad ping {opt} value")
+                if opt == "-i" and number < 0.2:
+                    return Classification(
+                        REFUSED, "network",
+                        "ping interval under 0.2s is a flood")
+                if opt == "-i" and number > 5:
+                    return Classification(
+                        APPROVAL, "network",
+                        "long ping interval needs approval")
+                if opt in ("-s", "-l") and number > 1472:
+                    return Classification(
+                        APPROVAL, "network",
+                        "oversized ping packet needs approval")
+                if opt == "-W" and number > 10:
+                    return Classification(
+                        APPROVAL, "network",
+                        "long ping timeout needs approval")
+                if opt == "-w" and number > (
+                        10000 if self.platform_name == "win32"
+                        else 30):
+                    return Classification(
+                        APPROVAL, "network",
+                        "long ping deadline needs approval")
+                continue
+            if arg.startswith("-"):
+                return Classification(
+                    APPROVAL, "network",
+                    f"ping option {arg!r} is not in the bounded "
+                    "allowlist")
+            hosts.append(arg)
+        if len(hosts) != 1:
+            return Classification(
+                APPROVAL, "network",
+                "ping needs exactly one host")
+        host = hosts[0].lower().rstrip(".")
+        if host in _METADATA_HOSTS or host.startswith("169.254."):
+            return Classification(
+                APPROVAL, "network",
+                "pinging a metadata/link-local address needs "
+                "approval")
+        import ipaddress as _ip
+        try:
+            addr = _ip.ip_address(host)
+        except ValueError:
+            addr = None
+        if addr is None:
+            # inet_aton spellings (2130706433, 0177.0.0.1,
+            # 127.1, 0x7f000001) are the same address to ping.
+            from friday.safety.web_fetch import _parse_numeric_ipv4
+            addr = _parse_numeric_ipv4(host)
+        if addr is not None:
+            from friday.safety.web_fetch import _embedded_ipv4
+            judged = _embedded_ipv4(addr) or addr
+            if not judged.is_global and not judged.is_loopback:
+                return Classification(
+                    APPROVAL, "network",
+                    "pinging a private/LAN address needs approval")
+        return Classification(SAFE_READ, "network",
+                              "reachability probe, count capped")
+
+    def _classify_ps(self, args: List[str]) -> Classification:
+        """Process listing without environment/command-line leaks.
+
+        ``ps eww`` prints every process's environment, and the
+        common ``aux`` / ``-ef`` forms print full command lines,
+        which routinely carry tokens. Safe forms name only
+        non-secret fields (pid/comm/cpu/mem/...); everything
+        else is approval.
+        """
+        safe_fields = {
+            "pid", "ppid", "pgid", "sid", "comm", "%cpu", "%mem",
+            "pcpu", "pmem", "rss", "rsz", "vsz", "sz", "stat",
+            "state", "etime", "time", "tty", "user", "uid", "gid",
+            "nlwp", "thcount", "pri", "ni", "psr", "class",
+            "policy", "start", "lstart",
+        }
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            i += 1
+            if arg in ("-e", "-A", "--all", "-eA", "-Ae"):
+                continue
+            fields = None
+            if arg in ("-o", "--format"):
+                if i >= len(args):
+                    return Classification(
+                        APPROVAL, "process_info",
+                        "ps format missing")
+                fields = args[i]
+                i += 1
+            elif arg.startswith("--format="):
+                fields = arg.split("=", 1)[1]
+            elif arg.startswith("-o") and len(arg) > 2:
+                fields = arg[2:]
+            if fields is not None:
+                names = [f.split("=")[0].strip().lower()
+                         for f in fields.split(",") if f.strip()]
+                if not names or any(n not in safe_fields
+                                    for n in names):
+                    return Classification(
+                        APPROVAL, "process_info",
+                        "ps fields beyond pid/comm/cpu/mem can "
+                        "leak command lines or environments")
+                continue
+            if arg in ("-p", "--pid", "--ppid", "-u", "--user",
+                       "-t", "--tty"):
+                if i >= len(args):
+                    return Classification(
+                        APPROVAL, "process_info",
+                        "ps selector value missing")
+                i += 1  # selector value, default comm format
+                continue
+            if re.fullmatch(r"--(pid|ppid|user|tty)=.+", arg):
+                continue
+            return Classification(
+                APPROVAL, "process_info",
+                f"ps form {arg!r} can print command lines or "
+                "environments; needs approval")
+        return Classification(SAFE_READ, "process_info")
+
+    def _classify_search(self, prog: str,
+                         args: List[str]) -> Classification:
+        """Content search over explicitly named files only.
+
+        Recursive/hidden/no-ignore search (grep -r, rg implicit
+        cwd search, rg --hidden/-uuu, findstr /s, wildcard or
+        directory operands) reads an implicit file set that can
+        include .env/credentials the approver never saw, so it
+        is refused, not merely gated. Searching named confined
+        files with ordinary match options stays safe_read.
+        """
+        bad = self._path_args_ok(prog, args)
+        if bad:
+            return bad
+        if prog == "findstr":
+            return self._classify_findstr(args)
+        # Long options: (allowed, refused-recursive, value-taking)
+        if prog == "grep":
+            allowed_long = {
+                "--line-number", "--with-filename",
+                "--no-filename", "--ignore-case",
+                "--word-regexp", "--line-regexp",
+                "--invert-match", "--count",
+                "--files-with-matches", "--files-without-match",
+                "--only-matching", "--extended-regexp",
+                "--fixed-strings", "--basic-regexp",
+                "--perl-regexp", "--quiet", "--silent",
+                "--no-messages", "--text", "--line-buffered",
+                "--null", "--byte-offset", "--initial-tab",
+                "--color", "--colour",
+            }
+            value_long = {"--max-count", "--after-context",
+                          "--before-context", "--context",
+                          "--regexp", "--file", "--label",
+                          "--binary-files"}
+            refused_long = {
+                "--recursive", "--dereference-recursive",
+                "--include", "--exclude", "--exclude-dir",
+                "--exclude-from", "--devices",
+            }
+            allowed_short = set("inHhwxvclLoEFGPqsaIUbTzy")
+            value_short = set("efmABCdD")
+        else:  # rg
+            allowed_long = {
+                "--line-number", "--with-filename",
+                "--no-filename", "--ignore-case",
+                "--smart-case", "--case-sensitive",
+                "--word-regexp", "--invert-match", "--count",
+                "--files-with-matches", "--files-without-match",
+                "--only-matching", "--fixed-strings",
+                "--pcre2", "--quiet", "--color", "--heading",
+                "--no-heading", "--column", "--byte-offset",
+                "--text", "--binary", "--multiline", "--crlf",
+                "--trim", "--no-mmap", "--mmap",
+            }
+            value_long = {"--max-count", "--after-context",
+                          "--before-context", "--context",
+                          "--regexp", "--file", "--max-columns",
+                          "--replace", "--type", "--type-not",
+                          "--encoding"}
+            refused_long = {
+                "--hidden", "--no-ignore", "--no-ignore-vcs",
+                "--no-ignore-global", "--no-ignore-parent",
+                "--no-ignore-dot", "--unrestricted", "--follow",
+                "--files", "--glob", "--iglob", "--ignore-file",
+                "--max-depth", "--pre", "--pre-glob",
+                "--hostname-bin", "--with-filename-glob",
+            }
+            allowed_short = set("iSswxvcloFPqnNHaU")
+            value_short = set("efmABCMtTr")
+        pattern_seen = False
+        files = []
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            i += 1
+            if arg == "--":
+                files.extend(args[i:])
+                break
+            if arg.startswith("--"):
+                name, eq, _val = arg.partition("=")
+                if name in refused_long or \
+                        name.startswith("--pre"):
+                    return Classification(
+                        REFUSED, "recursive_search",
+                        f"{prog} {name} searches an implicit "
+                        "file set (hidden/ignored/recursive) "
+                        "that can include secrets; name files "
+                        "explicitly")
+                if name == "--directories" and (
+                        _val == "recurse" or not eq and i < len(args)
+                        and args[i] == "recurse"):
+                    return Classification(
+                        REFUSED, "recursive_search",
+                        "grep --directories=recurse searches an "
+                        "implicit file set; name files explicitly")
+                if name in value_long:
+                    if name in ("--regexp", "--file"):
+                        pattern_seen = True
+                    if not eq:
+                        i += 1  # option value
+                    continue
+                if name in allowed_long or name == "--directories":
+                    if name == "--directories" and not eq:
+                        i += 1
+                    continue
+                return Classification(
+                    APPROVAL, "search",
+                    f"{prog} option {name} is not in the "
+                    "bounded search allowlist")
+            if arg.startswith("-") and arg != "-":
+                chars = arg[1:]
+                j = 0
+                while j < len(chars):
+                    ch = chars[j]
+                    if prog == "grep" and ch in "rR":
+                        return Classification(
+                            REFUSED, "recursive_search",
+                            "grep -r/-R searches an implicit "
+                            "file set that can include secrets; "
+                            "name files explicitly")
+                    if prog == "rg" and ch in "uLg":
+                        return Classification(
+                            REFUSED, "recursive_search",
+                            f"rg -{ch} searches hidden/ignored/"
+                            "globbed files implicitly; name "
+                            "files explicitly")
+                    if ch in value_short:
+                        if ch in "ef":
+                            pattern_seen = True
+                        attached = chars[j + 1:]
+                        if not attached and i < len(args):
+                            attached = args[i]
+                            i += 1  # separate option value
+                        if prog == "grep" and ch in "dD" and \
+                                attached == "recurse":
+                            return Classification(
+                                REFUSED, "recursive_search",
+                                "grep -d recurse searches an "
+                                "implicit file set; name files "
+                                "explicitly")
+                        break  # rest is the attached value
+                    if ch not in allowed_short:
+                        return Classification(
+                            APPROVAL, "search",
+                            f"{prog} option -{ch} is not in the "
+                            "bounded search allowlist")
+                    j += 1
+                continue
+            if not pattern_seen:
+                pattern_seen = True  # the pattern operand
+                continue
+            files.append(arg)
+        if not pattern_seen:
+            return Classification(
+                APPROVAL, "search", "search pattern missing")
+        if not files:
+            return Classification(
+                APPROVAL, "search",
+                f"{prog} without a named file searches stdin "
+                "or the whole workspace implicitly; name files")
+        for name in files:
+            if name == "-":
+                return Classification(
+                    APPROVAL, "search",
+                    "searching stdin is implicit input")
+            target = Path(name.replace("\\", "/"))
+            resolved = (target if target.is_absolute()
+                        else self.root / target)
+            try:
+                resolved = resolved.resolve()
+            except Exception as exc:
+                return Classification(
+                    APPROVAL, "search",
+                    f"search target {name!r} could not be "
+                    f"resolved ({_exc_note(exc)}); implicit "
+                    "directory search unproven")
+            if resolved.is_dir():
+                return Classification(
+                    REFUSED, "recursive_search",
+                    f"searching directory {name!r} reads an "
+                    "implicit file set that can include "
+                    "secrets; name files explicitly")
+        return Classification(SAFE_READ, "file_read")
+
+    def _classify_findstr(self, args: List[str]) -> Classification:
+        pattern_seen = False
+        files = []
+        for arg in args:
+            if re.fullmatch(r"/[a-zA-Z](:.*)?", arg):
+                flag = arg[1].lower()
+                if flag == "s":
+                    return Classification(
+                        REFUSED, "recursive_search",
+                        "findstr /s searches subdirectories "
+                        "implicitly; name files explicitly")
+                if flag in "fgd":
+                    return Classification(
+                        REFUSED, "recursive_search",
+                        f"findstr /{flag}: reads a file/dir "
+                        "list implicitly; name files explicitly")
+                if flag == "c":
+                    pattern_seen = True
+                    continue
+                if flag in "ixvnmoprlbe":
+                    continue
+                return Classification(
+                    APPROVAL, "search",
+                    f"findstr option /{flag} is not in the "
+                    "bounded search allowlist")
+            if not pattern_seen:
+                pattern_seen = True
+                continue
+            files.append(arg)
+        if not pattern_seen or not files:
+            return Classification(
+                APPROVAL, "search",
+                "findstr needs a pattern and named files")
+        for name in files:
+            target = Path(name.replace("\\", "/"))
+            resolved = (target if target.is_absolute()
+                        else self.root / target)
+            try:
+                if resolved.resolve().is_dir():
+                    return Classification(
+                        REFUSED, "recursive_search",
+                        "searching a directory reads an "
+                        "implicit file set; name files")
+            except Exception as exc:
+                return Classification(
+                    APPROVAL, "search",
+                    f"findstr target {name!r} could not be "
+                    f"resolved ({_exc_note(exc)}); implicit "
+                    "directory search unproven")
+        return Classification(SAFE_READ, "file_read")
+
     def _classify_scanner(self, prog: str,
                           args: List[str]) -> Classification:
         if any(a in ("--output", "--report-path", "-o")
                or a.startswith(("--output=", "--report-path="))
+               or _is_long_abbrev(a, ("output", "report-path"))
+               or re.fullmatch(r"-o\S+", a)
                for a in args):
             return Classification(APPROVAL, "security_scan_write",
                                   "scanner writing a report file")
         if any(a in ("-c", "--config", "--config-file")
-               or a.startswith(("--config=", "--config-file="))
+               or a.startswith(("--config=", "--config-file=",
+                                "-c=", "-c"))
+               and len(a) > 2
+               or _is_long_abbrev(a, ("config", "config-file"))
                for a in args):
             return Classification(
                 REFUSED, "security_scan",
@@ -509,7 +1668,24 @@ class TerminalRunner:
         path_flags = {"--source", "-s", "--path", "--dir",
                       "--directory", "--lockfile", "-L",
                       "--file", "-f", "--input", "--db-path",
-                      "--cache-dir"}
+                      "--cache-dir", "--template",
+                      "--baseline-path", "--report-path",
+                      "--output", "--config", "--config-file"}
+        for arg in args:
+            value = arg[1:] if arg.startswith("@") else (
+                arg.split("=", 1)[1]
+                if arg.startswith("--") and "=" in arg
+                and ("/" in arg.split("=", 1)[1]
+                     or "\\" in arg.split("=", 1)[1]
+                     or arg.split("=", 1)[1].startswith("@"))
+                else None)
+            if value is not None:
+                value = value.lstrip("@")
+                if _has_ads(value) or not self._confined(value):
+                    return Classification(
+                        REFUSED, "path_escape",
+                        "scanner file argument outside "
+                        "workspace refused")
         i = 0
         while i < len(args):
             arg = args[i]
@@ -524,6 +1700,13 @@ class TerminalRunner:
                     "/" in arg or "\\" in arg or arg in (".", "..")
                     or arg.startswith(".")):
                 value = arg
+                # Scheme-prefixed targets (dir:/etc, file:/etc)
+                # name the path after the colon.
+                scheme, sep, rest = arg.partition(":")
+                if sep and scheme.isalpha() and (
+                        rest.startswith(("/", "\\"))
+                        or rest in (".", "..")):
+                    value = rest
             if value is not None and not self._confined(value):
                 return Classification(
                     REFUSED, "path_escape",
@@ -536,14 +1719,23 @@ class TerminalRunner:
     def _classify_git(self, args: List[str]) -> Classification:
         if not args or args[0] in ("--version", "-v", "--help"):
             return Classification(SAFE_READ, "git")
-        # Skip global -C/-c options (but -c can inject config: refuse).
+        # Global options, every spelling: -c (separate or
+        # attached, e.g. -ccore.fsmonitor=evil) injects config
+        # that can name commands to execute, so it is refused;
+        # -C/--git-dir/--work-tree must stay in the workspace;
+        # pager/exec-path/glob-pathspec forms are approval;
+        # unknown global options are approval, never skipped
+        # past as if they were the subcommand.
         i = 0
-        while i < len(args) and args[i].startswith("-"):
-            if args[i] == "-c" or args[i].startswith("--config"):
+        while i < len(args) and args[i].startswith("-") \
+                and args[i] != "--":
+            arg = args[i]
+            if arg == "-c" or arg.startswith("-c") \
+                    or arg.startswith("--config"):
                 return Classification(
                     REFUSED, "git",
                     "git -c config injection refused")
-            if args[i] in ("-C", "--git-dir", "--work-tree"):
+            if arg in ("-C", "--git-dir", "--work-tree"):
                 if i + 1 >= len(args) or \
                         not self._confined(args[i + 1]):
                     return Classification(
@@ -551,12 +1743,41 @@ class TerminalRunner:
                         "git directory outside workspace refused")
                 i += 2
                 continue
-            if args[i].startswith(("--git-dir=", "--work-tree=")):
-                if not self._confined(args[i].split("=", 1)[1]):
+            if arg.startswith(("--git-dir=", "--work-tree=")):
+                if not self._confined(arg.split("=", 1)[1]):
                     return Classification(
                         REFUSED, "git",
                         "git directory outside workspace refused")
-            i += 1
+                i += 1
+                continue
+            if arg.startswith("-C") and len(arg) > 2:
+                if not self._confined(arg[2:]):
+                    return Classification(
+                        REFUSED, "git",
+                        "git directory outside workspace refused")
+                i += 1
+                continue
+            if arg in ("--no-pager", "--no-optional-locks",
+                       "--literal-pathspecs",
+                       "--noglob-pathspecs"):
+                i += 1
+                continue
+            if arg in ("-p", "--paginate") or \
+                    arg.startswith("--exec-path"):
+                return Classification(
+                    APPROVAL, "git",
+                    "git pager/exec-path can launch a configured "
+                    "command; needs approval")
+            if arg in ("--glob-pathspecs",
+                       "--icase-pathspecs"):
+                return Classification(
+                    APPROVAL, "git",
+                    "glob pathspecs match an implicit file set; "
+                    "needs approval")
+            return Classification(
+                APPROVAL, "git",
+                f"git global option {arg!r} is not in the "
+                "bounded allowlist")
         sub = args[i] if i < len(args) else ""
         rest = args[i + 1:]
         if sub in _GIT_NEVER:
@@ -564,17 +1785,42 @@ class TerminalRunner:
                                   f"git {sub} rewrites history: "
                                   "human lane")
         if any(a == "--output" or a.startswith("--output=")
-               or a in ("--ext-diff", "--textconv", "--open-files-in-pager")
-               or a.startswith("--output-indicator") for a in rest):
+               or a in ("--ext-diff", "--textconv",
+                        "--open-files-in-pager", "-O")
+               or a.startswith(("--output-indicator",
+                                "--open-files-in-pager=",
+                                "--submodule"))
+               or _is_long_abbrev(a, (
+                   "output", "ext-diff", "textconv",
+                   "open-files-in-pager"))
+               for a in rest):
             return Classification(APPROVAL, "git_write",
                                   "git option writes/launches external tool")
         if sub == "branch" and any(
-                not a.startswith("-") for a in rest):
+                a == "--edit-description" or
+                a.startswith("--edit-description=")
+                or _is_long_abbrev(a, ("edit-description",))
+                or a.startswith(("--delete=", "-d", "-D"))
+                and len(a) > 2
+                for a in rest):
+            return Classification(
+                APPROVAL, "git_write",
+                "branch --edit-description launches an editor")
+        if sub == "branch" and any(
+                not a.startswith("-") for a in rest) and not any(
+                a in ("--list", "-l", "--contains",
+                      "--merged", "--no-merged",
+                      "--points-at") or a.startswith(
+                      ("--contains=", "--points-at="))
+                for a in rest):
             return Classification(APPROVAL, "git_write",
                                   "creating a branch")
         if sub == "tag" and rest and (
                 any(not a.startswith("-") for a in rest)
+                and not any(a in ("--list", "-l") for a in rest)
                 or any(a in ("-d", "--delete", "-a", "-s", "-f")
+                       or a.startswith(("--delete=", "-d"))
+                       and len(a) > 2
                        for a in rest)):
             return Classification(APPROVAL, "git_write",
                                   "creating/deleting a tag")
@@ -585,13 +1831,41 @@ class TerminalRunner:
             return Classification(APPROVAL, "git_network",
                                   "git remote show contacts the remote")
         if sub == "remote" and rest and rest[0] in (
-                "update", "prune", "set-head", "set-branches"):
+                "update", "prune", "set-head", "set-branches",
+                "rm"):
             return Classification(APPROVAL, "git_write",
                                   "git remote mutation")
-        if sub == "config" and any(
-                not a.startswith("-") for a in rest[1:]):
-            return Classification(APPROVAL, "git_write",
-                                  "git config write")
+        if sub == "config":
+            # Config values can carry credential helpers, proxy
+            # and remote URLs with embedded tokens, and command
+            # paths (core.fsmonitor & friends). Listing or
+            # reading arbitrary keys is approval; only a small
+            # benign key set reads autonomously. Writes and
+            # --global/--system/--file forms are approval too.
+            benign_keys = {
+                "user.name", "init.defaultbranch",
+                "pull.rebase", "core.autocrlf", "core.eol",
+                "core.filemode", "fetch.prune",
+                "branch.autosetupmerge",
+            }
+            keys = [a for a in rest if not a.startswith("-")]
+            read_form = (
+                (len(rest) == 1 and len(keys) == 1)
+                or (len(rest) == 2 and rest[0] in (
+                    "--get", "--get-all") and len(keys) == 1))
+            if read_form and keys[0].lower() in benign_keys:
+                return Classification(SAFE_READ, "git")
+            return Classification(
+                APPROVAL, "git_config",
+                "git config can reveal credential/command "
+                "settings or write them; needs approval")
+        if sub == "remote" and any(
+                a in ("-v", "--verbose", "get-url")
+                or _is_long_abbrev(a, ("verbose",))
+                for a in rest):
+            return Classification(
+                APPROVAL, "git_remote",
+                "remote URLs can embed tokens; needs approval")
         if sub == "stash" and rest and rest[0] in (
                 "pop", "apply", "drop", "clear", "push"):
             return Classification(APPROVAL, "git_write")
@@ -631,7 +1905,8 @@ class TerminalRunner:
                 _ref, _, tree_path = value.partition(":")
                 base = Path(tree_path.replace("\\", "/")).name
                 if _SECRET_NAME.search(base) or \
-                        set(Path(tree_path).parts) & _SECRET_PARTS:
+                        {part.casefold() for part in
+                         Path(tree_path).parts} & _SECRET_PARTS:
                     return Classification(
                         REFUSED, "secret_path",
                         f"refusing git tree read of secret-looking "
@@ -649,6 +1924,126 @@ class TerminalRunner:
                     f"git {sub} path outside workspace refused: "
                     f"{value!r}")
         return None
+
+    def _git_config_danger(self, workdir: Path,
+                           argv: Sequence[str]) -> str:
+        """Reason string if repo config can execute commands
+        during a read in ways trusted -c overrides cannot name,
+        else "".
+
+        Filter/textconv/merge drivers are named by the repo, so
+        no fixed override list can disable them; included config
+        files can define such drivers out of sight; alternate
+        object directories read another repo. Those downgrade a
+        safe git read to approval. Ordinary config (user, remote
+        names, editor/pager/fsmonitor -- neutralised by the
+        execution overrides) does not.
+        """
+        # Locate the git dir: explicit --git-dir/-C first, else
+        # walk from the workdir up to (not past) the root.
+        start = workdir
+        git_dir = None
+        args = list(argv[1:])
+        i = 0
+        while i < len(args) and args[i].startswith("-"):
+            arg = args[i]
+            if arg == "--git-dir" and i + 1 < len(args):
+                git_dir = args[i + 1]
+                i += 2
+                continue
+            if arg.startswith("--git-dir="):
+                git_dir = arg.split("=", 1)[1]
+            elif arg == "-C" and i + 1 < len(args):
+                target = Path(args[i + 1].replace("\\", "/"))
+                start = (target if target.is_absolute()
+                         else self.root / target).resolve()
+                i += 2
+                continue
+            elif arg.startswith("-C") and len(arg) > 2:
+                target = Path(arg[2:].replace("\\", "/"))
+                start = (target if target.is_absolute()
+                         else self.root / target).resolve()
+            i += 1
+        candidates = []
+        if git_dir:
+            target = Path(git_dir.replace("\\", "/"))
+            candidates.append(
+                (target if target.is_absolute()
+                 else self.root / target).resolve())
+        else:
+            current = start
+            while True:
+                candidates.append(current / ".git")
+                if current == self.root or \
+                        self.root not in current.parents:
+                    break
+                current = current.parent
+        config_paths = []
+        for candidate in candidates:
+            try:
+                if candidate.is_dir():
+                    config_paths = [candidate / "config",
+                                    candidate / "config.worktree"]
+                    break
+                if candidate.is_file():
+                    # Worktree/submodule pointer: "gitdir: <path>"
+                    text = candidate.read_text(
+                        encoding="utf-8", errors="replace")[:4096]
+                    match = re.search(r"^gitdir:\s*(.+)$", text,
+                                      re.MULTILINE)
+                    if not match:
+                        return "has an unreadable .git pointer"
+                    target = Path(match.group(1).strip()
+                                  .replace("\\", "/"))
+                    resolved = (target if target.is_absolute()
+                                else candidate.parent / target
+                                ).resolve()
+                    if resolved != self.root and \
+                            self.root not in resolved.parents:
+                        return ("points its git dir outside "
+                                "the workspace")
+                    config_paths = [resolved / "config",
+                                    resolved / "config.worktree"]
+                    break
+            except OSError as exc:
+                return ("has an unreadable .git ("
+                        + _exc_note(exc) + ")")
+        danger = re.compile(
+            r"^\s*\[(?:filter|merge|include|includeif)\b"
+            r"|^\s*(?:clean|smudge|process|textconv|command|"
+            r"alternateobjectdirectories|attributesfile)\s*=",
+            re.IGNORECASE | re.MULTILINE)
+        # An alternates file reads objects from another repo.
+        for config in config_paths:
+            alternates = (config.parent / "objects" / "info"
+                          / "alternates")
+            try:
+                if alternates.is_file() and \
+                        alternates.stat().st_size > 0:
+                    return ("names alternate object directories "
+                            "outside the workspace")
+            except OSError as exc:
+                return ("has an unreadable alternates file ("
+                        + _exc_note(exc) + ")")
+        for config in config_paths:
+            try:
+                if not config.is_file():
+                    continue
+                if config.stat().st_size > 262144:
+                    # A danger section past the read cap must
+                    # not read as a clean config.
+                    return ("has an oversized config that cannot "
+                            "be fully inspected")
+                with config.open("rb") as handle:
+                    text = handle.read(262144).decode(
+                        "utf-8", errors="replace")
+            except OSError as exc:
+                return ("has an unreadable config ("
+                        + _exc_note(exc) + ")")
+            if danger.search(text):
+                return ("defines filter/textconv/merge drivers "
+                        "or included config")
+        return ""
 
     def _classify_python(self, args: List[str]) -> Classification:
         if not args or args[0] in ("-V", "--version", "-h", "--help"):
@@ -752,6 +2147,28 @@ class TerminalRunner:
                 REFUSED, "powershell",
                 "registry/provider paths refused: PowerShell "
                 "reads stay inside the workspace")
+        # Variables expand to paths/values the classifier cannot
+        # confine ($PROFILE, $PWD, ...): approval, never safe.
+        if "$" in script:
+            return Classification(
+                APPROVAL, "powershell",
+                "PowerShell variables expand implicitly; "
+                "needs approval")
+        # Win32_Process carries every process's full command
+        # line, which routinely holds tokens (the ps eww leak
+        # in PowerShell form).
+        if re.search(
+                r"\bGet-(Clipboard|History|Credential|Variable)\b",
+                script, re.IGNORECASE):
+            return Classification(
+                APPROVAL, "powershell",
+                "clipboard/history/credential/variable reads can "
+                "carry secrets; needs approval")
+        if re.search(r"Win32_Process\b", script, re.IGNORECASE):
+            return Classification(
+                APPROVAL, "powershell",
+                "Win32_Process command lines can leak tokens; "
+                "needs approval")
         for part in script_parts:
             words = part.split()
             if not words:
@@ -765,46 +2182,136 @@ class TerminalRunner:
                 return Classification(
                     REFUSED, "powershell",
                     f"cmdlet {cmdlet!r} is not read-only allowlisted")
+            # PowerShell resolves unambiguous cmdlet
+            # abbreviations (Get-Cont, Get-Clip): canonicalise
+            # known sensitive/path cmdlets before judging, or
+            # the abbreviation walks past every exact-name check.
+            _known = (
+                "get-content", "select-string", "get-item",
+                "get-itemproperty", "get-itempropertyvalue",
+                "get-childitem", "resolve-path", "test-path",
+                "get-clipboard", "get-history", "get-credential",
+                "get-variable")
+            _low = cmdlet.lower()
+            _matches = [k for k in _known
+                        if k.startswith(_low)]
+            if len(_matches) > 1 and _low not in _known:
+                return Classification(
+                    APPROVAL, "powershell",
+                    f"ambiguous cmdlet abbreviation {cmdlet!r} "
+                    "needs approval")
+            if len(_matches) == 1:
+                cmdlet = _matches[0]
+            if cmdlet in ("get-clipboard", "get-history",
+                          "get-credential", "get-variable"):
+                return Classification(
+                    APPROVAL, "powershell",
+                    "clipboard/history/credential/variable reads "
+                    "can carry secrets; needs approval")
             bad = self._ps_cmdlet_paths_ok(cmdlet, words[1:])
             if bad:
                 return bad
         return Classification(SAFE_READ, "powershell_read")
 
     def _ps_cmdlet_paths_ok(self, cmdlet: str, words: List[str]):
-        """Get-Content/Select-String/Get-ItemProperty and friends:
-        path arguments get the same secret + workspace confinement
-        as cat/grep; registry reads are refused outright."""
-        content_cmdlets = {"get-content", "select-string",
-                           "get-item", "get-itemproperty",
-                           "get-itempropertyvalue", "get-childitem",
-                           "resolve-path", "test-path"}
-        if cmdlet.lower() not in content_cmdlets:
+        """Path cmdlets: secret + workspace confinement, and no
+        implicit file sets.
+
+        Wildcard content reads (Get-Content *.txt, Select-String
+        -Path notes.*) expand inside PowerShell to files the
+        approver never named, potentially secret ones: refused.
+        Recursive/forced/wildcard listings are approval. A
+        content cmdlet with no named path reads stdin/pipeline
+        input implicitly: approval.
+        """
+        name = cmdlet.lower()
+        content_cmdlets = {"get-content", "select-string"}
+        listing_cmdlets = {
+            "get-item", "get-itemproperty",
+            "get-itempropertyvalue", "get-childitem",
+            "resolve-path", "test-path"}
+        if name not in content_cmdlets | listing_cmdlets:
             return None
+        content = name in content_cmdlets
+        saw_path = False
+        pattern_seen = False
         i = 0
         while i < len(words):
             word = words[i].strip("'\"")
             i += 1
             if word.startswith("-"):
-                if word.lower() in ("-path", "-literalpath",
-                                    "-filepath") and i < len(words):
-                    value = words[i].strip("'\"")
-                    i += 1
-                    bad = self._ps_path_value_ok(value)
-                    if bad:
-                        return bad
+                flag = word.lower().split(":")[0]
+                # PowerShell accepts unambiguous parameter
+                # abbreviations (-r, -rec, -fo): a prefix of an
+                # implicit-set flag is that flag.
+                def _is_abbrev(full):
+                    return len(flag) >= 2 and full.startswith(flag)
+                if any(_is_abbrev(full) for full in (
+                        "-recurse", "-include", "-exclude",
+                        "-filter")) or (
+                        _is_abbrev("-force") and not content):
+                    return Classification(
+                        APPROVAL, "powershell",
+                        f"{cmdlet} {flag} reads an implicit/"
+                        "recursive file set; needs approval")
+                if flag in ("-path", "-literalpath",
+                            "-filepath"):
+                    # -Path:value carries the value attached;
+                    # it is the path, not the next word.
+                    if ":" in word:
+                        value = word.split(":", 1)[1].strip("'\"")
+                    elif i < len(words):
+                        value = words[i].strip("'\"")
+                        i += 1
+                    else:
+                        continue
+                    saw_path = True
+                    for part in value.split(","):
+                        bad = self._ps_path_value_ok(
+                            part.strip("'\""), content=content)
+                        if bad:
+                            return bad
+                    continue
+                if flag == "-pattern" and i < len(words):
+                    pattern_seen = True
+                    i += 1  # pattern value, not a path
+                    continue
                 continue
-            if cmdlet.lower() == "select-string" and \
-                    not any(c in word for c in "/\\."):
-                continue        # the search pattern, not a path
-            bad = self._ps_path_value_ok(word)
-            if bad:
-                return bad
+            if name == "select-string" and not pattern_seen:
+                pattern_seen = True  # positional pattern first
+                continue
+            saw_path = True
+            for part in word.split(","):
+                bad = self._ps_path_value_ok(
+                    part.strip("'\""), content=content)
+                if bad:
+                    return bad
+        if content and not saw_path:
+            return Classification(
+                APPROVAL, "powershell",
+                f"{cmdlet} without a named path reads "
+                "implicit input; needs approval")
         return None
 
-    def _ps_path_value_ok(self, value: str):
+    def _ps_path_value_ok(self, value: str, content: bool = False):
+        if any(c in value for c in "*?["):
+            if content:
+                return Classification(
+                    REFUSED, "wildcard_content",
+                    "wildcard PowerShell content path refused: "
+                    "name files explicitly")
+            return Classification(
+                APPROVAL, "powershell",
+                "wildcard PowerShell path matches an implicit "
+                "file set; needs approval")
         base = Path(value.replace("\\", "/")).name
+        if _has_ads(value):
+            return Classification(
+                REFUSED, "ads_path",
+                "alternate data stream paths refused")
         if _SECRET_NAME.search(base) or \
-                set(Path(value.replace("\\", "/")).parts) \
+                {part.casefold() for part in
+                 Path(value.replace("\\", "/")).parts} \
                 & _SECRET_PARTS:
             return Classification(
                 REFUSED, "secret_path",
@@ -817,66 +2324,145 @@ class TerminalRunner:
                 f"{value!r}")
         return None
 
-    def _classify_fetch(self, args: List[str]) -> Classification:
+    def _classify_fetch(self, prog: str,
+                        args: List[str]) -> Classification:
         from urllib.parse import urlparse
-        url = next((a for a in args if "://" in a), "")
-        if not url:
+        urls = [a for a in args if "://" in a]
+        if not urls:
             return Classification(REFUSED, "network", "no URL")
-        parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https"):
-            return Classification(REFUSED, "network",
-                                  "only http/https fetch")
-        host = (parsed.hostname or "").lower()
-        # Integer/hex IP forms of metadata/loopback.
-        _int_host = None
-        try:
-            _int_host = int(host, 0)
-        except ValueError:
-            pass
-        if host in _METADATA_HOSTS or _int_host in (
-                2852039166, 2130706433) or host.startswith("169.254."):
-            return Classification(REFUSED, "network",
-                                  "cloud metadata endpoint refused")
+        if any(a in ("-K", "--config", "--netrc-file", "--cert",
+                     "--key", "--cacert", "--cert-type",
+                     "--netrc", "-n", "--input-file", "-i")
+               or a.startswith(("--config=", "--netrc-file=",
+                                "--cert=", "--key=", "--cacert=",
+                                "--input-file=", "-K"))
+               or _is_long_abbrev(a, (
+                   "config", "netrc-file", "cert", "key",
+                   "cacert", "input-file", "resolve",
+                   "connect-to"))
+               or (a.startswith("-") and not a.startswith("--")
+                   and any(c in a[1:] for c in "Kni"))
+               for a in args):
+            return Classification(
+                REFUSED, "network",
+                "curl config/cert/key/netrc/input file reads "
+                "refused: they can smuggle credentials and "
+                "options past the approver")
         if any(a == "--resolve" or a.startswith("--resolve=")
                or a == "--connect-to"
                or a.startswith("--connect-to=") for a in args):
             return Classification(REFUSED, "network",
                                   "--resolve/--connect-to host "
                                   "override refused")
-        if any(a in ("-K", "--config", "--netrc-file", "--cert",
-                     "--key", "--cacert", "--cert-type")
-               or a.startswith(("--config=", "--netrc-file=",
-                                "--cert=", "--key=", "--cacert="))
+        if any(a in ("--unix-socket", "--abstract-unix-socket")
+               or a.startswith(("--unix-socket=",
+                                "--abstract-unix-socket="))
+               or _is_long_abbrev(a, (
+                   "unix-socket", "abstract-unix-socket"))
                for a in args):
+            # A local socket is not a network fetch: it reaches
+            # local services the URL host check never judged.
             return Classification(
                 REFUSED, "network",
-                "curl config/cert/key/netrc file reads refused: "
-                "they can smuggle credentials and options past "
-                "the approver")
+                "unix-socket fetch reaches a local service; refused")
         from friday.human.surfaces import _parse_inet_aton
         import ipaddress as _ip
-        _ip_host = _parse_inet_aton(host)
-        if _ip_host is None:
+        for url in urls:
+            parsed = urlparse(url)
+            if parsed.scheme not in ("http", "https"):
+                return Classification(REFUSED, "network",
+                                      "only http/https fetch")
+            host = (parsed.hostname or "").lower()
+            _int_host = None
             try:
-                _ip_host = _ip.ip_address(host)
+                _int_host = int(host, 0)
             except ValueError:
-                _ip_host = None
-        if _ip_host is not None and not _ip_host.is_global:
-            return Classification(
-                REFUSED, "network",
-                "fetch to a non-global (loopback/private/metadata) "
-                "address refused in every IP spelling")
+                _int_host = None
+            if host in _METADATA_HOSTS or _int_host in (
+                    2852039166, 2130706433) or \
+                    host.startswith("169.254.") or \
+                    host.endswith(_INTRANET_SUFFIXES):
+                return Classification(
+                    REFUSED, "network",
+                    "cloud metadata endpoint refused")
+            _ip_host = _parse_inet_aton(host)
+            if _ip_host is None:
+                try:
+                    _ip_host = _ip.ip_address(host)
+                except ValueError:
+                    _ip_host = None
+            if _ip_host is not None:
+                from friday.safety.web_fetch import _embedded_ipv4
+                _ip_host = _embedded_ipv4(_ip_host) or _ip_host
+            if _ip_host is not None and not _ip_host.is_global:
+                return Classification(
+                    REFUSED, "network",
+                    "fetch to a non-global (loopback/private/"
+                    "metadata) address refused in every IP "
+                    "spelling")
         upload = any(a in ("-T", "--upload-file", "--data-binary",
-                           "--data", "-d", "--form", "-F")
-                     or a.startswith(("--upload-file=", "-T"))
+                           "--data", "-d", "--form", "-F",
+                           "--post-file", "--post-data")
+                     or a.startswith(("--upload-file=", "-T",
+                                       "--post-file=",
+                                       "--data-binary="))
                      for a in args)
+        # File-valued options (output, cookie jar, trace,
+        # upload source...): approval is not a licence to
+        # read/write anywhere -- values stay confined exactly
+        # like the simple file ops, abbreviations included.
+        _long_file_opts = (
+            "output", "output-document", "output-dir",
+            "output-file", "append-output", "cookie-jar",
+            "cookie", "dump-header", "trace", "trace-ascii",
+            "etag-save", "alt-svc", "hsts", "libcurl",
+            "directory-prefix", "save-cookies", "load-cookies",
+            "upload-file", "post-file")
+        _short_file_opts = (
+            {"o", "c", "b", "D", "T"} if prog == "curl"
+            else {"O", "P", "o", "a"})
+        _file_values = []
+        _download = False
+        for _i, _a in enumerate(args):
+            _value = None
+            _is_file_opt = False
+            if _a.startswith("--"):
+                _name = _a[2:].split("=", 1)[0]
+                if _name in _long_file_opts or _is_long_abbrev(
+                        _a, _long_file_opts):
+                    _is_file_opt = True
+                    _value = (_a.split("=", 1)[1] if "=" in _a
+                              else args[_i + 1]
+                              if _i + 1 < len(args) else None)
+            elif _a.startswith("-") and len(_a) >= 2:
+                for _j, _ch in enumerate(_a[1:], start=1):
+                    if _ch in _short_file_opts:
+                        _is_file_opt = True
+                        _value = (_a[_j + 1:] or (
+                            args[_i + 1]
+                            if _i + 1 < len(args) else None))
+                        break
+            if _is_file_opt:
+                _download = True
+                if _value:
+                    _file_values.append(_value)
+        for _value in _file_values:
+            if _value == "-" or ("=" in _value
+                                 and "/" not in _value
+                                 and "\\" not in _value):
+                continue  # stdout, or a cookie name=value pair
+            if _has_ads(_value) or not self._confined(_value):
+                return Classification(
+                    REFUSED, "path_escape",
+                    f"fetch file path outside workspace root "
+                    f"refused: {_value!r}")
         if upload:
             return Classification(APPROVAL, "network_upload",
                                   "uploading data leaves the machine")
-        download = any(a in ("-o", "-O", "--output",
-                             "--output-document")
-                       or a.startswith(("--output=", "-o"))
-                       and len(a) > 2 for a in args)
+        download = _download or any(
+            a in ("-O", "--remote-name", "--remote-name-all")
+            or _is_long_abbrev(a, ("remote-name",))
+            for a in args)
         if download:
             return Classification(APPROVAL, "network_download",
                                   "downloading to a file")
@@ -885,8 +2471,11 @@ class TerminalRunner:
 
     # -- execution --------------------------------------------------------
     def _confine_cwd(self, cwd: Optional[str]) -> Path:
-        if not cwd:
+        if cwd is None or cwd == "":
             return self.root
+        if not isinstance(cwd, str) or _has_ads(cwd) \
+                or self._home_spelling(cwd):
+            raise ValueError("cwd must be a confined path string")
         target = (self.root / cwd).resolve() \
             if not Path(cwd).is_absolute() else Path(cwd).resolve()
         if self.root not in target.parents and target != self.root:
@@ -894,6 +2483,19 @@ class TerminalRunner:
         if not target.is_dir():
             raise ValueError(f"cwd does not exist: {cwd}")
         return target
+
+    def _kill_tripped(self) -> bool:
+        """Unknown kill-switch state reads tripped: a command
+        must never run because the stop check crashed."""
+        try:
+            # Only an exact False is "not tripped": a corrupt
+            # "false"/1/None state is unknown, hence tripped.
+            return self.kill_check() is not False
+        except Exception as exc:
+            self.last_kill_error = (
+                "kill check failed: " + _exc_note(exc))
+            log.warning("%s", self.last_kill_error)
+            return True
 
     def _scrubbed_env(self) -> Dict[str, str]:
         # Allowlist, not denylist: loader/pager/node/database vars
@@ -907,6 +2509,7 @@ class TerminalRunner:
                if k.upper() in keep or k.upper().startswith("LC_")}
         env.setdefault("PATH", os.defpath)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
         env["GIT_TERMINAL_PROMPT"] = "0"
         env["GIT_PAGER"] = "cat"
         env["PAGER"] = "cat"
@@ -914,20 +2517,52 @@ class TerminalRunner:
         return env
 
     def _cap(self, text: str) -> tuple:
-        cap = self.max_output_chars
+        if not isinstance(text, str):
+            text = ""
+        try:
+            cap = int(self.max_output_chars)
+        except (TypeError, ValueError, OverflowError):
+            cap = 20000
+        cap = max(100, min(200000, cap))
         if len(text) <= cap:
             return text, False
         head, tail = cap // 2, cap - cap // 2
         return (text[:head] + f"\n...[truncated "
-                f"{len(text) - cap} chars]...\n" + text[-tail:]), True
+                f"{len(text) - cap} chars]...\n"
+                + (text[-tail:] if tail else "")), True
 
     def run(self, argv: Sequence[str], *, approved: bool = False,
             timeout_s: Optional[float] = None,
             cwd: Optional[str] = None,
             stdin_text: str = "") -> CommandResult:
-        argv = list(argv)
-        cls = self.classify(argv)
+        # Only an exact True is approval: "false"/1/objects
+        # from a corrupt gate must never execute approval work.
+        approved = approved is True
+        argv = list(argv) if isinstance(argv, (list, tuple)) else []
         started = time.time()
+        try:
+            cls = self.classify(argv)
+        except Exception as exc:
+            self.last_classify_error = _exc_note(exc)
+            result = CommandResult(
+                argv, False, None, classification=REFUSED,
+                category="classify_error",
+                detail=("classification failed, command not "
+                        f"run: {_exc_note(exc)}"),
+                cwd=str(self.root))
+            self._record(result)
+            return result
+        if getattr(cls, "level", None) not in (
+                SAFE_READ, APPROVAL, REFUSED):
+            # Unknown classification is never a run lane.
+            result = CommandResult(
+                argv, False, None, classification=REFUSED,
+                category="classify_error",
+                detail="classification level unknown; command "
+                       "not run",
+                cwd=str(self.root))
+            self._record(result)
+            return result
         if cls.level == REFUSED:
             result = CommandResult(
                 argv, False, None, classification=REFUSED,
@@ -944,29 +2579,100 @@ class TerminalRunner:
                 cwd=str(self.root))
             self._record(result)
             return result
-        if self.kill_check():
+        if self._kill_tripped():
             result = CommandResult(
                 argv, False, None, classification=cls.level,
-                category=cls.category, detail="kill switch tripped",
+                category=cls.category,
+                detail=("kill switch tripped"
+                        + (f" ({self.last_kill_error})"
+                           if self.last_kill_error else "")),
                 cwd=str(self.root))
             self._record(result)
             return result
         try:
             workdir = self._confine_cwd(cwd)
-        except ValueError as exc:
+        except (ValueError, TypeError, OSError) as exc:
             result = CommandResult(
                 argv, False, None, classification=REFUSED,
-                category="cwd", detail=str(exc), cwd=str(self.root))
+                category="cwd", detail=_exc_note(exc),
+                cwd=str(self.root))
             self._record(result)
             return result
+        # Safe-read git must not execute repository-configured
+        # commands: a workspace repo's .git/config can name an
+        # fsmonitor/pager/hooks/external-diff/filter/textconv
+        # command that plain `git status`/`diff` would run.
+        # Known exec keys are neutralised with trusted overrides
+        # below; driver/include config that overrides cannot
+        # name (filter/textconv drivers, included config files)
+        # downgrades the run to approval unless already approved.
+        extra_env: Dict[str, str] = {}
+        git_safe = _prog(argv[0]) == "git" \
+            and cls.level == SAFE_READ and not (
+                len(argv) > 1 and argv[1] in (
+                    "--version", "-v", "--help", "-h"))
+        if git_safe:
+            try:
+                danger = self._git_config_danger(workdir, argv)
+            except Exception as exc:
+                danger = ("could not be inspected ("
+                          + _exc_note(exc) + ")")
+            if danger and not approved:
+                result = CommandResult(
+                    argv, False, None, classification=APPROVAL,
+                    category="git_repo_config",
+                    detail=("needs approval: repository config "
+                            f"{danger} can execute commands "
+                            "during a git read"),
+                    cwd=str(workdir))
+                self._record(result)
+                return result
+            extra_env = {
+                # Global/system config is outside the workspace
+                # and can carry the same exec keys; discovery
+                # stops at the workspace root.
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_ATTR_NOSYSTEM": "1",
+                "GIT_CEILING_DIRECTORIES": str(self.root.parent),
+            }
         # Resolve the real executable; python means this interpreter.
         exe_argv = list(argv)
+        builtin = False
         if _prog(argv[0]) in ("python", "python3", "py"):
             exe_argv[0] = sys.executable
         elif "/" not in argv[0] and "\\" not in argv[0]:
             # Resolve bare names via PATH ourselves, never cwd.
             _found = shutil.which(argv[0])
-            if _found:
+            if _prog(argv[0]) in _NATIVE_BUILTINS and (
+                    os.name == "nt" or not _found or any(
+                        re.fullmatch(r"/[a-zA-Z](:.*)?", a)
+                        for a in argv[1:])):
+                # Native lane wins on Windows (consistent cmd
+                # semantics even if a GNU port is on PATH) and
+                # whenever cmd-style /flags are used anywhere.
+                builtin = True
+            elif _found:
+                _found_path = Path(_found)
+                try:
+                    _found_real = _found_path.resolve()
+                except Exception:  # noqa: BLE001
+                    _found_real = _found_path
+                if _found_real == self.root or \
+                        self.root in _found_real.parents:
+                    # PATH planted inside the workspace: a
+                    # same-named workspace binary is code
+                    # execution, not the allowlisted program.
+                    result = CommandResult(
+                        argv, False, None,
+                        classification=APPROVAL,
+                        category="workspace_program",
+                        detail=(f"{argv[0]} resolves inside the "
+                                "workspace; refusing to run it "
+                                "as the allowlisted program"),
+                        cwd=str(workdir))
+                    self._record(result)
+                    return result
                 exe_argv[0] = _found
             else:
                 result = CommandResult(
@@ -985,26 +2691,63 @@ class TerminalRunner:
                 cwd=str(workdir))
             self._record(result)
             return result
-        if len(stdin_text or "") > 100000:
+        if stdin_text is None:
+            stdin_text = ""
+        if not isinstance(stdin_text, str) \
+                or len(stdin_text) > 100000:
             result = CommandResult(
                 argv, False, None, classification=REFUSED,
-                category="stdin", detail="stdin over 100k refused",
+                category="stdin",
+                detail="stdin must be a string of at most 100k",
                 cwd=str(workdir))
             self._record(result)
             return result
-        try:
-            timeout = float(timeout_s or self.default_timeout_s)
-        except (TypeError, ValueError):
-            timeout = float("nan")
-        if timeout != timeout or timeout in (float("inf"),) \
-                or timeout <= 0:
+        if timeout_s is None:
+            timeout = self.default_timeout_s
+        elif isinstance(timeout_s, bool) or not isinstance(
+                timeout_s, (int, float)) or timeout_s <= 0 \
+                or timeout_s > 3600 or (
+                    isinstance(timeout_s, float)
+                    and not math.isfinite(timeout_s)):
             result = CommandResult(
                 argv, False, None, classification=REFUSED,
                 category="timeout", detail="invalid timeout",
                 cwd=str(workdir))
             self._record(result)
             return result
+        else:
+            timeout = float(timeout_s)
         timeout = min(timeout, 3600.0)
+        if git_safe and not builtin:
+            # Trusted overrides win over repo/global config:
+            # no fsmonitor, pager, hooks, external diff,
+            # credential helper, auto-gc or ext transport, and
+            # no index write (--no-optional-locks) during a read.
+            exe_argv = [exe_argv[0], "--no-optional-locks",
+                        "-c", "core.fsmonitor=",
+                        "-c", "core.pager=cat",
+                        "-c", "diff.external=",
+                        "-c", f"core.hooksPath={os.devnull}",
+                        "-c", "credential.helper=",
+                        "-c", "gc.auto=0",
+                        "-c", "protocol.ext.allow=never",
+                        ] + exe_argv[1:]
+        if _prog(argv[0]) in ("ping", "ping6") \
+                and cls.level == SAFE_READ and not builtin:
+            # Bound the probe even when the caller gave no
+            # count (POSIX ping otherwise runs forever).
+            has_count = any(
+                a in ("-c", "--count")
+                or a.startswith(("--count=", "-c"))
+                and len(a) > 2
+                or (self.platform_name == "win32" and (
+                    a == "-n" or a.startswith("-n")
+                    and len(a) > 2))
+                for a in argv[1:])
+            if not has_count:
+                flag = "-n" if self.platform_name == "win32" \
+                    else "-c"
+                exe_argv = [exe_argv[0], flag, "4"] + exe_argv[1:]
         if not self._sem.acquire(timeout=5):
             result = CommandResult(
                 argv, False, None, classification=cls.level,
@@ -1014,20 +2757,285 @@ class TerminalRunner:
             self._record(result)
             return result
         try:
-            result = self._execute(exe_argv, argv, cls, workdir,
-                                   timeout, stdin_text, started)
+            result = (self._run_builtin(argv, cls, workdir, started)
+                      if builtin else
+                      self._execute(exe_argv, argv, cls, workdir,
+                                    timeout, stdin_text, started,
+                                    extra_env=extra_env))
         finally:
             self._sem.release()
         self._record(result)
         return result
 
+    def _run_builtin(self, argv, cls, workdir, started) \
+            -> CommandResult:
+        """Native bounded equivalent of a shell builtin.
+
+        Classification (allowlist, approval, secret paths) has
+        already run; every path touched here must additionally
+        resolve inside the workspace root, writes never overwrite
+        an existing destination, and output is capped like a
+        spawned process.  No shell is involved anywhere.
+        """
+        prog = _prog(argv[0])
+        args = list(argv[1:])
+
+        def done(ok, out="", err="", detail="",
+                 truncated=False):
+            out, trunc = self._cap(out)
+            return CommandResult(
+                argv, ok=ok, returncode=0 if ok else 1,
+                stdout=out, stderr=err,
+                truncated=trunc or truncated,
+                classification=cls.level, category=cls.category,
+                detail=detail, cwd=str(workdir),
+                duration_s=round(time.time() - started, 3))
+
+        def confined(arg):
+            if _has_ads(arg) or self._home_spelling(arg) \
+                    or re.match(r"^[A-Za-z]:", arg) \
+                    or arg.startswith(("\\\\", "\\")):
+                # Same spelling rules as classify: the builtin
+                # lane must not touch a literal ~/C: segment
+                # the approver read as a home/absolute path.
+                # (A real absolute path inside the root arrives
+                # in host spelling and resolves below.)
+                if not (os.name == "nt" and re.match(
+                        r"^[A-Za-z]:[\\/]", arg)):
+                    return None
+            p = Path(arg.replace("\\", "/"))
+            target = (p if p.is_absolute() else workdir / p)
+            try:
+                target = target.resolve()
+            except Exception as exc:
+                self.last_confine_error = (
+                    f"builtin path {arg!r} could not be "
+                    f"resolved: {_exc_note(exc)}")
+                return None
+            if target == self.root or self.root in target.parents:
+                return target
+            return None
+
+        try:
+            if prog == "echo":
+                return done(True, " ".join(args) + "\n")
+            if prog == "pwd":
+                return done(True, str(workdir) + "\n")
+            if prog == "ver":
+                return done(True, f"{platform.system()} "
+                                  f"{platform.release()}\n")
+            if prog in ("dir", "ls"):
+                bare = recursive = False
+                paths = []
+                for a in args:
+                    low = a.lower()
+                    if low in ("/b", "-1"):
+                        bare = True
+                    elif low in ("/s", "-r", "--recursive"):
+                        recursive = True
+                    elif (re.fullmatch(r"/[a-z](:.*)?", low)
+                            or (a.startswith("-") and a != "-")) \
+                            and low not in ("/a", "-a", "-l", "-la",
+                                            "-al", "--all"):
+                        return done(False, err=f"unsupported "
+                                               f"flag {a}\n")
+                    elif low not in ("/a", "-a", "-l", "-la",
+                                     "-al", "--all"):
+                        paths.append(a)
+                targets = [confined(p) for p in paths] or [workdir]
+                if any(t is None for t in targets):
+                    return done(False, detail="path outside "
+                                              "workspace refused")
+                lines = []
+                listing_truncated = False
+                for t in targets:
+                    if not t.exists():
+                        return done(False, err=f"not found: {t}\n")
+                    if t.is_file():
+                        lines.append(t.name if bare else str(t))
+                        continue
+                    # Collect bounded, then sort: materialising
+                    # a whole recursive tree to show 5000 names
+                    # is the unbounded read this lane must avoid.
+                    entries = []
+                    for e in (t.rglob("*") if recursive
+                              else t.iterdir()):
+                        entries.append(e)
+                        if len(entries) >= 5000:
+                            listing_truncated = True
+                            break
+                    entries.sort()
+                    for e in entries:
+                        name = (str(e.relative_to(t)) if recursive
+                                else e.name)
+                        lines.append(name if bare else
+                                     name + ("/" if e.is_dir()
+                                             else ""))
+                return done(
+                    True, "\n".join(lines)
+                    + ("\n" if lines else "")
+                    + ("...[listing truncated at 5000 "
+                       "entries]\n"
+                       if listing_truncated else ""),
+                    truncated=listing_truncated)
+            if prog in ("type", "cat", "head", "tail", "wc"):
+                count = 10
+                paths = []
+                i = 0
+                while i < len(args):
+                    a = args[i]
+                    if a in ("-n", "--lines") and i + 1 < len(args):
+                        count = int(args[i + 1])
+                        i += 2
+                    elif re.fullmatch(r"-\d+", a):
+                        count = int(a[1:])
+                        i += 1
+                    elif a.startswith("-") and a != "-":
+                        return done(False, err=f"unsupported "
+                                               f"flag {a}\n")
+                    else:
+                        paths.append(a)
+                        i += 1
+                if not paths:
+                    return done(False, err="no file given\n")
+                if len(paths) > 50 or count <= 0:
+                    return done(False, err="too many files or "
+                                           "bad line count\n")
+                out = []
+                for p in paths:
+                    t = confined(p)
+                    if t is None:
+                        return done(False, detail="path outside "
+                                                  "workspace refused")
+                    if not t.is_file():
+                        return done(False, err=f"not a file: {p}\n")
+                    # Bounded reads only: never pull a whole
+                    # huge file into memory to show a capped
+                    # output. wc streams counts in chunks.
+                    limit = max(self.max_output_chars * 4, 65536)
+                    if prog == "wc":
+                        lines = words = size = 0
+                        in_word = False
+                        with t.open("rb") as handle:
+                            while True:
+                                chunk = handle.read(65536)
+                                if not chunk:
+                                    break
+                                size += len(chunk)
+                                lines += chunk.count(b"\n")
+                                for byte in chunk:
+                                    is_space = byte in b" \t\r\n\v\f"
+                                    if not is_space and not in_word:
+                                        words += 1
+                                    in_word = not is_space
+                        text = f"{lines} {words} {size} {p}\n"
+                    elif prog == "tail":
+                        size = t.stat().st_size
+                        with t.open("rb") as handle:
+                            if size > limit:
+                                handle.seek(size - limit)
+                            raw = handle.read(limit)
+                        text = raw.decode("utf-8",
+                                          errors="replace")
+                        text = "\n".join(
+                            text.splitlines()[-count:]) + "\n"
+                    else:
+                        with t.open("rb") as handle:
+                            raw = handle.read(limit)
+                        text = raw.decode("utf-8",
+                                          errors="replace")
+                        if prog == "head":
+                            text = "\n".join(
+                                text.splitlines()[:count]) + "\n"
+                    out.append(text)
+                return done(True, "".join(out))
+            if prog in ("mkdir", "touch"):
+                paths = [a for a in args
+                         if a not in ("-p", "--parents")]
+                if len(paths) > 50:
+                    return done(False, err="too many paths\n")
+                if not paths:
+                    return done(False, err="no path given\n")
+                for p in paths:
+                    t = confined(p)
+                    if t is None:
+                        return done(False, detail="path outside "
+                                                  "workspace refused")
+                    if prog == "mkdir":
+                        t.mkdir(parents=True, exist_ok=False)
+                    else:
+                        t.parent.mkdir(parents=True, exist_ok=True)
+                        t.touch(exist_ok=True)
+                return done(True)
+            if prog in ("copy", "cp", "move", "mv", "ren",
+                        "rename"):
+                paths = [a for a in args if not a.startswith(
+                    ("/", "-"))]
+                if len(paths) != 2:
+                    return done(False, err="source and "
+                                           "destination required\n")
+                src, dst = confined(paths[0]), confined(paths[1])
+                if src is None or dst is None:
+                    return done(False, detail="path outside "
+                                              "workspace refused")
+                if not src.exists():
+                    return done(False, err=f"not found: "
+                                           f"{paths[0]}\n")
+                if dst.is_dir():
+                    dst = dst / src.name
+                if dst.exists() or dst.is_symlink():
+                    return done(False, err="destination exists; "
+                                           "refusing to overwrite\n")
+                if src.is_dir():
+                    # copytree/move would follow symlinks inside
+                    # the tree and pull outside content in (or
+                    # push workspace content out): refuse any
+                    # symlink, bounded walk.
+                    entries = 0
+                    for entry in src.rglob("*"):
+                        entries += 1
+                        if entries > 5000 or entry.is_symlink():
+                            return done(
+                                False,
+                                err="directory contains a "
+                                    "symlink or is too large; "
+                                    "refusing\n")
+                elif src.is_symlink():
+                    return done(False, err="source is a symlink; "
+                                           "refusing\n")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if prog in ("copy", "cp"):
+                    if src.is_dir():
+                        shutil.copytree(src, dst)
+                    else:
+                        shutil.copy2(src, dst)
+                else:
+                    shutil.move(str(src), str(dst))
+                return done(True)
+        except (OSError, ValueError) as exc:
+            partial = prog in (
+                "mkdir", "touch", "copy", "cp", "move", "mv",
+                "ren", "rename")
+            return done(
+                False,
+                err=f"{prog}: {_exc_note(exc)}\n",
+                detail=("write may have partially applied "
+                        "before the failure"
+                        if partial else ""))
+        return done(False, err=f"{prog} not implemented\n")
+
     def _execute(self, exe_argv, argv, cls, workdir, timeout,
-                 stdin_text, started) -> CommandResult:
+                 stdin_text, started,
+                 extra_env: Optional[Dict[str, str]] = None
+                 ) -> CommandResult:
+        env = self._scrubbed_env()
+        if extra_env:
+            env.update(extra_env)
         kwargs: Dict[str, Any] = dict(
-            cwd=str(workdir), env=self._scrubbed_env(),
+            cwd=str(workdir), env=env,
             stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, errors="replace")
+            text=True, encoding="utf-8", errors="replace")
         if os.name == "nt":
             kwargs["creationflags"] = getattr(
                 subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -1035,10 +3043,11 @@ class TerminalRunner:
             kwargs["start_new_session"] = True
         try:
             proc = self._popen(exe_argv, **kwargs)
-        except OSError as exc:
+        except Exception as exc:
             return CommandResult(
                 argv, False, None, classification=cls.level,
-                category=cls.category, detail=f"spawn failed: {exc}",
+                category=cls.category,
+                detail="spawn failed: " + _exc_note(exc),
                 cwd=str(workdir),
                 duration_s=time.time() - started)
         # Streaming capped readers: output can never balloon RAM,
@@ -1047,6 +3056,7 @@ class TerminalRunner:
         buffers: Dict[str, list] = {"out": [], "err": []}
         sizes = {"out": 0, "err": 0}
         overflow = threading.Event()
+        io_errors: Dict[str, str] = {}
 
         def reader(stream, key):
             try:
@@ -1054,13 +3064,17 @@ class TerminalRunner:
                     chunk = stream.read(8192)
                     if not chunk:
                         break
+                    if not isinstance(chunk, str):
+                        raise TypeError("non-text process output")
                     sizes[key] += len(chunk)
                     if sizes[key] <= cap_bytes:
                         buffers[key].append(chunk)
                     else:
                         overflow.set()
-            except Exception:
-                pass
+            except Exception as exc:
+                io_errors[key] = (
+                    f"{key} reader failed: "
+                    + _exc_note(exc))
 
         threads = []
         for stream, key in ((proc.stdout, "out"),
@@ -1070,98 +3084,237 @@ class TerminalRunner:
                                      args=(stream, key), daemon=True)
                 t.start()
                 threads.append(t)
+        writer_thread = None
         if stdin_text and proc.stdin is not None:
             def writer():
                 try:
                     proc.stdin.write(stdin_text)
                     proc.stdin.close()
-                except Exception:
-                    pass
-            threading.Thread(target=writer, daemon=True).start()
+                except Exception as exc:
+                    io_errors["stdin"] = (
+                        "stdin writer failed (input may be "
+                        "partial/unconsumed): "
+                        + _exc_note(exc))
+            writer_thread = threading.Thread(
+                target=writer, daemon=True)
+            writer_thread.start()
         timed_out = killed = False
+        kill_error = ""
+        poll_error = ""
         deadline = time.time() + timeout
-        while proc.poll() is None:
-            if self.kill_check():
+        while True:
+            try:
+                if proc.poll() is not None:
+                    break
+            except Exception as exc:
+                poll_error = _exc_note(exc)
+                kill_error = self._kill_tree(proc)
+                break
+            if self._kill_tripped():
                 killed = True
-                self._kill_tree(proc)
+                kill_error = self._kill_tree(proc)
                 break
             if overflow.is_set() and sizes["out"] + sizes["err"] \
                     > cap_bytes * 4:
-                self._kill_tree(proc)
+                kill_error = self._kill_tree(proc)
                 break
             if time.time() > deadline:
                 timed_out = True
-                self._kill_tree(proc)
+                kill_error = self._kill_tree(proc)
                 break
-            time.sleep(0.02)
+            time.sleep(min(0.02, max(0.0, deadline - time.time())))
+        # Shared cleanup deadlines: sequential per-phase waits
+        # stacked to ~16s after a timeout/kill (5+5 wait,
+        # 2+2 readers, 2 writer) while holding a concurrency
+        # slot. Each phase now shares one budget.
+        wait_error = ""
+        wait_deadline = time.monotonic() + 5.0
         try:
-            proc.wait(timeout=5)
-        except Exception:
-            self._kill_tree(proc)
+            proc.wait(timeout=max(
+                0.0, wait_deadline - time.monotonic()))
+        except Exception as exc:
+            wait_error = _exc_note(exc)
+            kill_error = kill_error or self._kill_tree(proc)
+            try:
+                proc.wait(timeout=max(
+                    0.0, wait_deadline - time.monotonic()))
+            except Exception as exc2:
+                wait_error += "; second wait: " \
+                    + _exc_note(exc2)
+        join_deadline = time.monotonic() + 2.0
+        readers_alive = False
         for t in threads:
-            t.join(timeout=2)
+            t.join(timeout=max(
+                0.0, join_deadline - time.monotonic()))
+            readers_alive = readers_alive or t.is_alive()
+        if writer_thread is not None:
+            writer_thread.join(timeout=max(
+                0.0, join_deadline - time.monotonic()))
+            if writer_thread.is_alive():
+                io_errors.setdefault(
+                    "stdin",
+                    "stdin writer still running; input "
+                    "delivery unproven")
         out = "".join(buffers["out"])
         err = "".join(buffers["err"])
         out, trunc_out = self._cap(out)
         err, trunc_err = self._cap(err)
-        truncated = trunc_out or trunc_err or overflow.is_set()
+        truncated = (trunc_out or trunc_err
+                     or overflow.is_set() or readers_alive)
+        # Soft truncation (past the display cap) keeps the
+        # existing ok+truncated contract; blowing the hard
+        # cap (4x) means the result is materially incomplete
+        # and must not read as success.
+        hard_overflow = sizes["out"] + sizes["err"] > cap_bytes * 4
         detail = ("killed: kill switch tripped during run" if killed
                   else f"timed out after {timeout:g}s; process tree "
                        "killed" if timed_out
-                  else "output cap exceeded; process stopped"
+                  else "output hard cap exceeded; result incomplete"
+                  if hard_overflow
+                  else "output truncated at cap"
                   if overflow.is_set() else "")
+        extras = []
+        if poll_error:
+            extras.append("poll failed: " + poll_error)
+        if kill_error:
+            extras.append("kill failed: " + kill_error)
+        if wait_error:
+            extras.append("wait failed: " + wait_error)
+        extras.extend(io_errors[k] for k in sorted(io_errors))
+        if readers_alive:
+            extras.append(
+                "output reader still running; output partial")
+        if extras:
+            detail = "; ".join(
+                [d for d in (detail, *extras) if d])
+        returncode = proc.returncode
+        if isinstance(returncode, bool) or not isinstance(
+                returncode, int):
+            returncode = None
         return CommandResult(
-            argv, ok=(proc.returncode == 0 and not timed_out
-                      and not killed),
-            returncode=proc.returncode, stdout=out, stderr=err,
+            argv, ok=(returncode == 0 and not timed_out
+                      and not killed and not io_errors
+                      and not readers_alive
+                      and not wait_error and not kill_error
+                      and not poll_error
+                      and not hard_overflow),
+            returncode=returncode, stdout=out, stderr=err,
             duration_s=round(time.time() - started, 3),
             timed_out=timed_out, truncated=truncated,
             classification=cls.level, category=cls.category,
             detail=detail, cwd=str(workdir))
 
     @staticmethod
-    def _kill_tree(proc) -> None:
+    def _kill_tree(proc) -> str:
+        """Kill the tree; "" only when death is proven or
+        the kill call succeeded, else a typed error note."""
+        try:
+            if proc.poll() is not None:
+                return ""
+        except Exception:
+            pass  # poll failure: still attempt the kill
+        errors = []
         try:
             if os.name == "nt":
-                subprocess.run(
+                done = subprocess.run(
                     ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                     capture_output=True, timeout=10)
+                if done.returncode not in (0, 128):
+                    errors.append(
+                        f"taskkill exit {done.returncode}")
+                else:
+                    return ""
             else:
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+                return ""
+        except Exception as exc:
+            errors.append(_exc_note(exc))
+        try:
+            proc.kill()
+            return "; ".join(errors)
+        except Exception as exc:
+            errors.append("proc.kill: " + _exc_note(exc))
+        try:
+            if proc.poll() is not None:
+                return ""
+        except Exception as exc:
+            errors.append("poll: " + _exc_note(exc))
+        return "; ".join(errors) or "kill unproven"
 
     def run_string(self, text: str, **kwargs) -> CommandResult:
         try:
             argv = parse_command_string(text)
         except ValueError as exc:
             result = CommandResult(
-                [text], False, None, classification=REFUSED,
-                category="injection", detail=str(exc),
+                ["[refused command]"], False, None,
+                classification=REFUSED,
+                category="injection", detail=_exc_note(exc),
                 cwd=str(self.root))
             self._record(result)
             return result
         return self.run(argv, **kwargs)
 
     def _record(self, result: CommandResult) -> None:
-        from friday.secrets_text import redact
-        entry = {"argv": [redact(a) for a in result.argv], "ok": result.ok,
-                 "returncode": result.returncode,
-                 "classification": result.classification,
-                 "category": result.category,
-                 "detail": result.detail,
-                 "duration_s": result.duration_s,
-                 "timed_out": result.timed_out, "ts": time.time()}
+        try:
+            from friday.secrets_text import redact
+            # Detail/category can embed raw argv/path values:
+            # redact + bound before history, audit callback or
+            # any caller-visible result carries them.
+            # Bound before redacting: the redaction patterns
+            # must never run over unbounded attacker text.
+            # Redact a wider window than emitted so a secret
+            # straddling the emit cap is recognised whole.
+            result.detail = redact(
+                result.detail[:5000] if isinstance(
+                    result.detail, str) else "")[:1000]
+            result.category = redact(
+                result.category[:1000] if isinstance(
+                    result.category, str) else "")[:128]
+            # Audit/history get the same sanitised verdict as
+            # to_dict: a contradictory ok/returncode/timed_out
+            # must not fabricate success in the record.
+            _clean = result.to_dict()
+            entry = {
+                "argv": [redact(a[:5000])[:500]
+                         if isinstance(a, str)
+                         else "[invalid]" for a in result.argv[:256]]
+                if isinstance(result.argv, (list, tuple)) else [],
+                "ok": _clean["ok"],
+                "returncode": _clean["returncode"],
+                "classification": _clean["classification"],
+                "category": result.category,
+                "detail": result.detail,
+                "duration_s": _clean["duration_s"],
+                "timed_out": _clean["timed_out"],
+                "truncated": _clean["truncated"],
+                "ts": time.time()}
+        except Exception as exc:
+            self.last_audit_error = (
+                "audit entry build failed: "
+                + _exc_note(exc))
+            log.warning("%s", self.last_audit_error)
+            result.detail = "; ".join(
+                d for d in (result.detail,
+                            "audit failed: "
+                            + self.last_audit_error) if d)
+            return
         self.history.append(entry)
         del self.history[:-200]
         if self.audit:
             try:
-                self.audit(entry)
-            except Exception:
-                pass
+                self.audit(dict(entry))
+                self.last_audit_error = ""
+            except Exception as exc:
+                # Persistence failure must not read clean:
+                # name it on the result and the runner.
+                self.last_audit_error = (
+                    "audit callback failed: "
+                    + _exc_note(exc))
+                log.warning("%s", self.last_audit_error)
+                result.detail = "; ".join(
+                    d for d in (result.detail,
+                                "audit failed: "
+                                + self.last_audit_error) if d)
 
     # -- native system info (PowerShell-equivalent, everywhere) ---------
     def system_info(self) -> dict:
@@ -1183,6 +3336,7 @@ class TerminalRunner:
                 "powershell", "pwsh", "winget", "gitleaks",
                 "osv-scanner", "trivy")},
         }
+        info["errors"] = []
         # Memory without psutil dependency assumptions.
         try:
             import psutil  # optional, present in requirements
@@ -1194,14 +3348,37 @@ class TerminalRunner:
             if batt is not None:
                 info["battery_percent"] = batt.percent
                 info["plugged_in"] = batt.power_plugged
-        except Exception:
-            pass
+            else:
+                info["battery_percent"] = None
+                info["plugged_in"] = None
+        except Exception as exc:
+            info.setdefault("ram_total_gb", None)
+            info.setdefault("ram_available_gb", None)
+            info.setdefault("cpu_percent", None)
+            info.setdefault("battery_percent", None)
+            info.setdefault("plugged_in", None)
+            info["errors"].append(
+                "psutil system info unavailable: "
+                + _exc_note(exc))
         return info
 
     def processes(self, limit: int = 50) -> List[dict]:
+        if isinstance(limit, bool) or not isinstance(
+                limit, (int, float)) or (
+                    isinstance(limit, float)
+                    and not math.isfinite(limit)):
+            limit = 50
+        elif limit > 500:
+            limit = 500
+        elif limit < 0:
+            limit = 0
+        else:
+            limit = int(limit)
         try:
             import psutil
             rows = []
+            skipped = 0
+            first_error = ""
             for proc in psutil.process_iter(
                     ["pid", "name", "cpu_percent",
                      "memory_info"]):
@@ -1213,9 +3390,29 @@ class TerminalRunner:
                         "rss_mb": round(
                             info["memory_info"].rss / 1e6, 1)
                         if info["memory_info"] else None})
-                except Exception:
+                except Exception as exc:
+                    # Dead/access-denied processes are
+                    # legitimately skipped, but the list is
+                    # partial and must not read complete.
+                    skipped += 1
+                    first_error = first_error or _exc_note(exc)
                     continue
-            rows.sort(key=lambda r: -(r["rss_mb"] or 0))
+            self.last_processes_error = (
+                f"{skipped} process(es) skipped: {first_error}"
+                if skipped else "")
+            def _rss(row):
+                value = row.get("rss_mb")
+                if isinstance(value, bool) or not isinstance(
+                        value, (int, float)):
+                    return 0
+                if isinstance(value, int):
+                    return max(-10 ** 9, min(10 ** 9, value))
+                return value if math.isfinite(value) else 0
+            rows.sort(key=lambda r: -_rss(r))
             return rows[:limit]
-        except Exception:
+        except Exception as exc:
+            self.last_processes_error = (
+                "process enumeration failed: "
+                + _exc_note(exc))
+            log.warning("%s", self.last_processes_error)
             return []

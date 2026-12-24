@@ -20,6 +20,15 @@ anywhere — a "timeout" is a timeout regardless of which app produced it.
 
 from __future__ import annotations
 
+import math
+
+def _is_finite(value) -> bool:
+    """math.isfinite without OverflowError on huge ints."""
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from typing import Any, Dict, Optional, Tuple
@@ -124,7 +133,7 @@ def _classify_with_confidence(category: Optional[str]) -> Tuple[FailureDomain, f
     """
     if not category or not str(category).strip():
         return FailureDomain.UNKNOWN, 0.3
-    key = str(category).strip().lower()
+    key = str(category).strip().lower()[:200]
     exact = _EXACT_CATEGORY_MAP.get(key)
     if exact is not None:
         return exact, 0.9
@@ -182,20 +191,58 @@ class StructuredFailure:
     evidence: Dict[str, Any] = field(default_factory=dict)
 
     def to_payload(self) -> Dict[str, Any]:
-        """Project into a JSON-serializable payload (enums → primitives)."""
+        """Project into a JSON-serializable payload (enums → primitives).
+
+        Sanitised at projection: strict recoverable, finite
+        confidence, bounded redacted text/evidence."""
+        try:
+            from friday.secrets_text import redact
+        except Exception:  # noqa: BLE001
+            redact = lambda t: "[withheld]"  # noqa: E731
+
+        def clean(value, limit=300):
+            return redact(str(value))[:limit]
+
+        confidence = self.confidence
+        if isinstance(confidence, bool) or not isinstance(
+                confidence, (int, float)) or not _is_finite(confidence):
+            confidence = 0.0
+        evidence = {}
+        if isinstance(self.evidence, dict):
+            for key, value in list(self.evidence.items())[:20]:
+                # A plain value under a credential-named key, and any
+                # nested container (whose str() would echo its
+                # contents), never rides into the payload raw.
+                if _is_secret_key(key):
+                    evidence[str(key)[:50]] = "[redacted]"
+                elif isinstance(value, str):
+                    evidence[str(key)[:50]] = clean(value, 200)
+                elif isinstance(value, bool) or value is None:
+                    evidence[str(key)[:50]] = value
+                elif isinstance(value, (int, float)) \
+                        and _is_finite(value) and abs(value) <= 10 ** 18:
+                    evidence[str(key)[:50]] = value
+                else:
+                    evidence[str(key)[:50]] = \
+                        f"<{type(value).__name__} omitted>"
         return {
-            "domain": self.domain.value,
-            "severity": int(self.severity),
-            "category": self.category,
-            "message": self.message,
-            "confidence": self.confidence,
-            "recoverable": self.recoverable,
-            "recommended_recovery": int(self.recommended_recovery),
-            "goal_id": self.goal_id,
-            "capability": self.capability,
-            "environment": self.environment,
-            "requirement": self.requirement,
-            "evidence": dict(self.evidence),
+            "domain": self.domain.value if isinstance(
+                self.domain, FailureDomain) else "unknown",
+            "severity": int(self.severity) if isinstance(
+                self.severity, Severity) else int(Severity.MEDIUM),
+            "category": clean(self.category, 100),
+            "message": clean(self.message, 500),
+            "confidence": float(min(1.0, max(0.0, confidence))),
+            "recoverable": self.recoverable is True,
+            "recommended_recovery": self.recommended_recovery
+            if isinstance(self.recommended_recovery, int) and not
+            isinstance(self.recommended_recovery, bool) and
+            0 <= self.recommended_recovery <= 5 else 4,
+            "goal_id": clean(self.goal_id, 100),
+            "capability": clean(self.capability, 100),
+            "environment": clean(self.environment, 100),
+            "requirement": clean(self.requirement, 300),
+            "evidence": evidence,
         }
 
     # -- constructors (never raise; default missing fields safely) --
@@ -210,8 +257,8 @@ class StructuredFailure:
         environment: str = "",
     ) -> "StructuredFailure":
         """Build a StructuredFailure from an ``ActionResult``-like object."""
-        category = str(getattr(result, "error_category", "") or "")
-        message = str(getattr(result, "error", "") or "")
+        category = str(getattr(result, "error_category", "") or "")[:100]
+        message = str(getattr(result, "error", "") or "")[:500]
         status = getattr(result, "status", None)
         status_val = getattr(status, "value", status)
         domain, conf = _classify_with_confidence(category)
@@ -245,8 +292,8 @@ class StructuredFailure:
         An unmet requirement is DETECTED at the verification stage; it is recoverable
         (the repair diagnoser exists to target it).
         """
-        requirement = str(getattr(verdict, "description", "") or "")
-        reason = str(getattr(verdict, "reason", "") or "")
+        requirement = str(getattr(verdict, "description", "") or "")[:300]
+        reason = str(getattr(verdict, "reason", "") or "")[:500]
         kind = getattr(verdict, "kind", None)
         kind_val = str(getattr(kind, "value", kind) or "")
         return cls(
@@ -265,6 +312,30 @@ class StructuredFailure:
         )
 
 
+_SECRET_KEY_PARTS = ("password", "passwd", "secret", "token", "api_key",
+                     "apikey", "private_key", "credential", "authorization",
+                     "cookie", "session_id", "otp", "cvv", "pin")
+
+
+def _is_secret_key(key: Any) -> bool:
+    if not isinstance(key, str):
+        return True
+    # Normalise camelCase / separators so authToken,
+    # my_password_value and clientSecretValue cannot slip a
+    # plain secret past the credential-key redaction.
+    import re as _re
+    spaced = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key.strip())
+    norm = _re.sub(r"[^a-z0-9]+", "_", spaced.lower()).strip("_")
+    compact = norm.replace("_", "")
+    strong = ("password", "passwd", "secret", "token", "apikey",
+              "privatekey", "credential", "authorization", "cookie",
+              "sessionid", "otp", "cvv")
+    if any(part in compact for part in strong):
+        return True
+    return any(part == norm or norm.endswith("_" + part)
+               or norm.startswith(part + "_") for part in _SECRET_KEY_PARTS)
+
+
 def _severity_from_status(status_val: Any) -> Severity:
     """Map an ActionStatus value string to a Severity (total; defaults LOW)."""
     mapping = {
@@ -281,7 +352,7 @@ def _severity_from_status(status_val: Any) -> Severity:
 
 def _recoverable_from_status(status_val: Any) -> bool:
     """Whether a status is worth attempting recovery on (total)."""
-    return str(status_val or "").lower() in {
+    return str(status_val or "").lower()[:50] in {
         "failed", "timeout", "blocked", "needs_repair", "partial"
     }
 

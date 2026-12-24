@@ -16,7 +16,7 @@ into the richer ``FailureClass`` taxonomy.
 
 Recovery **preserves the goal id and changes strategy** (Ch 34.1): its output
 references the same ``goal_id`` and proposes a different approach, published as a
-``recovery.proposed`` kernel event for the Deliberator to re-enter.
+``recovery.proposed`` kernel event for the planner to re-enter.
 
 This module MUST NOT import ``friday.memory.controller`` (Req 5.3): subsystems
 communicate only through kernel events (Ch 52).
@@ -24,11 +24,14 @@ communicate only through kernel events (Ch 52).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass
 from enum import Enum, IntEnum
 from typing import Any, Dict, List, Optional
 
+from friday.events.bus import _result_failed
 from friday.events.event import make_event
+from friday.exc_note import exc_note
 from friday.planner.repair import RepairCause, RepairDiagnoser, RepairDiagnosis
 
 
@@ -96,41 +99,103 @@ class RecoveryPlan:
 
     def to_payload(self) -> Dict[str, Any]:
         """Project into a JSON-serializable ``recovery.proposed`` payload."""
+        reversible = self.reversible is True
         floor = (
             RecoveryEngine.REVERSIBLE_CONFIDENCE_FLOOR
-            if self.reversible
+            if reversible
             else RecoveryEngine.IRREVERSIBLE_CONFIDENCE_FLOOR
         )
-        required = self.chosen.required_confidence if self.chosen else floor
+        _chosen_conf = getattr(
+            self.chosen, "required_confidence", None) \
+            if self.chosen else None
+        # The floor is a floor: a chosen alternative claiming
+        # lower required confidence than the reversibility
+        # class demands must not understate it in the payload.
+        required = max(floor, float(_chosen_conf)) if isinstance(
+            _chosen_conf, (int, float)) and not isinstance(
+            _chosen_conf, bool) and math.isfinite(
+            float(_chosen_conf)) and 0.0 <= float(
+            _chosen_conf) <= 1.0 else floor
+
+        def _clean(value, limit):
+            try:
+                from friday.secrets_text import redact
+                text = value if isinstance(value, str) else str(
+                    value or "")
+                return redact(text[:4000])[:limit]
+            except Exception:  # noqa: BLE001 - withhold raw
+                return "[withheld]"
+
+        def _unit(value):
+            # Corrupt numeric fields (NaN/inf/str/bool) must
+            # not ride into a JSON payload as fabricated
+            # utility/confidence; unknown is 0 / floor.
+            if isinstance(value, bool) or not isinstance(
+                    value, (int, float)):
+                return None
+            try:
+                number = float(value)
+            except OverflowError:
+                return None
+            return number if math.isfinite(number) \
+                and 0.0 <= number <= 1.0 else None
+
+        def _alt(alt):
+            try:
+                level = int(alt.level)
+            except (TypeError, ValueError, OverflowError):
+                level = int(RecoveryLevel.HUMAN)
+            if isinstance(alt.level, bool) or not 0 <= level <= 5:
+                level = int(RecoveryLevel.HUMAN)
+            utility = _unit(getattr(alt, "estimated_utility", None))
+            confidence = _unit(
+                getattr(alt, "required_confidence", None))
+            return {
+                "level": level,
+                "description": _clean(
+                    getattr(alt, "description", ""), 500),
+                "capability": _clean(
+                    getattr(alt, "capability", ""), 100),
+                "estimated_utility": utility
+                if utility is not None else 0.0,
+                "required_confidence": max(floor, confidence)
+                if confidence is not None else floor,
+            }
+
+        alternatives = self.alternatives if isinstance(
+            self.alternatives, (list, tuple)) else []
         return {
-            "goal_id": self.goal_id,
-            "failure_class": self.failure_class.value,
-            "level": int(self.level),
-            "rollback": self.rollback.value,
-            "alternatives": [
-                {
-                    "level": int(alt.level),
-                    "description": alt.description,
-                    "capability": alt.capability,
-                    "estimated_utility": alt.estimated_utility,
-                    "required_confidence": alt.required_confidence,
-                }
-                for alt in self.alternatives
-            ],
-            "chosen": (
-                {
-                    "level": int(self.chosen.level),
-                    "description": self.chosen.description,
-                    "capability": self.chosen.capability,
-                    "estimated_utility": self.chosen.estimated_utility,
-                    "required_confidence": self.chosen.required_confidence,
-                }
-                if self.chosen
-                else None
-            ),
-            "reversible": self.reversible,
+            "goal_id": _clean(self.goal_id, 200),
+            # A corrupt enum-like value is unknown, never
+            # arbitrary (possibly secret-shaped) text
+            # riding into the published payload.
+            "failure_class": getattr(
+                self.failure_class, "value", "unknown")
+            if getattr(self.failure_class, "value", None)
+            in {c.value for c in FailureClass}
+            else "unknown",
+            "level": int(self.level) if isinstance(
+                self.level, int) and not isinstance(
+                self.level, bool) and 0 <= int(self.level) <= 5
+            else int(RecoveryLevel.HUMAN),
+            "rollback": getattr(self.rollback, "value", "none")
+            if getattr(self.rollback, "value", None)
+            in {c.value for c in RollbackKind} else "none",
+            "alternatives": [_alt(alt)
+                             for alt in list(alternatives)[:20]],
+            "chosen": _alt(self.chosen) if self.chosen else None,
+            "reversible": reversible,
             "required_confidence": required,
         }
+
+
+def _redact_note(value) -> str:
+    try:
+        from friday.secrets_text import redact
+        text = value if isinstance(value, str) else str(value or "")
+        return redact(text[:4000])[:500]
+    except Exception:  # noqa: BLE001 - withhold raw
+        return "[withheld]"
 
 
 class RecoveryEngine:
@@ -143,6 +208,8 @@ class RecoveryEngine:
     def __init__(self, diagnoser: Optional[RepairDiagnoser] = None) -> None:
         self._diagnoser = diagnoser or RepairDiagnoser()
         self._kernel: Any = None
+        self._attached_kernel_ids = set()
+        self.last_error = ""
 
     # --------------------------------------------------------- classification
 
@@ -163,7 +230,7 @@ class RecoveryEngine:
             RepairCause.UNKNOWN: FailureClass.UNKNOWN,
         }
         failure_class = mapping.get(cause, FailureClass.UNKNOWN)
-        if not diagnosis.repairable and cause == RepairCause.UNKNOWN:
+        if getattr(diagnosis, 'repairable', None) is not True and cause == RepairCause.UNKNOWN:
             return FailureClass.IRRECOVERABLE
         return failure_class
 
@@ -171,7 +238,7 @@ class RecoveryEngine:
         """Confidence required to attempt recovery (irreversible ≥ reversible)."""
         return (
             self.REVERSIBLE_CONFIDENCE_FLOOR
-            if reversible
+            if reversible is True
             else self.IRREVERSIBLE_CONFIDENCE_FLOOR
         )
 
@@ -194,6 +261,22 @@ class RecoveryEngine:
         chosen; otherwise recovery escalates to a higher ``RecoveryLevel`` (e.g.
         HUMAN).
         """
+        reversible = reversible is True
+        blocked = blocked is True
+        try:
+            competence_value = float(competence)
+        except (TypeError, ValueError, OverflowError):
+            competence_value = float("nan")
+        if isinstance(competence, bool) or not isinstance(
+                competence, (int, float)) or not math.isfinite(
+                competence_value) or not 0.0 <= competence_value <= 1.0:
+            # Out-of-range is unknown competence, not perfect.
+            competence = 0.0
+        else:
+            competence = competence_value
+        goal_id = str(goal_id)[:200]
+        requirement = requirement[:4000] if isinstance(
+            requirement, str) else ""
         diagnosis = self._diagnoser.diagnose(requirement, evidence, blocked=blocked)
         failure_class = self._classify(diagnosis)
         required = self._required_confidence(reversible)
@@ -229,7 +312,7 @@ class RecoveryEngine:
             alternatives=tuple(alternatives),
             chosen=chosen,
             reversible=reversible,
-            note=diagnosis.note,
+            note=_redact_note(getattr(diagnosis, "note", ""))
         )
 
     def _build_alternatives(
@@ -245,16 +328,19 @@ class RecoveryEngine:
         failure escalates to HUMAN; a TRANSIENT failure stays at MICRO.
         """
         alternatives: List[RecoveryAlternative] = []
-        for index, action in enumerate(diagnosis.actions):
+        raw_actions = getattr(diagnosis, "actions", [])
+        if not isinstance(raw_actions, (list, tuple)):
+            raw_actions = []
+        for index, action in enumerate(list(raw_actions)[:20]):
             level = self._alternative_level(failure_class, index)
             utility = max(0.0, 1.0 - 0.1 * index)
             alternatives.append(
                 RecoveryAlternative(
                     level=level,
-                    description=action.description,
-                    capability=getattr(
-                        action.capability, "value", str(action.capability)
-                    ),
+                    description=str(action.description)[:500],
+                    capability=str(getattr(
+                        action.capability, "value", action.capability)
+                    )[:100],
                     estimated_utility=utility,
                     required_confidence=required,
                 )
@@ -282,8 +368,11 @@ class RecoveryEngine:
 
     def attach(self, kernel: Any) -> None:
         """Subscribe to ``verification.completed`` (Ch 52 — kernel-driven)."""
-        self._kernel = kernel
+        if id(kernel) in self._attached_kernel_ids:
+            return  # duplicate attach = duplicate recovery events
         kernel.subscribe("verification.completed", self._on_verification)
+        self._attached_kernel_ids.add(id(kernel))
+        self._kernel = kernel
 
     def _on_verification(self, event: Any) -> None:
         """React to a failure event, run ``recover()``, publish ``recovery.proposed``.
@@ -294,13 +383,22 @@ class RecoveryEngine:
         """
         try:
             payload = getattr(event, "payload", {}) or {}
+            if not isinstance(payload, dict):
+                payload = {}
 
-            # Only react to FAILURES.
-            if payload.get("satisfied"):
+            # Only a real True is satisfied; "false"/unknown
+            # recovers. Satisfied beside any failure verdict
+            # (success=False, ok="false", status=fail, an
+            # error count, timed_out, a non-zero exit code)
+            # is contradictory, not satisfied: it skipped
+            # recovery for a failed requirement.
+            if payload.get("satisfied") is True and not \
+                    _result_failed(payload):
                 return
 
             goal_id = payload.get("goal_id")
-            if not goal_id:
+            if not isinstance(goal_id, str) or not goal_id:
+                self.last_error = "recovery event skipped: no goal_id"
                 return
 
             requirement = payload.get("requirement") or payload.get("description") or ""
@@ -312,9 +410,17 @@ class RecoveryEngine:
 
                 evidence = ExecutionEvidence()
 
-            reversible = bool(payload.get("reversible", True))
-            blocked = bool(payload.get("blocked", False))
-            competence = float(payload.get("competence", 1.0))
+            reversible = payload.get("reversible") is True
+            blocked = payload.get("blocked") is True
+            competence = payload.get("competence", 0.0)
+            if isinstance(competence, str):
+                try:
+                    competence = float(competence)
+                except ValueError:
+                    self.last_error = ("recovery event failed: "
+                                       "ValueError: competence "
+                                       "not a number")
+                    return
 
             plan = self.recover(
                 goal_id=goal_id,
@@ -328,7 +434,10 @@ class RecoveryEngine:
             if self._kernel is not None:
                 tick = 0
                 try:
-                    tick = int(self._kernel.health().get("tick", 0))
+                    raw_tick = self._kernel.health().get("tick", 0)
+                    tick = raw_tick if isinstance(raw_tick, int) and not \
+                        isinstance(raw_tick, bool) and \
+                        0 <= raw_tick <= 2 ** 53 else 0
                 except Exception:  # noqa: BLE001 — health must never break the loop
                     tick = 0
                 proposed = make_event(
@@ -337,6 +446,27 @@ class RecoveryEngine:
                     logical_time=tick + 1,
                     payload=plan.to_payload(),
                 )
-                self._kernel.publish_event(proposed)
-        except Exception:  # noqa: BLE001 — never raise into the tick loop
+                delivered = self._kernel.publish_event(proposed)
+                _count = None
+                if isinstance(delivered, dict):
+                    for _key in ("delivered", "count",
+                                 "deliveries"):
+                        if isinstance(delivered.get(_key),
+                                      (int, float)) and not \
+                                isinstance(delivered.get(_key),
+                                           bool):
+                            _count = delivered[_key]
+                            break
+                if delivered is False or (
+                        isinstance(delivered, (int, float))
+                        and not isinstance(delivered, bool)
+                        and delivered <= 0) or (
+                        _count is not None and _count <= 0) or \
+                        _result_failed(delivered):
+                    # A refused/undelivered proposal is not a
+                    # recovery in flight; say so.
+                    self.last_error = (
+                        "recovery proposal was not delivered")
+        except Exception as exc:  # noqa: BLE001 - never break loop
+            self.last_error = f"recovery event failed: {exc_note(exc)}"
             return

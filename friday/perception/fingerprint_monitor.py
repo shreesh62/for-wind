@@ -58,6 +58,9 @@ _EVENT_FINGERPRINT_CHANGED = "environment.fingerprint_changed"
 _EVENT_CAPABILITIES_INVALIDATED = "environment.capabilities_invalidated"
 
 
+_fallback_tick = [0]
+
+
 def _next_tick(kernel: Any) -> int:
     """Best-effort next logical time from kernel health; defaults to 1.
 
@@ -65,11 +68,16 @@ def _next_tick(kernel: Any) -> int:
     ``environment.*`` events stay ordered on the bus. Never raises.
     """
     try:
-        return int(kernel.health().get("tick", 0)) + 1
-    except Exception:  # noqa: BLE001 — health must never break emission ordering
-        # Deliberate: a kernel whose health() misbehaves must not stop us emitting;
-        # fall back to a defined logical time rather than propagating.
-        return 1
+        raw_tick = kernel.health().get("tick", 0)
+        if isinstance(raw_tick, bool) or not isinstance(
+                raw_tick, int) or not (0 <= raw_tick <= 10 ** 15):
+            raise ValueError("tick corrupt")
+        return raw_tick + 1
+    except Exception:
+        # Monotonic local fallback: returning 1 repeatedly
+        # would duplicate logical times and break ordering.
+        _fallback_tick[0] += 1
+        return _fallback_tick[0]
 
 
 class FingerprintMonitor:
@@ -84,12 +92,22 @@ class FingerprintMonitor:
     """
 
     def __init__(self, *, max_environments: int = 128) -> None:
-        # Bound must be at least 1 so the registry can hold a baseline.
-        self._max_environments = max(1, int(max_environments))
+        # Bound must be at least 1 so the registry can hold a
+        # baseline; non-finite/non-numeric bounds fall back to
+        # the default instead of raising in the constructor.
+        if isinstance(max_environments, bool):
+            bound = 128
+        else:
+            try:
+                bound = int(max_environments)
+            except (TypeError, ValueError, OverflowError):
+                bound = 128
+        self._max_environments = max(1, min(4096, bound))
         # env_key -> last-seen EnvironmentFingerprint. OrderedDict preserves
         # recency order (newest moved to the end) for oldest-first eviction.
         self._registry: "OrderedDict[str, EnvironmentFingerprint]" = OrderedDict()
         self._kernel: Any = None
+        self.last_error = ""
 
     # ------------------------------------------------------------------ wiring
     def attach(self, kernel: Any) -> None:
@@ -100,6 +118,12 @@ class FingerprintMonitor:
         not invent a ``perception.*`` event type.
         """
         if kernel is None:
+            return
+        if not callable(getattr(kernel, "publish_event", None)):
+            # A kernel-shaped object that cannot publish is
+            # not an attached kernel: events would be lost
+            # while observe reported "changed".
+            self.last_error = "kernel corrupt: no publish_event"
             return
         self._kernel = kernel
 
@@ -128,7 +152,12 @@ class FingerprintMonitor:
         The monitor mutates no competence — it only emits events.
         """
         try:
-            key = str(env_key)
+            if not isinstance(env_key, str) or not env_key:
+                # Non-string identity (123 vs "123") must not
+                # alias a real environment key.
+                self.last_error = "env_key corrupt: not a string"
+                return "error"
+            key = self._registry_key(env_key)
             current = compute_fingerprint(
                 world_state,
                 platform=platform,
@@ -142,19 +171,25 @@ class FingerprintMonitor:
                 # First observation of this env_key: record a baseline and mark it
                 # newest. No change is reported (Requirement 3.3).
                 self._store(key, current)
+                self.last_error = ""
                 return "first_seen"
 
             if current.digest == last.digest:
                 # Unchanged: refresh recency (treat as newest) but emit nothing.
                 self._registry.move_to_end(key)
+                self.last_error = ""
                 return "unchanged"
 
             # Changed: update the stored fingerprint (stays newest) and figure out
             # which generic component signals diverged.
             changed_components = self._changed_components(last, current)
-            self._store(key, current)
 
             # Emit only when a kernel is attached (inert otherwise, Requirement 6.2).
+            # Emit BEFORE advancing the baseline: if publishing
+            # fails, observe returns "error" with the old
+            # fingerprint still stored, so the next observe
+            # re-detects the change and retries instead of the
+            # invalidation being silently lost forever.
             if self._kernel is not None:
                 self._emit_change(
                     env_key=key,
@@ -162,11 +197,11 @@ class FingerprintMonitor:
                     current_digest=current.digest,
                     changed_components=changed_components,
                 )
+            self._store(key, current)
+            self.last_error = ""
             return "changed"
-        except Exception:  # noqa: BLE001 — observe must never raise into a caller/bus
-            # Deliberate: a malformed WorldState or transient internal error degrades
-            # to a safe "unchanged" (no event, no mutation) rather than propagating.
-            # We do not blanket-swallow silently: log for observability.
+        except Exception as exc:
+            self.last_error = type(exc).__name__
             _logger.debug("FingerprintMonitor.observe failed defensively", exc_info=True)
             return "error"
 
@@ -174,8 +209,16 @@ class FingerprintMonitor:
     def last(self, env_key: Any) -> Optional[EnvironmentFingerprint]:
         """Return the last-seen fingerprint for ``env_key`` (or ``None``)."""
         try:
-            return self._registry.get(str(env_key))
-        except Exception:  # noqa: BLE001 — accessor must stay total
+            if not isinstance(env_key, str) or not env_key:
+                self.last_error = "env_key corrupt: not a string"
+                return None
+            lookup = self._registry_key(env_key)
+            value = self._registry.get(lookup)
+            self.last_error = ""
+            return value
+        except Exception as exc:
+            # Unknown baseline is not "no baseline".
+            self.last_error = type(exc).__name__
             return None
 
     @property
@@ -184,6 +227,22 @@ class FingerprintMonitor:
         return len(self._registry)
 
     # ----------------------------------------------------------------- helpers
+    @staticmethod
+    def _registry_key(env_key: str) -> str:
+        """Registry identity: over-long or credential-shaped
+        keys are digest-bound so the raw secret never sits
+        in the registry or alias a distinct environment."""
+        try:
+            from friday.browser_unknown import _bounded_note
+            clean = _bounded_note(env_key, 256)
+        except Exception:
+            clean = "[withheld]"
+        if clean != env_key or len(env_key) > 256:
+            import hashlib
+            return clean[:160] + " sha256:" + hashlib.sha256(
+                env_key.encode("utf-8", "replace")).hexdigest()
+        return env_key
+
     def _store(self, key: str, fingerprint: EnvironmentFingerprint) -> None:
         """Insert/update ``key`` as newest and enforce the ``max_environments`` bound."""
         # Ensure the key is (re)positioned as newest.
@@ -210,8 +269,14 @@ class FingerprintMonitor:
         current_components = dict(getattr(current, "components", {}) or {})
 
         keys = set(last_components) | set(current_components)
+        def _safe_key(key):
+            try:
+                from friday.browser_unknown import _bounded_note
+                return _bounded_note(str(key), 128)
+            except Exception:
+                return "[withheld]"
         changed = [
-            str(key)
+            _safe_key(key)
             for key in keys
             if last_components.get(key, "") != current_components.get(key, "")
         ]
@@ -238,6 +303,11 @@ class FingerprintMonitor:
         """
         # Defensive normalization to guarantee JSON-safe primitives.
         safe_changed = [str(component) for component in changed_components]
+        try:
+            from friday.browser_unknown import _bounded_note
+            env_key = _bounded_note(str(env_key), 256)
+        except Exception:
+            env_key = "[withheld]"
 
         changed_event = make_event(
             event_type=_EVENT_FINGERPRINT_CHANGED,
