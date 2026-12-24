@@ -53,12 +53,27 @@ class ReplayProbe:
             summary = "done"
             created_files: Tuple[str, ...] = ()
 
-        kernel.register_runtime(GoalExecutionRuntime(lambda _t: _QuickOutcome()))
+        class _QuickOperator:
+            def run(self, goal_text):
+                return _QuickOutcome()
+
+        if os.path.exists(store_path) and \
+                os.path.getsize(store_path) > 0:
+            return ProbeVerdict(
+                probe_id=self.probe_id, result=RESULT_FAIL,
+                error="replay event log already exists and is "
+                      "non-empty; stale events must not count")
+        live_seen = []
+        kernel.subscribe(
+            "*", lambda e: live_seen.append(e.event_type))
+        kernel.register_runtime(
+            GoalExecutionRuntime(lambda _t: _QuickOperator()))
         goal_id = kernel.submit_goal("probe replay test goal")
         assertions.append(f"goal submitted and executed: {goal_id}")
 
-        # 2. Read the event types from the live run.
-        live_events = [e.event_type for e in store.replay()]
+        # 2. Live event types were captured by subscription during
+        # the run, not by replaying the same store twice.
+        live_events = [t for t in live_seen]
         if not live_events:
             return ProbeVerdict(
                 probe_id=self.probe_id, result=RESULT_FAIL,
@@ -89,6 +104,13 @@ class ReplayProbe:
                 assertions=tuple(assertions),
                 error="no goal.created in the replay — goal lifecycle not recorded",
             )
+        if "goal.completed" not in replayed or \
+                "goal.failed" in replayed:
+            return ProbeVerdict(
+                probe_id=self.probe_id, result=RESULT_FAIL,
+                assertions=tuple(assertions),
+                error="goal did not complete cleanly in the replay: "
+                      f"{replayed}")
         assertions.append("goal.created present in the replay")
         return ProbeVerdict(
             probe_id=self.probe_id, result=RESULT_PASS, assertions=tuple(assertions)
@@ -127,6 +149,9 @@ class CheckpointRestoreProbe:
         assertions.append(f"post-checkpoint goals: {ids[3:]}")
 
         original_goals = sorted(g["id"] for g in kernel.query_goals())
+        original_detail = sorted(
+            (g["id"], str(g.get("text", "")), str(g.get("state", "")))
+            for g in kernel.query_goals())
         assertions.append(f"original kernel has {len(original_goals)} goals")
 
         # Restore into a FRESH kernel.
@@ -135,6 +160,15 @@ class CheckpointRestoreProbe:
         fresh.restore(cp_path)
 
         restored_goals = sorted(g["id"] for g in fresh.query_goals())
+        restored_detail = sorted(
+            (g["id"], str(g.get("text", "")), str(g.get("state", "")))
+            for g in fresh.query_goals())
+        if restored_detail != original_detail:
+            return ProbeVerdict(
+                probe_id=self.probe_id, result=RESULT_FAIL,
+                assertions=tuple(assertions),
+                error="restored goal text/state does not match "
+                      "original")
         assertions.append(f"restored kernel has {len(restored_goals)} goals")
 
         if restored_goals != original_goals:

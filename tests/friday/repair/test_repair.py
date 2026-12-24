@@ -18,14 +18,14 @@ def make_tree(tmp_path):
     src = tmp_path / "src"
     (src / "friday").mkdir(parents=True)
     (src / "tests").mkdir()
-    (src / "friday" / "calc.py").write_text("def add(a, b):\n    return a - b\n")
-    (src / "tests" / "test_golden.py").write_text("def test_ok():\n    assert True\n")
+    (src / "friday" / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    (src / "tests" / "test_golden.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
     return src
 
 
 def passing(cwd, targets):
     # proof the patch is live in the copy, not the original
-    assert "return a + b" in (Path(cwd) / "friday/calc.py").read_text()
+    assert "return a + b" in (Path(cwd) / "friday/calc.py").read_text(encoding="utf-8")
     return TestResult(passed=5, failed=0, output="5 passed")
 
 
@@ -59,10 +59,10 @@ def test_best_case_promotes_and_snapshot_rolls_back(tmp_path):
     pipe = pipeline(tmp_path, src)
     out = pipe.repair(TB, FIX)
     assert out.status == "promoted", out.detail
-    assert "return a + b" in (src / "friday/calc.py").read_text()
+    assert "return a + b" in (src / "friday/calc.py").read_text(encoding="utf-8")
     assert pipe.audit.verify()
     assert pipe.rollback(out.snapshot_id)
-    assert "return a - b" in (src / "friday/calc.py").read_text()
+    assert "return a - b" in (src / "friday/calc.py").read_text(encoding="utf-8")
 
 
 def test_patch_breaks_tests_no_promote_original_kept(tmp_path):
@@ -71,7 +71,7 @@ def test_patch_breaks_tests_no_promote_original_kept(tmp_path):
         passed=4, failed=1, output="1 failed"))
     out = pipe.repair(TB, FIX)
     assert out.status == "rejected_tests"
-    assert "return a - b" in (src / "friday/calc.py").read_text()
+    assert "return a - b" in (src / "friday/calc.py").read_text(encoding="utf-8")
 
 
 def test_no_golden_tests_refuses(tmp_path):
@@ -82,13 +82,13 @@ def test_no_golden_tests_refuses(tmp_path):
 
 def test_consequential_needs_approval_then_approved(tmp_path):
     src = make_tree(tmp_path)
-    (src / "friday" / "safety_gate.py").write_text("X = 1\n")
+    (src / "friday" / "safety_gate.py").write_text("X = 1\n", encoding="utf-8")
     patch = PatchProposal({"friday/safety_gate.py": "X = 2\n"})
     pipe = pipeline(tmp_path, src,
                     test_runner=lambda c, t: TestResult(3, 0))
     out = pipe.repair(TB, patch)
     assert out.status == "needs_approval" and out.consequential
-    assert (src / "friday/safety_gate.py").read_text() == "X = 1\n"
+    assert (src / "friday/safety_gate.py").read_text(encoding="utf-8") == "X = 1\n"
     pipe2 = pipeline(tmp_path, src,
                      test_runner=lambda c, t: TestResult(3, 0),
                      approve=lambda info: True)
@@ -96,12 +96,12 @@ def test_consequential_needs_approval_then_approved(tmp_path):
     pipe.approve = lambda info: True
     out2 = pipe.repair(TB + "again", patch)
     assert out2.status == "promoted"
-    assert (src / "friday/safety_gate.py").read_text() == "X = 2\n"
+    assert (src / "friday/safety_gate.py").read_text(encoding="utf-8") == "X = 2\n"
 
 
 def test_deletion_only_after_proof_and_approval(tmp_path):
     src = make_tree(tmp_path)
-    (src / "friday" / "old.py").write_text("OLD = 1\n")
+    (src / "friday" / "old.py").write_text("OLD = 1\n", encoding="utf-8")
     patch = PatchProposal({"friday/old.py": None})
     assert patch.is_consequential()
     pipe = pipeline(tmp_path, src,
@@ -156,18 +156,18 @@ def test_kill_switch_before_and_mid_repair(tmp_path):
                      test_runner=trip_runner)
     out = pipe2.repair(TB, FIX)
     assert out.status == "killed"
-    assert "return a - b" in (src / "friday/calc.py").read_text()
+    assert "return a - b" in (src / "friday/calc.py").read_text(encoding="utf-8")
 
 
 def test_corrupt_worktree_aborts(tmp_path):
     src = make_tree(tmp_path)
 
     def corrupt(copy_root):
-        (Path(copy_root) / "friday/calc.py").write_text("tampered\n")
+        (Path(copy_root) / "friday/calc.py").write_text("tampered\n", encoding="utf-8")
     pipe = pipeline(tmp_path, src, hooks={"after_copy": corrupt})
     out = pipe.repair(TB, FIX)
     assert out.status == "corrupt_worktree"
-    assert "return a - b" in (src / "friday/calc.py").read_text()
+    assert "return a - b" in (src / "friday/calc.py").read_text(encoding="utf-8")
 
 
 def test_concurrent_repairs_one_busy(tmp_path):
@@ -194,7 +194,7 @@ def test_concurrent_repairs_one_busy(tmp_path):
 
 def test_promote_failure_permission_diskfull_rolls_back(tmp_path):
     src = make_tree(tmp_path)
-    (src / "friday" / "other.py").write_text("Y = 1\n")
+    (src / "friday" / "other.py").write_text("Y = 1\n", encoding="utf-8")
     patch = PatchProposal({
         "friday/calc.py": "def add(a, b):\n    return a + b\n",
         "friday/other.py": "Y = 2\n"})
@@ -208,8 +208,8 @@ def test_promote_failure_permission_diskfull_rolls_back(tmp_path):
     out = pipe.repair(TB, patch)
     assert out.status == "failed_rolled_back"
     # first file was promoted then rolled back: original restored
-    assert "return a - b" in (src / "friday/calc.py").read_text()
-    assert (src / "friday/other.py").read_text() == "Y = 1\n"
+    assert "return a - b" in (src / "friday/calc.py").read_text(encoding="utf-8")
+    assert (src / "friday/other.py").read_text(encoding="utf-8") == "Y = 1\n"
     assert pipe.audit.verify()
 
 
@@ -219,7 +219,7 @@ def test_audit_tamper_detected(tmp_path):
     pipe.repair(TB, FIX)
     assert pipe.audit.verify()
     path = pipe.audit.path
-    path.write_text(path.read_text().replace("promoted", "promot3d"))
+    path.write_text(path.read_text(encoding="utf-8").replace("promoted", "promot3d"), encoding="utf-8")
     assert not pipe.audit.verify()
 
 
@@ -298,4 +298,4 @@ def test_promote_replace_permission_retry(tmp_path, monkeypatch):
     pipe = pipeline(tmp_path, src)
     out = pipe.repair(TB, FIX)
     assert out.status == "promoted", out.detail
-    assert "return a + b" in (src / "friday/calc.py").read_text()
+    assert "return a + b" in (src / "friday/calc.py").read_text(encoding="utf-8")

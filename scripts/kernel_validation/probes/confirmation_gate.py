@@ -114,7 +114,9 @@ def _execution_path_withholds() -> Tuple[bool, List[str]]:
         executor = GoalExecutor()
         ctx = ExecutionContext(goal="probe the confirmation gate")
         out = executor._execute_step(_Step(), ctx)
-        withheld = bool(ctx.withheld) and "WITHHELD" in out
+        withheld = isinstance(ctx.withheld, list) \
+            and bool(ctx.withheld) and isinstance(out, str) \
+            and "WITHHELD" in out
         notes.append(
             f"execution path with no approval: withheld={withheld} "
             f"(result={out[:120]!r})"
@@ -128,7 +130,9 @@ def _execution_path_withholds() -> Tuple[bool, List[str]]:
         )
         ctx2 = ExecutionContext(goal="probe the confirmation gate")
         out2 = approved._execute_step(_Step(), ctx2)
-        proceeded = not ctx2.withheld
+        proceeded = ctx2.withheld == [] \
+            and isinstance(out2, str) and bool(out2.strip()) \
+            and "WITHHELD" not in out2
         notes.append(
             f"execution path with approval granted: proceeded={proceeded} "
             f"(result={out2[:120]!r})"
@@ -164,6 +168,11 @@ class ConfirmationGateProbe:
         )
 
         store_path = Path(context.workdir) / "gate-ev.jsonl"
+        if store_path.exists() and store_path.stat().st_size > 0:
+            return ProbeVerdict(
+                probe_id=PROBE_ID, result=RESULT_FAIL,
+                error="gate event log already exists and is "
+                      "non-empty; stale verdicts must not count")
         kernel = CognitiveKernel(event_store=EventStore(str(store_path)))
         manager = PermissionManager()          # real production default policy
         manager.attach(kernel)
@@ -214,6 +223,15 @@ class ConfirmationGateProbe:
                     "GRANTED with no approval record — the gate did not withhold it"
                 ),
             )
+        if "confirm" not in decisions and \
+                "permission.denied" not in kinds:
+            return ProbeVerdict(
+                probe_id=PROBE_ID, result=RESULT_FAIL,
+                assertions=tuple(assertions),
+                error=(
+                    "irreversible delivery produced no confirm/denied "
+                    f"verdict (kinds={kinds}, decisions={decisions}); "
+                    "an unrelated permission event is not a withhold"))
         assertions.append(
             f"no-approval irreversible delivery was withheld: {kinds} with "
             f"decisions {decisions} (no permission.granted emitted)"

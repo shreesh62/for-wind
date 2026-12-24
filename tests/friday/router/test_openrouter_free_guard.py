@@ -12,8 +12,11 @@ def test_paid_model_refused():
             "openai/gpt-5", [{"role": "user", "content": "hi"}])
 
 def test_free_model_allowed_reasoning_none():
+    # Only deny-compatible free models may be sent under
+    # data_collection=deny (lightning:free refuses deny
+    # with a 404, measured live); Gemma passes deny.
     p = _adapter().build_chat_payload(
-        "nvidia/nemotron-3.5-lightning:free",
+        "google/gemma-4-26b-a4b-it:free",
         [{"role": "user", "content": "hi"}],
         role=Role.CLASSIFIER)
     assert p["reasoning"] == {"effort": "none"}

@@ -30,8 +30,16 @@ import tempfile
 import time
 from pathlib import Path
 
-os.environ.setdefault("FRIDAY_DRY_RUN", "1")
-os.environ.setdefault("JARVIS_DRY_RUN", "1")
+# Caller dry-run is captured before forcing: --real-models
+# makes real API calls and must refuse under it, even though
+# the synthetic harness itself always runs dry.
+_CALLER_DRY_RUN = any(
+    (os.environ.get(name) or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")
+    for name in ("FRIDAY_DRY_RUN", "JARVIS_DRY_RUN"))
+# Forced, not setdefault: a caller-exported 0 must not turn
+# this synthetic harness into real external actions.
+os.environ["FRIDAY_DRY_RUN"] = "1"
+os.environ["JARVIS_DRY_RUN"] = "1"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from friday.profile.credentials import CredentialBroker, InMemoryBackend
@@ -52,13 +60,15 @@ class Task:
         self.started = time.time()
 
     def check(self, name: str, ok: bool, evidence: str = "") -> bool:
-        self.subtasks.append({"subtask": name, "ok": bool(ok),
+        verdict = ok is True
+        self.subtasks.append({"subtask": name, "ok": verdict,
                               "evidence": str(evidence)[:400]})
-        return bool(ok)
+        return verdict
 
     def done(self) -> dict:
         return {"task": self.number, "title": self.title,
-                "ok": all(s["ok"] for s in self.subtasks),
+                "ok": bool(self.subtasks) and all(
+                s["ok"] is True for s in self.subtasks),
                 "elapsed_s": round(time.time() - self.started, 2),
                 "subtasks": self.subtasks}
 
@@ -77,6 +87,9 @@ def make_panel(root: Path, preset: str = "balanced"):
 def model_call(provider: str, prompt: str) -> dict:
     """One spaced free-model call via Secure Vault helper, synthetic
     prompt only. Returns status/latency/model, never any key."""
+    if provider not in ("nvidia", "openrouter"):
+        return {"provider": provider, "ok": False,
+                "error": "unknown provider"}
     if not REAL_MODELS:
         return {"provider": provider, "skipped": True}
     home = Path.home() / "workspace" / "custom-connectors"
@@ -98,13 +111,13 @@ def model_call(provider: str, prompt: str) -> dict:
                    "chat", "nvidia/nemotron-3.5-lightning:free", prompt]
             model = "nvidia/nemotron-3.5-lightning:free"
         proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=90)
+                              timeout=90, encoding="utf-8", errors="replace")
         out = (proc.stdout or "") + (proc.stderr or "")
         ok = proc.returncode == 0 and len(out.strip()) > 0
         return {"provider": provider, "model": model, "ok": ok,
                 "latency_s": round(time.time() - started, 2),
                 "reply_chars": len(out.strip()),
-                "cost": 0, "reply_preview": out.strip()[:160]}
+                "cost": 0}
     except Exception as exc:
         return {"provider": provider, "ok": False,
                 "error": f"{type(exc).__name__}: {exc}"[:200]}
@@ -130,13 +143,14 @@ def task1_research_doc_schedule_memory(ctx) -> dict:
         "nvidia",
         "Summarise in 2 bullets, synthetic data only: " + notes)
     t.check("real free model summary (NVIDIA lightning) or skipped",
-            call.get("skipped") or call.get("ok"), json.dumps(call)[:200])
+            call.get("skipped") is True or call.get("ok") is True,
+            json.dumps(call, default=str)[:200])
     doc = EVIDENCE / "task1-research-brief.md"
     doc.write_text("# Research brief (synthetic)\n\n" + notes +
-                   "\n\nModel: " + json.dumps(call)[:300] + "\n")
+                   "\n\nModel: " + json.dumps(call)[:300] + "\n", encoding="utf-8")
     t.check("doc written with deadline + budget",
-            "15 January 2027" in doc.read_text()
-            and "30000" in doc.read_text(), str(doc))
+            "15 January 2027" in doc.read_text(encoding="utf-8")
+            and "30000" in doc.read_text(encoding="utf-8"), str(doc))
     out = panel.conversation.handle(
         "remind me tomorrow at 9 am to check the scholarship deadline")
     jobs = panel.scheduler.list()
@@ -186,9 +200,9 @@ def task2_mail_triage(ctx) -> dict:
     draft = EVIDENCE / "task2-draft-reply.txt"
     draft.write_text("Draft (not sent): Thank you for the scholarship "
                      "decision. Please share the next steps and the "
-                     "confirmation deadline.\n")
+                     "confirmation deadline.\n", encoding="utf-8")
     t.check("draft written, nothing sent",
-            draft.is_file() and "not sent" in draft.read_text())
+            draft.is_file() and "not sent" in draft.read_text(encoding="utf-8"))
     from friday.brain.scheduler import Job
     job = panel.scheduler.create(Job(
         goal="follow up scholarship decision email", toggle="email",
@@ -205,14 +219,14 @@ def task3_code_fix(ctx) -> dict:
     work = Path(tempfile.mkdtemp(prefix="jarvis-code-"))
     (work / "calc.py").write_text(
         "def average(values):\n"
-        "    return sum(values) / (len(values) - 1)  # bug\n")
+        "    return sum(values) / (len(values) - 1)  # bug\n", encoding="utf-8")
     (work / "test_calc.py").write_text(
         "from calc import average\n\n"
         "def test_average():\n"
-        "    assert average([2, 4, 6]) == 4\n")
+        "    assert average([2, 4, 6]) == 4\n", encoding="utf-8")
     run = lambda: subprocess.run(  # noqa: E731
         [sys.executable, "-m", "pytest", "-q", "test_calc.py"],
-        cwd=work, capture_output=True, text=True, timeout=120)
+        cwd=work, capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace")
     before = run()
     t.check("failing test reproduced", before.returncode != 0,
             before.stdout.strip().splitlines()[-1]
@@ -222,12 +236,12 @@ def task3_code_fix(ctx) -> dict:
         "Reply with only the corrected one-line Python return "
         "statement for average(values). Synthetic code task.")
     t.check("real free model consulted (OpenRouter :free) or skipped",
-            call.get("skipped") or call.get("ok")
-            or "429" in json.dumps(call), json.dumps(call)[:200])
+            call.get("skipped") is True or call.get("ok") is True,
+            json.dumps(call)[:200])
     (work / "calc.py").write_text(
         "def average(values):\n"
         "    if not values:\n        return 0.0\n"
-        "    return sum(values) / len(values)\n")
+        "    return sum(values) / len(values)\n", encoding="utf-8")
     after = run()
     t.check("tests pass after fix", after.returncode == 0,
             after.stdout.strip().splitlines()[-1]
@@ -235,8 +249,8 @@ def task3_code_fix(ctx) -> dict:
     report = EVIDENCE / "task3-code-report.md"
     report.write_text("# Code fix\n\nBug: off-by-one denominator.\n"
                       "Fix: divide by len(values), empty guard.\n"
-                      f"Before: fail, after: pass.\n")
-    t.check("report written", "off-by-one" in report.read_text())
+                      f"Before: fail, after: pass.\n", encoding="utf-8")
+    t.check("report written", "off-by-one" in report.read_text(encoding="utf-8"))
     return t.done()
 
 
@@ -248,7 +262,7 @@ def task4_files_undo(ctx) -> dict:
              "data.csv": "a,b\n1,2\n", "script.py": "print(1)\n"}
     hashes = {}
     for name, content in files.items():
-        (root / name).write_text(content)
+        (root / name).write_text(content, encoding="utf-8")
         hashes[name] = hashlib.sha256(content.encode()).hexdigest()
     kinds = {".txt": "docs", ".pdf": "docs", ".csv": "docs",
              ".png": "images", ".mp3": "audio", ".py": "code"}
@@ -269,7 +283,7 @@ def task4_files_undo(ctx) -> dict:
     t.check("undo restores exact bytes", ok, "sha256 match all files")
     summary = EVIDENCE / "task4-files-summary.md"
     summary.write_text("# Organise summary\n\n" + "\n".join(
-        f"- {n} -> {Path(d).parent.name}/ (undone)" for n, d in manifest))
+        f"- {n} -> {Path(d).parent.name}/ (undone)" for n, d in manifest), encoding="utf-8")
     t.check("summary written", summary.is_file())
     return t.done()
 
@@ -293,9 +307,9 @@ def task5_people(ctx) -> dict:
             f"{len(history)} entries")
     draft = EVIDENCE / "task5-message-draft.txt"
     draft.write_text("Draft (not sent): Sunday 7 am works, I will "
-                     "bring the kit bag. See you there.\n")
+                     "bring the kit bag. See you there.\n", encoding="utf-8")
     t.check("message draft uses recalled context, not sent",
-            "kit bag" in draft.read_text())
+            "kit bag" in draft.read_text(encoding="utf-8"))
     panel = ctx["panel"]
     out = panel.conversation.handle(
         "remind me tomorrow at 6 am to pack the cricket kit bag")
@@ -310,7 +324,7 @@ def task6_data(ctx) -> dict:
     rows = [("Jan", 120), ("Feb", 150), ("Mar", 90), ("Apr", 210),
             ("May", 180), ("Jun", 240)]
     csv_path = EVIDENCE / "task6-sales.csv"
-    with csv_path.open("w", newline="") as fh:
+    with csv_path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh)
         writer.writerow(["month", "sales"])
         writer.writerows(rows)
@@ -325,17 +339,17 @@ def task6_data(ctx) -> dict:
             f"total={total} mean={mean} best={best}")
     chart = {"labels": [m for m, _v in data],
              "values": [v for _m, v in data]}
-    (EVIDENCE / "task6-chart.json").write_text(json.dumps(chart))
+    (EVIDENCE / "task6-chart.json").write_text(json.dumps(chart), encoding="utf-8")
     t.check("chart data written",
             json.loads((EVIDENCE / "task6-chart.json")
-                       .read_text())["values"] == chart["values"])
+                       .read_text(encoding="utf-8"))["values"] == chart["values"])
     brief = EVIDENCE / "task6-brief.md"
     brief.write_text(f"# Sales brief (synthetic)\n\nTotal {total}, "
                      f"mean {mean:.0f}, best month {best[0]} "
                      f"({best[1]}), growth Jan->Jun "
-                     f"{(240-120)/120:.0%}.\n")
+                     f"{(240-120)/120:.0%}.\n", encoding="utf-8")
     t.check("brief written with growth",
-            "100%" in brief.read_text())
+            "100%" in brief.read_text(encoding="utf-8"))
     return t.done()
 
 
@@ -377,21 +391,37 @@ def task7_web_routine(ctx) -> dict:
 def task8_escalation(ctx) -> dict:
     t = Task(8, "escalation handoff + takeover")
     from friday.escalation.core import (
-        AdapterResult, EscalationRequest, FakeAdapter, MemoryBridge,
+        AdapterResult, EscalationRequest, MemoryBridge,
         assess, build_packet, verify_result)
+
+    class _ScriptedAdapter:
+        # Script-local stand-in (production FakeAdapter retired
+        # 2026-12-23): returns the scripted outcome per service.
+        def __init__(self, outcomes):
+            self.outcomes = outcomes
+
+        def submit(self, packet, *, deadline_s, kill=None):
+            if kill and kill():
+                return AdapterResult("killed",
+                                     detail="kill switch tripped")
+            outcome = self.outcomes.get(packet.service)
+            if outcome is None:
+                return AdapterResult(
+                    "down", detail="no scripted outcome")
+            return outcome(packet) if callable(outcome) else outcome
     req = EscalationRequest(
         goal="Design a 60 second mind-bending short film treatment",
         kind="critical_reasoning", difficulty=90, sensitivity="public")
     assessment = assess(req, own=None) \
         if _assess_takes_own() else assess(req)
     t.check("assessed as escalation-worthy",
-            bool(getattr(assessment, "escalate", True)),
+            getattr(assessment, "escalate", None) is True,
             json.dumps(assessment.to_dict(), default=str)[:200])
     packet = build_packet(req, "chatgpt")
     blob = json.dumps(packet.to_dict(), default=str)
     t.check("packet built, no secret material",
             "short film" in blob and "password" not in blob.lower())
-    adapter = FakeAdapter({"chatgpt": AdapterResult(
+    adapter = _ScriptedAdapter({"chatgpt": AdapterResult(
         "ok", text="Treatment: two actors, one room, a time loop "
                    "reveal. " + "Beat sheet: hook, loop one, loop "
                    "two with a changed prop, final reveal that the "
@@ -402,7 +432,7 @@ def task8_escalation(ctx) -> dict:
             text[:120])
     verification = verify_result(req, result)
     t.check("result verified before takeover",
-            bool(getattr(verification, "ok", True)),
+            getattr(verification, "ok", None) is True,
             json.dumps(verification.to_dict(), default=str)[:160])
     bridge = MemoryBridge(ctx["root"])
     bridge.record("chatgpt", "critical_reasoning", req.goal, "hash-fixture",
@@ -411,7 +441,7 @@ def task8_escalation(ctx) -> dict:
             len(bridge.ledger("chatgpt")) >= 1)
     doc = EVIDENCE / "task8-treatment.md"
     doc.write_text("# Treatment (takeover)\n\n" + text +
-                   "\n\nNext local step: shot list by JARVIS.\n")
+                   "\n\nNext local step: shot list by JARVIS.\n", encoding="utf-8")
     t.check("takeover continues locally", doc.is_file())
     return t.done()
 
@@ -560,7 +590,21 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--evidence-dir", required=True)
     parser.add_argument("--real-models", action="store_true")
+    parser.add_argument(
+        "--fixture-chromium", action="store_true",
+        help="explicitly allow the TEST-ONLY headless Chromium "
+             "fixture browser (never a production path; "
+             "production attaches to real Chrome)")
     args = parser.parse_args()
+    if not args.fixture_chromium:
+        parser.error(
+            "--fixture-chromium is required: this harness "
+            "drives a test-only headless Chromium against local "
+            "fixture sites and must be opted into explicitly")
+    if args.real_models and _CALLER_DRY_RUN:
+        parser.error(
+            "--real-models refused under dry-run "
+            "(FRIDAY_DRY_RUN/JARVIS_DRY_RUN=1)")
     EVIDENCE = Path(args.evidence_dir)
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     REAL_MODELS = args.real_models
@@ -608,18 +652,35 @@ def main() -> int:
 
     evidence = {"tasks": results, "signin_matrix": matrix,
                 "real_models": REAL_MODELS,
-                "all_ok": all(r["ok"] for r in results)
-                and all(r["ok"] for r in matrix)}
+                "all_ok": bool(results and matrix) and all(
+                    r.get("ok") is True for r in results)
+                and all(r.get("ok") is True for r in matrix)}
     blob = json.dumps(evidence, indent=1)
+    # Scan every text evidence file, not only the JSON summary:
+    # task docs/screenshots metadata are evidence too.
+    for path in EVIDENCE.rglob("*"):
+        if path.is_file() and path.suffix in (
+                ".md", ".txt", ".json", ".csv"):
+            try:
+                blob += path.read_text(
+                    encoding="utf-8", errors="ignore")
+            except OSError:
+                blob += "\n[secret-scan: unreadable evidence file]"
+    scan_unknown = "[secret-scan: unreadable" in blob
     leaked = [s for s in SECRETS_TO_SCAN if s and s in blob]
     evidence["secret_scan"] = {"fixture_secrets_checked":
                                len(SECRETS_TO_SCAN),
                                "leaked_in_evidence": len(leaked)}
+    _evidence_text = json.dumps(evidence, indent=1)
+    for _secret in leaked:
+        _evidence_text = _evidence_text.replace(
+            _secret, "[redacted-secret]")
     (EVIDENCE / "hard-tasks-evidence.json").write_text(
-        json.dumps(evidence, indent=1))
+        _evidence_text, encoding="utf-8")
     print(json.dumps(evidence["secret_scan"]))
-    print("ALL OK" if evidence["all_ok"] and not leaked else "FAILURES")
-    return 0 if evidence["all_ok"] and not leaked else 1
+    _ok = evidence["all_ok"] and not leaked and not scan_unknown
+    print("ALL OK" if _ok else "FAILURES")
+    return 0 if _ok else 1
 
 
 if __name__ == "__main__":

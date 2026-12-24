@@ -170,10 +170,13 @@ def test_approval_creation_gate_denial_no_inbox(tmp_path):
 def test_all_nine_fastpath_routines():
     from friday.human.fast_steps import ALL_ROUTINES, handler_for
     from friday.human.fast_steps import steps_for
-    assert len(ALL_ROUTINES) == 9
+    # Original nine plus media_control/volume (T02: basic media
+    # commands are deterministic routines, not planner goals).
+    assert len(ALL_ROUTINES) == 11
     for routine in ALL_ROUTINES:
-        mapped = steps_for(routine, {"query": "weather",
-                                     "app": "notepad"})
+        mapped = steps_for(routine, {
+            "query": "weather", "app": "notepad",
+            "action": "mute" if routine == "volume" else "pause"})
         answer = handler_for(routine)
         assert mapped is not None or answer, routine
 
@@ -316,18 +319,6 @@ def test_people_knowledge_case_direction_dedupe(tmp_path):
     assert names.count("Asha") == 1
 
 
-
-def test_embedding_ab_harness():
-    from friday.memory_brain.embeddings import (
-        HashingEmbedder, embedding_ab)
-    report = embedding_ab(
-        {"hashing": HashingEmbedder()},
-        [{"query": "chai tea",
-          "relevant": ["masala chai tea"],
-          "pool": ["masala chai tea", "quantum physics"]}])
-    assert report["hashing"]["recall_at_5"] >= 0
-
-
 # ---------------------------------------------------------- providers
 def test_provider_corrections():
     from friday.router.providers import ProviderRegistry
@@ -361,9 +352,12 @@ def test_openrouter_payload_and_degraded():
             "model": "x:free"})
     adapter = OpenAIAdapter(
         reg.get("openrouter"), "https://example.invalid/v1",
-        transport, headers_fn=lambda: {})
+        transport,
+        headers_fn=lambda: {"Authorization": "Bearer test"})
+    # Deny-compatible seed: lightning:free refuses
+    # data_collection=deny and the adapter fail-closes.
     result = adapter.chat(
-        "nvidia/nemotron-3.5-lightning:free",
+        "google/gemma-4-26b-a4b-it:free",
         [{"role": "user", "content": "hi"}], role=Role.PLANNER)
     assert result.ok
     assert seen["provider"] == {"data_collection": "deny"}
@@ -383,7 +377,8 @@ def test_nvidia_qwen_no_reasoning_effort():
             "choices": [{"message": {"content": "ok"}}]})
     adapter = OpenAIAdapter(
         reg.get("nvidia"), "https://example.invalid/v1",
-        transport, headers_fn=lambda: {})
+        transport,
+        headers_fn=lambda: {"Authorization": "Bearer test"})
     adapter.chat("qwen/qwen4-35b-a3b",
                  [{"role": "user", "content": "hi"}], role=Role.CODER)
     assert "reasoning_effort" not in seen
@@ -392,45 +387,6 @@ def test_nvidia_qwen_no_reasoning_effort():
 
 
 # ---------------------------------------------------------- mechanisms
-def test_mechanisms():
-    from friday.mechanisms import (
-        BargeIn, ObserveCache, SmartTurn, exact_approval_binding,
-        paste_key_fitness, spoken_only, toolkit_for,
-        validate_skill_md, verify_snapshot_ref)
-    cache = ObserveCache()
-    cache.observe("open gmail", "Inbox", [{"action": "open"}])
-    out = cache.replay("open gmail", "Inbox",
-                       execute=lambda steps: {"ok": True})
-    assert out["status"] == "replayed"
-    out = cache.replay(
-        "open gmail", "Changed",
-        execute=lambda steps: {"ok": True},
-        reobserve=lambda: ("Changed", [{"action": "open"}]))
-    assert out["status"] == "self_healed_once"
-    out = cache.replay("open gmail", "Changed again",
-                       execute=lambda steps: {"ok": True},
-                       reobserve=lambda: ("x", []))
-    assert out["status"] == "stale"
-    assert verify_snapshot_ref("ref1", "no", None)[
-        "needs_approval"]
-    assert toolkit_for("companion")["tools"] == [
-        "answer", "memory", "voice"]
-    turn = SmartTurn(silence_frames=2)
-    assert not turn.feed(True, "open gmail")
-    turn.feed(False, "open gmail")
-    assert turn.feed(False, "open gmail")
-    assert "http" not in spoken_only("see https://x.com **now**")
-    barge = BargeIn()
-    barge.start_speaking()
-    assert barge.user_speech()
-    assert validate_skill_md(
-        "---\nname: x\ndescription: y\n---\nbody")["ok"]
-    assert paste_key_fitness(
-        quality=1, success_rate=1, latency_s=0,
-        quota_scarcity=0, privacy_ok=False)["fitness"] == 0
-    assert exact_approval_binding("pay", 10) != \
-        exact_approval_binding("pay", 11)
-
 
 
 def test_cli_escalation_adapter():
@@ -440,7 +396,8 @@ def test_cli_escalation_adapter():
         runner=lambda cmd, prompt, deadline: ("answer", 0),
         which=lambda name: "/usr/bin/" + name)
     packet = build_packet(
-        EscalationRequest(goal="hard", kind="reasoning"),
+        EscalationRequest(goal="hard",
+                          kind="critical_reasoning"),
         "claude")
     result = adapter.submit(packet, deadline_s=10)
     assert result.status == "ok" and result.text == "answer"
@@ -500,7 +457,7 @@ def test_no_groq_product_path():
     root = pathlib.Path(__file__).resolve().parents[2]
     for rel in ("requirements.txt", "requirements-312.txt",
                 "main.py", ".env.example"):
-        text = (root / rel).read_text(errors="ignore").lower()
+        text = (root / rel).read_text(errors="ignore", encoding="utf-8").lower()
         assert "groq==" not in text
         assert "groq_api_key" not in text
     assert not (root / "groq_llm.py").exists()

@@ -15,26 +15,90 @@
   #orb[data-state="error"]{background:radial-gradient(circle at 35% 35%,#ffc4c4,#ff5b5b 55%,#9f2727)}
   #orb[data-state="offline"]{filter:grayscale(.8);opacity:.7}
   @keyframes pulse{50%{transform:scale(1.07)}}
+  #orb:focus-visible{outline:3px solid #39d0ff;outline-offset:3px}
+  @media (prefers-reduced-motion: reduce){#orb{animation:none}}
+  @media (forced-colors: active){
+    #orb{border:2px solid ButtonText;forced-color-adjust:none}
+    #orb:focus-visible{outline:3px solid Highlight}
+  }
 </style></head>
 <body>
-<div id="orb" data-state="idle" title="Jarvis — click for panel"></div>
+<div id="orb" data-state="idle" role="button" tabindex="0"
+  title="Jarvis — click for panel"
+  aria-label="Jarvis status: idle. Open panel"></div>
 <script type="module">
 import { orbState } from "./bridge.js";
 const orb = document.getElementById("orb");
-orb.addEventListener("click", async () => {
+const openPanel = async () => {
   try {
     if (window.__TAURI__) await window.__TAURI__.core.invoke("open_panel");
   } catch (e) { /* plain-browser preview: no shell */ }
+};
+orb.addEventListener("click", openPanel);
+orb.addEventListener("keydown", (e) => {
+  if (e.repeat || e.isComposing
+      || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
+    e.preventDefault(); openPanel();
+  }
 });
+// Same polling discipline as the panel, minimal form: no
+// overlapping polls, nothing while hidden, failure backoff
+// capped at 30s (reset on success), one immediate poll on
+// return to visible. Healthy visible cadence stays 1.5s.
+// Note: polling continues while the orb itself is hidden by
+// always_visible, so turning it back on is picked up live.
+let inFlight = false, queued = false, failures = 0, timer = null;
+function schedule(delay) {
+  if (timer != null) clearTimeout(timer);
+  timer = null;
+  if (document.hidden) return; // visibility return polls once
+  timer = setTimeout(poll, delay);
+}
 async function poll() {
+  if (timer != null) { clearTimeout(timer); timer = null; }
+  if (document.hidden) return;
+  if (inFlight) { queued = true; return; }
+  inFlight = true;
+  let failed = false;
   try {
     const s = await orbState();
-    orb.dataset.state = s.state || "idle";
+    const KNOWN_STATES = ["idle", "listening", "acting",
+      "thinking", "waiting", "error", "offline", "paused",
+      "background_busy", "unknown"];
+    orb.dataset.state = KNOWN_STATES.includes(s && s.state)
+      ? s.state : "unknown";
+    orb.setAttribute("aria-label",
+      "Jarvis status: " + orb.dataset.state + ". Open panel");
+    // ui.orb_always_visible: hide the orb (and its click
+    // target) when the user turned it off in Settings.
+    // Corrupt visibility ("false"/1) hides rather than shows:
+    // only a known-visible value (true or absent) shows the orb.
+    const visible = s.always_visible === true ||
+      s.always_visible === undefined;
+    orb.style.visibility = visible ? "" : "hidden";
+    orb.style.pointerEvents = visible ? "" : "none";
   } catch (e) {
-    orb.dataset.state = "offline";
+    orb.dataset.state = "offline"; // honest, never stale-as-fresh
+    orb.setAttribute("aria-label",
+      "Jarvis status: offline. Open panel");
+    failed = true;
+  }
+  inFlight = false;
+  if (queued) { queued = false; poll(); return; }
+  if (failed) {
+    failures += 1;
+    schedule(Math.min(30000, 1500 * 2 ** failures));
+  } else {
+    failures = 0;
+    schedule(1500);
   }
 }
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    if (timer != null) { clearTimeout(timer); timer = null; }
+  } else poll();
+});
 poll();
-setInterval(poll, 1500);
 </script>
 </body></html>

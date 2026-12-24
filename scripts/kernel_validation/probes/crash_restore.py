@@ -112,6 +112,15 @@ class CrashRestoreProbe:
         store_path = workdir / "crash-ev.jsonl"
         child_log_path = workdir / "child.log"
         goal_text = getattr(context.scenario, "goal_text", "") or ""
+        if not isinstance(goal_text, str) or not goal_text.strip():
+            return ProbeVerdict(
+                probe_id=PROBE_ID, result=RESULT_FAIL,
+                error="scenario goal_text is empty; nothing to crash")
+        if store_path.exists() and store_path.stat().st_size > 0:
+            return ProbeVerdict(
+                probe_id=PROBE_ID, result=RESULT_FAIL,
+                error="crash event log already exists and is "
+                      "non-empty; stale events must not count")
         assertions: List[str] = []
         proc = None
         child_log = None
@@ -195,12 +204,19 @@ class CrashRestoreProbe:
                         f"{_KILL_WAIT_S:.0f}s"
                     ),
                 )
+            if exit_code == 0:
+                return ProbeVerdict(
+                    probe_id=PROBE_ID, result=RESULT_FAIL,
+                    assertions=tuple(assertions),
+                    error="child exited cleanly (code 0) around the "
+                          "kill; no crash was actuated")
             assertions.append(
                 f"child pid {proc.pid} killed hard with no graceful shutdown; "
                 f"process gone (exit code {exit_code})"
             )
 
-            return self._restore_and_assert(store_path, goal_id, assertions)
+            return self._restore_and_assert(
+                store_path, goal_id, assertions, goal_text)
         finally:
             if proc is not None and proc.poll() is None:
                 proc.kill()
@@ -226,7 +242,8 @@ class CrashRestoreProbe:
         return []
 
     def _restore_and_assert(
-        self, store_path: Path, goal_id: str, assertions: List[str]
+        self, store_path: Path, goal_id: str, assertions: List[str],
+        goal_text: str = "",
     ) -> ProbeVerdict:
         """Fresh kernel over the same log; run the kernel's real restore path."""
         from friday.events.store import EventStore
@@ -272,6 +289,12 @@ class CrashRestoreProbe:
         assertions.append(
             f"restored goal state is legal: {state!r} (of {list(_LEGAL_GOAL_STATES)})"
         )
+        if goal_text and str(restored[0].get("text", "")) != goal_text:
+            return ProbeVerdict(
+                probe_id=PROBE_ID, result=RESULT_FAIL,
+                assertions=tuple(assertions),
+                error="restored goal text does not match the "
+                      "crashed goal text")
         assertions.append(
             f"restored goal text preserved: {str(restored[0].get('text', ''))!r}"
         )

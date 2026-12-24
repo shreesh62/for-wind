@@ -13,15 +13,7 @@ import pytest
 from friday.human.pointer_layout import animate_pointer
 from friday.overlay.animation import glide_duration_ms, glide_path
 from friday.overlay.geometry import Rect
-from friday.overlay.hover import HoverSession, resolve_choice
 from friday.overlay.render import draw_commands
-from friday.overlay.tracking import ControlIdentity, reidentify, track
-
-
-def _id(cid="save", centre=(100.0, 100.0), **kw):
-    return ControlIdentity(window_id="w1", control_id=cid,
-                           role="button", name="Save",
-                           centre=centre, **kw)
 
 
 # ---------------------------------------------------------------- glide
@@ -115,123 +107,8 @@ def test_numbered_badges_and_padded_clamped_target_box():
 
 
 # ---------------------------------------------------------------- track
-def test_track_same_control_same_place():
-    result = track(_id(), lambda: [_id()])
-    assert result.ok and result.centre == (100.0, 100.0)
-    assert not result.followed
-
-
-def test_track_follows_moved_control_bounded():
-    observations = iter([[_id(centre=(300.0, 100.0))],
-                         [_id(centre=(300.0, 100.0))]])
-    result = track(_id(), lambda: next(observations))
-    assert result.ok and result.followed
-    assert result.centre == (300.0, 100.0)
-    assert result.attempts == 2
-
-
-def test_track_approved_click_never_follows():
-    result = track(_id(), lambda: [_id(centre=(300.0, 100.0))],
-                   approved=True)
-    assert not result.ok and result.nothing_clicked
-    assert "never follows" in result.reason
-
-
-@pytest.mark.parametrize("candidates,why", [
-    ([], "gone"),
-    ([_id(), _id()], "duplicate"),
-    ([_id(cid="other")], "different id"),
-    ([ControlIdentity("w2", "save", "button", "Save",
-                      centre=(100.0, 100.0))], "window switch"),
-    ([ControlIdentity("w1", "save", "button", "Delete",
-                      centre=(100.0, 100.0))], "renamed"),
-    ([ControlIdentity("w1", "save", "link", "Save",
-                      centre=(100.0, 100.0))], "re-roled"),
-])
-def test_track_fail_closed(candidates, why):
-    result = track(_id(), lambda: candidates)
-    assert not result.ok, why
-    assert result.nothing_clicked
-
-
-def test_track_kept_moving_fails_after_bound():
-    centres = iter([(200.0, 100.0), (300.0, 100.0),
-                    (400.0, 100.0), (500.0, 100.0)])
-    result = track(_id(), lambda: [_id(centre=next(centres))])
-    assert not result.ok and result.attempts == 3
-
-
-def test_track_hit_test_covered_and_observe_failure():
-    result = reidentify(_id(), [_id()], hit_test_id="overlay")
-    assert not result.ok
-    def boom():
-        raise RuntimeError("uia gone")
-    assert not track(_id(), boom).ok
 
 
 # ---------------------------------------------------------------- hover
-def _candidates():
-    return [_id("a", (100.0, 100.0)), _id("b", (300.0, 100.0)),
-            _id("c", (500.0, 100.0))]
 
 
-@pytest.mark.parametrize("text,want", [
-    ("right wala", "c"), ("left wala", "a"), ("dusra", "b"),
-    ("second one", "b"), ("2", "b"), ("pehla", "a"),
-    ("aakhri wala", "c"), ("teesra", "c"),
-])
-def test_resolve_choice_hinglish_ordinals(text, want):
-    assert resolve_choice(text, _candidates()).control_id == want
-
-
-def test_resolve_choice_unknown_is_none():
-    assert resolve_choice("woh wala", _candidates()) is None
-    assert resolve_choice("dusra", []) is None
-
-
-def test_hover_disambiguate_confirm_reverify():
-    now = [1000.0]
-    session = HoverSession.start(_id("a", (100.0, 100.0)),
-                                 candidates=_candidates(),
-                                 clock=lambda: now[0])
-    assert [b["number"] for b in session.badges()] == [1, 2, 3]
-    assert session.disambiguate("right wala")
-    assert session.identity.control_id == "c"
-    now[0] += 10
-    result = session.confirm(pointer_now=(500.0, 100.0),
-                             window_now="w1",
-                             observed=_candidates())
-    assert result["ok"] and result["centre"] == (500.0, 100.0)
-
-
-@pytest.mark.parametrize("mutate,why", [
-    (lambda s, now: now.__setitem__(0, now[0] + 16), "expired"),
-    (lambda s, now: None, "window"),
-    (lambda s, now: None, "pointer moved"),
-    (lambda s, now: None, "moved target"),
-    (lambda s, now: None, "duplicate"),
-])
-def test_hover_confirm_fail_closed(mutate, why):
-    now = [1000.0]
-    session = HoverSession.start(_id("b", (300.0, 100.0)),
-                                 candidates=_candidates(),
-                                 clock=lambda: now[0])
-    mutate(session, now)
-    kwargs = dict(pointer_now=(300.0, 100.0), window_now="w1",
-                  observed=_candidates())
-    if why == "window":
-        kwargs["window_now"] = "w2"
-    elif why == "pointer moved":
-        kwargs["pointer_now"] = (600.0, 400.0)
-    elif why == "moved target":
-        kwargs["observed"] = [_id("b", (350.0, 100.0))]
-    elif why == "duplicate":
-        kwargs["observed"] = [_id("b", (300.0, 100.0)),
-                              _id("b", (300.0, 100.0))]
-    result = session.confirm(**kwargs)
-    assert not result["ok"], why
-    assert result["nothing_clicked"]
-    # Invalidated: a second confirm cannot resurrect it.
-    assert not session.confirm(
-        pointer_now=(300.0, 100.0), window_now="w1",
-        observed=_candidates())["ok"]

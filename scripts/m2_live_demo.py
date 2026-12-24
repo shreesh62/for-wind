@@ -10,6 +10,7 @@ Proves:
 - captcha-resistant search (DuckDuckGo) returns real results, not a wall
 """
 
+import os
 import sys
 
 from friday.actions.browser_controller import BrowserController
@@ -18,12 +19,16 @@ from friday.verification.screenshot_evidence import capture_screenshot, is_block
 
 
 def main() -> int:
-    if not cdp_reachable(9222):
+    if ((os.environ.get("FRIDAY_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on") or (os.environ.get("JARVIS_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")):
+        print("[abort] FRIDAY_DRY_RUN=1: live script will not "
+              "override the safety setting")
+        return 2
+    if cdp_reachable(9222) is not True:
         print("[SKIP] CDP not reachable. Run scripts/launch_chrome_debug.py first.")
         return 1
 
     c = BrowserController(remote_debug_port=9222, require_real_chrome=True)
-    if not c.start():
+    if c.start() is not True:
         print(f"[FAIL] could not start controller: {c.last_error}")
         return 1
 
@@ -35,7 +40,7 @@ def main() -> int:
     print(f"navigate ok     : {nav.get('ok')}  url={nav.get('url')}")
 
     # 2. Real read
-    text = c.read_text(max_chars=300)
+    text = c.read_text(max_chars=300, encoding="utf-8")
     print(f"read chars      : {len(text)}")
     print(f"blocked?        : {is_blocked_page(text, c.current_url())}")
     print(f"page snippet    : {text[:120]!r}")
@@ -51,8 +56,17 @@ def main() -> int:
     print(f"search ok       : {res.get('ok')}  chars={len(res.get('text',''))}  blocked={blocked}")
     print(f"search links    : {len(res.get('links', []))}")
 
-    print("\n[DONE] M2 live operation against real Chrome complete.")
-    return 0
+    ok = (c.connection_mode == "cdp"
+          and c.is_real_chrome is True
+          and nav.get("ok") is True and bool(text.strip())
+          and not is_blocked_page(text, c.current_url())
+          and shot.is_real is True and isinstance(shot.size, int)
+          and not isinstance(shot.size, bool) and shot.size > 0
+          and res.get("ok") is True
+          and not blocked and len(res.get("links", [])) > 0)
+    print("\n[DONE] M2 live operation against real Chrome "
+          + ("complete." if ok else "FAILED a step; see above."))
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

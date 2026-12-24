@@ -69,6 +69,12 @@ class _SlowOperator:
 
 def main() -> int:
     """Submit one goal against a persisted event log, then idle until killed."""
+    import os
+    if (os.environ.get("FRIDAY_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on") or \
+            (os.environ.get("JARVIS_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on"):
+        print("[abort] FRIDAY_DRY_RUN=1: live script will not "
+              "override the safety setting", file=sys.stderr)
+        return 2
     from scripts.kernel_validation.runner import _parse_flag_value
 
     store_path = _parse_flag_value("store")
@@ -94,7 +100,10 @@ def main() -> int:
 
     while time.monotonic() < deadline:
         time.sleep(_STEP_S)
-    return 0
+    # Lifetime expiry without being killed means the crash was
+    # never actuated: not a success exit.
+    print("child lifetime elapsed without kill", file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":  # pragma: no cover - separate-process entry point

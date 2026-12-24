@@ -16,13 +16,19 @@ try:
 except Exception:
     pass
 
-os.environ["FRIDAY_DRY_RUN"] = "0"
+# Live run: FRIDAY_DRY_RUN=1 aborts in main(); never
+# silently override the operator safety setting.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from dotenv import load_dotenv
-load_dotenv()
+from pathlib import Path as _Path
+load_dotenv(_Path(__file__).resolve().parents[1] / '.env')
 
 
 def main():
+    if ((os.environ.get("FRIDAY_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on") or (os.environ.get("JARVIS_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")):
+        print("[abort] FRIDAY_DRY_RUN=1: live script will not "
+              "override the safety setting")
+        return 2
     from friday.actions.desktop_browser import DesktopBrowserController
 
     print("=" * 60)
@@ -30,10 +36,12 @@ def main():
     print("=" * 60)
 
     c = DesktopBrowserController()
-    if not c.available:
+    if c.available is not True:
         print("[FAIL] Desktop control unavailable (pyautogui missing).")
         return 1
-    c.start()
+    if c.start() is not True:
+        print("[FAIL] could not focus Chrome window")
+        return 1
     print("[OK] focused your Chrome window")
 
     # 1. Observe what's on screen via OCR (the agentic surface).
@@ -60,7 +68,8 @@ def main():
     print(f"'example domain' page detected via OCR: {landed}")
 
     print("\n" + "=" * 60)
-    ok = snap.get("ok") and r.get("ok") and snap2.get("ok")
+    ok = (snap.get("ok") is True and r.get("ok") is True
+          and snap2.get("ok") is True and landed)
     if ok:
         print("FRIDAY CAN OBSERVE + ACT ON YOUR REAL PROFILE [OK]")
     else:

@@ -11,6 +11,7 @@ Usage (real machine, from repo root):
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import time
 from pathlib import Path
@@ -22,7 +23,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 try:
     from dotenv import load_dotenv
 
-    load_dotenv()
+    load_dotenv(Path(__file__).resolve().parents[2] / '.env')
 except Exception:  # noqa: BLE001
     pass
 
@@ -40,7 +41,7 @@ CANDIDATES = [
 PER_MODEL_TIMEOUT = 25.0
 
 
-async def probe_one(provider: NvidiaProvider, model: str) -> None:
+async def probe_one(provider: NvidiaProvider, model: str) -> bool:
     print(f"  [probe] {model} ... ", end="", flush=True)
     t0 = time.perf_counter()
     try:
@@ -54,28 +55,37 @@ async def probe_one(provider: NvidiaProvider, model: str) -> None:
             timeout=PER_MODEL_TIMEOUT,
         )
         dt = time.perf_counter() - t0
-        snippet = (resp.text or "").replace("\n", " ")[:60]
+        _t = getattr(resp, "text", "")
+        snippet = (_t.replace("\n", " ")[:60]
+                   if isinstance(_t, str) else "")
         status = "OK" if snippet.strip() else "EMPTY-CONTENT"
         print(f"{status} ({dt:.1f}s) tokens={resp.tokens_used} text={snippet!r}", flush=True)
+        return status == "OK"
     except asyncio.TimeoutError:
         dt = time.perf_counter() - t0
         print(f"TIMEOUT (>{PER_MODEL_TIMEOUT:.0f}s)", flush=True)
+        return False
     except Exception as exc:  # noqa: BLE001
         dt = time.perf_counter() - t0
-        print(f"ERROR ({dt:.1f}s): {type(exc).__name__}: {str(exc)[:120]}", flush=True)
+        print(f"ERROR ({dt:.1f}s): {type(exc).__name__}", flush=True)
+        return False
 
 
 async def main() -> int:
+    if ((os.environ.get("FRIDAY_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on") or (os.environ.get("JARVIS_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")):
+        print("[abort] FRIDAY_DRY_RUN=1: live script will not "
+              "override the safety setting")
+        return 2
     # Short client timeout so a wedged call fails fast instead of 60s x 2 retries.
     provider = NvidiaProvider(NvidiaConfig(timeout=20.0, max_retries=1))
-    if not provider.available:
-        print(f"[warn] NVIDIA provider unavailable: {provider._last_error}")
+    if provider.available is not True:
+        print("[warn] NVIDIA provider unavailable")
         return 1
     print(f"[ok] NVIDIA provider available. Probing {len(CANDIDATES)} models "
           f"(per-model timeout {PER_MODEL_TIMEOUT:.0f}s)\n")
-    for model in CANDIDATES:
-        await probe_one(provider, model)
-    return 0
+    results = [await probe_one(provider, model)
+               for model in CANDIDATES]
+    return 0 if results and all(r is True for r in results) else 1
 
 
 if __name__ == "__main__":

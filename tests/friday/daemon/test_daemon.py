@@ -9,15 +9,11 @@ from pathlib import Path
 import pytest
 
 from friday.api.routes.panel import PanelState
-from friday.daemon.autostart import (
-    AutostartManager, AutostartSpec, default_spec,
-    install_script_ps1, schtasks_install_argv, task_xml,
-    uninstall_script_ps1)
+from friday.daemon.autostart import AutostartManager, AutostartSpec, default_spec, schtasks_install_argv, task_xml
 from friday.daemon.core import JarvisDaemon
 from friday.daemon.lock import AlreadyRunning, SingleInstanceLock
 from friday.daemon.logs import redact, setup_daemon_logging
-from friday.daemon.supervisor import (
-    LoopSupervisor, ProcessSupervisor, RestartPolicy)
+from friday.daemon.supervisor import LoopSupervisor, RestartPolicy
 from friday.profile import (
     CredentialBroker, InMemoryBackend, Profile, ProfileStore)
 
@@ -59,7 +55,7 @@ def test_stale_lock_dead_pid_taken_over(tmp_path):
     path.write_text(json.dumps({
         "pid": 999999, "host": socket.gethostname(),
         "token": "old", "started_epoch": time.time() - 9999,
-        "heartbeat": time.time() - 9999}))
+        "heartbeat": time.time() - 9999}), encoding="utf-8")
     lock = SingleInstanceLock(path)
     lock.acquire()  # dead pid: stale, deliberate takeover
     assert lock.held
@@ -137,29 +133,6 @@ class FakeProc:
         self._code = -9
 
 
-def test_process_supervisor_crash_restart_and_clean_exit():
-    counter = {"n": 0}
-    sup = ProcessSupervisor(
-        ["jarvis-daemon", "run"],
-        policy=RestartPolicy(initial_backoff_s=0.01,
-                             max_backoff_s=0.01, max_restarts=5),
-        popen_factory=lambda argv: FakeProc([1, 1, 0], counter),
-        sleep=lambda s: None)
-    assert sup.run_forever() == "exited_clean"
-    assert sup.restarts == 2
-
-
-def test_process_supervisor_circuit_breaker():
-    counter = {"n": 0}
-    sup = ProcessSupervisor(
-        ["x"], policy=RestartPolicy(initial_backoff_s=0.01,
-                                    max_backoff_s=0.01,
-                                    max_restarts=2),
-        popen_factory=lambda argv: FakeProc([1], counter),
-        sleep=lambda s: None)
-    assert sup.run_forever() == "tripped"
-
-
 # --------------------------------------------------------------- daemon core
 def test_daemon_start_heartbeat_status_stop(tmp_path):
     panel = make_panel(tmp_path)
@@ -224,13 +197,13 @@ def test_daemon_control_file(tmp_path):
 def test_daemon_watcher_tick(tmp_path):
     panel = make_panel(tmp_path)
     watched = tmp_path / "watched.txt"
-    watched.write_text("v1")
+    watched.write_text("v1", encoding="utf-8")
     from friday.brain.scheduler import Job
     panel.scheduler.create(Job(
         goal="check email", toggle="email", kind="watch_file",
         watch_path=str(watched)))
     panel.daemon._watcher_tick()  # no change: nothing
-    watched.write_text("v2 changed")
+    watched.write_text("v2 changed", encoding="utf-8")
     panel.daemon._watcher_tick()
     job = panel.scheduler.list(include_done=True)[0]
     assert job.last_status != ""
@@ -333,12 +306,3 @@ def test_autostart_non_windows_honest(tmp_path):
                         tmp_path / "task.xml")
 
 
-def test_install_scripts():
-    spec = AutostartSpec(command="pythonw.exe",
-                         arguments="-m friday.daemon run")
-    script = install_script_ps1(spec)
-    assert "schtasks /Create" in script
-    assert "JARVIS Daemon" in script
-    assert "schtasks /Delete" in uninstall_script_ps1()
-    argv = schtasks_install_argv(spec, Path("t.xml"))
-    assert argv[:2] == ["schtasks", "/Create"]

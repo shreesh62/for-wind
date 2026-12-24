@@ -83,13 +83,19 @@ def main() -> int:
     print("  FRIDAY — live product-path session on the KERNEL execution path")
     print("=" * 64)
 
-    if os.environ.get("FRIDAY_DRY_RUN") == "1":
+    if ((os.environ.get("FRIDAY_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on") or (os.environ.get("JARVIS_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")):
         print("\n[abort] FRIDAY_DRY_RUN=1 — this session must be live to mean anything.")
         return 2
 
     # Process-local only: the committed BridgeConfig default is NOT changed.
     os.environ["FRIDAY_USE_KERNEL_EXECUTION"] = "1"
-    os.environ.setdefault("REMOTE_API_KEY", "live-session-key")
+    import secrets as _secrets
+    _existing_key = os.environ.get("REMOTE_API_KEY", "")
+    if len(_existing_key) < 32 or len(set(_existing_key)) < 8 \
+            or _existing_key.strip() != _existing_key:
+        # Never a known weak key: generate an ephemeral strong
+        # one for this in-process session.
+        os.environ["REMOTE_API_KEY"] = _secrets.token_urlsafe(32)
     api_key = os.environ["REMOTE_API_KEY"]
 
     try:
@@ -132,7 +138,7 @@ def main() -> int:
         rows.append({
             "goal": goal,
             "http": response.status_code,
-            "ok": bool(payload.get("ok")),
+            "ok": payload.get("ok") is True,
             "mode": payload.get("mode", ""),
             "complexity": payload.get("complexity", ""),
             "handled": payload.get("handled"),
@@ -169,7 +175,7 @@ def main() -> int:
           f"succeeded: {succeeded}/{len(rows)}")
     # Non-zero exit when the kernel path was not actually exercised, so this
     # cannot be mistaken for evidence it did not produce.
-    return 0 if routed == len(rows) else 1
+    return 0 if routed == len(rows) and succeeded == len(rows) else 1
 
 
 def _render(rows, status_payload, store: Path) -> str:

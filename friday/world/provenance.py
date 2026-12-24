@@ -11,9 +11,41 @@ imports no belief/observation types.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List, Tuple
+from typing import Any, List, Tuple
+
+
+def _clean_ids(value: Any, limit: int = 512) -> List[str]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    # Whitespace is not an observation; an overlong id is dropped,
+    # never truncated into a colliding / self-referencing alias.
+    # Scan past an invalid prefix (bounded) so a real id after 512
+    # junk entries is not truncated into "no evidence", and dedupe
+    # so one observation cannot count repeatedly.
+    out = []
+    seen = set()
+    for v in value[:10000]:
+        if isinstance(v, str) and v.strip() and len(v) <= 512:
+            # Secret-shaped ids hash: identity/dedupe preserved,
+            # raw secret never stored or repr'd.
+            try:
+                from friday.secrets_text import redact
+                clean = v if redact(v) == v \
+                    else "id-sha256:" + hashlib.sha256(
+                        v.encode("utf-8")).hexdigest()[:32]
+            except Exception:  # noqa: BLE001
+                clean = "id-sha256:" + hashlib.sha256(
+                    v.encode("utf-8")).hexdigest()[:32]
+            if clean in seen:
+                continue
+            seen.add(clean)
+            out.append(clean)
+            if len(out) >= limit:
+                break
+    return out
 
 
 class VerificationStatus(str, Enum):
@@ -46,6 +78,26 @@ class BeliefProvenance:
     derivation_chain: List[str] = field(default_factory=list)  # root -> immediate parent
     verification_status: VerificationStatus = VerificationStatus.UNVERIFIED
 
+    def __post_init__(self) -> None:
+        self.supporting_observations = _clean_ids(
+            self.supporting_observations)
+        self.contradicting_observations = _clean_ids(
+            self.contradicting_observations)
+        self.derivation_chain = _clean_ids(
+            self.derivation_chain, MAX_DERIVATION_CHAIN)
+        if not isinstance(self.verification_status, VerificationStatus):
+            self.verification_status = VerificationStatus.UNVERIFIED
+        if self.verification_status is VerificationStatus.VERIFIED:
+            # Verified is evidence-backed: it needs supporting
+            # observations that are not themselves contradicted.
+            support = set(self.supporting_observations) - set(
+                self.contradicting_observations)
+            if not support:
+                self.verification_status = (
+                    VerificationStatus.CONTRADICTED
+                    if self.contradicting_observations
+                    else VerificationStatus.UNVERIFIED)
+
 
 def derive_verification_status(
     supporting: List[str],
@@ -69,9 +121,18 @@ def derive_verification_status(
 
     Pure and total: no side effects, never raises.
     """
-    if contradicting and not supporting:
+    # A bare string is not an evidence list ("support" != observations).
+    supporting_ids = _clean_ids(supporting)
+    contradicting_ids = _clean_ids(contradicting)
+    if not isinstance(current, VerificationStatus):
+        current = VerificationStatus.UNVERIFIED
+    # Evidence that contradicts itself cannot verify: only
+    # uncontradicted support counts (aligns BeliefProvenance).
+    uncontradicted = [v for v in supporting_ids
+                      if v not in set(contradicting_ids)]
+    if contradicting_ids and not uncontradicted:
         return VerificationStatus.CONTRADICTED
-    if supporting and current == VerificationStatus.UNVERIFIED:
+    if uncontradicted and current is VerificationStatus.UNVERIFIED:
         return VerificationStatus.VERIFIED
     return current
 
@@ -101,8 +162,21 @@ def build_derivation_chain(
     """
     ordered: List[str] = []
     seen = set()
-    for chain, parent_id in parent_chains_and_ids:
-        for belief_id in list(chain) + [parent_id]:
+    if not isinstance(parent_chains_and_ids, (list, tuple)):
+        return []
+    if not isinstance(own_id, str):
+        own_id = ""
+    elif own_id.strip():
+        cleaned_own = _clean_ids([own_id], 1)
+        own_id = cleaned_own[0] if cleaned_own else own_id
+    for entry in parent_chains_and_ids[:1000]:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            continue
+        chain, parent_id = entry
+        ids = _clean_ids(chain, 1000)
+        if isinstance(parent_id, str) and parent_id.strip():
+            ids.extend(_clean_ids([parent_id], 1))
+        for belief_id in ids:
             if belief_id == own_id:
                 # No self-reference: a belief cannot be its own ancestor.
                 continue

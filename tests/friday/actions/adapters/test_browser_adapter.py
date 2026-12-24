@@ -356,8 +356,10 @@ class TestSubmitBackedMethods:
         res = asyncio.run(adapter.scroll("down", 3))
         assert res.is_success
         assert res.action_type == "scroll"
-        # scroll always sets state_changed even when URL is unchanged
-        assert res.evidence.state_changed is True
+        # A dispatched wheel is not measured state change: with
+        # the URL unchanged, state_changed must not be fabricated.
+        assert res.evidence.state_changed is False
+        assert "effect not measured" in res.message
 
     def test_drag_dispatches_submit_and_marks_state_changed(self):
         ctrl = FakeController()
@@ -365,7 +367,9 @@ class TestSubmitBackedMethods:
         res = asyncio.run(adapter.drag(resolved(text="A"), resolved(text="B")))
         assert res.is_success
         assert res.action_type == "drag"
-        assert res.evidence.state_changed is True
+        # Same honesty rule as scroll: dispatch != measured change.
+        assert res.evidence.state_changed is False
+        assert "effect not measured" in res.message
         assert ctrl.submit_count == 1
 
 

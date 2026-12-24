@@ -4,13 +4,30 @@
 # The Python CLI generates the same task with exact paths:
 #   python -m friday.daemon install-autostart --root .
 $ErrorActionPreference = 'Stop'
+if ($env:FRIDAY_DRY_RUN -match '(?i)^[\s\ufeff\u200b]*(1|true|yes|on)[\s\ufeff\u200b]*$' -or $env:JARVIS_DRY_RUN -match '(?i)^[\s\ufeff\u200b]*(1|true|yes|on)[\s\ufeff\u200b]*$') {
+    Write-Host '[abort] FRIDAY_DRY_RUN=1: live script will not override the safety setting'
+    exit 2
+}
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+# Source layout: jarvis-daemon.exe beside the root. Installer
+# layout: jarvis-daemon\jarvis-daemon.exe under the install dir.
 $daemonExe = Join-Path $root 'jarvis-daemon.exe'
-if (Test-Path $daemonExe) {
+if (-not (Test-Path $daemonExe -PathType Leaf)) {
+    $nested = Join-Path $root 'jarvis-daemon\jarvis-daemon.exe'
+    if (Test-Path $nested -PathType Leaf) { $daemonExe = $nested }
+}
+if (Test-Path $daemonExe -PathType Leaf) {
     $command = $daemonExe
     $arguments = 'run'
 } else {
-    $pythonw = (Get-Command pythonw.exe -ErrorAction SilentlyContinue).Source
+    # Prefer the project venv (where dependencies live) over
+    # whatever pythonw PATH happens to resolve to.
+    $venvPythonw = Join-Path $root '.venv312\Scripts\pythonw.exe'
+    $pythonw = if (Test-Path $venvPythonw -PathType Leaf) {
+        $venvPythonw
+    } else {
+        (Get-Command pythonw.exe -ErrorAction SilentlyContinue).Source
+    }
     if (-not $pythonw) {
         $python = (Get-Command python.exe -ErrorAction Stop).Source
         $candidate = Join-Path (Split-Path $python) 'pythonw.exe'
@@ -18,6 +35,11 @@ if (Test-Path $daemonExe) {
     }
     $command = $pythonw
     $arguments = '-m friday.daemon run'
+}
+# Paths may contain &, <, > or quotes (e.g. C:\Users\A&B\...):
+# every interpolated value is XML-escaped, never raw.
+function ConvertTo-XmlText([string]$value) {
+    return [Security.SecurityElement]::Escape($value)
 }
 $xml = @"
 <?xml version="1.0" encoding="UTF-16"?>
@@ -37,14 +59,31 @@ $xml = @"
     <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>
   </Settings>
   <Actions Context="Author"><Exec>
-    <Command>$command</Command>
-    <Arguments>$arguments</Arguments>
-    <WorkingDirectory>$root</WorkingDirectory>
+    <Command>$(ConvertTo-XmlText $command)</Command>
+    <Arguments>$(ConvertTo-XmlText $arguments)</Arguments>
+    <WorkingDirectory>$(ConvertTo-XmlText $root)</WorkingDirectory>
   </Exec></Actions>
 </Task>
 "@
-$path = Join-Path $env:TEMP 'jarvis-daemon-task.xml'
-[IO.File]::WriteAllText($path, $xml, [Text.Encoding]::Unicode)
-schtasks /Create /TN 'JARVIS Daemon' /XML $path /F
-schtasks /Query /TN 'JARVIS Daemon' /FO LIST
+$path = Join-Path $env:TEMP ("jarvis-daemon-task-" +
+    [Guid]::NewGuid().ToString('N') + '.xml')
+try {
+    [IO.File]::WriteAllText($path, $xml, [Text.Encoding]::Unicode)
+    # Quoted: TEMP under a spaced username must stay one argument.
+    schtasks /Create /TN 'JARVIS Daemon' /XML `"$path`" /F
+    if ($LASTEXITCODE -ne 0) {
+        throw "schtasks /Create failed with exit code $LASTEXITCODE"
+    }
+    $registered = schtasks /Query /TN 'JARVIS Daemon' /XML
+    if ($LASTEXITCODE -ne 0) {
+        throw "schtasks /Query failed with exit code $LASTEXITCODE; task not verified"
+    }
+    # Literal containment, not -like: a path containing * ? [ ]
+    # must not act as a wildcard pattern that matches anything.
+    if (-not "$registered".Contains((ConvertTo-XmlText $command))) {
+        throw "registered task command does not match $command; not verified"
+    }
+} finally {
+    Remove-Item $path -Force -ErrorAction SilentlyContinue
+}
 Write-Host 'JARVIS will start at logon. Remove with scripts\uninstall_autostart.ps1'

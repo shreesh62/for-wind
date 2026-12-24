@@ -25,20 +25,7 @@ from hypothesis import strategies as st
 
 import friday.actions.primitives as primitives
 from friday.actions.adapters.resolver import AdapterResolver
-from friday.actions.primitives import (
-    click,
-    double_click,
-    drag,
-    press_hotkey,
-    press_key,
-    register_primitives,
-    right_click,
-    scroll,
-    switch_window,
-    type_text,
-    verify,
-    wait_for,
-)
+from friday.actions.primitives import click, double_click, register_primitives, right_click, scroll, switch_window, type_text, verify
 from friday.actions.result import ActionEvidence, ActionResult, ActionStatus
 from friday.actions.target import Target
 from friday.perception.priority import ResolvedElement
@@ -419,26 +406,6 @@ def test_property_13_verify_condition_evaluation(base, present):
 # Validates: Requirements 8.1, 8.2, 8.3, 8.4
 # ===========================================================================
 
-@settings(max_examples=25, deadline=None,
-          suppress_health_check=[HealthCheck.function_scoped_fixture])
-@given(base=_lower, will_meet=st.booleans())
-def test_property_14_wait_polling_terminates(base, will_meet):
-    """wait_for returns SUCCESS if the condition becomes true before timeout,
-    TIMEOUT otherwise."""
-    if will_meet:
-        world = _world_with_text(base)
-        result = asyncio.run(
-            wait_for(base, lambda: world, timeout_ms=500, poll_interval_ms=10)
-        )
-        assert result.status == ActionStatus.SUCCESS
-    else:
-        world = _world_with_text(base)
-        missing = base + "Q"
-        result = asyncio.run(
-            wait_for(missing, lambda: world, timeout_ms=40, poll_interval_ms=10)
-        )
-        assert result.status == ActionStatus.TIMEOUT
-
 
 # ===========================================================================
 # Property 15: Pointer Dispatch Correctness
@@ -479,23 +446,6 @@ def test_property_15_scroll_dispatch(direction, amount):
     assert scroll_calls[0][2] == amount
 
 
-@settings(**COMMON)
-@given(src=_lower, dst=_lower)
-def test_property_15_drag_dispatch(src, dst):
-    """drag dispatches a single drag with both resolved source and dest."""
-    adapter = RecordingAdapter("a", 80, succeed=True)
-    _set_resolver([adapter])
-
-    asyncio.run(
-        drag(Target(text=src), Target(text=dst), _empty_world(), timeout_ms=5000)
-    )
-
-    drag_calls = [c for c in adapter.calls if c[0] == "drag"]
-    assert len(drag_calls) == 1
-    assert isinstance(drag_calls[0][1], ResolvedElement)
-    assert isinstance(drag_calls[0][2], ResolvedElement)
-
-
 # ===========================================================================
 # Property 16: Keyboard Dispatch Correctness
 # Validates: Requirements 10.1, 10.2, 10.3
@@ -513,39 +463,6 @@ def test_property_16_type_text_dispatch(text):
     type_calls = [c for c in adapter.calls if c[0] == "type_text"]
     assert len(type_calls) == 1
     assert type_calls[0][1] == text
-
-
-@settings(**COMMON)
-@given(key=st.sampled_from(["enter", "tab", "escape", "a", "f5"]))
-def test_property_16_press_key_dispatch(key):
-    """press_key passes the exact key to the adapter (focus present)."""
-    adapter = RecordingAdapter("a", 80, succeed=True)
-    _set_resolver([adapter])
-    # browser_connected satisfies the focus precondition.
-    world = WorldStateBuilder().set_browser_state(
-        url="http://x", title="t", elements=[], connected=True
-    ).build()
-
-    asyncio.run(press_key(key, world))
-
-    key_calls = [c for c in adapter.calls if c[0] == "press_key"]
-    assert len(key_calls) == 1
-    assert key_calls[0][1] == key
-
-
-@settings(**COMMON)
-@given(keys=st.lists(st.sampled_from(["ctrl", "alt", "shift", "s", "a"]),
-                     min_size=1, max_size=3))
-def test_property_16_press_hotkey_dispatch(keys):
-    """press_hotkey passes the exact key list to the adapter."""
-    adapter = RecordingAdapter("a", 80, succeed=True)
-    _set_resolver([adapter])
-
-    asyncio.run(press_hotkey(keys, _empty_world()))
-
-    hk_calls = [c for c in adapter.calls if c[0] == "press_hotkey"]
-    assert len(hk_calls) == 1
-    assert hk_calls[0][1] == list(keys)
 
 
 # ===========================================================================

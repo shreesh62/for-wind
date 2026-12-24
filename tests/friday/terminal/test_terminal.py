@@ -23,7 +23,7 @@ def git_init(root: Path):
                    cwd=root, check=True)
     subprocess.run(["git", "config", "user.name", "Test"],
                    cwd=root, check=True)
-    (root / "a.txt").write_text("hello\n")
+    (root / "a.txt").write_text("hello\n", encoding="utf-8")
     subprocess.run(["git", "add", "a.txt"], cwd=root, check=True)
     subprocess.run(["git", "commit", "-qm", "init"], cwd=root,
                    check=True)
@@ -95,7 +95,7 @@ def test_chaining_injection_refused(runner, text):
 
 def test_argv_metachars_are_inert_data(runner, tmp_path):
     git_init(tmp_path)
-    (tmp_path / "b.txt").write_text("x")
+    (tmp_path / "b.txt").write_text("x", encoding="utf-8")
     subprocess.run(["git", "add", "b.txt"], cwd=tmp_path,
                    check=True)
     result = runner.run(
@@ -126,7 +126,7 @@ def test_real_python_and_package_queries(runner):
 
 
 def test_real_files_and_system(runner, tmp_path):
-    (tmp_path / "note.txt").write_text("line1\nline2\n")
+    (tmp_path / "note.txt").write_text("line1\nline2\n", encoding="utf-8")
     ls = runner.run(["ls", "-la"]) if os.name != "nt" else \
         runner.run(["dir"])
     assert ls.ok and "note.txt" in ls.stdout
@@ -163,7 +163,7 @@ def test_real_network_socket_localhost(runner, tmp_path):
     script.write_text(
         f"import socket; s=socket.create_connection("
         f"('127.0.0.1', {port}), timeout=5); "
-        f"print('connected'); s.close()\n")
+        f"print('connected'); s.close()\n", encoding="utf-8")
     try:
         result = runner.run(["python", "net.py"], approved=True,
                             timeout_s=10)
@@ -200,7 +200,7 @@ def test_approval_required_not_executed(runner, tmp_path):
 
 def test_timeout_kills_tree(runner, tmp_path):
     script = tmp_path / "sleepy.py"
-    script.write_text("import time; time.sleep(30)\n")
+    script.write_text("import time; time.sleep(30)\n", encoding="utf-8")
     started = time.time()
     result = runner.run(["python", "sleepy.py"], approved=True,
                         timeout_s=1)
@@ -210,7 +210,7 @@ def test_timeout_kills_tree(runner, tmp_path):
 
 def test_output_cap(runner, tmp_path):
     script = tmp_path / "loud.py"
-    script.write_text("print('x' * 200000)\n")
+    script.write_text("print('x' * 200000)\n", encoding="utf-8")
     result = runner.run(["python", "loud.py"], approved=True)
     assert result.ok and result.truncated
     assert len(result.stdout) <= runner.max_output_chars + 100
@@ -223,7 +223,7 @@ def test_env_scrubbed(runner, tmp_path, monkeypatch):
     script = tmp_path / "env.py"
     script.write_text(
         "import os; print(sorted(k for k in os.environ "
-        "if 'KEY' in k or 'TOKEN' in k))\n")
+        "if 'KEY' in k or 'TOKEN' in k))\n", encoding="utf-8")
     result = runner.run(["python", "env.py"], approved=True)
     assert result.ok
     assert "super-secret-value" not in result.stdout
@@ -263,12 +263,3 @@ def test_parse_command_string_quotes():
     assert argv == ["git", "commit", "-m", "hello world"]
 
 
-
-def test_powershell_template_timeout_honest():
-    from friday.windows.system import PowerShellWorker
-    from friday.windows.uia import SurfaceUnavailable
-    worker = PowerShellWorker(runner=lambda script: "not json")
-    with pytest.raises(SurfaceUnavailable):
-        worker.query("battery")
-    with pytest.raises(KeyError):
-        worker.query("rm_everything")

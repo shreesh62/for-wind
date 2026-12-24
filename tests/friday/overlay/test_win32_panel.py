@@ -30,6 +30,7 @@ class FakeDll:
         self.name = name
         self.calls = []
         self._next = 1000
+        self._visible = {}
 
     def __getattr__(self, attr):
         def call(*args):
@@ -43,6 +44,11 @@ class FakeDll:
                 return self._next
             if attr == "GetSystemMetrics":
                 return {76: -1920, 77: 0, 78: 4480, 79: 1440}[args[0]]
+            if attr == "ShowWindow":
+                self._visible[args[0]] = args[1] != 0
+                return 1
+            if attr == "IsWindowVisible":
+                return 1 if self._visible.get(args[0]) else 0
             return 1
         return call
 
@@ -282,16 +288,20 @@ def test_progress_card_text_fits_card():
             card, Rect(0, 0, 1920, 1080))
         rect = commands[0]["rect"]
         right = rect["x"] + rect["w"] - 18  # right padding
-        by_size = {c["size"]: c for c in commands
-                   if c["op"] == "text" and c["anchor"] == "lm"
-                   and c["size"] in (14.5, 12.5)}
-        goal_cmd, sub_cmd = by_size[14.5], by_size[12.5]
-        assert len(goal_cmd["text"]) <= 32
-        assert len(sub_cmd["text"]) <= 40
-        assert goal_cmd["x"] + estimate_text_width(
-            goal_cmd["text"], 14.5) <= right
-        assert sub_cmd["x"] + estimate_text_width(
-            sub_cmd["text"], 12.5) <= right
+        # Goal/subtitle wrap to at most two lines; every line
+        # fits inside the right padding and carries max_width
+        # for the GDI renderer's measured ellipsising.
+        goal_cmds = [c for c in commands if c["op"] == "text"
+                     and c["anchor"] == "lm" and c["size"] == 14.5]
+        sub_cmds = [c for c in commands if c["op"] == "text"
+                    and c["anchor"] == "lm" and c["size"] == 12.5]
+        assert 1 <= len(goal_cmds) <= 2
+        assert 1 <= len(sub_cmds) <= 2
+        for cmd in goal_cmds + sub_cmds:
+            assert cmd["x"] + estimate_text_width(
+                cmd["text"], cmd["size"]) <= right
+            assert estimate_text_width(
+                cmd["text"], cmd["size"]) <= cmd["max_width"] + 1
         if elapsed is not None:
             elapsed_cmd = next(
                 c for c in commands if c["op"] == "text"
@@ -299,8 +309,8 @@ def test_progress_card_text_fits_card():
                 and c["y"] == rect["y"] + 24)
             elapsed_start = elapsed_cmd["x"] - \
                 estimate_text_width(elapsed_cmd["text"], 12)
-            assert goal_cmd["x"] + estimate_text_width(
-                goal_cmd["text"], 14.5) <= elapsed_start - 8
+            assert goal_cmds[0]["x"] + estimate_text_width(
+                goal_cmds[0]["text"], 14.5) <= elapsed_start - 8
     # Short text is shown verbatim, long text ends in ellipsis.
     commands = progress_card_commands(
         {"goal": "Find invoice", "state": "running",
@@ -314,7 +324,9 @@ def test_progress_card_text_fits_card():
          "elapsed_s": 42}, Rect(0, 0, 1920, 1080))
     long_texts = [c["text"] for c in long_cmds
                   if c["op"] == "text" and c["anchor"] == "lm"]
-    assert all(t.endswith("…") for t in long_texts)
+    # Wrapped: the last line of each block ellipsises.
+    assert long_texts[1].endswith("…")
+    assert long_texts[-1].endswith("…")
 
 
 def test_render_preview_png_desktop_and_mobile(tmp_path):
@@ -429,4 +441,8 @@ def test_panel_html_progress_ui(panel_client):
                    "data-cancel", "aria-live"):
         assert marker in html, marker
     # No fake percent in the progress renderer.
-    assert "fraction * 100" in html  # bar width from real fraction
+    # Bar width from the real (null-preserving) fraction only.
+    # (Pin updated in a11y18: it named a pre-fixes7 expression
+    # that no longer existed on bf03c9e, so it failed on base.)
+    assert "const frac = num(t.fraction, null);" in html
+    assert "Math.round(frac * 100)" in html

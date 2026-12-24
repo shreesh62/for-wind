@@ -4,9 +4,16 @@ Orb always-on-top window + panel window, autostart, signed updater
 via GitHub Releases. The Python daemon does all the work; the shell
 talks only to `http://127.0.0.1:8801/api/panel` (see `src/bridge.js`).
 Capabilities are least-privilege: no window gets fs/shell/http
-permissions. Config is validated by `friday/shell/validate.py` in
-the test suite; the placeholder updater pubkey intentionally fails
-validation until a real key exists.
+permissions, and only the panel window holds
+updater/process/autostart. Config, icons, frontend origins,
+capability wiring and version consistency are validated by
+`friday/shell/validate.py` in the test suite. Exactly two known
+blockers remain, both owner/Windows actions that fail validation
+honestly until done: the placeholder updater pubkey (owner must
+generate the keypair, below) and the missing
+`src-tauri/Cargo.lock` (needs real Cargo; never hand-write it).
+`python scripts/build_installer.py --dry-run --strict-release`
+fails while either remains.
 
 ## Build (on Windows, when approved)
 
@@ -14,21 +21,36 @@ Prerequisites: Rust stable (rustup), Node.js LTS, Microsoft C++
 Build Tools, WebView2 runtime (ships with Windows 11 / current
 Windows 10).
 
+Build order matters: `bundle.resources` carries the PyInstaller
+daemon sidecar (`../../dist/jarvis-daemon` -> `jarvis-daemon/` in
+the resource dir, where `src-tauri/src/lib.rs` looks for it), so
+build the sidecar before any Tauri build or dev run, or Tauri
+fails on the missing resource:
+
 ```powershell
+pyinstaller packaging/jarvis-daemon.spec   # from repo root -> dist/jarvis-daemon
 cd shell
 npm ci   # committed package-lock.json; do not drift versions
+cd src-tauri
+cargo generate-lockfile   # one-time: commit Cargo.lock, then build --locked
+cd ..
 # one-time update signing key (private key stays OUT of git,
-# in a password manager + GitHub Actions secret):
+# in a password manager + GitHub Actions secret). Only the owner
+# can do this; until then the placeholder pubkey fails
+# validation and update checks fail closed:
 npm run tauri signer generate -- -w $env:USERPROFILE\.tauri\jarvis.key
 # paste the .pub contents into src-tauri/tauri.conf.json plugins.updater.pubkey
-# replace OWNER/REPO in the updater endpoint with the real repo
+# (updater endpoint already points at shreesh62/for-wind releases)
 # full sequence: docs/release-signing.md (currently unsigned)
 npm run tauri dev     # orb + panel against a running daemon
 npm run tauri build   # NSIS installer + signed updater artifacts
 ```
 
-Icons: add `src-tauri/icons/icon.ico` (and PNG sizes) before the
-first build; `npm run tauri icon path\to\logo.png` generates them.
+Icons: `src-tauri/icons/` contains a generated orb set (the same
+gradient `src/orb.html` draws) produced by
+`python shell/tools/make_icon.py`. It is a stand-in so the bundle
+builds, not final branding; replace it wholesale with
+`npm run tauri icon path\to\logo.png` when a real logo exists.
 
 ## Updates
 
@@ -39,5 +61,12 @@ pubkey before installing; a bad signature is refused by design.
 Losing the private signing key means existing installs can never
 update again, so back it up like a code-signing cert.
 
-Not built in the Linux build VM (no Rust/Windows toolchain there);
-JSON/config/capabilities are validated in tests instead.
+Not built in the Linux build VM (no cargo/Rust/Windows toolchain
+there, verified 2026-12-23); JSON/config/capabilities/icons are
+validated in tests instead, and `lib.rs` is only statically
+checked (plugin/command wiring) until the first Windows build
+compiles it. The frozen daemon sidecar bundles Playwright via
+collect_all (driver included, no bundled Chromium; CDP to the
+user's real Chrome); if the import still fails frozen, the CDP
+lane refuses with a typed unavailable error and the desktop GUI
+lane is unaffected. Verify sidecar size/AV on Windows.

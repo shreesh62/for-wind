@@ -84,6 +84,7 @@ def fake_pyautogui(monkeypatch):
     """Replace the module-level pyautogui with a MagicMock recorder."""
     fake = MagicMock(name="pyautogui")
     fake.size.return_value = (1920, 1080)
+    fake.position.return_value = (500, 400)
     fake.getWindowsWithTitle.return_value = []
     monkeypatch.setattr(desktop_mod, "pyautogui", fake)
     return fake
@@ -281,7 +282,9 @@ class TestDrag:
         res = asyncio.run(adapter.drag(src, dst))
         assert res.is_success
         # src center (10, 10), dst center (110, 70) -> delta (100, 60)
-        fake_pyautogui.moveTo.assert_called_once_with(10, 10)
+        # moveTo source, then pointer returns to its origin.
+        assert fake_pyautogui.moveTo.call_args_list[0].args == (10, 10)
+        assert fake_pyautogui.moveTo.call_count == 2
         fake_pyautogui.drag.assert_called_once_with(100, 60, duration=0.5)
         assert res.target == "A -> B"
 
@@ -296,6 +299,9 @@ class TestFocusWindow:
         window.isMinimized = False
         window.title = "Notepad"
         fake_pyautogui.getWindowsWithTitle.return_value = [window]
+        other = MagicMock(name="other")
+        other.title = "Calculator"
+        fake_pyautogui.getActiveWindow.side_effect = [other, window]
         res = asyncio.run(adapter.focus_window(Target(window_title="Notepad")))
         assert res.is_success
         assert res.evidence.window_changed is True

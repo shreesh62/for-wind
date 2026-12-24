@@ -18,41 +18,42 @@ import sys
 import time
 
 # Real run: dry-run OFF (this script only does generate + file, nothing visible)
-os.environ["FRIDAY_DRY_RUN"] = "0"
+# Live run: FRIDAY_DRY_RUN=1 aborts in main(); never
+# silently override the operator safety setting.
 # Belt-and-suspenders: forbid any browser/app path for this validation.
 os.environ["FRIDAY_REQUIRE_REAL_CHROME"] = "0"
 os.environ["AUTO_LAUNCH_CHROME"] = "0"
 
 from dotenv import load_dotenv
-load_dotenv()
+from pathlib import Path as _Path
+load_dotenv(_Path(__file__).resolve().parents[1] / '.env')
 
 
 def build_router():
     from friday.models.router import ModelRouter
     from friday.models.providers.nvidia_provider import NvidiaProvider
-    from friday.models.providers.groq_provider import GroqProvider
 
     router = ModelRouter()
     nvidia = NvidiaProvider()
-    groq = GroqProvider()
     used = []
-    if nvidia.available:
+    if nvidia.available is True:
         router.register_provider(nvidia)
         used.append(f"NVIDIA ({len(nvidia.models)} models)")
-    if groq.available:
-        router.register_provider(groq)
-        used.append(f"Groq ({len(groq.models)} models, fallback)")
     return router, used
 
 
 def main() -> int:
+    if ((os.environ.get("FRIDAY_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on") or (os.environ.get("JARVIS_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")):
+        print("[abort] FRIDAY_DRY_RUN=1: live script will not "
+              "override the safety setting")
+        return 2
     print("=" * 70)
     print("LIVE VALIDATION — real LLM, file-only goal (nothing phantom can open)")
     print("=" * 70)
 
     router, used = build_router()
     if not used:
-        print("[FAIL] No model provider available. Check NVIDIA_API_KEY / GROQ_API_KEY.")
+        print("[FAIL] No model provider available. Check NVIDIA_API_KEY.")
         return 1
     print("Providers:", ", ".join(used))
 
@@ -80,16 +81,18 @@ def main() -> int:
         print(f"  {line}")
 
     # Verify the file truly exists with real content.
-    ok = False
+    ok = outcome.completed is True
+    file_ok = False
     for f in outcome.created_files:
         if os.path.exists(f) and os.path.getsize(f) > 0:
-            ok = True
+            file_ok = True
             print(f"\n[VERIFIED] Real file on disk: {f} ({os.path.getsize(f)} bytes)")
             print("--- FILE CONTENT ---")
             with open(f, encoding="utf-8", errors="replace") as fh:
-                print(fh.read()[:600])
+                print(fh.read(600))
 
     print("\n" + "=" * 70)
+    ok = ok and file_ok
     if ok:
         print("RESULT: REAL pipeline works — live NVIDIA inference produced a real,")
         print("        verified file through the full operator loop. [OK]")

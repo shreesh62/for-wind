@@ -11,19 +11,11 @@ from friday.overlay import (
 from friday.overlay.geometry import Monitor, Rect, TargetGeometry
 from friday.overlay.privacy import (
     command_label, safe_goal, safe_text, step_label)
-from friday.overlay.progress import load_fixtures, validate_event_dict
 
 MON = [Monitor(Rect(0, 0, 1920, 1080), primary=True)]
 
 
 # ------------------------------------------------------------------ contract
-def test_fixtures_valid_and_monotonic():
-    rows = load_fixtures()
-    assert len(rows) >= 10
-    for row in rows:
-        assert validate_event_dict(row) == []
-    seqs = [r["seq"] for r in rows]
-    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
 
 
 def test_no_fake_percent_without_plan():

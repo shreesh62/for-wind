@@ -10,11 +10,18 @@ AFTER M0: the gather/research requirement must report UNMET with an honest
 reason, because no information was actually gathered.
 """
 
+import os
+
 from friday.operator import Operator
 from friday.verification.evidence_law import classify_requirement
 
 
-def main() -> None:
+def main() -> int:
+    if ((os.environ.get("FRIDAY_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")
+            or (os.environ.get("JARVIS_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")):
+        print("[abort] dry-run: live script will not override "
+              "the safety setting")
+        return 2
     goal = "Research laptops and create a summary"
     print("=" * 70)
     print(f"GOAL: {goal}")
@@ -48,7 +55,9 @@ def main() -> None:
         print("RESULT: completed=False - honest. Research could not be satisfied")
         print("        without real gathered information. NO false success. [OK]")
     print("=" * 70)
+    # False completion is the failure this demo exists to catch.
+    return 0 if outcome.completed is False else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

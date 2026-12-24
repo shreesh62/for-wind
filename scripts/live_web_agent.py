@@ -18,11 +18,13 @@ try:
 except Exception:
     pass
 
-os.environ["FRIDAY_DRY_RUN"] = "0"          # real run
+# Live run: FRIDAY_DRY_RUN=1 aborts in main(); never
+# silently override the operator safety setting.
 os.environ.setdefault("FRIDAY_SEARCH_ENGINE", "duckduckgo")
 
 from dotenv import load_dotenv
-load_dotenv()
+from pathlib import Path as _Path
+load_dotenv(_Path(__file__).resolve().parents[1] / '.env')
 
 
 def build_router():
@@ -30,12 +32,16 @@ def build_router():
     from friday.models.providers.nvidia_provider import NvidiaProvider
     router = ModelRouter()
     nv = NvidiaProvider()
-    if nv.available:
+    if nv.available is True:
         router.register_provider(nv)
     return router
 
 
 def main() -> int:
+    if ((os.environ.get("FRIDAY_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on") or (os.environ.get("JARVIS_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")):
+        print("[abort] FRIDAY_DRY_RUN=1: live script will not "
+              "override the safety setting")
+        return 2
     from friday.actions.chrome_launcher import ensure_chrome_debug, cdp_reachable
     from friday.actions.browser_controller import BrowserController
     from friday.capabilities.web_agent import WebAgent
@@ -50,12 +56,12 @@ def main() -> int:
         launch = ensure_chrome_debug(port=9222, force_dedicated=True,
         explicit_dedicated_fallback=True)
         print(f"launch ok: {launch.ok} | dedicated: {launch.used_dedicated_profile}")
-        if not launch.ok:
+        if launch.ok is not True:
             print(f"[FAIL] could not bring up CDP: {launch.error}")
             return 1
 
     controller = BrowserController(remote_debug_port=9222, require_real_chrome=True)
-    if not controller.start():
+    if controller.start() is not True:
         print(f"[FAIL] controller: {controller.last_error}")
         return 1
     print(f"connected: mode={controller.connection_mode}")
@@ -94,7 +100,8 @@ def main() -> int:
         print(f"final URL contains 'Python': {'python' in result.final_url.lower()}")
 
     print("\n" + "=" * 70)
-    ok = result.achieved or "python" in (result.final_url or "").lower()
+    # A search URL containing 'python' is not achievement.
+    ok = result.achieved is True
     print("RESULT: web agent operated real Chrome successfully [OK]" if ok
           else "RESULT: did not reach the target — see history/stuck reason")
     print("=" * 70)

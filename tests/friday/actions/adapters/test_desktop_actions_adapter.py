@@ -73,6 +73,7 @@ def fake_pyautogui(monkeypatch):
     """Replace the module-level pyautogui with a MagicMock recorder."""
     fake = MagicMock(name="pyautogui")
     fake.size.return_value = (1920, 1080)
+    fake.position.return_value = (999, 999)
     fake.getWindowsWithTitle.return_value = []
     monkeypatch.setattr(desktop_actions_mod, "pyautogui", fake)
     return fake
@@ -158,7 +159,9 @@ class TestResolveElement:
         result = adapter.resolve_element(Target(window_title="Ghost"), world)
         assert result is not None
         assert result.text == "Ghost"
-        assert result.confidence == 0.5
+        # Placeholder only: not observed, confidence 0.
+        assert result.confidence == 0.0
+        assert result.clickable is False
 
     def test_semantic_only_target_returns_none(self, adapter):
         world = make_world()
@@ -295,8 +298,9 @@ class TestDrag:
         assert res.is_success
         fake_pyautogui.mouseDown.assert_called_once()
         fake_pyautogui.mouseUp.assert_called_once()
-        # moveTo called for both source and destination
-        assert fake_pyautogui.moveTo.call_count == 2
+        # moveTo source + destination, then pointer returns
+        # to where the user left it.
+        assert fake_pyautogui.moveTo.call_count == 3
         assert res.target == "A -> B"
 
 
@@ -312,7 +316,9 @@ class TestFocusWindow:
         fake_pyautogui.getWindowsWithTitle.return_value = [window]
         res = asyncio.run(adapter.focus_window(Target(window_title="Notepad")))
         assert res.is_success
-        assert res.evidence.window_changed is True
+        # Foreground not measured: no fabricated evidence.
+        assert res.evidence.window_changed is False
+        assert res.metadata["unknown_notes"] == ["foreground not measured"]
         window.activate.assert_called_once()
 
     def test_focus_window_restores_minimized(self, adapter, fake_pyautogui):

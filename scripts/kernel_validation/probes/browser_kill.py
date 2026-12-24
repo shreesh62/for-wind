@@ -77,7 +77,7 @@ def _driver_pid(controller: Any) -> Tuple[Optional[int], str]:
         return None, "Playwright connection exposes no transport"
     proc = getattr(transport, "_proc", None)
     pid = getattr(proc, "pid", None)
-    if not isinstance(pid, int):
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
         return None, "Playwright transport exposes no driver process pid"
     return pid, ""
 
@@ -124,7 +124,7 @@ class BrowserKillProbe:
                 probe_id=PROBE_ID, result=RESULT_SKIPPED,
                 error="no browser controller available; nothing to kill",
             )
-        if not getattr(controller, "available", False):
+        if getattr(controller, "available", False) is not True:
             return ProbeVerdict(
                 probe_id=PROBE_ID, result=RESULT_SKIPPED,
                 error=(
@@ -148,7 +148,7 @@ class BrowserKillProbe:
         assertions: List[str] = [f"pre-kill connection_mode: {mode!r}"]
 
         pre = controller.navigate(_NEUTRAL_URL)
-        if not pre.get("ok"):
+        if not isinstance(pre, dict) or pre.get("ok") is not True:
             return ProbeVerdict(
                 probe_id=PROBE_ID, result=RESULT_SKIPPED,
                 assertions=tuple(assertions),
@@ -163,15 +163,22 @@ class BrowserKillProbe:
             f"current_url={pre_url!r}"
         )
 
-        if mode == "cdp":
+        # Current controller modes are never the legacy "cdp":
+        # autoconnect/cdp/launch on the real profile and the
+        # dedicated fallback are all the user's Chrome (or their
+        # labelled fallback profile), never ours to kill. Only an
+        # explicitly disposable controller-launched mode may be
+        # killed; anything unknown is skipped, not killed.
+        if mode not in ("fresh", "launched_disposable"):
             return ProbeVerdict(
                 probe_id=PROBE_ID, result=RESULT_SKIPPED,
                 assertions=tuple(assertions),
                 error=(
-                    "connection_mode is 'cdp': the live browser is the user's own "
-                    "Chrome, which the controller attached to but did not launch; "
-                    "killing it would violate Requirement 3.4, so no kill was "
-                    "actuated"
+                    f"connection_mode is {mode!r} "
+                    "(autoconnect_real_profile / cdp_real_profile / "
+                    "launch_real_profile / cdp_dedicated_fallback "
+                    "are the user's own Chrome): killing it would "
+                    "violate Requirement 3.4, so no kill was actuated"
                 ),
             )
 
@@ -242,7 +249,7 @@ class BrowserKillProbe:
         )
 
         post = controller.navigate(_NEUTRAL_URL)
-        post_ok = bool(post.get("ok"))
+        post_ok = isinstance(post, dict) and post.get("ok") is True
         post_error = str(post.get("error", ""))
         live_after = _launched_browser_procs(driver_pid)
         assertions.append(

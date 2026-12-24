@@ -56,7 +56,7 @@ def test_registry_lazy_no_heavy_import():
 def test_documents_text_and_office_roundtrip(tmp_path):
     docs = DocumentsAdapter()
     txt = tmp_path / "note.txt"
-    txt.write_text("hello jarvis")
+    txt.write_text("hello jarvis", encoding="utf-8")
     out = docs.convert(txt)
     assert out["markdown"] == "hello jarvis"
     office = OfficeWriteAdapter()
@@ -98,7 +98,7 @@ def test_web_reader_fallback():
 
 def test_data_csv_known_answer(tmp_path):
     path = tmp_path / "marks.csv"
-    with path.open("w", newline="") as fh:
+    with path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh)
         writer.writerow(["name", "marks"])
         writer.writerows([["a", 90], ["b", 80], ["c", 100]])

@@ -19,12 +19,18 @@ try:
 except Exception:
     pass
 
-os.environ["FRIDAY_DRY_RUN"] = "0"
+# Live run: FRIDAY_DRY_RUN=1 aborts in main(); never
+# silently override the operator safety setting.
 from dotenv import load_dotenv
-load_dotenv()
+from pathlib import Path as _Path
+load_dotenv(_Path(__file__).resolve().parents[1] / '.env')
 
 
 def main() -> int:
+    if ((os.environ.get("FRIDAY_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on") or (os.environ.get("JARVIS_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")):
+        print("[abort] FRIDAY_DRY_RUN=1: live script will not "
+              "override the safety setting")
+        return 2
     from friday.actions.desktop_browser import DesktopBrowserController
 
     print("=" * 70)
@@ -32,11 +38,11 @@ def main() -> int:
     print("=" * 70)
 
     c = DesktopBrowserController()
-    if not c.available:
+    if c.available is not True:
         print("[FAIL] Desktop control unavailable (pyautogui missing).")
         return 1
 
-    if not c.start():
+    if c.start() is not True:
         print("[FAIL] could not focus Chrome window")
         return 1
     print("focused Chrome window OK")
@@ -57,13 +63,13 @@ def main() -> int:
     print(f"\npage-relevant text detected: {saw_automation}")
 
     print("\n" + "=" * 70)
-    if res.get("ok"):
+    if res.get("ok") is True and saw_automation:
         print("RESULT: desktop control operated your real Chrome [OK]")
         print("        (keyboard navigation + screen OCR on your live session)")
     else:
         print("RESULT: desktop control could not complete - see output")
     print("=" * 70)
-    return 0 if res.get("ok") else 1
+    return 0 if res.get("ok") is True and saw_automation else 1
 
 
 if __name__ == "__main__":

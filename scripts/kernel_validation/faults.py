@@ -32,15 +32,40 @@ class ProbeVerdict:
     error: str = ""
 
     def __post_init__(self) -> None:
+        if not isinstance(self.probe_id, str) or not self.probe_id.strip():
+            raise ValueError("probe_id must be non-empty str")
+        if not isinstance(self.assertions, tuple) or not all(
+                isinstance(a, str) and a.strip()
+                for a in self.assertions):
+            raise TypeError(
+                "assertions must be a tuple of non-empty str")
+        if not isinstance(self.error, str):
+            raise TypeError("error must be str")
         if self.result not in _RESULTS:
             raise ValueError(
                 f"invalid probe result {self.result!r}; expected one of {_RESULTS}"
             )
+        if self.result == RESULT_PASS and self.error.strip():
+            raise ValueError(
+                "pass verdict with an error is contradictory")
+        if self.result == RESULT_SKIPPED and not self.error.strip():
+            raise ValueError(
+                "skipped verdict needs a reason, not silence")
         if self.result == RESULT_PASS and not self.assertions:
             raise ValueError(
                 f"probe {self.probe_id!r} returned pass with no assertions; "
                 "a pass with no observations is not evidence"
             )
+        # Bounded, redacted like ValidationEvidence: verdicts
+        # travel into reports, so a secret/huge assertion must
+        # not ride along verbatim.
+        from friday.browser_unknown import _bounded_note
+        object.__setattr__(self, "probe_id",
+                           _bounded_note(self.probe_id, 200))
+        object.__setattr__(self, "assertions", tuple(
+            _bounded_note(a, 1000) for a in self.assertions[:100]))
+        object.__setattr__(self, "error",
+                           _bounded_note(self.error, 1000))
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -88,8 +113,18 @@ def register_probe(probe: FaultProbe) -> None:
     shadowed probe would make a verdict untraceable.
     """
     probe_id = getattr(probe, "probe_id", "")
-    if not probe_id:
+    if not isinstance(probe_id, str) or not probe_id.strip() \
+            or probe_id != probe_id.strip() \
+            or len(probe_id) > 200:
         raise ValueError("probe must expose a non-empty probe_id")
+    if not callable(getattr(probe, "actuate", None)):
+        raise TypeError("probe must expose a callable actuate()")
+    if len(_REGISTRY) >= 500 and probe_id not in _REGISTRY:
+        raise ValueError("probe registry is full")
+    if any(k.lower() == probe_id.lower() and k != probe_id
+           for k in _REGISTRY):
+        raise ValueError(
+            f"probe id {probe_id!r} collides case-insensitively")
     existing = _REGISTRY.get(probe_id)
     if existing is not None and existing is not probe:
         raise ValueError(f"probe id {probe_id!r} is already registered")
@@ -98,4 +133,6 @@ def register_probe(probe: FaultProbe) -> None:
 
 def get_probe(probe_id: str) -> Optional[FaultProbe]:
     """Return the registered probe for ``probe_id``, or ``None`` if unknown."""
+    if not isinstance(probe_id, str):
+        return None
     return _REGISTRY.get(probe_id)

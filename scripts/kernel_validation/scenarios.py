@@ -25,6 +25,24 @@ class ValidationScenario:
     requires_live: bool = False
     probe_id: str = ""
 
+    def __post_init__(self) -> None:
+        for name in ("id", "category", "goal_text", "expectations",
+                     "risk", "probe_id"):
+            if not isinstance(getattr(self, name), str):
+                raise TypeError(f"{name} must be str")
+        if not self.id.strip() or not self.goal_text.strip() \
+                or not self.category.strip():
+            raise ValueError(
+                "scenario id/category/goal_text must be non-empty")
+        if len(self.id) > 200 or len(self.goal_text) > 4000 \
+                or len(self.expectations) > 2000 \
+                or len(self.probe_id) > 200:
+            raise ValueError("scenario fields are implausibly long")
+        if self.risk not in ("low", "medium", "high"):
+            raise ValueError(f"unknown scenario risk {self.risk!r}")
+        if type(self.requires_live) is not bool:
+            raise TypeError("requires_live must be a bool")
+
 
 # The 18 required validation categories (Requirement 1.5).
 CATEGORIES: Tuple[str, ...] = (

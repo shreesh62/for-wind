@@ -18,16 +18,9 @@ import time
 import pytest
 
 from friday.profile import CredentialBroker, InMemoryBackend, Profile
-from friday.router import (
-    BuddyBudgets, ChainEntry, Lifecycle, LocalModelResidency,
-    ModelRouter, Presence, ProviderRegistry, QuotaLedger, Role,
-    RouteRequest, RouterService, Sensitivity, TransportResponse,
-    WindowsQoS, background_decision, classify_error, diff_catalogue,
-    local_model_caps, parse_deprecation_headers, redact, run_canary,
-)
+from friday.router import BuddyBudgets, ChainEntry, Lifecycle, Presence, ProviderRegistry, QuotaLedger, Role, RouteRequest, RouterService, Sensitivity, TransportResponse, WindowsQoS, background_decision, classify_error, diff_catalogue, local_model_caps, parse_deprecation_headers, redact, run_canary
 from friday.router.lifecycle import GOLDEN_TASKS
 from friday.router.quota import HealthStore, day_key, next_reset
-from friday.router.vault import KeyVault
 
 FAKE_KEY = "fake-test-key-1234567890"
 
@@ -83,7 +76,11 @@ def make_service(tmp_path, transport=None, settings=None,
 
 
 def keyed_service(tmp_path, transport=None, settings=None):
-    svc = make_service(tmp_path, transport, settings)
+    # Cloudflare is only keyed-ready with a valid account id
+    # (audit-cloudflare22); fixtures keying it supply one.
+    merged = {"router.cloudflare_account_id": "acct-test"}
+    merged.update(settings or {})
+    svc = make_service(tmp_path, transport, merged)
     for pid in ("nvidia", "gemini", "cloudflare",
                 "openrouter", "sambanova"):
         svc.store_key(pid, FAKE_KEY)
@@ -92,7 +89,8 @@ def keyed_service(tmp_path, transport=None, settings=None):
 
 # --------------------------------------------------------------- registry
 def test_registry_providers_and_privacy_defaults():
-    reg = ProviderRegistry()
+    reg = ProviderRegistry(settings={
+        "router.cloudflare_account_id": "acct-test"})
     assert reg.ids() == ["nvidia", "gemini", "cloudflare",
                          "openrouter", "sambanova",
                          "local-llamacpp", "local-ollama"]
@@ -270,7 +268,7 @@ def test_embeddings_input_type_quirk(tmp_path):
 # --------------------------------------------------------------- quota/breaker
 def test_quota_reset_timezones_and_role_reserve(tmp_path):
     reg = ProviderRegistry()
-    gemini, openrouter = reg.get("gemini"), reg.get("openrouter")
+    openrouter = reg.get("openrouter")
     # 2026-12-20 04:00 UTC is still 2026-12-19 in Los Angeles, so
     # the daily windows (and their resets) genuinely differ.
     from datetime import datetime, timezone
@@ -400,6 +398,10 @@ def test_fastpath_and_routine_bypass_no_model(tmp_path):
 
 def test_privacy_routing_personal_secret_public(tmp_path):
     svc = keyed_service(tmp_path)
+    # Detected local presence: an undetected seed placeholder
+    # must not claim the secret route (audit-router21).
+    svc.vault.set_local_present("local-llamacpp", True)
+    svc.vault.set_local_present("local-ollama", True)
     personal = svc.router.route(RouteRequest(
         role=Role.PLANNER, sensitivity=Sensitivity.PERSONAL))
     assert personal.primary.provider in (
@@ -442,10 +444,15 @@ def test_capability_context_tools_modality_filters(tmp_path):
 
 def test_no_keys_personal_still_local_public_honest(tmp_path):
     svc = make_service(tmp_path)      # no keys at all
+    # Local server detected by the presence probe; without
+    # detection the placeholder must not claim the route.
+    svc.vault.set_local_present("local-llamacpp", True)
+    svc.vault.set_local_present("local-ollama", True)
     personal = svc.router.route(RouteRequest(
         role=Role.EXECUTOR, sensitivity=Sensitivity.PERSONAL))
     assert personal.primary.provider.startswith("local-")
-    assert any("no key" in r["reason"] for r in personal.rejected)
+    assert any("missing_account_id" in r["reason"]
+               for r in personal.rejected)
 
 
 def test_quota_exhausted_everywhere_honest_failure(tmp_path):
@@ -825,25 +832,6 @@ def test_buddy_budgets_and_deferral_matrix():
         on_battery=True, battery_percent=80)).defer
 
 
-def test_local_caps_threads_vram_unload():
-    caps = local_model_caps(physical_cores=8, ram_gb=16,
-                            vram_mb=8192)
-    assert caps.threads == 4
-    assert caps.max_vram_mb == 8192 - 1536
-    assert caps.max_loaded == 1 and caps.parallel == 1
-    assert "--threads" in caps.llama_cpp_args()
-    assert caps.ollama_env()["OLLAMA_MAX_LOADED_MODELS"] == "1"
-    small = local_model_caps(physical_cores=2, ram_gb=8, vram_mb=0)
-    assert small.threads == 1 and small.max_vram_mb == 0
-    residency = LocalModelResidency(caps)
-    assert residency.touch("a", now=1000.0) == ""
-    assert residency.touch("b", now=1001.0) == "a"   # evict, max 1
-    assert not residency.should_unload(now=1002.0)
-    assert residency.should_unload(
-        now=1001.0 + caps.idle_unload_s + 1)
-    assert residency.unload() == "b"
-
-
 def test_windows_qos_guarded_and_fake_backend():
     qos = WindowsQoS()
     ok, detail = qos.set_background_ecoqos()
@@ -874,6 +862,12 @@ def test_panel_router_endpoints_no_key_leak(tmp_path, monkeypatch):
         profile=profile, store=store,
         broker=CredentialBroker(profile, InMemoryBackend()),
         router_transport=FakeTransport())
+    # Local presence probe found a server; undetected seed
+    # placeholders must not claim the personal route.
+    panel.router_service.vault.set_local_present(
+        "local-llamacpp", True)
+    panel.router_service.vault.set_local_present(
+        "local-ollama", True)
     with TestClient(create_friday_api(api_key="", panel=panel)) as c:
         providers = c.get("/api/panel/router/providers")
         assert providers.status_code == 200

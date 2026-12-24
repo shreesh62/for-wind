@@ -5,20 +5,7 @@ import json
 
 import pytest
 
-from friday.profile import (
-    TOGGLES,
-    AutonomyLevel,
-    CredentialBroker,
-    FastPathRouter,
-    GuestProfile,
-    InMemoryBackend,
-    Profile,
-    ProfileGate,
-    ProfileStore,
-    SettingSpec,
-    SettingsRegistry,
-    core_registry,
-)
+from friday.profile import TOGGLES, AutonomyLevel, CredentialBroker, FastPathRouter, InMemoryBackend, Profile, ProfileGate, ProfileStore, SettingSpec, SettingsRegistry, core_registry
 
 
 # -- profile round-trip ---------------------------------------------------
@@ -64,18 +51,11 @@ def test_export_strips_secrets_and_imports(tmp_path):
     p.settings = {"voice.speed": 1.2, "api_key": "should-not-export"}
     store.create(p)
     dest = store.export_profile("Exporter", tmp_path / "out.toml")
-    text = dest.read_text()
+    text = dest.read_text(encoding="utf-8")
     assert "should-not-export" not in text
     store2 = ProfileStore(tmp_path / "other")
     imported = store2.import_profile(dest)
     assert imported.settings == {"voice.speed": 1.2}
-
-
-def test_guest_profile_ephemeral():
-    with GuestProfile() as guest:
-        assert guest.store.load("Guest").user_name == "Guest"
-        root = guest.store.root
-    assert not root.exists()
 
 
 # -- autonomy / standing rules ---------------------------------------------
@@ -83,7 +63,11 @@ def test_gate_levels_and_standing_rule():
     p = Profile(autonomy_preset="balanced")
     gate = ProfileGate(p)
     assert gate.check("browser", "navigate").allowed
+    # Balanced email is NOTIFY, but a send sits on the hard floor:
+    # notify-only is not approval. Reading mail stays notify-free.
     d = gate.check("email", "send_email")
+    assert not d.allowed and d.needs_approval and not d.notify
+    d = gate.check("email", "read_email")
     assert d.allowed and d.notify
     d = gate.check("system_control", "change_setting")
     assert not d.allowed and d.needs_approval
@@ -108,9 +92,10 @@ def test_payments_need_capped_standing_rule():
 def test_expired_standing_rule_ignored():
     p = Profile(autonomy_preset="cautious")
     gate = ProfileGate(p)
-    gate.approve_once("email", "send_email", always=True,
+    gate.approve_once("email", "send_email", always=True, cap=5,
                       expires_at="2020-01-01T00:00:00Z")
-    assert gate.check("email", "send_email").needs_approval
+    assert gate.check("email", "send_email",
+                      amount=1).needs_approval
 
 
 def test_gate_integrates_existing_action_gate():

@@ -40,7 +40,8 @@ def test_cursor_arrives_before_click_lands(tmp_path):
         orig_click(element)
 
     site.click = click
-    result = op.run("mail", "email", list(STEPS), lane="background")
+    result = op.run("mail", "email", list(STEPS), lane="background",
+                    preapproved=True)  # Send click: exact approval
     assert result.ok
     click_at = next(i for i, e in enumerate(events)
                     if e == ("click", "Compose"))
@@ -78,7 +79,8 @@ def test_resize_and_minimise_mid_task_refuse_pointing(tmp_path):
 
     tracker, cursor = ProgressTracker(), VirtualCursor(monitors=MON)
     op = make_op(Resizing(), tracker, cursor, tmp_path)
-    result = op.run("mail", "email", list(STEPS), lane="background")
+    result = op.run("mail", "email", list(STEPS), lane="background",
+                    preapproved=True)  # Send click: exact approval
     assert result.ok  # action unaffected
     intents = [e["data"] for e in tracker.events_since(0)["events"]
                if e["kind"] == "cursor_intent"]
@@ -166,7 +168,8 @@ def test_blocked_needs_choice(tmp_path):
     tracker, cursor = ProgressTracker(), VirtualCursor(monitors=MON)
     op = make_op(Ambiguous(), tracker, cursor, tmp_path)
     result = op.run("send it", "email",
-                    [RoutineStep("click", "Send")])
+                    [RoutineStep("click", "Send")],
+                    preapproved=True)  # ambiguity is under test
     assert not result.ok
     task = tracker.snapshot()["tasks"][0]
     assert task["state"] in ("blocked", "error")

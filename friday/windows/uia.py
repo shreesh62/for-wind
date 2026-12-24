@@ -7,11 +7,9 @@ design and JARVIS never works around that. Fake backend for tests.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from dataclasses import dataclass, field
+from typing import Optional
 
-from friday.windows.probes import is_windows
-from friday.windows.sta import StaPool
 
 PATTERNS = ("Invoke", "Value", "Toggle", "Selection", "ExpandCollapse",
             "RangeValue", "Scroll", "Text", "Grid", "Window",
@@ -39,139 +37,91 @@ class SurfaceUnavailable(RuntimeError):
 
 @dataclass
 class UiaElement:
-    name: str
-    role: str
+    name: str = field(repr=False)
+    role: str = ""
     hwnd: int = 0
     runtime_id: tuple = ()
     bounds: tuple = ()          # physical px, one coordinate space
     patterns: tuple = ()
-    value: Optional[str] = None
+    value: Optional[str] = field(default=None, repr=False)
     is_password: bool = False
 
     def fingerprint(self) -> str:
-        return f"{self.hwnd}:{self.runtime_id}:{self.name}:{self.role}"
-
-
-class FakeUiaBackend:
-    def __init__(self, elements: Optional[List[UiaElement]] = None):
-        self.elements = elements or []
-        self.actions: List[str] = []
-
-    def tree(self, hwnd: int = 0) -> List[UiaElement]:
-        return [_scrub_password(el) for el in self.elements]
-
-    def invoke(self, element: UiaElement, pattern: str,
-               value: Any = None, *,
-               foreground_lane: bool = False) -> str:
-        if pattern not in PATTERNS:
-            raise ValueError(f"pattern not allowlisted: {pattern}")
-        if pattern in UNBOUND_PATTERNS:
-            raise SurfaceUnavailable(
-                f"pattern {pattern} has no binding here")
-        if pattern == "Window" and not foreground_lane:
-            raise SurfaceUnavailable(
-                "Window pattern is foreground theft; it requires "
-                "the announced foreground lane")
-        if element.is_password and pattern == "Value":
-            raise SurfaceUnavailable(
-                "password field refuses Value pattern by design")
-        self.actions.append(f"{pattern}:{element.name}:{value}")
-        if pattern == "Value":
-            element.value = str(value)
-            return f"value read-back: {element.value}"
-        return f"{pattern} on {element.name} verified"
+        # Hash the FULL name/role: a truncated prefix fingerprint
+        # collides for elements differing only past the cut, and
+        # the raw name (possibly secret) never enters the token.
+        import hashlib
+        name = hashlib.sha256(
+            (self.name if isinstance(self.name, str) else "")
+            .encode("utf-8", "replace")).hexdigest()[:32]
+        role = hashlib.sha256(
+            (self.role if isinstance(self.role, str) else "")
+            .encode("utf-8", "replace")).hexdigest()[:16]
+        hwnd = self.hwnd if isinstance(self.hwnd, int) \
+            and not isinstance(self.hwnd, bool) \
+            and 0 <= self.hwnd <= 2 ** 63 - 1 else -1
+        rid = self.runtime_id if isinstance(
+            self.runtime_id, (tuple, list)) \
+            and len(self.runtime_id) <= 32 and all(
+                isinstance(v, int) and not isinstance(v, bool)
+                and abs(v) <= 2 ** 63 - 1
+                for v in self.runtime_id) else ()
+        bounds = tuple(self.bounds) if isinstance(
+            self.bounds, (tuple, list)) and len(self.bounds) == 4 \
+            and all(isinstance(v, int) and not isinstance(v, bool)
+                    and abs(v) <= 100000 for v in self.bounds) \
+            else ()
+        patterns = tuple(sorted(
+            p for p in self.patterns if p in BOUND_PATTERNS)) \
+            if isinstance(self.patterns, (tuple, list)) else ()
+        return (f"{hwnd}:{tuple(rid)}:{name}:{role}:{bounds}:"
+                f"{patterns}:{self.is_password is not False}")
 
 
 def _scrub_password(element: UiaElement) -> UiaElement:
-    """A password element's value never leaves the adapter, even
-    if a backend populated it."""
-    if element.is_password and element.value is not None:
-        return UiaElement(
-            name=element.name, role=element.role, hwnd=element.hwnd,
-            runtime_id=element.runtime_id, bounds=element.bounds,
-            patterns=tuple(p for p in element.patterns
-                           if p in BOUND_PATTERNS),
-            value=None, is_password=True)
-    if any(p in UNBOUND_PATTERNS for p in element.patterns):
-        return UiaElement(
-            name=element.name, role=element.role, hwnd=element.hwnd,
-            runtime_id=element.runtime_id, bounds=element.bounds,
-            patterns=tuple(p for p in element.patterns
-                           if p in BOUND_PATTERNS),
-            value=element.value, is_password=element.is_password)
-    return element
+    """Bounded, typed copy: a password element's value never
+    leaves the adapter, unbound/bogus patterns are never
+    advertised, and corrupt fields never pass through raw."""
+    # Bounded scan + dedupe below: advertising fewer patterns
+    # than claimed is fail-closed, duplicates are not evidence.
+    patterns = element.patterns[:64] if isinstance(
+        element.patterns, (tuple, list)) else ()
+    value = element.value if isinstance(element.value, str) \
+        else None
+    if value is not None and len(value) > 10000:
+        # Truncated value presented as whole could verify a
+        # wrong field; oversized is unknown (None).
+        value = None
+    # Only exactly False is "not a password field": a corrupt
+    # flag scrubs the value instead of leaking it.
+    is_pw = element.is_password is not False
+    bounds = tuple(element.bounds) if isinstance(
+        element.bounds, (tuple, list)) and len(element.bounds) == 4 \
+        and all(isinstance(v, int) and not isinstance(v, bool)
+                and abs(v) <= 100000 for v in element.bounds) else ()
+    rid = tuple(element.runtime_id) if isinstance(
+        element.runtime_id, (tuple, list)) \
+        and len(element.runtime_id) <= 32 and all(
+            isinstance(v, int) and not isinstance(v, bool)
+            and abs(v) <= 2 ** 63 - 1
+            for v in element.runtime_id) else ()
+    cleaned = UiaElement(
+        name=element.name[:500] if isinstance(
+            element.name, str) else "",
+        role=element.role[:80] if isinstance(
+            element.role, str) else "",
+        hwnd=element.hwnd if isinstance(element.hwnd, int)
+        and not isinstance(element.hwnd, bool)
+        and 0 <= element.hwnd <= 2 ** 63 - 1 else 0,
+        runtime_id=rid, bounds=bounds,
+        patterns=tuple(dict.fromkeys(
+            p for p in patterns if p in BOUND_PATTERNS)),
+        value=None if is_pw else value,
+        is_password=True if is_pw else False)
+    # Identity preserved when nothing needed scrubbing (callers
+    # bind observations to the element object they saw).
+    if cleaned == element and element.is_password is False:
+        return element
+    return cleaned
 
 
-class UiaAdapter:
-    def __init__(self, backend: Any = None,
-                 sta: Optional[StaPool] = None, timeout: float = 10.0):
-        self._backend = backend
-        self._sta = sta or StaPool()
-        self.timeout = timeout
-
-    def _real_backend(self) -> Any:
-        if self._backend is not None:
-            return self._backend
-        if not is_windows():
-            raise SurfaceUnavailable("UIA requires Windows")
-        from friday.windows.real_backends import PywinautoUiaBackend
-        self._backend = PywinautoUiaBackend()
-        return self._backend
-
-    def tree(self, hwnd: int = 0) -> List[UiaElement]:
-        backend = self._real_backend()
-        elements = self._sta.call(
-            "uia", lambda: backend.tree(hwnd), timeout=self.timeout)
-        return [_scrub_password(el) for el in elements]
-
-    def act(self, element: UiaElement, pattern: str,
-            value: Any = None, *, observed_fingerprint: str = "",
-            foreground_lane: bool = False) -> str:
-        """Observation-bound: mutating patterns require the
-        fingerprint from the observation being acted on; a stale
-        or unobserved element never acts blind."""
-        if pattern in MUTATING_PATTERNS and not observed_fingerprint:
-            raise SurfaceUnavailable(
-                "mutating UIA pattern requires the observed "
-                "element fingerprint; re-observe and pass it")
-        if observed_fingerprint and \
-                observed_fingerprint != element.fingerprint():
-            raise SurfaceUnavailable(
-                "stale observation; re-observe before acting")
-        if pattern == "Window" and not foreground_lane:
-            raise SurfaceUnavailable(
-                "Window pattern is foreground theft; it requires "
-                "the announced foreground lane")
-        backend = self._real_backend()
-        return self._sta.call(
-            "uia",
-            lambda: backend.invoke(
-                element, pattern, value,
-                foreground_lane=foreground_lane),
-            timeout=self.timeout)
-
-    def find(self, name: str, hwnd: int = 0) -> Optional[UiaElement]:
-        """Exact name first; a unique substring match second;
-        ambiguous substring matches refuse instead of returning
-        whichever element the tree happened to list first."""
-        needle = (name or "").strip().lower()
-        if not needle:
-            raise SurfaceUnavailable(
-                "empty UIA find needle refused: it would match "
-                "every element")
-        elements = self.tree(hwnd)
-        exact = [el for el in elements
-                 if el.name.strip().lower() == needle]
-        if len(exact) == 1:
-            return exact[0]
-        if len(exact) > 1:
-            raise SurfaceUnavailable(
-                f"ambiguous: {len(exact)} elements named {name!r}")
-        subs = [el for el in elements if needle in el.name.lower()]
-        if len(subs) == 1:
-            return subs[0]
-        if len(subs) > 1:
-            raise SurfaceUnavailable(
-                f"ambiguous: {name!r} matches "
-                f"{[el.name for el in subs]}; refusing to guess")
-        return None

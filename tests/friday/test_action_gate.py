@@ -129,19 +129,21 @@ def test_forbidden_level_is_never_approvable():
 @pytest.mark.parametrize(
     "capability", [ToolCapability.SEND_EMAIL, ToolCapability.SEND_MESSAGE]
 )
-def test_delivery_defers_to_the_downstream_delivery_gate(capability):
-    """SEND_* passes this gate so DeliveryGate can own the user-facing confirm.
+def test_delivery_sits_on_the_hard_floor(capability):
+    """SEND_* is CONFIRM at this gate: notify-only never suffices.
 
-    Under the real default policy these evaluate to NOTIFY (MODIFICATION level,
-    and the delivery exception passes confidence 1.0 so the irreversible floor does
-    not fire), so they are allowed with no approval recorded here. The actual
-    preview-and-confirm happens in DeliveryGate further down the path, which is
-    default-deny in its own right — see test_delivery.py.
+    DeliveryGate still preview-and-confirms further down the path,
+    but the send no longer passes this gate allowed-by-notify with
+    no approval recorded. Only an approval handler releases it.
     """
     decision = ActionGate().authorize(capability, "someone@example.com")
-    assert decision.allowed
-    assert decision.decision in (Decision.ALLOW, Decision.NOTIFY)
-    assert decision.approved_by in ("", "delivery_gate")
+    assert not decision.allowed
+    assert decision.decision == Decision.CONFIRM
+    approved = ActionGate(
+        approval_fn=lambda preview: True).authorize(
+            capability, "someone@example.com")
+    assert approved.allowed
+    assert approved.approved_by == "approval_handler"
 
 
 def test_delivery_is_still_blocked_downstream_without_confirmation():

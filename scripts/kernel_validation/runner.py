@@ -36,6 +36,8 @@ from scripts.kernel_validation.faults import (
 )
 from scripts.kernel_validation.scenarios import ValidationScenario, all_scenarios
 
+from friday.exc_note import exc_note
+
 # Importing the probes package is what registers the built-in probes, so
 # get_probe(...) resolves them by the time _run_probe runs. The import lives here
 # rather than in faults.py because the probe modules import faults — registering
@@ -44,7 +46,8 @@ import scripts.kernel_validation.probes  # noqa: F401,E402 - registers built-in 
 
 
 def _is_dry_run() -> bool:
-    return os.environ.get("FRIDAY_DRY_RUN") == "1"
+    return ((os.environ.get("FRIDAY_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")
+            or (os.environ.get("JARVIS_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on"))
 
 
 class ValidationRunner:
@@ -85,7 +88,8 @@ class ValidationRunner:
                 kernel.register_runtime(runtime)
                 kernel.submit_goal(scenario.goal_text)
             latency = (time.perf_counter() - start) * 1000
-            result = "pass" if "goal.completed" in seen else "fail"
+            result = ("pass" if "goal.completed" in seen
+                      and "goal.failed" not in seen else "fail")
             return ValidationEvidence(
                 scenario_id=scenario.id, path="kernel", result=result,
                 event_types=tuple(seen), latency_ms=latency,
@@ -94,7 +98,7 @@ class ValidationRunner:
             latency = (time.perf_counter() - start) * 1000
             return ValidationEvidence(
                 scenario_id=scenario.id, path="kernel", result="fail",
-                latency_ms=latency, error=str(exc),
+                latency_ms=latency, error=exc_note(exc),
             )
 
     # -- legacy path --------------------------------------------------------
@@ -107,8 +111,28 @@ class ValidationRunner:
             )
             outcome = operator.run(scenario.goal_text)
             latency = (time.perf_counter() - start) * 1000
-            completed = bool(getattr(outcome, "completed", False))
-            summary = str(getattr(outcome, "summary", "") or "")
+            # Completed beside an explicit error / nonzero rc /
+            # failed status is contradictory, never a pass.
+            _contradiction = bool(
+                getattr(outcome, "errors", None)) \
+                or getattr(outcome, "success", None) is False \
+                or getattr(outcome, "error", None) not in (
+                    None, "") \
+                or any(
+                    getattr(outcome, _rc, None) is not None
+                    and not (type(getattr(outcome, _rc)) is int
+                             and getattr(outcome, _rc) == 0)
+                    for _rc in ("returncode", "return_code",
+                                "exit_code", "code")) \
+                or getattr(outcome, "status", None) not in (
+                    None, "ok", "success", "succeeded",
+                    "passed", "complete", "completed", 0, 200)
+            completed = getattr(outcome, "completed", False) is True \
+                and not _contradiction
+            _summary = getattr(outcome, "summary", "")
+            summary = _summary if isinstance(_summary, str) else ""
+            if _contradiction and not summary:
+                summary = "completed beside an explicit failure"
             return ValidationEvidence(
                 scenario_id=scenario.id, path="legacy",
                 result="pass" if completed else "fail",
@@ -118,7 +142,7 @@ class ValidationRunner:
             latency = (time.perf_counter() - start) * 1000
             return ValidationEvidence(
                 scenario_id=scenario.id, path="legacy", result="fail",
-                latency_ms=latency, error=str(exc),
+                latency_ms=latency, error=exc_note(exc),
             )
 
     # -- probe path ---------------------------------------------------------
@@ -155,7 +179,7 @@ class ValidationRunner:
                 except Exception as exc:  # noqa: BLE001 — recorded as fail, not raised
                     verdict = ProbeVerdict(
                         probe_id=scenario.probe_id, result=RESULT_FAIL,
-                        error=f"{type(exc).__name__}: {exc}",
+                        error=exc_note(exc),
                     )
             finally:
                 # The runner owns the probe workdir. ignore_errors covers a file
@@ -163,6 +187,28 @@ class ValidationRunner:
                 # verdict, only temp-file removal.
                 shutil.rmtree(workdir, ignore_errors=True)
 
+        if not isinstance(verdict, ProbeVerdict) or \
+                verdict.probe_id != scenario.probe_id:
+            verdict = ProbeVerdict(
+                probe_id=scenario.probe_id, result=RESULT_FAIL,
+                error="probe returned a verdict for a different "
+                      "probe id; refusing to attribute it")
+        else:
+            # Re-validate: a verdict mutated after construction
+            # (pass beside an error, blank assertions) is a
+            # failed probe, never an escaping exception.
+            try:
+                verdict = ProbeVerdict(
+                    probe_id=verdict.probe_id,
+                    result=verdict.result,
+                    assertions=tuple(verdict.assertions),
+                    error=verdict.error)
+            except Exception:
+                verdict = ProbeVerdict(
+                    probe_id=scenario.probe_id,
+                    result=RESULT_FAIL,
+                    error="probe verdict contradictory or "
+                          "malformed; refusing to attribute it")
         latency = (time.perf_counter() - start) * 1000
         probe_id = verdict.probe_id or scenario.probe_id
         kernel_ev = ValidationEvidence(
@@ -224,7 +270,10 @@ def _parse_flag_value(name: str, default: Optional[str] = None) -> Optional[str]
     """Read ``--name value`` or ``--name=value`` from argv."""
     for i, arg in enumerate(sys.argv):
         if arg == f"--{name}" and i + 1 < len(sys.argv):
-            return sys.argv[i + 1]
+            # The next flag is not a value: --store --goal g
+            # must not open a store literally named "--goal".
+            value = sys.argv[i + 1]
+            return value if not value.startswith("--") else None
         if arg.startswith(f"--{name}="):
             return arg.split("=", 1)[1]
     return default
@@ -242,7 +291,7 @@ def _build_model_router():
 
     router = ModelRouter()
     nvidia = NvidiaProvider()
-    if nvidia.available:
+    if nvidia.available is True:
         router.register_provider(nvidia)
         print(f"[ok] NVIDIA: {len(nvidia.models)} models")
     if not router.get_available_providers():
@@ -340,9 +389,13 @@ def main() -> int:
     )
 
     try:
-        timeout_s = max(1.0, float(_parse_flag_value("timeout", "180") or 180))
-    except ValueError:
-        timeout_s = 180.0
+        import math as _math
+        timeout_s = float(_parse_flag_value("timeout", "180"))
+        if not _math.isfinite(timeout_s) or not 1.0 <= timeout_s <= 3600:
+            raise ValueError
+    except (TypeError, ValueError):
+        print("[abort] --timeout must be a finite number in [1, 3600]")
+        return 2
 
     scenarios = list(all_scenarios())
     category = _parse_flag_value("category")
@@ -388,11 +441,11 @@ def main() -> int:
                 pool = None
         except Exception as exc:  # noqa: BLE001 — a failure is recorded, not raised
             dt = time.perf_counter() - started
-            print(f"error: {type(exc).__name__} — recorded as fail", flush=True)
+            print(f"error: {exc_note(exc)} — recorded as fail", flush=True)
             legacy_ev = ValidationEvidence(
-                scenario.id, "legacy", "fail", latency_ms=dt * 1000, error=str(exc))
+                scenario.id, "legacy", "fail", latency_ms=dt * 1000, error=exc_note(exc))
             kernel_ev = ValidationEvidence(
-                scenario.id, "kernel", "fail", latency_ms=dt * 1000, error=str(exc))
+                scenario.id, "kernel", "fail", latency_ms=dt * 1000, error=exc_note(exc))
             if pool is not None:
                 pool.shutdown(wait=False)
                 pool = None
@@ -419,7 +472,14 @@ def main() -> int:
             print("[ok] Browser controller stopped.")
         except Exception:  # noqa: BLE001
             pass
-    return 0
+    # Exit 0 only when every selected scenario actually passed on
+    # both paths; skipped/failed/empty is not evidence of parity.
+    if not pairs:
+        print("[abort] no scenarios selected")
+        return 2
+    return 0 if all(
+        legacy.result == "pass" and kernel.result == "pass"
+        for legacy, kernel in pairs) else 1
 
 
 if __name__ == "__main__":  # pragma: no cover - manual real-machine entry point

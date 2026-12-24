@@ -1,71 +1,23 @@
 # JARVIS packaging
 
-> Legacy FRIDAY zip build below is superseded by the Slice 7
-> daemon sidecar + NSIS layout at the end of this file. The
-> canonical entrypoint is `python start_jarvis.py` after
-> `python packaging/first_run.py --no-input` (see
-> `docs/QUICKSTART.md`). No Groq anywhere.
+There is exactly ONE canonical installer:
+`packaging/installer.nsi`. It bundles the Tauri shell
+(`shell/`) and the PyInstaller daemon sidecar
+(`packaging/jarvis-daemon.spec`) into a per-user NSIS
+installer. The Tauri bundle is disabled
+(`bundle.active=false` in `shell/src-tauri/tauri.conf.json`)
+because a shell-only Tauri NSIS package would install an app
+with no daemon. Re-enable it only when it bundles the
+sidecar and uninstall hooks, and retire `installer.nsi` at
+that point instead of shipping two installers.
 
-Builds a distributable FRIDAY backend executable so friends can run it
-without installing Python.
+Source installs use `python packaging/first_run.py
+--no-input` then `python start_jarvis.py` (see
+`docs/QUICKSTART.md`). No Groq anywhere. Provider keys are
+pasted in the panel and stored in the OS keychain, never in
+`.env`; `.env.example` lists only keys the code reads.
 
-Per ADR-017, this packages the **backend platform only** (API + cognitive
-engine). The UI is a separate future deliverable.
-
-## Build
-
-```powershell
-pip install pyinstaller
-pyinstaller packaging/friday_backend.spec
-```
-
-Output: `dist/friday-backend/friday-backend.exe`
-
-## What Gets Bundled
-- FRIDAY API server (FastAPI + uvicorn)
-- Full cognitive platform (perception, planning, memory, verification)
-- Model router (free NVIDIA/OpenRouter `:free` providers)
-- All Python dependencies
-
-## What Does NOT Get Bundled (intentional)
-- The real `.env` (only `.env.example` template)
-- Heavy ML libs (torch, tensorflow, sentence-transformers) — excluded
-- Tesseract binary (OCR) — system dependency, optional
-- UI (deferred per ADR-017)
-
-## First-Run Setup for Friends
-
-1. Run `friday-backend.exe`
-2. On first launch, it creates a `.env` from the template (or prompts)
-3. User adds their `NVIDIA_API_KEY` and sets `REMOTE_API_KEY`
-4. API serves at `http://127.0.0.1:8801`
-5. Docs at `http://127.0.0.1:8801/docs`
-
-## Configuration Wizard
-
-`packaging/first_run.py` provides an interactive setup that:
-- Validates Python deps (when run from source)
-- Creates `.env` from template
-- Prompts for required API keys
-- Reports provider-key next steps (keys via panel keychain)
-- Verifies the server starts
-
-## Distribution
-
-Zip `dist/friday-backend/` and share. Recipients extract and run the .exe.
-No Python install needed. For a true installer (NSIS/MSI), that comes with
-the desktop app phase (deferred).
-
-## Notes
-- Build requires the same OS/arch as the target (Windows x64)
-- First build is slow (~minutes); subsequent builds faster
-- UPX compression reduces size (~50-100MB final)
-
-## Slice 7: daemon sidecar + NSIS layout (supersedes zip sharing)
-
-`packaging/jarvis-daemon.spec` is the product sidecar spec
-(--onedir, UPX off, no console, voice models excluded and
-downloaded on consent). Per-user layout, no admin:
+## Layout (per-user, no admin)
 
 ```text
 %LOCALAPPDATA%\Programs\Jarvis\
@@ -78,13 +30,50 @@ downloaded on consent). Per-user layout, no admin:
   Cache\                disposable
 ```
 
-Secrets: Windows Credential Manager only. Build order: PyInstaller
-sidecar, copy beside shell, `npm run tauri build` (NSIS currentUser
-+ signed updater artifacts), publish installer + .sig + latest.json
-to GitHub Releases. Daemon autostart via Task Scheduler logon task
-in the interactive session, never a Windows service. Unsigned
-installers trigger SmartScreen; document More info -> Run anyway
-for early builds, never disable SmartScreen globally. Current
-status is unsigned with a placeholder updater pubkey; the exact
-signing sequence is `docs/release-signing.md`, and the GPL
-bundled-components warning is in `NOTICE.md`.
+Uninstall removes the program files, the Start Menu
+shortcut, the `JARVIS Daemon` logon task (only that exact
+task), and its own registry values. It never deletes
+`%APPDATA%\Jarvis`: profiles, memory and models survive
+until the user deletes them manually. The recursive delete
+is guarded so a tampered/mistyped install directory cannot
+turn uninstall into deleting an unrelated folder.
+
+Daemon autostart is a Task Scheduler logon task in the
+interactive session, never a Windows service
+(`scripts/install_autostart.ps1` /
+`scripts/uninstall_autostart.ps1`, or
+`python -m friday.daemon install-autostart`). Both scripts
+XML-escape paths and fail honestly when `schtasks` fails.
+
+## Build (Windows)
+
+```powershell
+python scripts/build_installer.py --dry-run
+pip install --require-hashes -r requirements-lock-windows.txt
+pyinstaller packaging/jarvis-daemon.spec
+npm --prefix shell ci
+npm --prefix shell run tauri build -- --no-bundle
+makensis packaging/installer.nsi
+Get-FileHash .\Jarvis-Setup.exe -Algorithm SHA256
+```
+
+- The sidecar entry is the daemon CLI: no-arg/`run` serves
+  panel + loops (shell spawn and autostart), and
+  `status`/`install-autostart` work in the frozen exe too.
+- Playwright the library is bundled (it attaches over CDP
+  to the user's real Chrome); bundled Chromium is never
+  downloaded or shipped. Voice models and local LLMs are
+  consent downloads into the profile, never bundled.
+- Lockfiles carry sha256 hashes for the target platform;
+  install them with `--require-hashes`.
+- Before publishing any installer, run
+  `python scripts/build_installer.py --dry-run
+  --for-distribution`. It fails while GPL-3.0-or-later
+  components (mouseinfo/phonemizer/eSpeak NG) are inside
+  the bundled sidecar: distribution must meet GPL-3.0
+  terms or those components must be removed/replaced.
+  See the distribution warning in `NOTICE.md`.
+- Unsigned installers trigger SmartScreen; document
+  More info -> Run anyway for early builds, never disable
+  SmartScreen globally. Signing sequence, updater key and
+  remaining release blockers: `docs/release-signing.md`.

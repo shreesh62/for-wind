@@ -19,11 +19,11 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 import os
-os.environ.pop("FRIDAY_DRY_RUN", None)
+# FRIDAY_DRY_RUN=1 aborts in main(); never pop it.
 
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    load_dotenv(Path(__file__).resolve().parents[2] / '.env')
 except Exception:
     pass
 
@@ -32,6 +32,13 @@ from friday.actions.desktop_browser import DesktopBrowserController
 
 
 def main() -> int:
+    if ((os.environ.get("FRIDAY_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on") or (os.environ.get("JARVIS_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")):
+        print("[abort] FRIDAY_DRY_RUN=1: live script will not "
+              "override the safety setting")
+        return 2
+    if len(sys.argv) > 2:
+        print("usage: probe_desktop_browser_live.py [browser]")
+        return 2
     browser = sys.argv[1] if len(sys.argv) > 1 else "chrome"
     url = "https://en.wikipedia.org/wiki/Automation"
 
@@ -47,7 +54,7 @@ def main() -> int:
 
     c = DesktopBrowserController()
     print(f"[2] controller.available={c.available}")
-    if not c.available or not c.start():
+    if c.available is not True or c.start() is not True:
         print("[FAIL] controller unavailable")
         return 1
     win = getattr(c, "_window", None)
@@ -73,7 +80,9 @@ def main() -> int:
     print(f"[7] page-relevant text detected (OCR): {saw}")
 
     c.stop()
-    return 0
+    ok = (isinstance(r, dict) and r.get("ok") is True
+          and snap.get("ok") is True and saw and bool(text.strip()))
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

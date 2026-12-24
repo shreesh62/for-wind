@@ -17,15 +17,20 @@ once in the dedicated profile via `python scripts/friday_browser_login.py`; thos
 logins then persist for every run. Your normal Chrome is never touched.
 """
 
+import os
 import sys
 
 from friday.actions.chrome_launcher import ensure_chrome_debug, cdp_reachable
 
 
 def main() -> int:
+    if ((os.environ.get("FRIDAY_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on") or (os.environ.get("JARVIS_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")):
+        print("[abort] FRIDAY_DRY_RUN=1: live script will not "
+              "override the safety setting")
+        return 2
     port = 9222
     print(f"Checking CDP on port {port} ...")
-    if cdp_reachable(port):
+    if cdp_reachable(port) is True:
         print(f"[OK] CDP already reachable on {port}. FRIDAY can use real Chrome.")
         return 0
 
@@ -40,7 +45,7 @@ def main() -> int:
     print(f"  already_running: {result.already_running}")
     print(f"  launched      : {result.launched}")
 
-    if result.ok:
+    if result.ok is True:
         print(f"[OK] CDP reachable on {port}. FRIDAY can now operate its Chrome.")
         print("     First time? Sign into your sites once:")
         print("       python scripts/friday_browser_login.py")

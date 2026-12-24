@@ -27,7 +27,7 @@ class _Adapter:
 def _service():
     svc = PanelState.__new__(PanelState)
     svc.router_adapter = _Adapter()
-    svc.recall_context = lambda text: "SECRET MEMORY"
+    svc.recall_context = lambda text: "MEMORY FACT deadline-june"
     return svc
 
 
@@ -37,7 +37,7 @@ def test_public_question_routes_public_without_memory():
         "Explain in two short lines why the sky is blue.") == "answer"
     prompt, sensitivity = svc.router_adapter.calls[0]
     assert sensitivity == "public"
-    assert "SECRET MEMORY" not in prompt
+    assert "MEMORY FACT" not in prompt
     assert svc.router_adapter.messages[0]["role"] == "system"
 
 
@@ -46,7 +46,7 @@ def test_personal_question_stays_personal_with_memory():
     svc._model_answer("What is my university deadline?")
     prompt, sensitivity = svc.router_adapter.calls[0]
     assert sensitivity == "personal"
-    assert "SECRET MEMORY" in prompt
+    assert "MEMORY FACT deadline-june" in prompt
 
 
 def test_probe_models_deduped_seed_order():

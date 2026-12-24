@@ -7,10 +7,7 @@ import time
 from pathlib import Path
 
 from friday.cloudqueue import LocalQueue
-from friday.escalation import (
-    AdapterResult, EscalationRequest, Escalator, FakeAdapter,
-    MemoryBridge,
-)
+from friday.escalation import AdapterResult, EscalationRequest, Escalator, MemoryBridge
 from friday.human.lanes import LaneRouter
 from friday.memory_brain import MemoryBrain
 from friday.memory_import import MemoryImportStore, PeopleKnowledge
@@ -90,7 +87,7 @@ def test_file_organise_with_undo(tmp_path):
     downloads = tmp_path / "Downloads"
     downloads.mkdir()
     for name in ("notes.pdf", "photo.jpg", "song.mp3", "readme.txt"):
-        (downloads / name).write_text(f"content of {name}")
+        (downloads / name).write_text(f"content of {name}", encoding="utf-8")
     journal = []
 
     def organise():
@@ -111,7 +108,7 @@ def test_file_organise_with_undo(tmp_path):
     for dest, original in reversed(journal):
         shutil.move(str(dest), str(original))
     assert (downloads / "notes.pdf").exists()
-    assert (downloads / "photo.jpg").read_text() == \
+    assert (downloads / "photo.jpg").read_text(encoding="utf-8") == \
         "content of photo.jpg"
 
 
@@ -131,28 +128,6 @@ def test_meeting_prep_people_recall(tmp_path):
     assert "Robotics Club" in texts and "budget" in texts
     assert "gardening" not in texts
     assert pack["index_lines"]
-
-
-def test_image_gen_escalation_end_to_end(tmp_path):
-    bridge = MemoryBridge(tmp_path)
-    b = brain(tmp_path)
-    fake = FakeAdapter({
-        "chatgpt": AdapterResult("sign_in_needed"),
-        "gemini": AdapterResult("ok", text="poster ready",
-                                artifacts=[{"name": "poster.png",
-                                            "size_bytes": 80000}],
-                                conversation_ref="conv-9")})
-    out = Escalator(fake, bridge=bridge).run(EscalationRequest(
-        goal="make a robotics club poster", kind="image_gen",
-        continuation="save poster and message the club group"))
-    assert out.status == "done" and out.service == "gemini"
-    assert out.sign_in[0]["whatsapp_notify"] is True
-    assert out.takeover["artifacts"][0]["name"] == "poster.png"
-    b.remember("robotics club poster generated via Gemini",
-               tier="episodic", source="big_ai",
-               provenance=out.takeover["provenance"])
-    assert b.recall("robotics poster")["items"]
-    assert bridge.ledger("gemini")
 
 
 def test_model_expiry_mid_task_fallback():
@@ -207,12 +182,12 @@ def test_whatsapp_told_whom_recall(tmp_path):
 
 
 def test_installer_first_run_onboarding(tmp_path):
-    nsi = (ROOT / "packaging" / "installer.nsi").read_text()
+    nsi = (ROOT / "packaging" / "installer.nsi").read_text(encoding="utf-8")
     assert "RequestExecutionLevel user" in nsi
     assert "APPDATA" in nsi and "kept" in nsi.lower() or \
         "survives uninstall" in nsi
     assert "LICENSE" in nsi and "NOTICE.md" in nsi
-    licence = (ROOT / "LICENSE").read_text()
+    licence = (ROOT / "LICENSE").read_text(encoding="utf-8")
     assert "Apache License" in licence
     assert "Version 2.0, January 2004" in licence
     assert "PLACEHOLDER" not in licence

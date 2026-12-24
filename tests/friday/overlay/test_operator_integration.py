@@ -10,9 +10,7 @@ from friday.human.perception import Element, Observation
 from friday.overlay import (
     OverlaySettings, ProgressTracker, VirtualCursor)
 from friday.overlay.geometry import Monitor, Rect
-from friday.overlay.wiring import (
-    dm_dry_run_tracked, run_terminal_tracked, scheduler_job_tracked,
-    signin_tracked, system_action_tracked)
+from friday.overlay.wiring import dm_dry_run_tracked, run_terminal_tracked, scheduler_job_tracked, signin_tracked
 from friday.profile import Profile, ProfileGate
 
 DOM_GEO = {"viewport_css": [1280, 800], "device_pixel_ratio": 1.0,
@@ -119,7 +117,7 @@ def test_operator_background_full_sequence(tmp_path):
     site = Site()
     op = make_op(site, tracker, cursor, tmp_path)
     result = op.run("email team", "email", list(STEPS),
-                    lane="background")
+                    lane="background", preapproved=True)
     assert result.ok, result.detail
     task = tracker.snapshot()["tasks"][0]
     assert task["state"] == "done" and task["fraction"] == 1.0
@@ -149,7 +147,7 @@ def test_operator_foreground_delivery_labelled(tmp_path):
         monitors=[Monitor(Rect(0, 0, 1920, 1080), primary=True)])
     op = make_op(Site(), tracker, cursor, tmp_path)
     result = op.run("email team", "email", list(STEPS),
-                    lane="foreground")
+                    lane="foreground", preapproved=True)
     assert result.ok
     intents = [e["data"] for e in tracker.events_since(0)["events"]
                if e["kind"] == "cursor_intent" and e["data"]["visible"]]
@@ -163,7 +161,7 @@ def test_hidden_tab_progress_only_action_still_works(tmp_path):
         monitors=[Monitor(Rect(0, 0, 1920, 1080), primary=True)])
     op = make_op(Site(geometry=geo), tracker, cursor, tmp_path)
     result = op.run("email team", "email", list(STEPS),
-                    lane="background")
+                    lane="background", preapproved=True)
     assert result.ok  # UI honesty never blocks the action
     intents = [e["data"] for e in tracker.events_since(0)["events"]
                if e["kind"] == "cursor_intent"]
@@ -174,7 +172,8 @@ def test_hidden_tab_progress_only_action_still_works(tmp_path):
 def test_no_geometry_progress_only(tmp_path):
     tracker, cursor = ProgressTracker(), VirtualCursor()
     op = make_op(Site(geometry={}), tracker, cursor, tmp_path)
-    result = op.run("email team", "email", list(STEPS))
+    result = op.run("email team", "email", list(STEPS),
+                    preapproved=True)
     assert result.ok
     intents = [e["data"] for e in tracker.events_since(0)["events"]
                if e["kind"] == "cursor_intent"]
@@ -240,7 +239,7 @@ def test_pause_resume_cancel_real_operator(tmp_path):
     op = make_op(site, tracker, cursor, tmp_path)
     holder = {}
     thread = threading.Thread(target=lambda: holder.update(
-        result=op.run("slow", "email", list(STEPS))))
+        result=op.run("slow", "email", list(STEPS), preapproved=True)))
     thread.start()
     time.sleep(0.08)
     task_id = tracker.snapshot()["tasks"][0]["id"]
@@ -259,7 +258,8 @@ def test_pause_resume_cancel_real_operator(tmp_path):
     op2 = make_op(site2, tracker, cursor, tmp_path)
     holder2 = {}
     thread2 = threading.Thread(target=lambda: holder2.update(
-        result=op2.run("cancel me", "email", list(STEPS))))
+        result=op2.run("cancel me", "email", list(STEPS),
+                preapproved=True)))
     thread2.start()
     time.sleep(0.08)
     active = [t for t in tracker.snapshot()["tasks"]
@@ -304,7 +304,7 @@ def test_concurrent_operator_and_terminal(tmp_path):
     holder = {}
     thread = threading.Thread(target=lambda: holder.update(
         result=op.run("mail", "email", list(STEPS),
-                      lane="background")))
+                      lane="background", preapproved=True)))
     thread.start()
 
     class Runner:
@@ -344,27 +344,6 @@ def test_terminal_adapter_states():
     task = tracker.snapshot()["tasks"][0]
     assert task["state"] == "error" and task["goal"] == "Running make"
     assert task["cursor"]["visible"] is False
-
-
-def test_scheduler_and_signin_and_system_adapters():
-    tracker, cursor = ProgressTracker(), VirtualCursor()
-
-    class Job:
-        goal = "briefing"
-    scheduler_job_tracked(tracker, cursor, Job(),
-                          lambda job: {"status": "done",
-                                       "detail": "ready"})
-
-    class Result:
-        status = "already_signed_in"
-        detail = ""
-    signin_tracked(tracker, cursor, "gmail", lambda: Result())
-    system_action_tracked(tracker, cursor, "Open Downloads folder",
-                          lambda: True, kind="files", lane="files")
-    snap = tracker.snapshot()
-    assert {t["kind"] for t in snap["tasks"]} == {
-        "scheduler", "signin", "files"}
-    assert all(t["state"] == "done" for t in snap["tasks"])
 
 
 def test_dm_dry_run_adapter():

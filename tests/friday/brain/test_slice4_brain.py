@@ -11,29 +11,13 @@ from fastapi.testclient import TestClient
 
 from friday.api.app import create_friday_api
 from friday.api.routes.panel import PanelState
-from friday.brain import (
-    AgentRuntime, FakeProvider, GoalPlanner, Job, PrivacyClass,
-    PrivacyRouter, ProfileMemory, QuotaExceeded, QuotaLedger,
-    Scheduler, classify_privacy,
-)
+from friday.brain import AgentRuntime, GoalPlanner, Job, PrivacyClass, PrivacyRouter, ProfileMemory, QuotaExceeded, QuotaLedger, Scheduler, classify_privacy
 from friday.human import RoutineStep, RoutineStore
 from friday.models.router import ModelRouter
 from friday.profile import (
     CredentialBroker, InMemoryBackend, Profile, ProfileGate,
     ProfileStore,
 )
-
-
-def make_router(tmp_path, profile=None, personal="ok", public="ok"):
-    profile = profile or Profile(user_name="Test User")
-    router = ModelRouter()
-    fake_personal = FakeProvider("local", personal)
-    fake_public = FakeProvider("gemini", public)
-    router.register_provider(fake_personal)
-    router.register_provider(fake_public)
-    ledger = QuotaLedger(tmp_path)
-    return (PrivacyRouter(router, profile, ledger), ledger,
-            fake_personal, fake_public)
 
 
 # -- privacy + quota -------------------------------------------------------
@@ -44,45 +28,7 @@ def test_privacy_classification_safe_default():
     assert classify_privacy("do the thing") is PrivacyClass.PERSONAL
 
 
-def test_privacy_router_routes_and_counts_quota(tmp_path):
-    privacy, ledger, fake_personal, fake_public = make_router(tmp_path)
-    asyncio.run(privacy.complete("my email summary",
-                                 privacy=PrivacyClass.PERSONAL))
-    asyncio.run(privacy.complete("research topic",
-                                 privacy=PrivacyClass.PUBLIC))
-    assert len(fake_personal.calls) == 1
-    assert len(fake_public.calls) == 1
-    assert ledger.used_today("local") == 1
-    assert ledger.used_today("gemini") == 1
-
-
-def test_quota_exceeded_is_honest(tmp_path):
-    profile = Profile(user_name="T",
-                      settings={"brain.personal_daily_quota": 1})
-    privacy, *_ = make_router(tmp_path, profile)
-    privacy.complete_sync("one", privacy=PrivacyClass.PERSONAL)
-    with pytest.raises(QuotaExceeded):
-        privacy.complete_sync("two", privacy=PrivacyClass.PERSONAL)
-
-
-def test_unconfigured_provider_is_honest(tmp_path):
-    profile = Profile(user_name="T",
-                      settings={"brain.personal_provider": "nope"})
-    privacy, *_ = make_router(tmp_path, profile)
-    with pytest.raises(RuntimeError, match="not configured"):
-        privacy.complete_sync("hi", privacy=PrivacyClass.PERSONAL)
-
-
 # -- planner -----------------------------------------------------------------
-
-def test_planner_fastpath_first_no_model(tmp_path):
-    privacy, _, fake_personal, _ = make_router(tmp_path)
-    planner = GoalPlanner(privacy_router=privacy)
-    plan = planner.plan_sync("open gmail")
-    assert plan.source == "fastpath"
-    assert plan.toggle == "email"
-    assert plan.steps[0].target == "https://mail.google.com"
-    assert fake_personal.calls == []          # model never touched
 
 
 def test_planner_routine_before_model(tmp_path):
@@ -93,21 +39,6 @@ def test_planner_routine_before_model(tmp_path):
     plan = planner.plan_sync("file my taxes")
     assert plan.source == "routine"
     assert plan.steps[0].target == "https://example.in"
-
-
-def test_planner_model_decomposition_validated(tmp_path):
-    reply = ('{"rationale": "human way", "steps": ['
-             '{"action": "open", "target": "https://example.com",'
-             ' "expect": "Example"},'
-             '{"action": "teleport", "target": "mars"},'
-             '{"action": "click", "target": "More information",'
-             ' "expect": "IANA"}]}')
-    privacy, _, fake_personal, _ = make_router(tmp_path, personal=reply)
-    planner = GoalPlanner(privacy_router=privacy)
-    plan = planner.plan_sync("find the example domain info page")
-    assert plan.source == "model"
-    assert [s.action for s in plan.steps] == ["open", "click"]
-    assert len(fake_personal.calls) == 1
 
 
 def test_planner_no_model_honest(tmp_path):

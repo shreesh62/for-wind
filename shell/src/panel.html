@@ -1,28 +1,103 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Jarvis</title>
+<head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jarvis</title>
 <style>
+  :root{color-scheme:dark;--bg:#10131a;--text:#e8ecf4;--field:#0d1222;
+    --line:#66759c;--focus:#39d0ff}
+  *{box-sizing:border-box}
   body{font-family:system-ui,sans-serif;margin:0;padding:20px;
-    background:#10131a;color:#e8ecf4}
-  iframe{width:100%;height:calc(100vh - 90px);border:0;border-radius:12px}
-  button{background:#5b8cff;color:#fff;border:0;border-radius:8px;
-    padding:8px 14px;cursor:pointer}
+    background:var(--bg);color:var(--text);overflow-wrap:anywhere}
+  iframe{width:100%;height:calc(100dvh - 90px);min-height:320px;
+    border:1px solid var(--line);border-radius:12px}
+  button{background:#2f5fd0;color:#fff;border:1px solid transparent;
+    border-radius:8px;padding:11px 16px;cursor:pointer;font:inherit;
+    font-weight:600;min-height:44px}
   #kill{background:#c0392b}
+  input{background:var(--field);color:var(--text);
+    border:1px solid var(--line);border-radius:8px;padding:11px 13px;
+    font:inherit;min-height:44px;max-width:100%}
+  input::placeholder{color:#93a0c2;opacity:1}
+  button:focus-visible,input:focus-visible,iframe:focus-visible{
+    outline:3px solid var(--focus);outline-offset:2px}
+  #keyrow{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+  #keyrow label{display:inline-flex;flex-wrap:wrap;gap:8px;
+    align-items:center;min-height:44px}
+  @media (prefers-color-scheme: light){
+    :root{color-scheme:light;--bg:#eef1f9;--text:#141a2a;
+      --field:#ffffff;--line:#6b7690;--focus:#006a8a}
+    input::placeholder{color:#44506b}
+  }
+  @media (prefers-reduced-motion: reduce){
+    *,*::before,*::after{transition:none!important;animation:none!important}
+  }
+  @media (forced-colors: active){
+    body{background:Canvas;color:CanvasText}
+    button{background:ButtonFace;color:ButtonText;
+      border:1px solid ButtonText}
+    input{background:Field;color:FieldText;border:1px solid ButtonText}
+    iframe{border:1px solid CanvasText}
+    button:focus-visible,input:focus-visible{
+      outline:3px solid Highlight;outline-offset:2px}
+  }
 </style></head>
 <body>
-<h2>Jarvis</h2>
+<main>
+<h1>Jarvis</h1>
 <p>
   <button id="kill">Kill switch</button>
-  <span id="queue"></span>
+  <span id="queue" role="status"></span>
+</p>
+<p id="keyrow">
+  <label>Panel key
+    <input id="key" type="password" autocomplete="off"
+      aria-describedby="keyhelp"
+      placeholder="Paste panel key (this session only)">
+  </label>
+  <button id="savekey">Use key</button>
+  <span id="keyhelp">The REMOTE_API_KEY value from the .env file
+    in the Jarvis folder (the part after REMOTE_API_KEY=).</span>
+  <span id="keystate" role="status"></span>
 </p>
 <!-- The full panel UI is served by the daemon (slice 2) so shell
      and browser always show the identical surface. -->
-<iframe src="http://127.0.0.1:8801/panel" title="Jarvis panel"></iframe>
+<iframe id="panelFrame" src="http://127.0.0.1:8801/panel" title="Jarvis panel"></iframe>
+</main>
 <script type="module">
-import { killSwitch, queueStatus } from "./bridge.js";
+import { killSwitch, queueStatus, setPanelKey, hasPanelKey }
+  from "./bridge.js";
+const keyState = () => {
+  document.getElementById("keystate").textContent = hasPanelKey()
+    ? "Key set for this session." : "No key set.";
+};
+const saveKey = () => {
+  const value = document.getElementById("key").value.trim();
+  setPanelKey(value);
+  document.getElementById("key").value = "";
+  keyState();
+  // Hand keyboard focus to the panel itself once a key is set;
+  // an empty save keeps focus in the field to type the key.
+  if (value) document.getElementById("panelFrame").focus();
+  else document.getElementById("key").focus();
+};
+document.getElementById("savekey").addEventListener("click", saveKey);
+document.getElementById("key").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.repeat && !e.isComposing
+      && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+    e.preventDefault(); saveKey();
+  }
+});
+keyState();
 document.getElementById("kill").addEventListener("click", async () => {
-  await killSwitch();
-  document.getElementById("queue").textContent = "Kill switch tripped.";
+  try {
+    await killSwitch();
+    document.getElementById("queue").textContent =
+      "Kill switch tripped.";
+  } catch (e) {
+    document.getElementById("queue").textContent =
+      "Kill switch FAILED to reach the daemon.";
+  }
 });
 queueStatus().then((q) => {
   const counts = q.queue && q.queue.counts ? q.queue.counts : {};

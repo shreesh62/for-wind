@@ -128,18 +128,24 @@ def _find_capability(
 
 
 def _invoke_with_goal_id(fn: Callable[..., Any], goal_id: str) -> Tuple[bool, str]:
-    """Call ``fn(goal_id)``, falling back to ``fn()`` for a no-arg API."""
+    """Call ``fn`` once, with goal_id iff its signature takes one.
+
+    A TypeError-retry would invoke a suspend/resume twice when
+    the first call raised TypeError internally. A False return
+    is a refusal, not a success.
+    """
+    import inspect
     try:
-        fn(goal_id)
-        return True, ""
-    except TypeError as exc:
-        try:
-            fn()
-            return True, ""
-        except Exception as inner:  # noqa: BLE001 — reported, not swallowed
-            return False, f"{type(inner).__name__}: {inner} (after TypeError: {exc})"
+        params = [p for p in inspect.signature(fn).parameters.values()
+                  if p.kind in (p.POSITIONAL_ONLY,
+                                p.POSITIONAL_OR_KEYWORD,
+                                p.VAR_POSITIONAL)]
+        result = fn(goal_id) if params else fn()
     except Exception as exc:  # noqa: BLE001 — reported, not swallowed
         return False, f"{type(exc).__name__}: {exc}"
+    if result is False:
+        return False, "entry point returned False (refused)"
+    return True, ""
 
 
 class InterruptResumeProbe:
@@ -289,17 +295,22 @@ class InterruptResumeProbe:
             worker.join(timeout=_JOIN_TIMEOUT_S)
             final_types = _read_event_types(store_path)
             assertions.append(f"post-resume durable event types: {final_types}")
-            terminal = next(
-                (t for t in ("goal.completed", "goal.failed") if t in final_types),
-                "",
-            )
+            if worker.is_alive():
+                return ProbeVerdict(
+                    probe_id=PROBE_ID, result=RESULT_FAIL,
+                    assertions=tuple(assertions),
+                    error="worker still running after resume join; "
+                          "progress did not finish")
+            terminal = "goal.completed" \
+                if "goal.completed" in final_types else ""
             if not terminal:
                 return ProbeVerdict(
                     probe_id=PROBE_ID, result=RESULT_FAIL,
                     assertions=tuple(assertions),
                     error=(
-                        "progress did not continue after resume: neither "
-                        "goal.completed nor goal.failed was recorded"
+                        "progress did not complete after resume: "
+                        "goal.completed was not recorded (a failed "
+                        "terminal is not a successful resume)"
                     ),
                 )
             # Ordering is the evidence that the suspension was HONORED rather than

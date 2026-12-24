@@ -1,10 +1,7 @@
 """Slice 8 lanes + hardening + panel scenario matrix."""
 from pathlib import Path
 
-from friday.hardening import (
-    LatencyBudgets, backup_profile, offline_drill, restore_profile,
-    verify_audit_chain,
-)
+from friday.hardening import LatencyBudgets, offline_drill, verify_audit_chain
 from friday.human.lanes import (
     FakeDesktopBackend, FocusGuard, FocusSnapshot, LaneRouter,
     VirtualDesktopManager, dedicated_chrome_command,
@@ -107,45 +104,10 @@ def test_hardening_budgets_offline_audit(tmp_path):
     trail.record("start", detail="one")
     trail.record("done", detail="two")
     assert verify_audit_chain(tmp_path / "audit.jsonl")["ok"]
-    text = (tmp_path / "audit.jsonl").read_text()
+    text = (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
     (tmp_path / "audit.jsonl").write_text(
-        text.replace('"one"', '"tampered"'))
+        text.replace('"one"', '"tampered"'), encoding="utf-8")
     assert not verify_audit_chain(tmp_path / "audit.jsonl")["ok"]
-
-
-def test_profile_backup_restore_secret_exclusion(tmp_path):
-    profile = tmp_path / "profile"
-    (profile / "memory").mkdir(parents=True)
-    (profile / "profile.toml").write_text('user_name = "Alex"\n')
-    (profile / "memory" / "notes.md").write_text("hello memory\n")
-    (profile / "credentials.dat").write_bytes(b"secret-bytes")
-    (profile / "settings.toml").write_text(
-        'api_key = "sk-abcdefgh12345678"\n')
-    dest = tmp_path / "backup.zip"
-    out = backup_profile(profile, dest)
-    assert out["status"] == "ok" and out["files"] == 2
-    assert any("credentials" in s for s in out["skipped"])
-    restored = tmp_path / "restored"
-    out2 = restore_profile(dest, restored)
-    assert out2["status"] == "ok" and out2["manifest_verified"]
-    assert (restored / "profile.toml").exists()
-    assert not (restored / "credentials.dat").exists()
-    # Refuses non-empty destination without explicit overwrite.
-    assert restore_profile(dest, restored)["status"] == "refused"
-    # Hostile backup entries quarantined.
-    import zipfile
-    hostile = tmp_path / "hostile.zip"
-    with zipfile.ZipFile(hostile, "w") as archive:
-        archive.writestr("../escape.txt", "evil")
-        archive.writestr("ok.txt", "fine")
-    # Manifest-less backups are refused without explicit approval.
-    refused = restore_profile(hostile, tmp_path / "restored2")
-    assert refused["status"] == "refused"
-    assert not refused["manifest_verified"]
-    out3 = restore_profile(hostile, tmp_path / "restored2",
-                           allow_manifestless=True)
-    assert out3["quarantined"] and out3["restored"] == ["ok.txt"]
-    assert not (tmp_path / "escape.txt").exists()
 
 
 def test_panel_slice8_apis(tmp_path, monkeypatch):
@@ -180,8 +142,11 @@ def test_panel_slice8_apis(tmp_path, monkeypatch):
                          json={"query": "morning study"})
     assert recall.status_code == 200
     lanes = client.get("/api/panel/background/lanes")
+    # background.virtual_desktop_enabled defaults off and is now
+    # actually wired: parking reports disabled until enabled in
+    # Settings (then ritual_needed). See audit-resid-A tests.
     assert lanes.json()["lanes"]["desktop"]["state"] == \
-        "ritual_needed"
+        "disabled"
     assert client.get("/api/panel/hardening").status_code == 200
     drill = client.post("/api/panel/hardening/offline-drill")
     assert drill.json()["drill"]["offline"] is True

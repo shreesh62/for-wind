@@ -31,20 +31,30 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-try:
-    from dotenv import load_dotenv
-
-    load_dotenv()
-except Exception:  # noqa: BLE001
-    pass
-
 import os
 
 from friday.actions.chrome_launcher import ensure_chrome_debug, cdp_reachable, _debug_profile_dir
 
 
 def main() -> int:
-    port = int(os.environ.get("CHROME_REMOTE_DEBUG_PORT", "9222"))
+    if ((os.environ.get("FRIDAY_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on") or (os.environ.get("JARVIS_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")):
+        print("[abort] FRIDAY_DRY_RUN=1: live script will not "
+              "override the safety setting")
+        return 2
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        port = int(os.environ.get("CHROME_REMOTE_DEBUG_PORT", "9222"))
+    except ValueError:
+        print("[FAIL] CHROME_REMOTE_DEBUG_PORT is not a port")
+        return 2
+    if not 1 <= port <= 65535:
+        print("[FAIL] CHROME_REMOTE_DEBUG_PORT out of range")
+        return 2
     profile_dir = _debug_profile_dir()
 
     print("=" * 64)
@@ -53,7 +63,7 @@ def main() -> int:
     print(f"Dedicated profile dir : {profile_dir}")
     print(f"Debug port            : {port}")
 
-    if cdp_reachable(port):
+    if cdp_reachable(port) is True:
         print(f"\n[OK] A FRIDAY Chrome is already running on port {port}.")
         print("     Use that window to sign into your sites, then leave it open.")
         return 0
@@ -65,7 +75,7 @@ def main() -> int:
     print(f"  user_data_dir : {result.user_data_dir or '(default)'}")
     print(f"  launched      : {result.launched}")
 
-    if not result.ok:
+    if result.ok is not True:
         print(f"\n[FAIL] {result.error}")
         return 1
 

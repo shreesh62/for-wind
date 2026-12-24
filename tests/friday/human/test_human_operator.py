@@ -14,11 +14,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from friday.human import (  # noqa: E402
-    BrowserSurface, DesktopSurface, Element, HumanOperator, KillSwitch,
-    Observation, OcrFallback, RoutineStep, RoutineStore,
-    SurfaceUnavailable, VisionFallback, diff,
-)
+from friday.human import BrowserSurface, DesktopSurface, Element, HumanOperator, KillSwitch, Observation, OcrFallback, RoutineStep, RoutineStore, SurfaceUnavailable, diff
 from friday.human.perception import observation_from_dom  # noqa: E402
 from friday.profile import Profile, ProfileGate  # noqa: E402
 
@@ -126,7 +122,7 @@ def test_golden_gmail_compose_and_send(tmp_path):
         RoutineStep("type", "Recipients", text="a@acme.example"),
         RoutineStep("type", "Subject", text="Invoice"),
         RoutineStep("click", "Send", expect="Message sent"),
-    ])
+    ], preapproved=True)  # exact approval: send is hard-floor
     assert result.ok, result.detail
     assert all(s.evidence for s in result.steps)
     # Learned routine recorded in profile for instant replay.
@@ -308,17 +304,6 @@ def test_browser_surface_with_fake_page():
         BrowserSurface().observe()
 
 
-def test_desktop_and_fallbacks_guarded():
-    if sys.platform != "win32":
-        with pytest.raises(SurfaceUnavailable):
-            DesktopSurface()
-    with pytest.raises(SurfaceUnavailable):
-        VisionFallback().ground("shot", "button")
-    ocr = OcrFallback(engine=lambda path: (
-        [[[(0, 0)], "Hello", 0.9]], None))
-    assert ocr.read("x.png").contains("Hello")
-
-
 def test_panel_operator_api_and_orb(tmp_path, monkeypatch):
     monkeypatch.setenv("FRIDAY_ALLOW_UNAUTHENTICATED_LOCAL", "1")
     from fastapi.testclient import TestClient
@@ -348,3 +333,23 @@ def test_panel_operator_api_and_orb(tmp_path, monkeypatch):
         assert r.json()["operator"]["ok"] is True
         assert c.post("/api/panel/kill").json()["killed"] is True
         assert c.post("/api/panel/kill/reset").json()["killed"] is False
+
+
+def test_evidence_prefix_does_not_bypass_expect(tmp_path):
+    """Full-gate audit 2026-12-21: browser navigated to a login
+    wall; surface read-back ("evidence: navigated") must not
+    pass an expect="Inbox" step."""
+    class LoginWall(FakeSite):
+        def open(self, target):
+            self.actions.append(("open", target))
+            self.url = "https://accounts.google.com/"
+            return f"evidence: browser navigated to {target}"
+    pages = {"https://accounts.google.com/": (
+        "Sign in", [el("e1", "textbox", "Email")],
+        "Sign in to continue")}
+    op = operator(LoginWall(pages, {}), tmp_path)
+    result = op.run("open gmail", "email", [
+        RoutineStep("open", "https://mail.google.com",
+                    expect="Inbox")])
+    assert not result.ok
+    assert "Inbox" in result.detail

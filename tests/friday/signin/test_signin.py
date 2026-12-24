@@ -198,7 +198,7 @@ def test_broker_index_roundtrip_metadata_only(tmp_path):
                           origin="https://mail.google.com",
                           label="personal")
     broker.record_auth_result(handle, False)
-    text = (tmp_path / "credentials-index.json").read_text()
+    text = (tmp_path / "credentials-index.json").read_text(encoding="utf-8")
     assert "pw-secret-1" not in text
     _, broker2 = broker_for(preset="limitless")
     broker2._backend = broker._backend
@@ -213,26 +213,37 @@ class FakeSurface:
     name = "browser"
 
     def __init__(self, pages):
-        self.pages = list(pages)   # observations, last one repeats
+        # Pages advance on action, not on observe: observation
+        # is idempotent (audit signin14 polls observe() within
+        # the settle deadline, and merely looking must not move
+        # the scripted page).  Last page repeats.
+        self.pages = list(pages)
         self.actions = []
         self.typed = {}
 
     def observe(self):
-        return self.pages[0] if len(self.pages) == 1 \
-            else self.pages.pop(0)
+        return self.pages[0]
+
+    def _advance(self):
+        if len(self.pages) > 1:
+            self.pages.pop(0)
 
     def open(self, target):
         self.actions.append(("open", target))
+        self._advance()
 
     def click(self, element):
         self.actions.append(("click", element.label))
+        self._advance()
 
     def type_text(self, element, text):
         self.actions.append(("type", element.label))
         self.typed[element.label] = text
+        self._advance()
 
     def press_key(self, key):
         self.actions.append(("key", key))
+        self._advance()
 
 
 def test_executor_already_signed_in_touches_no_password():
@@ -318,6 +329,16 @@ def fixture_site():
 
 @pytest.fixture()
 def browser_surface():
+    # Fixture Chromium is TEST-ONLY and explicitly gated: it is
+    # never a production browser path (production attaches to
+    # the user's real Chrome). Opt in with
+    # JARVIS_FIXTURE_CHROMIUM=1 to run these fixture-site tests.
+    import os as _os
+    if _os.environ.get("JARVIS_FIXTURE_CHROMIUM") != "1":
+        pytest.skip(
+            "fixture Chromium gated: set "
+            "JARVIS_FIXTURE_CHROMIUM=1 (test-only, never "
+            "production)")
     from friday.human.surfaces import BrowserSurface
     pw = None
     try:

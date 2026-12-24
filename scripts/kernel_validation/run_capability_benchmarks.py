@@ -2,7 +2,7 @@
 
 Executes the five domain suites, scores each domain via the Evidence Law, runs
 the competence ratchet against the persisted baseline, and prints a
-CompetenceScorecard. Intended to be driven on a REAL machine with a real Operator
+scorecard. Intended to be driven on a REAL machine with a real Operator
 factory + browser/desktop controllers; `requires_live` benchmarks are skipped
 under FRIDAY_DRY_RUN (never fabricated).
 
@@ -36,10 +36,27 @@ from friday.benchmarks.capability.domains import (
 )
 from friday.benchmarks.capability.ratchet import (
     CompetenceRatchet,
-    CompetenceScorecard,
     DomainScore,
 )
 from friday.benchmarks.capability.scoring import score_benchmark, score_domain
+
+
+class _Scorecard:
+    """Script-local aggregate: per-domain scores + verdict + overall."""
+
+    def __init__(self, domain_scores, verdict, overall):
+        self.domain_scores = domain_scores
+        self.verdict = verdict
+        self.overall = overall
+
+    def to_markdown(self) -> str:
+        lines = ["# Competence Scorecard", "",
+                 f"- Overall (mean of measured domains): {self.overall:.4f}"]
+        for ds in self.domain_scores:
+            state = f"{ds.score:.4f}" if ds.measured else "unmeasured"
+            lines.append(f"- {ds.domain}: {state}")
+        lines.append(f"- Ratchet passed: {self.verdict.passed is True}")
+        return "\n".join(lines)
 
 
 _BASELINE_PATH = os.path.join(
@@ -48,31 +65,31 @@ _BASELINE_PATH = os.path.join(
 
 
 def _is_dry_run() -> bool:
-    return os.environ.get("FRIDAY_DRY_RUN") == "1"
+    return ((os.environ.get("FRIDAY_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")
+            or (os.environ.get("JARVIS_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on"))
+
+
+def _flag_value(argv, flag):
+    """Value after ``flag``; a following flag is not a value."""
+    for i, arg in enumerate(argv):
+        if arg == flag:
+            if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+                return argv[i + 1]
+            return None
+        if arg.startswith(flag + "="):
+            value = arg.split("=", 1)[1]
+            return value if value and not value.startswith("--") else None
+    return None
 
 
 def _parse_target_browser() -> Optional[str]:
     """Read an optional ``--target-browser <name>`` CLI arg (M23 web-independence)."""
-    argv = sys.argv
-    for i, arg in enumerate(argv):
-        if arg == "--target-browser" and i + 1 < len(argv):
-            return argv[i + 1]
-        if arg.startswith("--target-browser="):
-            return arg.split("=", 1)[1]
-    return None
+    return _flag_value(sys.argv, "--target-browser")
 
 
 def _parse_only_benchmarks() -> Optional[set]:
     """Read an optional ``--only a,b,c`` filter of web_independence capability suffixes."""
-    argv = sys.argv
-    raw = None
-    for i, arg in enumerate(argv):
-        if arg == "--only" and i + 1 < len(argv):
-            raw = argv[i + 1]
-            break
-        if arg.startswith("--only="):
-            raw = arg.split("=", 1)[1]
-            break
+    raw = _flag_value(sys.argv, "--only")
     if not raw:
         return None
     return {s.strip() for s in raw.split(",") if s.strip()}
@@ -93,7 +110,7 @@ def _build_desktop_controller_for_web(target_browser: Optional[str]):
                 from friday.actions.chrome_launcher import ensure_chrome_debug
                 r = ensure_chrome_debug(force_dedicated=True,
         explicit_dedicated_fallback=True)
-                launched = bool(getattr(r, "ok", False))
+                launched = getattr(r, "ok", False) is True
                 if launched:
                     print("[info] opened a clean Chrome window (dedicated profile, no picker).")
             except Exception as exc:  # noqa: BLE001
@@ -108,7 +125,8 @@ def _build_desktop_controller_for_web(target_browser: Optional[str]):
     try:
         from friday.actions.desktop_browser import DesktopBrowserController
         c = DesktopBrowserController()
-        if c.available and c.start():
+        if getattr(c, "available", False) is True \
+                and c.start() is True:
             print("[ok] Desktop browser controller started (no CDP).")
             return c
         print("[warn] desktop browser controller unavailable (pyautogui missing?).")
@@ -132,14 +150,18 @@ def run_web_independence(router, timeout_s: float) -> int:
         print("[warn] no model providers — cannot execute; all benchmarks UNMEASURED.")
         for b in suite:
             print(f"    [bench] {b.id} ... UNMEASURED (no provider)")
-        return 0
+        return 1
 
     # Optional safety filter: --only <comma-separated capability suffixes> runs just
     # those benchmarks (e.g. the read-only public subset launch,navigate,search),
     # leaving side-effecting ones (login/upload/download/dialog/crash) out of a run.
     only = _parse_only_benchmarks()
     if only:
-        suite = tuple(b for b in suite if b.id.split(".", 1)[1] in only)
+        suite = tuple(b for b in suite
+                      if "." in b.id and b.id.split(".", 1)[1] in only)
+        if not suite:
+            print("[abort] --only matched no benchmarks")
+            return 2
         print(f"[info] --only filter active: running {[b.id for b in suite]}")
 
     target = _parse_target_browser()
@@ -159,55 +181,46 @@ def run_web_independence(router, timeout_s: float) -> int:
             controller.stop()
         except Exception:  # noqa: BLE001
             pass
-    return 0
+    return 0 if score is not None and score >= 1.0 else 1
 
 
 def _parse_only_domain() -> Optional[str]:
     """Read an optional ``--domain <name>`` CLI arg to run one domain only."""
-    argv = sys.argv
-    for i, arg in enumerate(argv):
-        if arg == "--domain" and i + 1 < len(argv):
-            return argv[i + 1]
-        if arg.startswith("--domain="):
-            return arg.split("=", 1)[1]
-    return None
+    return _flag_value(sys.argv, "--domain")
 
 
 def _parse_timeout(default: float = 180.0) -> float:
-    """Read an optional ``--timeout <seconds>`` CLI arg (per-benchmark wall clock)."""
-    argv = sys.argv
-    for i, arg in enumerate(argv):
-        if arg == "--timeout" and i + 1 < len(argv):
-            try:
-                return max(1.0, float(argv[i + 1]))
-            except ValueError:
-                break
-        if arg.startswith("--timeout="):
-            try:
-                return max(1.0, float(arg.split("=", 1)[1]))
-            except ValueError:
-                break
-    return default
+    """Read an optional ``--timeout <seconds>`` CLI arg.
 
-
-# Apps that benchmarks may launch and that should be cleaned up after each run so
-# they don't accumulate on the user's desktop across a multi-domain session.
-_BENCHMARK_LAUNCHED_APPS = ("CalculatorApp.exe", "calc.exe", "notepad.exe")
+    Invalid/NaN/inf/absurd values raise ValueError instead of
+    silently defaulting: a typo must not become a 180s-per-bench
+    live run the caller did not ask for.
+    """
+    import math
+    raw = _flag_value(sys.argv, "--timeout")
+    if raw is None and any(
+            a == "--timeout" or a.startswith("--timeout=")
+            for a in sys.argv):
+        raise ValueError("--timeout needs a numeric value")
+    if raw is None:
+        return default
+    value = float(raw)  # ValueError propagates to main
+    if not math.isfinite(value) or not 1.0 <= value <= 3600:
+        raise ValueError(f"--timeout out of range: {raw!r}")
+    return value
 
 
 def _cleanup_launched_apps() -> None:
-    """Best-effort: kill any benchmark-launched apps still running."""
-    import subprocess as _sp
+    """Deliberately a no-op.
 
-    for exe in _BENCHMARK_LAUNCHED_APPS:
-        try:
-            _sp.run(
-                ["taskkill", "/F", "/IM", exe],
-                stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=5,
-            )
-        except Exception:  # noqa: BLE001 — cleanup is best-effort
-            pass
-
+    This used to taskkill Calculator/Notepad by image name after
+    every benchmark, which kills the user's own pre-existing
+    Notepad/Calculator (unsaved work included), not just apps a
+    benchmark launched. Without PID attribution there is no safe
+    cleanup to do here; launched apps are left for the operator
+    to close, and the scorecard says nothing about them.
+    """
+    return None
 
 def run_domain(
     domain: str,
@@ -251,7 +264,7 @@ def run_domain(
                 pool = None
             else:
                 evidence = execute(b)
-            passed = score_benchmark(b, evidence)
+            passed = score_benchmark(b, evidence) is True
             dt = time.perf_counter() - t0
             print(f"{'PASS' if passed else 'fail'} ({dt:.1f}s)", flush=True)
         except _cf.TimeoutError:
@@ -278,19 +291,44 @@ def run_domain(
     return score_domain(tuple(results))
 
 
-def build_scorecard(scores: Dict[str, Optional[float]], *, tolerance: float = 0.05) -> CompetenceScorecard:
+def build_scorecard(scores: Dict[str, Optional[float]], *, tolerance: float = 0.05) -> _Scorecard:
     """Assemble a scorecard + ratchet verdict from per-domain scores."""
+    import math
+
+    def _finite(value):
+        if isinstance(value, bool) or not isinstance(
+                value, (int, float)):
+            return None
+        try:
+            out = float(value)
+        except (OverflowError, ValueError):
+            return None
+        return out if math.isfinite(out) else None
+
+    _tol = _finite(tolerance)
+    if _tol is None or not 0.0 <= _tol <= 1.0:
+        raise ValueError("tolerance must be finite and in [0, 1]")
+    tolerance = _tol
+    for domain, score in scores.items():
+        if score is not None:
+            _score = _finite(score)
+            if _score is None or not 0.0 <= _score <= 1.0:
+                raise ValueError(
+                    f"score for {domain} must be in [0, 1]")
     ratchet = CompetenceRatchet(_BASELINE_PATH)
-    measured = {d: s for d, s in scores.items() if s is not None}
+    # Store the validated floats, never the caller's raw
+    # values (a bool/int shape must not reach the scorecard).
+    measured = {d: _finite(s) for d, s in scores.items()
+                if s is not None}
     verdict = ratchet.check(measured, tolerance=tolerance)
     domain_scores = tuple(
-        DomainScore(d, (scores[d] if scores[d] is not None else 0.0), scores[d] is not None)
+        DomainScore(d, measured.get(d, 0.0), d in measured)
         for d in ("browser", "desktop", "research", "coding", "long_horizon")
     )
     overall = (
         sum(measured.values()) / len(measured) if measured else 0.0
     )
-    return CompetenceScorecard(domain_scores=domain_scores, verdict=verdict, overall=overall)
+    return _Scorecard(domain_scores=domain_scores, verdict=verdict, overall=overall)
 
 
 def _build_model_router():
@@ -303,17 +341,12 @@ def _build_model_router():
         pass
     from friday.models.router import ModelRouter
     from friday.models.providers.nvidia_provider import NvidiaProvider
-    from friday.models.providers.groq_provider import GroqProvider
 
     router = ModelRouter()
     nvidia = NvidiaProvider()
-    groq = GroqProvider()
-    if nvidia.available:
+    if nvidia.available is True:
         router.register_provider(nvidia)
         print(f"[ok] NVIDIA: {len(nvidia.models)} models")
-    if groq.available:
-        router.register_provider(groq)
-        print(f"[ok] Groq: {len(groq.models)} models")
     if not router.get_available_providers():
         return None
     return router
@@ -391,7 +424,7 @@ def _maybe_start_browser():
 
 
 def main() -> int:
-    """Run the capability benchmarks and print a CompetenceScorecard.
+    """Run the capability benchmarks and print a scorecard.
 
     On a real machine (FRIDAY_DRY_RUN unset) with providers available, this
     executes real goals and scores them via the Evidence Law. In the sandbox /
@@ -417,13 +450,17 @@ def main() -> int:
     if not _is_dry_run():
         router = _build_model_router()
         if router is None:
-            print("\n[warn] No model providers available (set NVIDIA_API_KEY / GROQ_API_KEY).")
+            print("\n[warn] No model providers available (set NVIDIA_API_KEY).")
             print("       Cannot execute live benchmarks; nothing will be scored.\n")
         else:
             browser = _maybe_start_browser()
             execute = _real_execute_factory(router, browser_controller=browser)
 
-    timeout_s = _parse_timeout(default=180.0)
+    try:
+        timeout_s = _parse_timeout(default=180.0)
+    except ValueError as exc:
+        print(f"[abort] {exc}")
+        return 2
 
     # M23: the web-independence proof suite is a separate, explicitly-invoked run
     # that never perturbs the five-domain competence scorecard/ratchet.
@@ -458,13 +495,22 @@ def main() -> int:
     scorecard = build_scorecard(scores)
     print("\n" + scorecard.to_markdown())
 
-    if execute is not None:
-        measured = {d: s for d, s in scores.items() if s is not None}
-        if measured:
-            print("To record these as the new baseline, re-run with --record.")
-            if "--record" in sys.argv:
-                CompetenceRatchet(_BASELINE_PATH).record(measured)
-                print(f"[ok] Recorded baseline for {len(measured)} domain(s).")
+    measured = {d: s for d, s in scores.items() if s is not None}
+    if execute is not None and measured:
+        print("To record these as the new baseline, re-run with --record.")
+        if "--record" in sys.argv:
+            # Recording a partial/regressed run as the baseline
+            # would ratchet competence down while calling it proof.
+            if len(measured) != len(scores):
+                print("[abort] --record requires every domain "
+                      "measured in this run; not recording")
+                return 2
+            if scorecard.verdict.passed is not True:
+                print("[abort] ratchet verdict is not PASS; "
+                      "not recording a regressed baseline")
+                return 1
+            CompetenceRatchet(_BASELINE_PATH).record(measured)
+            print(f"[ok] Recorded baseline for {len(measured)} domain(s).")
 
     if browser is not None:
         try:
@@ -472,7 +518,9 @@ def main() -> int:
             print("[ok] Browser controller stopped.")
         except Exception:  # noqa: BLE001
             pass
-    return 0
+    if not measured or len(measured) != len(scores):
+        return 1  # unmeasured domains are not a pass
+    return 0 if scorecard.verdict.passed is True else 1
 
 
 if __name__ == "__main__":

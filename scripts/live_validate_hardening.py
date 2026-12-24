@@ -22,15 +22,21 @@ try:
 except Exception:
     pass
 
-os.environ["FRIDAY_DRY_RUN"] = "0"
+# Live run: FRIDAY_DRY_RUN=1 aborts in main(); never
+# silently override the operator safety setting.
 os.environ.setdefault("FRIDAY_SEARCH_ENGINE", "duckduckgo")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from dotenv import load_dotenv
-load_dotenv()
+from pathlib import Path as _Path
+load_dotenv(_Path(__file__).resolve().parents[1] / '.env')
 
 
 def main() -> int:
+    if ((os.environ.get("FRIDAY_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on") or (os.environ.get("JARVIS_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")):
+        print("[abort] FRIDAY_DRY_RUN=1: live script will not "
+              "override the safety setting")
+        return 2
     from friday.actions.chrome_launcher import ensure_chrome_debug, cdp_reachable
     from friday.actions.browser_controller import BrowserController
 
@@ -39,18 +45,18 @@ def main() -> int:
     print("=" * 70)
 
     # --- LAUNCH ---
-    if not cdp_reachable(9222):
+    if cdp_reachable(9222) is not True:
         launch = ensure_chrome_debug(port=9222, force_dedicated=True,
         explicit_dedicated_fallback=True)
         print(f"launch: ok={launch.ok} dedicated={launch.used_dedicated_profile}")
-        if not launch.ok:
+        if launch.ok is not True:
             print(f"[FAIL] CDP launch: {launch.error}")
             return 1
     else:
         print("CDP already reachable on 9222")
 
     ctrl = BrowserController(remote_debug_port=9222, require_real_chrome=True)
-    if not ctrl.start():
+    if ctrl.start() is not True:
         print(f"[FAIL] controller start: {ctrl.last_error}")
         return 1
     print(f"[OK] connected mode={ctrl.connection_mode}")
@@ -60,7 +66,7 @@ def main() -> int:
 
     def check(name, cond, detail=""):
         nonlocal passed, failed
-        if cond:
+        if cond is True:
             passed += 1
             print(f"  [PASS] {name} {detail}")
         else:
@@ -94,7 +100,8 @@ def main() -> int:
     tabs = ctrl.list_tabs()
     check("at least 1 tab", len(tabs) >= 1, f"({len(tabs)} tabs)")
     if tabs:
-        check("active flag present", any(t.get("active") for t in tabs))
+        check("active flag present",
+              any(t.get("active") is True for t in tabs))
         check("url populated", tabs[0].get("url", "").startswith("http"))
 
     # --- TEST 4: scroll ---
@@ -124,7 +131,7 @@ def main() -> int:
 
         router = ModelRouter()
         nv = NvidiaProvider()
-        if nv.available:
+        if nv.available is True:
             router.register_provider(nv)
             ctrl.navigate("https://en.wikipedia.org/wiki/Main_Page")
             time.sleep(1)
@@ -134,10 +141,11 @@ def main() -> int:
                     "programming language' and open it.")
             result = agent.run(goal, evidence=evidence)
             check("agent achieved or found python",
-                  result.achieved or "python" in (result.final_url or "").lower(),
+                  result.achieved is True,
                   f"steps={result.steps_taken} url={result.final_url}")
         else:
-            print("  [SKIP] NVIDIA provider not available (no API key)")
+            check("web-agent loop measured", False,
+                  "NVIDIA provider unavailable; not validated")
     except Exception as exc:
         check("web-agent no crash", False, str(exc))
 
@@ -164,12 +172,12 @@ def main() -> int:
     print("\n" + "=" * 70)
     total = passed + failed
     print(f"RESULTS: {passed}/{total} passed, {failed} failed")
-    if failed == 0:
+    if failed == 0 and total > 0:
         print("ALL HARDENING FEATURES VALIDATED ON REAL CHROME [OK]")
     else:
         print("SOME CHECKS FAILED - see above")
     print("=" * 70)
-    return 0 if failed == 0 else 1
+    return 0 if failed == 0 and total > 0 else 1
 
 
 if __name__ == "__main__":

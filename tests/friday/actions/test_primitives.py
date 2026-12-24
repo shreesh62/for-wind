@@ -8,11 +8,9 @@ returns canned ActionResults.
 Coverage:
 - click happy path / re-routing / total failure
 - type_text focus rules
-- press_hotkey dispatch
 - switch_window window_changed evidence
 - observe with empty WorldState
 - verify met / unmet conditions
-- wait_for success-before-timeout and timeout
 - generic timeout behaviour
 - metadata source + adapter name on success
 
@@ -256,30 +254,11 @@ class TestKeyboard:
         assert res.is_success
         assert a.typed_text == ["abc"]
 
-    def test_press_key_no_focus_fails(self):
-        a = FakeAdapter("desktop", 80)
-        P._resolver = AdapterResolver([a])
-        res = asyncio.run(P.press_key("Enter", make_world(browser=False)))
-        assert not res.is_success
-        assert res.error_category == "no_focus"
-
-    def test_press_key_with_browser_dispatches(self):
-        a = FakeAdapter("browser", 100)
-        P._resolver = AdapterResolver([a])
-        res = asyncio.run(P.press_key("Enter", make_world(browser=True)))
-        assert res.is_success
-        assert a.pressed_keys == ["Enter"]
-
-    def test_press_hotkey_requires_no_focus_and_dispatches_keys(self):
-        a = FakeAdapter("desktop_actions", 60)
-        P._resolver = AdapterResolver([a])
-        res = asyncio.run(P.press_hotkey(["ctrl", "s"], make_world(browser=False)))
-        assert res.is_success
-        assert a.hotkeys == [["ctrl", "s"]]
-
 
 # ---------------------------------------------------------------------------
-# scroll / drag
+# scroll (drag/press_key/press_hotkey/wait_for primitives
+# were retired dead defs in c96006b; adapter-level drag and
+# key dispatch stay covered in the adapter tests)
 # ---------------------------------------------------------------------------
 
 class TestPointerMisc:
@@ -289,23 +268,6 @@ class TestPointerMisc:
         res = asyncio.run(P.scroll("down", 3, make_world()))
         assert res.is_success
         assert "scroll" in a.calls
-
-    def test_drag_dispatches_through_source_adapter(self):
-        a = FakeAdapter("desktop", 80)
-        P._resolver = AdapterResolver([a])
-        res = asyncio.run(
-            P.drag(Target(text="A"), Target(text="B"), make_world())
-        )
-        assert res.is_success
-        assert "drag" in a.calls
-
-    def test_drag_uninitialized_returns_failure(self):
-        P._resolver = None
-        res = asyncio.run(
-            P.drag(Target(text="A"), Target(text="B"), make_world())
-        )
-        assert not res.is_success
-        assert res.error_category == "not_initialized"
 
 
 # ---------------------------------------------------------------------------
@@ -368,36 +330,6 @@ class TestVerify:
         assert not res.is_success
         assert res.error_category == "verification_failed"
         assert res.repair_hints
-
-
-# ---------------------------------------------------------------------------
-# wait_for
-# ---------------------------------------------------------------------------
-
-class TestWaitFor:
-    def test_wait_for_returns_success_when_condition_met(self):
-        from friday.perception.types import OCRRegion, BoundingBox
-
-        ws = (
-            WorldStateBuilder()
-            .add_ocr_regions(
-                [OCRRegion(text="Ready", bbox=BoundingBox(0, 0, 10, 10), confidence=0.9)]
-            )
-            .build()
-        )
-        res = asyncio.run(
-            P.wait_for("Ready", lambda: ws, timeout_ms=1000, poll_interval_ms=50)
-        )
-        assert res.is_success
-        assert res.evidence.text_appeared == "Ready"
-
-    def test_wait_for_times_out_when_condition_never_met(self):
-        ws = make_world(browser=True)
-        res = asyncio.run(
-            P.wait_for("never appears", lambda: ws, timeout_ms=200, poll_interval_ms=50)
-        )
-        assert res.status == ActionStatus.TIMEOUT
-        assert res.duration_ms >= 0
 
 
 # ---------------------------------------------------------------------------

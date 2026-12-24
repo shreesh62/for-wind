@@ -223,7 +223,12 @@ class TestActionMethods:
         assert isinstance(res, ActionResult)
         assert res.status == ActionStatus.SUCCESS
         assert res.action_type == "click"
-        assert res.evidence.state_changed is True
+        # No before/after measurement was taken: evidence
+        # honestly reports no measured state change, with
+        # the click landed and not to be retried.
+        assert res.evidence.state_changed is False
+        assert res.metadata["landed"] is True
+        assert res.metadata["do_not_retry"] is True
 
     def test_double_click_dispatches(self, fake_gui):
         adapter = VisionAdapter()

@@ -15,13 +15,19 @@ try:
 except Exception:
     pass
 
-os.environ["FRIDAY_DRY_RUN"] = "0"
+# Live run: FRIDAY_DRY_RUN=1 aborts in main(); never
+# silently override the operator safety setting.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from dotenv import load_dotenv
-load_dotenv()
+from pathlib import Path as _Path
+load_dotenv(_Path(__file__).resolve().parents[1] / '.env')
 
 
 def main():
+    if ((os.environ.get("FRIDAY_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on") or (os.environ.get("JARVIS_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")):
+        print("[abort] FRIDAY_DRY_RUN=1: live script will not "
+              "override the safety setting")
+        return 2
     from friday.actions.chrome_launcher import ensure_chrome_debug, cdp_reachable
     from friday.actions.browser_controller import BrowserController
 
@@ -58,12 +64,12 @@ def main():
     print(f"launch ok={result.ok} launched={result.launched} "
           f"dedicated={result.used_dedicated_profile}")
     print(f"user_data_dir={result.user_data_dir}")
-    if not result.ok:
+    if result.ok is not True:
         print(f"ERROR: {result.error}")
         return 1
 
     ctrl = BrowserController(remote_debug_port=9222, require_real_chrome=True)
-    if not ctrl.start():
+    if ctrl.start() is not True:
         print(f"controller FAIL: {ctrl.last_error}")
         return 1
     print(f"connected mode={ctrl.connection_mode}")
@@ -99,8 +105,11 @@ def main():
     print(f"scroll down: ok={sr.get('ok')} scrolled={sr.get('scrolled')}")
 
     print("\n" + "=" * 60)
-    ok = (snap.get("ok") and r.get("ok") and vs.get("width", 0) > 0
-          and len(tabs) >= 1)
+    ok = (snap.get("ok") is True and snap2.get("ok") is True
+          and r.get("ok") is True and sr.get("ok") is True
+          and isinstance(vs.get("width"), (int, float))
+          and not isinstance(vs.get("width"), bool)
+          and vs.get("width", 0) > 0 and len(tabs) >= 1)
     if ok:
         print("YOUR PROFILE WORKS WITH CDP - ALL FEATURES OPERATIONAL [OK]")
     else:
