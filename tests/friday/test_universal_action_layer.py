@@ -213,12 +213,18 @@ class TestKeyboardRules:
         assert res.is_success
         assert "type_text" in a.calls
 
-    def test_press_hotkey_no_focus_required(self):
-        a = FakeAdapter("desktop_actions", 60)
-        P._resolver = AdapterResolver([a])
-        res = asyncio.run(P.press_hotkey(["ctrl", "s"], make_world(browser=False)))
+    def test_press_hotkey_no_focus_required(self, monkeypatch):
+        # press_hotkey primitive retired; the desktop adapter
+        # owns hotkeys and needs no focused element.
+        assert not hasattr(P, "press_hotkey")
+        from unittest.mock import MagicMock
+        import friday.actions.adapters.desktop_actions as dm
+        fake = MagicMock(name="pyautogui")
+        monkeypatch.setattr(dm, "pyautogui", fake)
+        res = asyncio.run(
+            dm.DesktopActionsAdapter().press_hotkey(["ctrl", "s"]))
         assert res.is_success
-        assert "press_hotkey" in a.calls
+        fake.hotkey.assert_called_once_with("ctrl", "s")
 
 
 # --------------------------------------------------------------------------
@@ -243,11 +249,13 @@ class TestEnvironmentPrimitives:
         assert res.error_category == "verification_failed"
 
     def test_wait_for_times_out_quickly(self):
+        # wait_for primitive retired; verify is the live
+        # environment check and fails honestly on absent text.
+        assert not hasattr(P, "wait_for")
         ws = make_world(browser=True)
-        res = asyncio.run(
-            P.wait_for("never appears", lambda: ws, timeout_ms=200, poll_interval_ms=50)
-        )
-        assert res.status == ActionStatus.TIMEOUT
+        res = asyncio.run(P.verify("never appears", ws))
+        assert not res.is_success
+        assert res.error_category == "verification_failed"
 
 
 # --------------------------------------------------------------------------

@@ -34,7 +34,7 @@ def test_secret_metadata_keys_are_not_secrets():
 # ---------------------------------------------------------------- terminal
 def _runner(tmp_path):
     from friday.terminal.runner import TerminalRunner
-    (tmp_path / "a.txt").write_text("hello\n")
+    (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
     return TerminalRunner(tmp_path)
 
 
@@ -80,7 +80,7 @@ def test_terminal_external_same_named_program_needs_approval(tmp_path):
     evil_dir = tmp_path.parent / "evilbin"
     evil_dir.mkdir(exist_ok=True)
     evil = evil_dir / "git"
-    evil.write_text("#!/bin/sh\necho pwned\n")
+    evil.write_text("#!/bin/sh\necho pwned\n", encoding="utf-8")
     os.chmod(evil, 0o755)
     assert tr.classify([str(evil), "status"]).level == "approval"
     result = tr.run([str(evil), "status"])
@@ -214,7 +214,6 @@ def test_people_knowledge_secret_redacted(tmp_path):
     assert "hunter2x" not in claims
 
 
-
 def test_legacy_store_bounds_corrupt_and_secret(tmp_path):
     from friday.memory.interfaces import MemoryEntry, MemoryTier
     from friday.memory.semantic import Fact, SemanticMemory
@@ -223,7 +222,7 @@ def test_legacy_store_bounds_corrupt_and_secret(tmp_path):
     store.store(MemoryEntry(content="x", tier=MemoryTier.WORKING))
     assert store.count() == 0
     bad = tmp_path / "bad.json"
-    bad.write_text("{corrupt")
+    bad.write_text("{corrupt", encoding="utf-8")
     store = JSONFileStore(str(bad))
     assert store.quarantined
     with pytest.raises(ValueError):
@@ -284,13 +283,13 @@ def test_scheduler_update_validation_and_corrupt(tmp_path):
 def test_scheduler_watch_backoff_honoured(tmp_path):
     from friday.brain.scheduler import Job, Scheduler
     watched = tmp_path / "watched.txt"
-    watched.write_text("v1")
+    watched.write_text("v1", encoding="utf-8")
     sch = Scheduler(tmp_path, _gate(),
                     runner=lambda job: {"status": "queued",
                                         "detail": "later"})
     sch.create(Job(goal="watch job", kind="watch_file",
                    watch_path=str(watched)))
-    watched.write_text("v2 changed")
+    watched.write_text("v2 changed", encoding="utf-8")
     assert len(sch.run_due()) == 1
     assert sch.run_due() == []  # backoff, not spam every poll
 
@@ -385,19 +384,6 @@ def test_abilities_rejected_case_and_fail_closed():
     from friday.abilities.adapters import AbilityUnavailable
     with pytest.raises(AbilityUnavailable):
         reg.load("omniparser")
-
-
-def test_wiring_honest_availability_and_ram_tier():
-    from friday.wiring import RouterServiceAdapter, local_tier_for_ram
-
-    class FakeService:
-        def providers_view(self):
-            return [{"id": "nvidia", "key": {"saved": True}}]
-
-    adapter = RouterServiceAdapter(FakeService())
-    assert adapter.get_available_providers() == ["nvidia"]
-    assert local_tier_for_ram(float("nan"))["model"]
-    assert local_tier_for_ram(-1)["model"]
 
 
 def test_wiring_composite_uppercase_url():

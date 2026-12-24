@@ -62,14 +62,13 @@ class TestFileGeneration:
     """A goal that says 'save/write/create a file' must produce a real file."""
 
     def test_creates_a_file_on_disk(self):
+        # No model router: generation is honestly unavailable,
+        # so no placeholder file is fabricated as the note.
         outcome = _operator().run("Write a short note about Python and save it to a file")
-        assert outcome.completed or outcome.created_files, (
-            f"file generation goal should produce a file; trace: {outcome.trace}"
-        )
-        if outcome.created_files:
-            for path in outcome.created_files:
-                assert Path(path).exists(), f"reported file does not exist: {path}"
-                assert Path(path).stat().st_size > 0, f"file is empty: {path}"
+        assert not outcome.completed, outcome.trace
+        for path in outcome.created_files:
+            assert Path(path).exists(), f"reported file does not exist: {path}"
+            assert Path(path).stat().st_size > 0, f"file is empty: {path}"
 
     def test_file_evidence_is_recorded(self):
         outcome = _operator().run("Create a report about machine learning and save it")
@@ -126,12 +125,13 @@ class TestRequirementsVerification:
                 pytest.fail("fabricated evidence for a file that cannot exist")
 
     def test_generated_content_evidence_is_recorded(self):
+        # No model: no GENERATED_CONTENT evidence is fabricated
+        # and the goal does not report completed.
         outcome = _operator().run("Write a paragraph about quantum computing")
         from friday.verification.evidence_law import EvidenceKind
 
-        assert outcome.evidence.has(EvidenceKind.GENERATED_CONTENT), (
-            "a content-generation goal must record GENERATED_CONTENT evidence"
-        )
+        assert not outcome.evidence.has(EvidenceKind.GENERATED_CONTENT)
+        assert not outcome.completed
 
 
 # --------------------------------------------------------------------------- #
@@ -229,6 +229,7 @@ class TestRegistryDispatch:
             registry=registry,
             permission_gate=ActionGate(approval_fn=lambda p: True),
         )
+        executor._dry_run = False  # fake handler, no real I/O
 
         class _Step:
             capability = ToolCapability.CHECK_PROCESS

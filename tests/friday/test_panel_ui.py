@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-HTML = (ROOT / "friday/ui/panel.html").read_text()
+HTML = (ROOT / "friday/ui/panel.html").read_text(encoding="utf-8")
 
 
 def test_no_raw_json_dumped_into_panel():
@@ -25,7 +25,7 @@ def test_no_raw_json_dumped_into_panel():
 def test_safety_and_voice_are_human_readable_summaries():
     assert "function wiringSummary" in HTML
     assert "function voiceSummary" in HTML
-    for label in ("Kill switch", "Laptop control", "Providers with keys",
+    for label in ("Kill switch", "Laptop control", "Chat providers",
                   "Local models", "Cloud queue", "Heartbeat",
                   "Wake word", "Speech to text",
                   "Voice is not ready yet"):

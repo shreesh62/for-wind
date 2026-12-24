@@ -64,14 +64,23 @@ def test_generate_then_create_file_flow(tmp_path):
     from friday.actions.file_tool import FileTool
     from friday.tools.registry import ToolCapability
 
-    ex = GoalExecutor(model_router=None, file_tool=FileTool(output_dir=str(tmp_path)))
+    class FakeRouter:
+        async def complete(self, prompt, **kwargs):
+            assert "Jazz originated" in prompt
+            from friday.models.router import ModelResponse
+            return ModelResponse(
+                text="SYNTHESIZED JAZZ SUMMARY",
+                model_used="m", provider="p")
+
+    ex = GoalExecutor(model_router=FakeRouter(),
+                      file_tool=FileTool(output_dir=str(tmp_path)))
     ctx = ExecutionContext(goal="research jazz and save a document summarizing it")
     ctx.add_info("Jazz originated in New Orleans in the late 19th century.")
 
-    # Synthesize: content derives from the gathered info (no-router path).
+    # Synthesize: model content, not a copy of gathered info.
+    # (No router = honest unavailable, never fabricated.)
     ex._dispatch_generate("summarize the topic", ToolCapability.GENERATE_TEXT, ctx)
-    assert ctx.generated_content
-    assert ctx.generated_content == ctx.combined_info
+    assert ctx.generated_content == "SYNTHESIZED JAZZ SUMMARY"
     assert ctx.evidence.of_kind(EvidenceKind.GENERATED_CONTENT)
 
     # Save: the file receives the synthesized content, and a FILE_ARTIFACT is recorded.

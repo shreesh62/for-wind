@@ -19,7 +19,6 @@ import os
 os.environ["FRIDAY_DRY_RUN"] = "1"  # force dry-run for the whole module
 
 import tempfile
-import types
 from unittest.mock import MagicMock
 
 import pytest
@@ -84,13 +83,15 @@ def test_generate_text_produces_content_and_evidence():
     router = MagicMock()
     router.complete = MagicMock()
     # _generate uses the model router via an async path; stub it to a known value.
-    ex = _executor(model_router=None)  # no router → deterministic fallback content
+    ex = _executor(model_router=None)  # no router → honest unavailable
     ctx = ExecutionContext(goal="write about cats")
     out = ex._execute_step(_step(ToolCapability.GENERATE_TEXT, "cats"), ctx)
-    assert out.startswith("Generated ")
-    assert ctx.generated_content  # content was stored
+    # No model means no fabricated content and no generated-content
+    # evidence (audit blind11c).
+    assert out.startswith("[Generation unavailable")
+    assert not ctx.generated_content
     from friday.verification.evidence_law import EvidenceKind
-    assert ctx.evidence.has(EvidenceKind.GENERATED_CONTENT)
+    assert not ctx.evidence.has(EvidenceKind.GENERATED_CONTENT)
 
 
 def test_create_file_writes_real_file(tmp_dir):
@@ -130,7 +131,9 @@ def test_verify_result_returns_check_message():
     ex = _executor()
     ctx = ExecutionContext(goal="v")
     out = ex._execute_step(_step(ToolCapability.VERIFY_RESULT, "x"), ctx)
-    assert out == "Intermediate check passed"
+    assert out.startswith("Intermediate check:")
+    assert "passed" not in out  # no check ran, never claim pass
+    assert "not verified" in out
 
 
 def test_unknown_capability_falls_through_to_description():
@@ -139,7 +142,8 @@ def test_unknown_capability_falls_through_to_description():
     # SCROLL is a real ToolCapability with no dedicated branch → fallback path.
     step = _step(ToolCapability.SCROLL, "x", description="scrolling step")
     out = ex._execute_step(step, ctx)
-    assert out == "Executed: scrolling step"
+    assert out.startswith("Not executed:")
+    assert "scrolling step" in out
 
 
 def test_navigate_without_url_or_browser_launches_app(tmp_dir, monkeypatch):
@@ -147,7 +151,6 @@ def test_navigate_without_url_or_browser_launches_app(tmp_dir, monkeypatch):
     # real navigate branch with a bare app name (no URL, no browser) → SystemActions.
     ex = _executor(tmp_dir=tmp_dir)
     ex._dry_run = False  # exercise the real branch deterministically
-    launched = {}
 
     class FakeResult:
         is_success = True

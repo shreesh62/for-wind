@@ -130,10 +130,10 @@ class TestSystemActionsFiles:
         mock_startfile.assert_called_once()
 
     def test_focus_window_not_found(self):
-        # create=True: getWindowsWithTitle is Windows-only in
-        # pyautogui; the attribute does not exist on Linux.
-        with patch("pyautogui.getWindowsWithTitle", return_value=[],
-                   create=True):
+        # Patch the lazy proxy in-place: importing real pyautogui
+        # crashes headless Linux (KeyError: 'DISPLAY').
+        with patch("friday.actions.system.pyautogui") as gui:
+            gui.getWindowsWithTitle.return_value = []
             result = self.actions.focus_window("NonexistentApp")
             assert result.is_success is False
             assert result.error_category == "window_not_found"
@@ -143,8 +143,24 @@ class TestSystemActionsFiles:
         mock_window = MagicMock()
         mock_window.title = "Notepad"
         mock_window.isMinimized = False
-        with patch("pyautogui.getWindowsWithTitle",
-                   return_value=[mock_window], create=True):
+        with patch("friday.actions.system.pyautogui") as gui:
+            gui.getWindowsWithTitle.return_value = [mock_window]
             result = self.actions.focus_window("Notepad")
             assert result.is_success is True
-            assert result.evidence.window_changed is True
+            assert result.evidence.window_changed is False
+            assert result.metadata.get("unknown_notes")
+
+
+    def test_focus_window_activation_failure_not_success(self):
+        # Found is not focused: activate() raising must not
+        # claim window_changed (full-gate audit 2026-12-21).
+        mock_window = MagicMock()
+        mock_window.title = "Notepad"
+        mock_window.isMinimized = False
+        mock_window.activate.side_effect = RuntimeError("denied")
+        with patch("friday.actions.system.pyautogui") as gui:
+            gui.getWindowsWithTitle.return_value = [mock_window]
+            result = self.actions.focus_window("Notepad")
+            assert result.is_success is False
+            assert result.error_category == "activation_failed"
+            assert result.evidence.window_changed is False

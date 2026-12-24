@@ -53,8 +53,10 @@ def test_property_10_verification_status_contradicted_iff_rule(
     contradicting: List[str],
     current: VerificationStatus,
 ):
-    """Property 10: derived status is CONTRADICTED iff contradicting is non-empty
-    AND supporting is empty.
+    """Property 10: derived status is CONTRADICTED iff contradicting is
+    non-empty AND no *uncontradicted* supporting id exists (an id on
+    both sides cancels itself: evidence that contradicts itself
+    cannot verify).
 
     Universally quantified over random supporting / contradicting id lists and the
     current status. The 'if' direction holds unconditionally; the 'only if'
@@ -64,9 +66,11 @@ def test_property_10_verification_status_contradicted_iff_rule(
     Validates: Requirements 3.6
     """
     result = derive_verification_status(supporting, contradicting, current)
+    uncontradicted = [v for v in supporting if v not in set(contradicting)]
 
-    if contradicting and not supporting:
-        # Contradiction with no corroboration always derives CONTRADICTED.
+    if contradicting and not uncontradicted:
+        # Contradiction with no uncontradicted corroboration
+        # always derives CONTRADICTED.
         assert result == VerificationStatus.CONTRADICTED
     else:
         # Otherwise the result is CONTRADICTED only if it already was.
@@ -81,19 +85,22 @@ def test_property_10_supporting_promotes_unverified_to_verified(
     supporting: List[str],
     contradicting: List[str],
 ):
-    """Property 10: adding a supporting observation to a previously UNVERIFIED
-    belief yields VERIFIED.
+    """Property 10: adding supporting observation to a previously UNVERIFIED
+    belief yields VERIFIED only when some support is uncontradicted.
 
-    For any non-empty supporting list and any contradicting list, deriving from an
-    UNVERIFIED state promotes the belief to VERIFIED (independent support confirms
-    it; the CONTRADICTED branch cannot fire because supporting is non-empty).
+    Support that is itself contradicted (same id on both sides)
+    derives CONTRADICTED instead of verifying.
 
     Validates: Requirements 3.3
     """
     result = derive_verification_status(
         supporting, contradicting, VerificationStatus.UNVERIFIED
     )
-    assert result == VerificationStatus.VERIFIED
+    uncontradicted = [v for v in supporting if v not in set(contradicting)]
+    if uncontradicted:
+        assert result == VerificationStatus.VERIFIED
+    else:
+        assert result == VerificationStatus.CONTRADICTED
 
 
 # --------------------------------------------------------------------------- #
@@ -228,9 +235,16 @@ def test_property_11_add_supporting_observation_mirrors_and_updates_status(
     # (Req 3.9) The id is mirrored into BOTH provenance and legacy supporting lists.
     assert observation_id in result.provenance.supporting_observations
     assert observation_id in result.supporting_evidence
-    # Append semantics: exactly the original plus the new id, in order.
-    assert result.provenance.supporting_observations == orig_supporting + [observation_id]
-    assert result.supporting_evidence == orig_legacy_supporting + [observation_id]
+    # Append semantics with dedupe: cleaned (deduped, order-kept)
+    # original plus the new id only when not already present --
+    # one observation never counts repeatedly.
+    def _deduped(values):
+        return list(dict.fromkeys(values))
+    _expected = _deduped(orig_supporting)
+    if observation_id not in _expected:
+        _expected = _expected + [observation_id]
+    assert result.provenance.supporting_observations == _expected
+    assert result.supporting_evidence == _expected
     # The contradicting side is carried through unchanged.
     assert result.provenance.contradicting_observations == orig_contradicting
 
@@ -242,10 +256,16 @@ def test_property_11_add_supporting_observation_mirrors_and_updates_status(
     )
     assert result.provenance.verification_status == expected_status
 
-    # Support on an UNVERIFIED belief promotes it to VERIFIED (supporting is now
-    # non-empty, so the CONTRADICTED branch cannot fire).
+    # Support on an UNVERIFIED belief promotes it to VERIFIED only
+    # when some support is uncontradicted.
     if orig_status == VerificationStatus.UNVERIFIED:
-        assert result.provenance.verification_status == VerificationStatus.VERIFIED
+        _uncontradicted = [
+            v for v in result.provenance.supporting_observations
+            if v not in set(
+                result.provenance.contradicting_observations)]
+        assert result.provenance.verification_status == (
+            VerificationStatus.VERIFIED if _uncontradicted
+            else VerificationStatus.CONTRADICTED)
 
 
 @settings(max_examples=100)
@@ -278,8 +298,11 @@ def test_property_11_add_contradicting_observation_mirrors_and_updates_status(
     # (Req 3.4/3.9) The id is mirrored into BOTH provenance and legacy contradicting lists.
     assert observation_id in result.provenance.contradicting_observations
     assert observation_id in result.contradicting_evidence
-    assert result.provenance.contradicting_observations == orig_contradicting + [observation_id]
-    assert result.contradicting_evidence == orig_legacy_contradicting + [observation_id]
+    _expected_contra = list(dict.fromkeys(orig_contradicting))
+    if observation_id not in _expected_contra:
+        _expected_contra = _expected_contra + [observation_id]
+    assert result.provenance.contradicting_observations == _expected_contra
+    assert result.contradicting_evidence == _expected_contra
     # The supporting side is carried through unchanged.
     assert result.provenance.supporting_observations == orig_supporting
 

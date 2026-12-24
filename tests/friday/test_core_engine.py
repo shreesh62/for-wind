@@ -116,14 +116,14 @@ class TestFridayEngine:
         config = EngineConfig(max_repair_attempts=3, allow_unverified_success=False)
         engine = FridayEngine(config=config)
 
-        # First two perceives show no change, third shows change
-        call_count = [0]
+        # No change until the action has run twice (sleeps13:
+        # after-perception polls within an attempt, so key the
+        # change on action executions, not perceive calls).
+        action_count = [0]
         def mock_perceive():
-            call_count[0] += 1
-            if call_count[0] <= 4:  # before+after for first 2 attempts
+            if action_count[0] < 2:
                 return _make_state(screenshot_hash="same")
-            else:
-                return _make_state(screenshot_hash="changed", url="https://new.com")
+            return _make_state(screenshot_hash="changed", url="https://new.com")
 
         engine.perceive = mock_perceive
 
@@ -131,8 +131,12 @@ class TestFridayEngine:
         def mock_repair(result):
             repair_calls[0] += 1
 
+        def mock_action():
+            action_count[0] += 1
+            return "click"
+
         result = engine.execute_with_repair(
-            action_fn=lambda: "click",
+            action_fn=mock_action,
             action_type="navigate",
             target="new page",
             repair_fn=mock_repair,
@@ -142,19 +146,20 @@ class TestFridayEngine:
         assert repair_calls[0] >= 1
 
     def test_execute_without_perception(self):
-        """Engine returns success without perception when unavailable."""
+        """Blind execution is refused: perception failure
+        before acting means the action never runs."""
         engine = FridayEngine()
         engine.perceive = lambda: (_ for _ in ()).throw(Exception("No perception"))
-
+        ran = []
         result = engine.execute_verified(
-            action_fn=lambda: "done",
+            action_fn=lambda: ran.append(True),
             action_type="click",
             target="button",
         )
-
-        # Without perception, returns unverified success (legacy fallback)
-        assert result.is_success is True
-        assert result.verified is False
+        assert ran == []
+        assert result.is_success is False
+        assert result.needs_repair is True
+        assert result.metadata["executed"] is False
 
     def test_execute_skip_perception(self):
         """Engine can skip perception for testing."""
@@ -168,7 +173,8 @@ class TestFridayEngine:
         )
 
         assert result.is_success is True
-        assert "perception unavailable" in result.message
+        assert result.verified is False
+        assert "unverified" in result.message
 
     def test_action_timing(self):
         """Engine records action timing."""

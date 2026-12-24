@@ -160,6 +160,9 @@ class FakeTTS:
 
 def _pipeline(profile=None, **kw):
     profile = profile or Profile(user_name="T")
+    if profile.level("voice_listening").value == 0 and \
+            "voice_listening" not in profile.toggle_levels:
+        profile.set_enabled("voice_listening", True)
     played = []
     pipe = VoicePipeline(profile, wake=FakeWake(), vad=FakeVAD(),
                          stt=FakeSTT(), tts=FakeTTS(),

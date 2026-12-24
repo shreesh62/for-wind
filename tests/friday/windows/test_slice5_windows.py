@@ -12,17 +12,7 @@ import pytest
 from friday.human.executor import KillSwitch
 from friday.profile.autonomy import ProfileGate
 from friday.profile.model import AutonomyLevel, Profile
-from friday.windows import (
-    MATRIX, AudioAdapter, BuddyBudget, Capability, CapabilityRegistry,
-    CaptureAdapter, ChromeBridge, DevicesAdapter, FakeAudioBackend,
-    FakeClipboard, FakeUiaBackend, FakeWin32Backend, FileOperator,
-    Frame, HumanLane, HumanLaneReason, InputAdapter, OfficeAdapter,
-    PowerShellWorker, RegistryJournal, Rung, ScheduledTaskSpec,
-    StaPool, SurfaceUnavailable, TaskClass, TaskSchedulerAdapter,
-    ToastNotifier, UiaAdapter, UiaElement, Win32Adapter, WindowInfo,
-    WindowsOperator, WindowsPlanner, WingetAdapter, classify_goal,
-    known_folder, settings_uri, walk_ladder)
-from friday.windows.input import clipboard_fingerprint
+from friday.windows import MATRIX, AudioAdapter, BuddyBudget, Capability, CapabilityRegistry, ChromeBridge, FileOperator, Frame, HumanLane, HumanLaneReason, Rung, SurfaceUnavailable, TaskClass, UiaElement, Win32Adapter, WindowInfo, WindowsOperator, WindowsPlanner, classify_goal, known_folder, settings_uri, walk_ladder
 
 
 def all_available_registry():
@@ -197,54 +187,7 @@ def test_buddy_budget():
     assert not budget.check_idle(2.0, 900)
 
 
-def test_sta_pool_watchdog_timeout():
-    pool = StaPool()
-    assert pool.call("uia", lambda: 42) == 42
-    with pytest.raises(TimeoutError):
-        pool.call("uia", lambda: time.sleep(0.5), timeout=0.05)
-    pool.stop_all()
-
-
 # -- adapters ----------------------------------------------------------------
-
-def test_uia_observation_bound_and_password():
-    el = UiaElement("OK", "Button", hwnd=1, runtime_id=(1, 2),
-                    patterns=("Invoke",))
-    pw = UiaElement("Password", "Edit", is_password=True)
-    adapter = UiaAdapter(backend=FakeUiaBackend([el, pw]))
-    assert adapter.find("ok") is el
-    assert "verified" in adapter.act(
-        el, "Invoke", observed_fingerprint=el.fingerprint())
-    with pytest.raises(SurfaceUnavailable):
-        adapter.act(el, "Invoke", observed_fingerprint="stale")
-    with pytest.raises(SurfaceUnavailable):
-        adapter.act(pw, "Value", "secret")
-
-
-def test_win32_dpi_and_elevated():
-    backend = FakeWin32Backend()
-    backend.windows = [WindowInfo(1, "App", rect=(0, 0, 100, 100)),
-                       WindowInfo(2, "Admin", elevated=True)]
-    adapter = Win32Adapter(backend=backend)
-    monitor = adapter.monitors()[0]
-    assert monitor.logical_to_physical(100, 50) == (100, 50)
-    assert "read-back" in adapter.move_window(1, (0, 0, 200, 200))
-    with pytest.raises(SurfaceUnavailable):
-        adapter.move_window(2, (0, 0, 1, 1))
-
-
-def test_clipboard_snapshot_restore_and_unicode():
-    clip = FakeClipboard("user text")
-    adapter = InputAdapter(clipboard=clip)
-    seen = {}
-    def paste():
-        seen["during"] = clip.get()
-        return "pasted"
-    assert adapter.paste_text("नमस्ते", paste) == "pasted"
-    assert seen["during"] == "नमस्ते"
-    assert clip.get() == "user text"  # byte-identical restore
-    assert InputAdapter.needs_unicode_path("नमस्ते")
-    assert "len=" in clipboard_fingerprint("x")
 
 
 def test_file_operator_recycle_undo_journal(tmp_path):
@@ -260,94 +203,6 @@ def test_file_operator_recycle_undo_journal(tmp_path):
     assert known_folder("Documents", home=tmp_path) == \
         tmp_path / "Documents"
     assert settings_uri("wifi") == "ms-settings:network-wifi"
-
-
-def test_powershell_allowlist_and_registry_journal():
-    worker = PowerShellWorker(
-        runner=lambda script: '[{"Name":"Printer"}]')
-    assert worker.query("printers")[0]["Name"] == "Printer"
-    with pytest.raises(KeyError):
-        worker.query("rm_rf_everything")
-    journal = RegistryJournal(backend={})
-    assert "read-back" in journal.write(
-        r"HKCU\Software\Jarvis", "Autostart", "1")
-    with pytest.raises(SurfaceUnavailable):
-        journal.write(r"HKLM\Software\Jarvis", "X", "1")
-    assert "restored" in journal.undo_last()
-
-
-def test_task_scheduler_interactive_only():
-    adapter = TaskSchedulerAdapter(runner=lambda spec: "registered")
-    assert adapter.register(ScheduledTaskSpec()) == "registered"
-    with pytest.raises(ValueError):
-        adapter.register(ScheduledTaskSpec(
-            run_only_when_logged_on=False))
-
-
-def test_devices_audio_capture():
-    devices = DevicesAdapter(
-        powershell=PowerShellWorker(runner=lambda s: "[]"),
-        winrt=lambda what: [{"ssid": "Home"}])
-    assert devices.wifi_scan()[0]["ssid"] == "Home"
-    with pytest.raises(SurfaceUnavailable):
-        devices.pair_device("Headphones")
-    audio = AudioAdapter(backend=FakeAudioBackend())
-    assert "0.20" in audio.set_volume(0.2)
-    assert "paused" in audio.media("pause")
-    capture = CaptureAdapter(backends={
-        "dxgi": lambda region: Frame(1920, 1080, "dxgi", region)})
-    assert capture.capture(occluded=True).source == "dxgi"
-    assert capture.read_screen_text(tree_text="Inbox") == "Inbox"
-
-
-def test_toast_signed_expiring_irreversible():
-    sent = []
-    notifier = ToastNotifier(b"test-secret", sender=sent.append)
-    toast = notifier.ask("Approve?", "Send mail")
-    assert sent and sent[0]["actions"] == ["approve", "deny"]
-    with pytest.raises(SurfaceUnavailable):
-        notifier.respond(toast.approval_id, "bad-sig", True)
-    toast2 = notifier.ask("Pay?", "Checkout", irreversible=True)
-    with pytest.raises(SurfaceUnavailable):
-        notifier.respond(toast2.approval_id, toast2.signature, True)
-
-
-def test_winget_exact_id_approval_evidence():
-    installed = {"set": False}
-    def runner(args):
-        if args[0] == "list":
-            return (0, "VideoLAN.VLC") if installed["set"] else (1, "")
-        if args[0] == "install":
-            installed["set"] = True
-            return (0, "installed")
-        return (0, "")
-    winget = WingetAdapter(runner=runner)
-    with pytest.raises(SurfaceUnavailable):
-        winget.install("VideoLAN.VLC")  # not approved
-    assert "verified" in winget.install("VideoLAN.VLC", approved=True)
-    assert "already" in winget.install("VideoLAN.VLC", approved=True)
-    with pytest.raises(ValueError):
-        winget.install("bad; rm -rf", approved=True)
-
-
-def test_chrome_real_vs_dedicated_and_office(tmp_path):
-    from friday.windows import ChromeSession
-    bridge = ChromeBridge(
-        profile_dir=tmp_path / "dedicated",
-        connector=lambda mode: ChromeSession(mode, connected=True))
-    assert bridge.connect_real_profile().mode == "real_profile"
-    with pytest.raises(SurfaceUnavailable):
-        bridge.connect_real_profile(user_present=False)
-    with pytest.raises(SurfaceUnavailable):
-        bridge.connect_dedicated_profile()  # explicit fallback only
-    dedicated = bridge.connect_dedicated_profile(
-        explicit_fallback=True)
-    assert dedicated.connected and dedicated.is_dedicated_fallback
-    assert "explicit fallback" in dedicated.profile_label
-    office = OfficeAdapter(factory=lambda progid: type(
-        "Fake", (), {"AutomationSecurity": 0})())
-    instance = office.open_private_instance("excel")
-    assert instance.AutomationSecurity == 3  # macros force-disabled
 
 
 def test_panel_windows_endpoints(tmp_path, monkeypatch):

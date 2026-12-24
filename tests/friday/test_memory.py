@@ -10,7 +10,6 @@ from friday.memory.stores import JSONFileStore
 from friday.memory.working import WorkingMemory, ActiveGoal
 from friday.memory.episodic import EpisodicMemory, Episode
 from friday.memory.procedural import ProceduralMemory, ActionPattern, RepairOutcome
-from friday.memory.controller import FridayMemory
 
 
 @pytest.fixture
@@ -214,50 +213,3 @@ class TestProceduralMemory:
         assert stats["total_patterns"] >= 1
 
 
-class TestFridayMemory:
-    """Test the unified memory controller."""
-
-    def test_record_turn(self, tmp_dir):
-        mem = FridayMemory(data_dir=tmp_dir)
-        mem.record_turn("Hello", "Hi there!", mode="jarvis")
-
-        assert mem.working.turn_count == 1
-        assert mem.episodic.total_episodes == 1
-
-    def test_get_context(self, tmp_dir):
-        mem = FridayMemory(data_dir=tmp_dir)
-        mem.record_turn("Open Chrome", "Done.", mode="friday", action_success=True)
-
-        ctx = mem.get_context("chrome")
-        assert ctx.working_context != ""
-        assert len(ctx.relevant_episodes) >= 1
-
-    def test_goal_lifecycle(self, tmp_dir):
-        mem = FridayMemory(data_dir=tmp_dir)
-        mem.set_active_goal("Research laptops", steps=5)
-        assert mem.working.active_goal is not None
-
-        mem.update_goal_progress(3)
-        assert mem.working.active_goal.steps_completed == 3
-
-        mem.complete_goal()
-        assert mem.working.active_goal is None
-
-    def test_statistics(self, tmp_dir):
-        mem = FridayMemory(data_dir=tmp_dir)
-        mem.record_turn("test", "ok")
-
-        stats = mem.get_statistics()
-        assert "working" in stats
-        assert "episodic" in stats
-        assert "procedural" in stats
-
-    def test_reset_session(self, tmp_dir):
-        mem = FridayMemory(data_dir=tmp_dir)
-        mem.record_turn("hello", "hi")
-        mem.set_active_goal("goal")
-
-        mem.reset_session()
-        assert mem.working.turn_count == 0
-        # Episodic persists across sessions
-        assert mem.episodic.total_episodes == 1

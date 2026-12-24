@@ -180,7 +180,7 @@ def test_chromium_executable_refused(tmp_path, monkeypatch):
     assert is_real_chrome_executable(
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     fake = tmp_path / "chromium"
-    fake.write_text("x")
+    fake.write_text("x", encoding="utf-8")
     monkeypatch.setenv("JARVIS_CHROME_EXE", str(fake))
     assert find_chrome_executable() is None
 
@@ -188,7 +188,7 @@ def test_chromium_executable_refused(tmp_path, monkeypatch):
 def test_launch_args_and_playwright_kwargs_real_chrome(udd, tmp_path):
     sel = make_selection("selected", "Work", user_data_dir=str(udd))
     chrome = tmp_path / "chrome"
-    chrome.write_text("x")
+    chrome.write_text("x", encoding="utf-8")
     args = real_chrome_launch_args(str(chrome), sel,
                                    debugging_port=9222)
     assert f"--user-data-dir={udd}" in args
@@ -242,7 +242,7 @@ def test_verify_cdp_endpoint_must_be_real_chrome():
 
 def test_launcher_autoconnect_and_refusals(udd, monkeypatch):
     from friday.actions import chrome_launcher as launcher
-    (udd / "DevToolsActivePort").write_text("9333\n/devtools/x\n")
+    (udd / "DevToolsActivePort").write_text("9333\n/devtools/x\n", encoding="utf-8")
     monkeypatch.setattr(launcher, "cdp_reachable",
                         lambda port, **k: port == 9333)
     result = launcher.ensure_chrome_debug(
@@ -311,10 +311,10 @@ def test_browser_controller_never_fresh_chromium():
     assert controller._require_real_chrome is True
     assert controller.connection_mode is None
     assert not controller.is_real_chrome_profile
-    src = (ROOT / "friday/actions/browser_controller.py").read_text()
+    src = (ROOT / "friday/actions/browser_controller.py").read_text(encoding="utf-8")
     assert ".chromium.launch(" not in src
     assert 'channel="chrome"' in (
-        ROOT / "friday/actions/chrome_profiles.py").read_text()
+        ROOT / "friday/actions/chrome_profiles.py").read_text(encoding="utf-8")
 
 
 def test_product_code_has_no_chromium_launch():
@@ -365,14 +365,14 @@ def test_panel_selector_persists_to_profile_toml(
         assert dedicated.status_code == 200
         assert dedicated.json()["selection"]["label"] == \
             DEDICATED_LABEL
-    toml = (panel.profile_dir / "profile.toml").read_text()
+    toml = (panel.profile_dir / "profile.toml").read_text(encoding="utf-8")
     assert "browser.chrome_profile_mode" in toml
     assert "dedicated_fallback" in toml
     assert "browser.allow_dedicated_fallback" in toml
 
 
 def test_panel_html_has_selector_with_dedicated_label():
-    html = (ROOT / "friday/ui/panel.html").read_text()
+    html = (ROOT / "friday/ui/panel.html").read_text(encoding="utf-8")
     assert "Chrome profile (real Chrome only)" in html
     assert 'id="chromeProfileSelect"' in html
     assert "/api/panel/chrome-profiles" in html
@@ -406,7 +406,7 @@ def test_conversation_set_status_and_dedicated_confirm(
     assert "Personal" in out["answer"]
     assert panel.profile.settings[
         "browser.chrome_profile_directory"] == "Default"
-    toml = (panel.profile_dir / "profile.toml").read_text()
+    toml = (panel.profile_dir / "profile.toml").read_text(encoding="utf-8")
     assert "selected" in toml
 
     out = panel.conversation.handle("list Chrome profiles")

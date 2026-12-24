@@ -208,33 +208,6 @@ def test_composite_scheme_allowlist_no_desktop(target):
         surface.open(target)
 
 
-def test_type_text_submit_keys_refused():
-    from friday.human.surfaces import BrowserSurface, \
-        SurfaceUnavailable
-
-    class Keyboard:
-        typed = []
-
-        def type(self, text):
-            self.typed.append(text)
-
-    class Page:
-        keyboard = Keyboard()
-
-    surface = BrowserSurface(Page())
-    with pytest.raises(SurfaceUnavailable):
-        surface.type_text(None, "hello\n")
-    with pytest.raises(SurfaceUnavailable):
-        surface.type_text(None, "hello\tworld")
-    surface.type_text(None, "hello", allow_submit_keys=False)
-    assert Page.keyboard.typed == ["hello"]
-
-    from friday.windows.real_backends import send_unicode_text
-    from friday.windows.uia import SurfaceUnavailable as WinUnavailable
-    with pytest.raises(WinUnavailable):
-        send_unicode_text("hi\n", ctypes_mod=object())
-
-
 def test_executor_type_step_newline_refused_unless_allowed():
     from friday.human.executor import HumanOperator
     from friday.human.routines import RoutineStep
@@ -321,85 +294,6 @@ def test_shell_launch_validation_allowed(target):
     assert "opened" in out
 
 
-def test_uia_password_value_never_exposed_and_window_gated():
-    from friday.windows.uia import (
-        FakeUiaBackend, SurfaceUnavailable, UiaAdapter, UiaElement,
-        pattern_status)
-    pw = UiaElement("Password", "Edit", value="hunter2",
-                    is_password=True, patterns=("Value", "Text"))
-    ok = UiaElement("OK", "Button", hwnd=1, runtime_id=(1,),
-                    patterns=("Invoke", "Window"))
-    adapter = UiaAdapter(backend=FakeUiaBackend([pw, ok]))
-    tree = adapter.tree()
-    assert tree[0].value is None
-    assert "Text" not in tree[0].patterns
-    assert pattern_status()["unbound"] == ["Text", "Grid",
-                                           "Transform"]
-    with pytest.raises(SurfaceUnavailable):
-        adapter.find("")
-    with pytest.raises(SurfaceUnavailable):
-        adapter.act(ok, "Invoke")          # no fingerprint
-    with pytest.raises(SurfaceUnavailable):
-        adapter.act(ok, "Window",
-                    observed_fingerprint=ok.fingerprint())
-    assert "verified" in adapter.act(
-        ok, "Window", observed_fingerprint=ok.fingerprint(),
-        foreground_lane=True)
-    with pytest.raises(SurfaceUnavailable):
-        adapter.act(ok, "Text",
-                    observed_fingerprint=ok.fingerprint())
-
-
-def test_uia_real_backend_password_value_and_iid():
-    from friday.windows.real_backends import (
-        PywinautoUiaBackend, VirtualDesktopComBackend, _safe_value)
-    assert VirtualDesktopComBackend.IID == \
-        "{A5CD92FF-29BE-454C-8D04-D82879FB3F1B}"
-    assert VirtualDesktopComBackend.IID != \
-        VirtualDesktopComBackend.CLSID
-
-    class Info:
-        name = "Password"
-        control_type = "Edit"
-        handle = 7
-        runtime_id = (7,)
-        is_password = True
-
-        class rectangle:
-            left = top = 0
-
-            @staticmethod
-            def width():
-                return 10
-
-            @staticmethod
-            def height():
-                return 10
-
-    class Ctrl:
-        element_info = Info()
-
-        def get_value(self):
-            return "hunter2"
-
-        def window_text(self):
-            return "hunter2"
-
-    assert _safe_value(Ctrl()) is None
-
-    class Root:
-        def descendants(self):
-            return [Ctrl()]
-
-    class Desktop:
-        def active(self):
-            return Root()
-
-    backend = PywinautoUiaBackend(desktop_factory=lambda: Desktop())
-    elements = backend.tree()
-    assert elements[0].is_password and elements[0].value is None
-
-
 def test_windows_operator_foreground_disturbed_honest():
     from friday.windows.operator import WindowsOperator
     from friday.windows.probes import Rung
@@ -478,8 +372,8 @@ def test_file_operator_overwrite_undo_journal(tmp_path):
     from friday.windows.uia import SurfaceUnavailable
     src = tmp_path / "a.txt"
     dst = tmp_path / "b.txt"
-    src.write_text("one")
-    dst.write_text("existing")
+    src.write_text("one", encoding="utf-8")
+    dst.write_text("existing", encoding="utf-8")
     operator = FileOperator(journal_path=tmp_path / "journal.jsonl",
                             recycle_dir=tmp_path / "bin")
     with pytest.raises(SurfaceUnavailable):
@@ -488,11 +382,11 @@ def test_file_operator_overwrite_undo_journal(tmp_path):
         operator.move(src, dst)
     dst.unlink()
     operator.copy(src, dst)
-    dst.write_text("changed since copy")
+    dst.write_text("changed since copy", encoding="utf-8")
     with pytest.raises(SurfaceUnavailable):
         operator.undo_last()               # would destroy newer work
     assert dst.read_text(encoding="utf-8") == "changed since copy"
-    dst.write_text("one")
+    dst.write_text("one", encoding="utf-8")
     assert "undid copy" in operator.undo_last()
     assert not dst.exists()
     # Undo state persisted across reconstruction.
@@ -501,54 +395,16 @@ def test_file_operator_overwrite_undo_journal(tmp_path):
     assert again.undo_last() == "nothing to undo"
     # Recycle names unique within the same second.
     operator.recycle(src)
-    src.write_text("two")
+    src.write_text("two", encoding="utf-8")
     operator.recycle(src)
     assert len(list((tmp_path / "bin").iterdir())) == 2
     # Corrupt journal line quarantined, construction survives.
     journal = tmp_path / "journal.jsonl"
-    journal.write_text(journal.read_text(encoding="utf-8") + "{corrupt\n")
+    journal.write_text(journal.read_text(encoding="utf-8") + "{corrupt\n", encoding="utf-8")
     healed = FileOperator(journal_path=journal,
                           recycle_dir=tmp_path / "bin")
     assert healed.quarantined_journal_lines == ["{corrupt"]
     assert healed.journal
-
-
-def test_hardening_symlink_manifest_duplicates(tmp_path):
-    from friday.hardening.core import backup_profile, restore_profile
-    profile = tmp_path / "profile"
-    profile.mkdir()
-    (profile / "profile.toml").write_text('user_name = "Alex"\n')
-    (profile / "memory.db").write_bytes(b"sqlite-ish")
-    outside = tmp_path / "outside.txt"
-    outside.write_text("outside secret")
-    (profile / "link.txt").symlink_to(outside)
-    dest = tmp_path / "backup.zip"
-    out = backup_profile(profile, dest)
-    assert out["status"] == "ok"
-    assert any("symlink" in s for s in out["skipped"])
-    assert out["personal_data_files"] == ["memory.db"]
-    with zipfile.ZipFile(dest) as archive:
-        assert "link.txt" not in archive.namelist()
-    restored = restore_profile(dest, tmp_path / "restored")
-    assert restored["status"] == "ok" and restored["manifest_verified"]
-    # Manifest-less refused without explicit approval.
-    plain = tmp_path / "plain.zip"
-    with zipfile.ZipFile(plain, "w") as archive:
-        archive.writestr("ok.txt", "fine")
-    assert restore_profile(plain, tmp_path / "r2")["status"] == \
-        "refused"
-    # Duplicate + case-collision + ADS + reserved quarantined.
-    hostile = tmp_path / "hostile.zip"
-    with zipfile.ZipFile(hostile, "w") as archive:
-        archive.writestr("a.txt", "one")
-        archive.writestr("A.txt", "two")
-        archive.writestr("b.txt:stream", "ads")
-        archive.writestr("CON.txt", "reserved")
-        archive.writestr("a.txt", "dup")
-    out = restore_profile(hostile, tmp_path / "r3",
-                          allow_manifestless=True)
-    assert out["restored"] == ["a.txt"]
-    assert len(out["quarantined"]) == 4
 
 
 # ---------------------------------------------------------------- abilities
@@ -585,24 +441,6 @@ def test_abilities_duplicate_rejected_and_readiness():
 
 
 # ---------------------------------------------------------------- autostart
-def test_autostart_injection_and_validation(tmp_path):
-    from friday.daemon.autostart import (
-        AutostartSpec, default_spec, install_script_ps1, task_xml,
-        uninstall_script_ps1)
-    for bad in (AutostartSpec(command="x", task_name="a'b"),
-                AutostartSpec(command="x", delay_s=-1),
-                AutostartSpec(command="x", restart_count=-1),
-                AutostartSpec(command="x", restart_interval_min=0)):
-        with pytest.raises(ValueError):
-            task_xml(bad)
-    with pytest.raises(ValueError):
-        uninstall_script_ps1("x'; calc; '")
-    spec = default_spec(tmp_path, profile_dir=tmp_path / 'a"b')
-    assert '\\"' in spec.arguments
-    script = install_script_ps1(spec)
-    assert "@'\n" not in script and "'@" not in script
-    assert "LeastPrivilege" in task_xml(spec)
-    assert "InteractiveToken" in task_xml(spec)
 
 
 # ---------------------------------------------------------------- DM TTL

@@ -1,0 +1,385 @@
+"""Audit poll14 holdouts: polling bounds + adoption sweep.
+
+Unseen variations of the sleeps13 contract: non-finite/huge/
+negative bounds, backwards clocks, raising predicates, async
+parity, and the converted call sites must never wait unboundedly,
+oversleep a deadline, or report a timeout as success.
+"""
+from __future__ import annotations
+
+import asyncio
+import math
+import sys
+import types
+
+import pytest
+
+from friday.polling import (
+    MAX_TIMEOUT_S, async_poll_until, bounded_seconds, poll_until)
+
+
+class FakeClock:
+    def __init__(self, now=0.0):
+        self.now = now
+        self.slept = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        assert seconds >= 0
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+# ------------------------------------------------------------------
+# polling.py bounds
+# ------------------------------------------------------------------
+
+@pytest.mark.parametrize("timeout", [math.inf, 1e308, 99999.0])
+def test_poll_huge_timeout_clamped_not_unbounded(timeout):
+    clock = FakeClock()
+    out = poll_until(lambda: (False, "never"), timeout_s=timeout,
+                     interval_s=1000.0, clock=clock,
+                     sleep=clock.sleep)
+    assert out.timed_out and not out.met and out.clamped
+    assert clock.now == pytest.approx(MAX_TIMEOUT_S)
+    assert sum(clock.slept) == pytest.approx(MAX_TIMEOUT_S)
+
+
+@pytest.mark.parametrize("timeout", [math.nan, -5.0, -math.inf])
+def test_poll_nan_negative_timeout_checks_once_typed(timeout):
+    clock = FakeClock()
+    out = poll_until(lambda: (False, "seen"), timeout_s=timeout,
+                     clock=clock, sleep=clock.sleep)
+    assert out.timed_out and not out.met and out.clamped
+    assert out.attempts == 1 and out.value == "seen"
+    assert clock.slept == []
+    # Already-met still reports met with a corrupt timeout.
+    out2 = poll_until(lambda: (True, 1), timeout_s=timeout,
+                      clock=clock, sleep=clock.sleep)
+    assert out2.met and out2.attempts == 1
+
+
+@pytest.mark.parametrize("interval", [math.nan, 0.0, -1.0])
+def test_poll_bad_interval_falls_back_no_busy_spin(interval):
+    clock = FakeClock()
+    out = poll_until(lambda: (False, None), timeout_s=0.12,
+                     interval_s=interval, clock=clock,
+                     sleep=clock.sleep)
+    assert out.timed_out and out.clamped
+    assert clock.now == pytest.approx(0.12)
+    assert all(s <= 0.05 + 1e-9 for s in clock.slept)
+
+
+def test_poll_inf_and_oversize_interval_sleeps_at_most_timeout():
+    for interval in (math.inf, 60.0):
+        clock = FakeClock()
+        out = poll_until(lambda: (False, None), timeout_s=0.3,
+                         interval_s=interval, clock=clock,
+                         sleep=clock.sleep)
+        assert out.timed_out and out.attempts == 2
+        assert clock.slept == [pytest.approx(0.3)]
+
+
+def test_poll_tiny_interval_clamped_attempts_bounded():
+    clock = FakeClock()
+    out = poll_until(lambda: (False, None), timeout_s=0.01,
+                     interval_s=1e-9, clock=clock,
+                     sleep=clock.sleep)
+    assert out.timed_out and out.clamped
+    assert out.attempts <= 12
+    assert clock.now == pytest.approx(0.01)
+
+
+def test_poll_backwards_clock_cannot_extend_wait():
+    readings = iter([100.0, 90.0, 80.0, 70.0, 60.0, 50.0, 40.0,
+                     30.0, 20.0, 10.0])
+    slept = []
+    out = poll_until(lambda: (False, None), timeout_s=1.0,
+                     interval_s=0.25, clock=lambda: next(readings),
+                     sleep=slept.append)
+    assert out.timed_out and not out.met
+    assert out.elapsed_s == 0.0  # never negative
+    assert all(s <= 0.25 for s in slept)
+    assert sum(slept) <= 1.25  # cap-bounded, not deadline+drift
+
+
+@pytest.mark.parametrize("bad_clock", [lambda: math.nan,
+                                       lambda: math.inf,
+                                       lambda: True,
+                                       lambda: "now"])
+def test_poll_broken_clock_typed_error(bad_clock):
+    with pytest.raises(ValueError):
+        poll_until(lambda: (True, None), timeout_s=1.0,
+                   clock=bad_clock, sleep=lambda s: None)
+
+
+def test_poll_cancelled_and_check_raising_propagate():
+    clock = FakeClock()
+    out = poll_until(lambda: (True, None), timeout_s=1.0,
+                     clock=clock, sleep=clock.sleep,
+                     cancelled=lambda: True)
+    assert out.cancelled and out.attempts == 0 and not out.met
+
+    def bad_cancel():
+        raise RuntimeError("cancel state unknown")
+
+    with pytest.raises(RuntimeError):
+        poll_until(lambda: (True, None), timeout_s=1.0,
+                   clock=clock, sleep=clock.sleep,
+                   cancelled=bad_cancel)
+
+    def bad_sleep(seconds):
+        raise OSError("sleeper died")
+
+    with pytest.raises(OSError):
+        poll_until(lambda: (False, None), timeout_s=1.0,
+                   clock=clock, sleep=bad_sleep)
+
+
+def test_poll_default_sleeper_is_sync_not_asyncio():
+    # Regression pin for the duplicated assignment lines: the
+    # sync twin must never end up with asyncio.sleep (which
+    # would return an un-awaited coroutine and never wait).
+    out = poll_until(lambda: (False, None), timeout_s=0.02,
+                     interval_s=0.01)
+    assert out.timed_out and out.elapsed_s >= 0.015
+
+
+def test_async_poll_parity_bounds_and_raising():
+    clock = FakeClock()
+
+    async def never():
+        return False, "no"
+
+    async def fake_sleep(seconds):
+        clock.sleep(seconds)
+
+    out = asyncio.run(async_poll_until(
+        never, timeout_s=math.nan, clock=clock, sleep=fake_sleep))
+    assert out.timed_out and out.clamped and out.attempts == 1
+
+    clock2 = FakeClock()
+
+    async def fake_sleep2(seconds):
+        clock2.sleep(seconds)
+
+    out2 = asyncio.run(async_poll_until(
+        never, timeout_s=math.inf, interval_s=1000.0,
+        clock=clock2, sleep=fake_sleep2))
+    assert out2.timed_out and out2.clamped
+    assert clock2.now == pytest.approx(MAX_TIMEOUT_S)
+
+    async def boom():
+        raise RuntimeError("unreadable")
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(async_poll_until(
+            boom, timeout_s=1.0, clock=FakeClock(),
+            sleep=fake_sleep))
+
+    out3 = asyncio.run(async_poll_until(
+        never, timeout_s=1.0, clock=FakeClock(), sleep=fake_sleep,
+        cancelled=lambda: True))
+    assert out3.cancelled and out3.attempts == 0
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("inf", 60.0), (math.inf, 60.0), ("nan", 2.0),
+    ("Wed, 21 Oct 2015 07:28:00 GMT", 2.0), (-5, 0.0),
+    ("30", 30.0), (None, 2.0), (True, 2.0), (9999, 60.0),
+])
+def test_bounded_seconds_server_header_shapes(value, expected):
+    assert bounded_seconds(value, default=2.0,
+                           maximum=60.0) == expected
+
+
+# ------------------------------------------------------------------
+# Converted call sites
+# ------------------------------------------------------------------
+
+
+def test_voice_wait_idle_bounded_on_injected_clock(monkeypatch):
+    from friday.voice.streaming import InterruptibleSpeaker
+
+    clock = FakeClock()
+    speaker = InterruptibleSpeaker(
+        lambda text: b"", lambda audio, stop: None, clock=clock)
+    speaker._pending.append("hello")
+    monkeypatch.setattr("friday.voice.streaming.time.sleep",
+                        clock.sleep)
+    assert speaker.wait_idle(timeout=0.02) is False
+    assert clock.now == pytest.approx(0.02)  # no 0.005 overshoot
+    speaker._pending.clear()
+    assert speaker.wait_idle(timeout=math.inf) is True
+    assert speaker.wait_idle(timeout=math.nan) is True
+
+
+def test_verification_wall_inf_timeout_clamped_poll(monkeypatch):
+    from friday.capabilities import verification_wall as wall
+
+    clock = FakeClock()
+    monkeypatch.setattr(wall.time, "monotonic", clock)
+    monkeypatch.setattr(wall.time, "sleep", clock.sleep)
+    states = iter([True, True, False])
+    monkeypatch.setattr(wall, "_wall_state",
+                        lambda c: next(states))
+    controller = types.SimpleNamespace(available=True)
+    assert wall.wait_for_human_verification(
+        controller, timeout=math.inf) is True
+    assert clock.slept == [1.0]
+
+
+def test_atomic_replace_no_overshoot_inf_timeout(tmp_path,
+                                                 monkeypatch):
+    from friday import atomic_io
+
+    src = tmp_path / "src.txt"
+    dst = tmp_path / "dst.txt"
+    src.write_text("new", encoding="utf-8")
+    slept = []
+    real_sleep = atomic_io._sleep
+    monkeypatch.setattr(
+        atomic_io, "_sleep",
+        lambda s: (slept.append(s), real_sleep(s)))
+
+    def transient(a, b):
+        err = OSError("sharing violation")
+        err.winerror = 5
+        raise err
+
+    monkeypatch.setattr(atomic_io, "_os_replace", transient)
+    with pytest.raises(OSError):
+        atomic_io.replace_atomic(src, dst, timeout_s=0.03)
+    assert sum(slept) <= 0.03 + 0.01  # deadline respected
+
+    # Infinite timeout still succeeds once the hold clears.
+    attempts = {"n": 0}
+    real_replace = atomic_io.os.replace
+
+    def flaky(a, b):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            err = OSError("sharing violation")
+            err.winerror = 32
+            raise err
+        return real_replace(a, b)
+
+    monkeypatch.setattr(atomic_io, "_os_replace", flaky)
+    atomic_io.replace_atomic(src, dst, timeout_s=math.inf)
+    assert dst.read_text(encoding="utf-8") == "new"
+
+
+def test_motor_wait_and_checked_sleep_refuse_nonfinite():
+    from friday.motor.capcut import CapCutSurfaceAdapter
+    from friday.motor.executor import MotorExecutor
+    from friday.motor.paint import PaintSurfaceAdapter
+
+    for adapter in (PaintSurfaceAdapter(), CapCutSurfaceAdapter()):
+        for bad in (math.inf, math.nan, -1.0, True):
+            with pytest.raises(ValueError):
+                adapter.wait(bad)
+        adapter.wait(0)
+
+    backend = types.SimpleNamespace(
+        key=lambda k: None, type_text=lambda t: None)
+    executor = MotorExecutor(backend, sleeper=lambda s: None)
+    with pytest.raises(ValueError):
+        executor._sleep_checked(math.inf)
+    with pytest.raises(ValueError):
+        executor._wait_until(math.nan)
+
+
+def test_system_launch_poll_outcome_in_evidence(monkeypatch):
+    from friday.actions import system as system_mod
+
+    monkeypatch.delenv("FRIDAY_DRY_RUN", raising=False)
+    clock = FakeClock()
+    monkeypatch.setattr(system_mod.time, "sleep", clock.sleep)
+    monkeypatch.setattr("friday.polling.time.monotonic", clock)
+
+    class Running:
+        pid = 5151
+
+        def poll(self):
+            return None
+
+    actions = system_mod.SystemActions()
+    monkeypatch.setattr(actions, "_spawn", lambda command: Running())
+    result = actions.launch_app("notepad")
+    assert result.is_success
+    raw = result.evidence.raw
+    assert raw["still_running_at_deadline"] is True
+    assert raw["exit_observed"] is False
+    assert raw["exit_code"] is None
+
+    class Exited:
+        pid = 5152
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(actions, "_spawn", lambda command: Exited())
+    result2 = actions.launch_app("notepad")
+    raw2 = result2.evidence.raw
+    assert raw2["exit_observed"] is True
+    assert raw2["still_running_at_deadline"] is False
+    assert raw2["exit_code"] == 0
+
+
+def test_desktop_fill_settle_timeout_and_empty_unverified(
+        monkeypatch):
+    from friday.actions.desktop_browser import (
+        DesktopBrowserController)
+
+    mod = types.ModuleType("pyautogui")
+    mod.hotkey = lambda *a: None
+    mod.typewrite = lambda text, interval=0: None
+    mod.press = lambda k: None
+    mod.click = lambda x, y: None
+    mod.scroll = lambda n: None
+    mod.getActiveWindow = lambda: None
+    monkeypatch.setitem(sys.modules, "pyautogui", mod)
+    clock = FakeClock()
+    monkeypatch.setattr(
+        "friday.actions.desktop_browser.time.sleep", clock.sleep)
+    monkeypatch.setattr("friday.polling.time.monotonic", clock)
+    controller = DesktopBrowserController()
+    controller._started = True
+    controller._window = None
+    controller.read_text = lambda max_chars=4000: "some page text"
+    els = [{"index": 0, "x": 10, "y": 10, "text": "field"}]
+
+    result = controller.fill_index(0, "query", els)
+    assert result["verified"] is False
+    assert result["settle_timed_out"] is True
+
+    result2 = controller.fill_index(0, "", els)
+    # Page text cannot prove the field cleared: not verified.
+    assert result2["verified"] is False
+    assert "cleared state not observable" in \
+        result2.get("perception_error", "")
+
+
+def test_core_settle_timeout_rides_metadata():
+    from friday.actions.result import ActionStatus
+    from friday.core import EngineConfig, FridayEngine
+    from friday.perception.types import WindowInfo
+    from friday.perception.world_state import WorldStateBuilder
+
+    builder = WorldStateBuilder()
+    builder.set_window_info(
+        WindowInfo(title="App", process_name="app.exe", pid=1))
+    builder.set_screenshot_hash("same")
+    state = builder.build()
+    engine = FridayEngine(
+        config=EngineConfig(allow_unverified_success=False))
+    engine.perceive = lambda: state
+    result = engine.execute_verified(
+        action_fn=lambda: "done", action_type="click",
+        target="button")
+    assert result.status == ActionStatus.NEEDS_REPAIR
+    assert result.metadata["settle_timed_out"] is True
+
+

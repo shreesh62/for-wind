@@ -156,7 +156,9 @@ def test_answer_role_budget_and_nvidia_primary(tmp_path):
         [{"role": "user", "content": "why is the sky blue"}])
     assert result.ok and result.provider == "nvidia"
     payload = svc.transport.calls[-1]["payload"]
-    assert payload["max_tokens"] == 320
+    # ANSWER budget is 512: reasoning tokens ate a 320
+    # cap whole and content came back null (live-verified).
+    assert payload["max_tokens"] == 512
     assert payload["chat_template_kwargs"] == {
         "enable_thinking": False}
     # OpenRouter never called while NVIDIA serves.
@@ -175,7 +177,7 @@ def test_stream_privacy_404_quarantined_and_fallback(tmp_path):
     svc = make_service(tmp_path, keys=("nvidia", "openrouter"))
     # Force openrouter primary via pin to exercise stream path.
     svc.lifecycle.pin(Role.ANSWER, "openrouter",
-                      "nvidia/nemotron-3.5-lightning:free")
+                      "google/gemma-4-26b-a4b-it:free")
     adapters = {}
     real_adapter = svc.vault.adapter
 
@@ -201,7 +203,7 @@ def test_stream_privacy_404_quarantined_and_fallback(tmp_path):
         [{"role": "user", "content": "why is the sky blue"}]))
     assert out == "Blue sky."
     breaker = svc.health.breaker(
-        "openrouter", "nvidia/nemotron-3.5-lightning:free")
+        "openrouter", "google/gemma-4-26b-a4b-it:free")
     assert breaker.disabled_reason == "not_served"
     # Failed stream attempt was ledgered (quota honesty).
     spec = svc.registry.get("openrouter")

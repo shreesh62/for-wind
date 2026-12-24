@@ -572,10 +572,22 @@ def test_doctor_no_false_ok_for_unknown_or_broken():
                     "local_present": None,
                     "key": {"state": "no_key", "saved": False}}])
     assert statuses(local_undetected)["providers"] == "warn"
+    # Audit-probe23: a bare presence claim with no chat-model
+    # evidence is unknown/not chat-ready, never ok.
+    local_presence_only = doctor_report(
+        auth_enabled=True, toggles={},
+        providers=[{"id": "ollama", "needs_key": False,
+                    "local_present": True,
+                    "key": {"state": "no_key", "saved": False}}])
+    assert statuses(local_presence_only)["providers"] == "warn"
     local_detected = doctor_report(
         auth_enabled=True, toggles={},
         providers=[{"id": "ollama", "needs_key": False,
                     "local_present": True,
+                    "chat_available": True,
+                    "models": [{"id": "chat-7b",
+                                "roles": ["executor"],
+                                "seed": False}],
                     "key": {"state": "no_key", "saved": False}}])
     assert statuses(local_detected)["providers"] == "ok"
     partial = doctor_report(
@@ -640,8 +652,13 @@ def test_panel_ui_download_progress_cancel_resume_doctor():
     assert 'role="progressbar"' in HTML
     assert 'aria-valuenow' in HTML
     assert 'aria-label="Voice model download progress"' in HTML
-    assert 'id="downloadOut" aria-live="polite"' in HTML
-    assert 'id="doctorOut" class="muted" aria-live="polite"' in HTML
+    # a11y18: download/doctor containers re-render on polls, so
+    # they are not live regions (that re-read byte counts every
+    # second); terminal/summary announcements go via srStatus.
+    assert 'id="downloadOut" aria-live' not in HTML
+    assert 'id="doctorOut" class="muted" aria-live' not in HTML
+    assert 'id="srStatus" class="sr-only" role="status"' in HTML
+    assert "Voice models downloaded and checksum-verified." in HTML
     for endpoint in ("/api/panel/voice/download/cancel",
                      "/api/panel/doctor"):
         assert endpoint in HTML
@@ -650,7 +667,10 @@ def test_panel_ui_download_progress_cancel_resume_doctor():
     assert '$("doctorBtn").onclick' in HTML
     # Polls while running, recovers state after a page refresh,
     # disables Download while a job runs, shows rate and ETA.
-    assert "setTimeout(pollDownload, 1000)" in HTML
+    # (timers17: the 1s running cadence is the delay pollDownload
+    # returns to the shared poller, not a raw setTimeout chain.)
+    assert "makePoller(1500, pollDownload)" in HTML
+    assert "return 1000;" in HTML
     assert '$("voiceDownload").disabled = running' in HTML
     assert "bytes_per_second" in HTML and "eta_seconds" in HTML
     assert "Resume download" in HTML

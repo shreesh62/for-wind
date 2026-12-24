@@ -209,7 +209,9 @@ class STT:
 
 def make_pipe(probs, **kw):
     stt = STT()
-    pipe = VoicePipeline(Profile(user_name="T", language="hinglish"),
+    prof = Profile(user_name="T", language="hinglish")
+    prof.set_enabled("voice_listening", True)  # explicit opt-in
+    pipe = VoicePipeline(prof,
                          wake=Wake(), vad=ProbVAD(probs), stt=stt,
                          on_command=lambda t: "ok", **kw)
     pipe.feed_frame(b"wake"); pipe.feed_frame(b"wake")

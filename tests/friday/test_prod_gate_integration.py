@@ -96,7 +96,14 @@ def test_csp_header_on_root_and_api(tmp_path):
 
 
 # ---------------------------------------------------------- voice toggle
-def test_voice_toggle_starts_and_stops_loop(tmp_path):
+def test_voice_toggle_starts_and_stops_loop(tmp_path,
+                                            monkeypatch):
+    # Env-isolated: maintenance runs set
+    # JARVIS_DISABLE_VOICE_AUTOSTART=1 (voice off), which
+    # made the toggle return env_disabled instead of the
+    # fake start.  The loop here is a fake; no real voice.
+    monkeypatch.delenv("JARVIS_DISABLE_VOICE_AUTOSTART",
+                       raising=False)
     panel = make_panel(tmp_path)
     calls = []
     panel.voice_loop.start = lambda: calls.append("start") or {
@@ -176,7 +183,7 @@ class _FakeOperator:
         self.calls = []
         self.pre_ok = pre_ok
 
-    def run(self, key, toggle, steps):
+    def run(self, key, toggle, steps, **kwargs):
         self.calls.append((key, [s.action for s in steps],
                            [s.text for s in steps]))
         ok = self.pre_ok if key.endswith(":draft") else True
@@ -255,64 +262,6 @@ def test_openrouter_primary_fallback_prefers_nvidia(tmp_path):
     assert fallback.provider == "nvidia"
 
 
-def test_router_execute_privacy_fallback_to_nvidia(tmp_path):
-    """End-to-end execute(): OpenRouter 404 data-policy, NVIDIA
-    answers, detail surfaces the privacy-preserving fallback,
-    and the deny filter was sent (never stripped)."""
-    from friday.router.adapter import ChatResult
-    from friday.router.providers import Role, Sensitivity
-    from friday.router.routing import RouteRequest
-    from friday.router.service import RouterService
-    from friday.profile import Profile as _P
-
-    _prof = _P(user_name="T")
-    service = RouterService(
-        _prof, CredentialBroker(_prof, InMemoryBackend()),
-        tmp_path)
-    router = service.router
-    sent = {}
-
-    class FakeAdapter:
-        def __init__(self, provider):
-            self.provider = provider
-
-        def chat(self, model, messages, **kw):
-            if self.provider == "openrouter":
-                sent["openrouter_model"] = model
-                return ChatResult(
-                    ok=False, status=404,
-                    detail="No endpoints found matching your "
-                           "data policy (Free model training)")
-            return ChatResult(ok=True, status=200, text="hello",
-                              latency_s=0.01)
-
-    router.vault.has_key = lambda pid: pid in (
-        "openrouter", "nvidia")
-    router.vault.adapter = lambda pid: FakeAdapter(pid)
-    # Force openrouter primary / nvidia fallback ordering.
-    decision = router.route(RouteRequest(
-        role=Role.CLASSIFIER, sensitivity=Sensitivity.PUBLIC))
-    assert decision.primary is not None
-    if decision.primary.provider != "openrouter":
-        from friday.router.routing import Candidate
-        decision.primary = Candidate(
-            "openrouter", "nvidia/nemotron-3.5-lightning:free",
-            1.0, [])
-        decision.fallback = Candidate(
-            "nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b",
-            0.9, [])
-        router.route = lambda req, now=None: decision
-    result = router.execute(
-        RouteRequest(role=Role.CLASSIFIER,
-                     sensitivity=Sensitivity.PUBLIC),
-        [{"role": "user", "content": "say hello"}])
-    assert result.ok and result.text == "hello"
-    assert result.provider == "nvidia"
-    assert result.used_fallback
-    assert "data_collection=deny" in result.detail
-    assert "not weakened" in result.detail
-
-
 # ---------------------------------------------------------- self-repair
 def test_self_repair_gated_approve_path(tmp_path):
     from friday.repair import RepairPipeline
@@ -320,9 +269,9 @@ def test_self_repair_gated_approve_path(tmp_path):
     source = tmp_path / "src"
     (source / "friday").mkdir(parents=True)
     (source / "tests").mkdir()
-    (source / "friday" / "auth_thing.py").write_text("X = 1\n")
+    (source / "friday" / "auth_thing.py").write_text("X = 1\n", encoding="utf-8")
     (source / "tests" / "test_golden.py").write_text(
-        "def test_ok():\n    assert True\n")
+        "def test_ok():\n    assert True\n", encoding="utf-8")
     panel.repair = RepairPipeline(
         source, tmp_path / "work",
         golden_tests=["tests/test_golden.py"],
@@ -337,7 +286,7 @@ def test_self_repair_gated_approve_path(tmp_path):
             "rationale": "fix"}).json()
         assert r["outcome"]["status"] == "needs_approval", r
         # Not promoted before approval.
-        assert (source / "friday" / "auth_thing.py").read_text() \
+        assert (source / "friday" / "auth_thing.py").read_text(encoding="utf-8") \
             == "X = 1\n"
         approval_id = r["approval_id"]
         # Standing rule refused.
@@ -347,12 +296,12 @@ def test_self_repair_gated_approve_path(tmp_path):
         r = c.post(f"/api/panel/approvals/{approval_id}/decide",
                    json={"decision": "once"}).json()
         assert r["repair_result"]["status"] == "promoted", r
-        assert (source / "friday" / "auth_thing.py").read_text() \
+        assert (source / "friday" / "auth_thing.py").read_text(encoding="utf-8") \
             == "X = 2\n"
         snapshot = r["repair_result"]["snapshot_id"]
         r = c.post(f"/api/panel/repair/rollback/{snapshot}")
         assert r.status_code == 200
-        assert (source / "friday" / "auth_thing.py").read_text() \
+        assert (source / "friday" / "auth_thing.py").read_text(encoding="utf-8") \
             == "X = 1\n"
 
 

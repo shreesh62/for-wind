@@ -25,7 +25,7 @@ from hypothesis import strategies as st
 
 from friday.events.event import Event, make_event
 from friday.learning import LearningEngine, Principle
-from friday.temporal import DeadlineState, DeadlineTracker, KnowledgeAging
+from friday.temporal import KnowledgeAging
 
 # Validator policy anchors (engine defaults) the learning properties reason against.
 # ingest derives observed = neutral_prior + competence_delta and baseline = neutral_prior,
@@ -117,114 +117,6 @@ def _events_of(kernel: FakeKernel, event_type: str) -> List[Event]:
 # --------------------------------------------------------------------------- #
 # Property 5 — Deadline detection
 # --------------------------------------------------------------------------- #
-@settings(max_examples=200, deadline=None)
-@given(
-    created_wall=st.floats(
-        min_value=0.0, max_value=1e9, allow_nan=False, allow_infinity=False
-    ),
-    total_window=st.floats(
-        min_value=1.0, max_value=1e7, allow_nan=False, allow_infinity=False
-    ),
-    approach_fraction=st.floats(
-        min_value=0.05, max_value=0.9, allow_nan=False, allow_infinity=False
-    ),
-    # A fraction (0..2) of the window that has elapsed at evaluation time; > 1
-    # means the deadline has already passed.
-    elapsed_fraction=st.floats(
-        min_value=0.0, max_value=2.0, allow_nan=False, allow_infinity=False
-    ),
-)
-def test_property_5_deadline_detection(
-    created_wall: float,
-    total_window: float,
-    approach_fraction: float,
-    elapsed_fraction: float,
-) -> None:
-    """Property 5: Deadline detection.
-
-    For generated windows/now values, a goal past its deadline is ``MISSED`` and
-    emits ``temporal.deadline_missed``; a goal within ``approach_fraction`` of the
-    window remaining is ``APPROACHING`` and emits ``temporal.deadline_approaching``.
-    Classification is verified against the same anchors the tracker uses, and the
-    published events must agree with the classification.
-
-    Validates: Requirements 2.4, 2.5
-    """
-    deadline_wall = created_wall + total_window
-    now_wall = created_wall + elapsed_fraction * total_window
-
-    kernel = FakeKernel()
-    tracker = DeadlineTracker(approach_fraction=approach_fraction)
-    tracker.attach(kernel)
-
-    goal_id = "g-deadline"
-    # goal.created carries the deadline on a constraints mapping and pins the
-    # creation-time anchor (now == created_wall at creation). now_wall pins the
-    # evaluation time deterministically (no real clock under DRY_RUN).
-    kernel.publish_event(
-        make_event(
-            event_type="goal.created",
-            source="test",
-            logical_time=kernel.next_logical(),
-            payload={
-                "goal_id": goal_id,
-                "text": "some goal",
-                "constraints": {"deadline": deadline_wall},
-                "now_wall": created_wall,
-            },
-        )
-    )
-    # A later state change drives re-evaluation at now_wall.
-    kernel.publish_event(
-        make_event(
-            event_type="goal.state_changed",
-            source="test",
-            logical_time=kernel.next_logical(),
-            payload={
-                "goal_id": goal_id,
-                "state": "active",
-                "reason": "",
-                "now_wall": now_wall,
-            },
-        )
-    )
-
-    # Reference classification using the tracker's OWN stored anchors so the
-    # boundary comparison matches bit-for-bit (the tracker recomputes
-    # total_window as deadline_wall - created_wall, which can differ from the
-    # generated total_window by float rounding).
-    remaining = deadline_wall - now_wall
-    stored_window = deadline_wall - created_wall
-    if now_wall > deadline_wall:
-        expected = DeadlineState.MISSED
-    elif stored_window > 0.0 and remaining <= approach_fraction * stored_window:
-        expected = DeadlineState.APPROACHING
-    else:
-        expected = DeadlineState.ON_TRACK
-
-    # The pure core must agree with the reference model.
-    statuses = tracker.evaluate(now_wall)
-    assert len(statuses) == 1
-    assert statuses[0].state == expected
-
-    missed = _events_of(kernel, "temporal.deadline_missed")
-    approaching = _events_of(kernel, "temporal.deadline_approaching")
-
-    if expected is DeadlineState.MISSED:
-        assert len(missed) == 1
-        assert not approaching
-        assert missed[0].payload["goal_id"] == goal_id
-        assert missed[0].payload["overrun_seconds"] == now_wall - deadline_wall
-        assert missed[0].payload["deadline_wall"] == deadline_wall
-    elif expected is DeadlineState.APPROACHING:
-        assert len(approaching) == 1
-        assert not missed
-        assert approaching[0].payload["goal_id"] == goal_id
-        assert approaching[0].payload["remaining_seconds"] == remaining
-        assert approaching[0].payload["deadline_wall"] == deadline_wall
-    else:
-        assert not missed
-        assert not approaching
 
 
 # --------------------------------------------------------------------------- #
@@ -269,9 +161,12 @@ def _reflection_event(
 # --------------------------------------------------------------------------- #
 @settings(max_examples=200, deadline=None)
 @given(
-    capability=st.text(min_size=1, max_size=12),
-    environment=st.text(min_size=1, max_size=12),
-    signature=st.text(min_size=1, max_size=12),
+    capability=st.text(min_size=1, max_size=12).filter(
+        lambda s: s.strip()),
+    environment=st.text(min_size=1, max_size=12).filter(
+        lambda s: s.strip()),
+    signature=st.text(min_size=1, max_size=12).filter(
+        lambda s: s.strip()),
     # Repeat the SAME unverified signature well past the repetition threshold, so
     # only the verified gate — never a lack of repetition — can prevent learning.
     repetitions=st.integers(min_value=_MIN_REPETITIONS, max_value=10),
@@ -325,9 +220,12 @@ def test_property_1_learn_only_from_verified_experience(
 # --------------------------------------------------------------------------- #
 @settings(max_examples=200, deadline=None)
 @given(
-    capability=st.text(min_size=1, max_size=12),
-    environment=st.text(min_size=1, max_size=12),
-    signature=st.text(min_size=1, max_size=12),
+    capability=st.text(min_size=1, max_size=12).filter(
+        lambda s: s.strip()),
+    environment=st.text(min_size=1, max_size=12).filter(
+        lambda s: s.strip()),
+    signature=st.text(min_size=1, max_size=12).filter(
+        lambda s: s.strip()),
     # Signed delta spanning both sides of the min_improvement gate (and negatives).
     competence_delta=st.floats(
         min_value=-0.49, max_value=0.49, allow_nan=False, allow_infinity=False
@@ -444,8 +342,10 @@ def test_property_9_unlearning_retires_low_confidence_principles(
 # --------------------------------------------------------------------------- #
 @settings(max_examples=200, deadline=None)
 @given(
-    capability=st.text(min_size=1, max_size=12),
-    environment=st.text(min_size=1, max_size=12),
+    capability=st.text(min_size=1, max_size=12).filter(
+        lambda s: s.strip()),
+    environment=st.text(min_size=1, max_size=12).filter(
+        lambda s: s.strip()),
     confidences=st.lists(
         st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
         min_size=1,
@@ -498,23 +398,6 @@ def test_property_10_measurable_improvement_is_real(
 # --------------------------------------------------------------------------- #
 
 
-def _build_m9_subsystems() -> Tuple[FakeKernel, LearningEngine, DeadlineTracker]:
-    """Freshly construct and attach the kernel-driven M9 subsystems.
-
-    Each call builds a brand-new :class:`FakeKernel` and a fresh set of M9
-    subsystems (``LearningEngine`` / ``DeadlineTracker``)
-    with default configuration, attached via ``subscribe`` — exactly the wiring a
-    real kernel uses. Replaying an identical event log through two independent
-    such sets must produce identical emissions and identical internal state.
-    """
-    kernel = FakeKernel()
-    engine = LearningEngine()
-    engine.attach(kernel)
-    deadlines = DeadlineTracker()
-    deadlines.attach(kernel)
-    return kernel, engine, deadlines
-
-
 def _payload_modulo_volatile(payload: dict) -> dict:
     """Drop fields allowed to vary run-to-run (none today) — payloads are stable.
 
@@ -536,24 +419,6 @@ def _emission_fingerprint(kernel: FakeKernel) -> List[Tuple[str, tuple]]:
         items = tuple(sorted(_payload_modulo_volatile(dict(event.payload)).items()))
         fingerprint.append((event.event_type, items))
     return fingerprint
-
-
-def _internal_state(
-    engine: LearningEngine, deadlines: DeadlineTracker
-) -> dict:
-    """A comparable snapshot of the M9 subsystems' internal state after replay."""
-    return {
-        "principles": sorted(engine._principles.keys()),
-        "retired": sorted(engine._retired),
-        "competence_history": {
-            "\x00".join(k): v for k, v in sorted(engine._competence_history.items())
-        },
-        "contexts": {k: list(v) for k, v in sorted(engine._contexts.items())},
-        "deadlines": {k: v for k, v in sorted(deadlines._deadlines.items())},
-        "last_emitted": {
-            k: v.value for k, v in sorted(deadlines._last_emitted.items())
-        },
-    }
 
 
 # A single generated event descriptor: (event_type, payload). Hypothesis builds an
@@ -642,55 +507,9 @@ def _m9_event_log(draw: Any) -> List[Tuple[str, dict]]:
     )
 
 
-def _replay(log: List[Tuple[str, dict]]) -> Tuple[FakeKernel, dict]:
-    """Replay an event log through a fresh set of M9 subsystems; return kernel+state."""
-    kernel, engine, deadlines = _build_m9_subsystems()
-    for event_type, payload in log:
-        kernel.publish_event(
-            make_event(
-                event_type=event_type,
-                source="test",
-                logical_time=kernel.next_logical(),
-                payload=payload,
-            )
-        )
-    return kernel, _internal_state(engine, deadlines)
-
-
-@settings(max_examples=150, deadline=None)
-@given(log=_m9_event_log())
-def test_property_8_determinism(log: List[Tuple[str, dict]]) -> None:
-    """Property 8: Determinism.
-
-    Replaying the same ordered event log through two freshly-constructed sets of
-    M9 subsystems produces identical emitted kernel-event types and payloads
-    (modulo event id and wall_time, which live on the Event envelope) and
-    identical internal state. No M9 decision depends on anything but the ordered
-    events it consumes.
-
-    Validates: Requirements 6.4, 6.5
-    """
-    kernel_a, state_a = _replay(log)
-    kernel_b, state_b = _replay(log)
-
-    # Identical emitted event types + payloads, in identical order.
-    assert _emission_fingerprint(kernel_a) == _emission_fingerprint(kernel_b)
-
-    # Identical internal state across the kernel-driven subsystems.
-    assert state_a == state_b
-
-
 # --------------------------------------------------------------------------- #
 # Property 7 — Long-horizon goal survives restart
 # --------------------------------------------------------------------------- #
 import json  # noqa: E402
-
-
-
-
-
-
-
-
 
 

@@ -13,10 +13,9 @@ import tempfile
 import pytest
 
 from friday.bridge import FridayBridge, BridgeConfig, BridgeResult
-from friday.memory import FridayMemory
 from friday.models.router import ModelRouter, ModelCapability
 from friday.router.classifier import RequestMode, ComplexityLevel
-from friday.planner import GoalParser, TaskDecomposer
+from friday.planner import GoalParser
 from friday.perception.world_state import WorldStateBuilder
 from friday.perception.types import BoundingBox, BrowserElement, UIElement, WindowInfo
 from friday.perception.priority import PerceptionResolver
@@ -33,18 +32,6 @@ def tmp_dir():
 class TestFullPipeline:
     """Test the complete request → route → plan → result pipeline."""
 
-    def test_question_goes_fast_path(self, tmp_dir):
-        """Level 0 questions skip planner/engine entirely."""
-        memory = FridayMemory(data_dir=tmp_dir)
-        bridge = FridayBridge(
-            llm_callable=lambda text: "Python is a programming language.",
-        )
-
-        result = bridge.process("What is Python?")
-
-        assert result.mode == RequestMode.JARVIS
-        assert result.complexity == ComplexityLevel.SIMPLE_QUESTION
-        assert "Python" in result.response
 
     def test_action_triggers_friday_mode(self, tmp_dir):
         """Level 1 actions route through FRIDAY engine."""
@@ -84,61 +71,6 @@ class TestFullPipeline:
         # "explain python" would normally be JARVIS, but friday override
         result = bridge.process("explain python", wake_word="friday")
         assert result.mode == RequestMode.FRIDAY
-
-
-class TestMemoryIntegration:
-    """Test memory records interactions end-to-end."""
-
-    def test_interactions_recorded(self, tmp_dir):
-        """Bridge records interactions to memory."""
-        memory = FridayMemory(data_dir=tmp_dir)
-        bridge = FridayBridge(llm_callable=lambda t: "Hello!")
-
-        # Wire memory recording manually (in main.py this is automatic)
-        result = bridge.process("Hi there")
-        memory.record_turn(
-            "Hi there", result.response,
-            mode=result.mode.value,
-            complexity=int(result.complexity),
-        )
-
-        assert memory.episodic.total_episodes == 1
-        assert memory.working.turn_count == 1
-
-    def test_memory_context_for_follow_up(self, tmp_dir):
-        """Memory provides context for subsequent requests."""
-        memory = FridayMemory(data_dir=tmp_dir)
-        memory.record_turn("My name is Shreesh", "Nice to meet you, Shreesh!")
-
-        context = memory.get_context("Shreesh")
-        assert len(context.relevant_episodes) >= 1
-        prompt = context.to_prompt_string()
-        assert "Shreesh" in prompt
-
-
-class TestPlannerIntegration:
-    """Test goal parsing → task decomposition → plan execution."""
-
-    def test_multi_step_produces_plan(self):
-        """Multi-step goal decomposes into executable steps."""
-        parser = GoalParser()
-        decomposer = TaskDecomposer()
-
-        goal = parser.parse("Open WhatsApp and send Om hello")
-        assert goal.is_multi_step
-
-        plan = decomposer.decompose(goal)
-        assert plan.total_steps >= 2
-        assert not plan.is_complete
-
-        # Simulate execution
-        for _ in range(plan.total_steps):
-            step = plan.advance()
-            if step:
-                plan.complete_current("Done")
-
-        assert plan.is_complete
-        assert plan.progress == 1.0
 
 
 class TestPerceptionPriority:

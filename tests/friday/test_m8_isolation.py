@@ -40,7 +40,7 @@ _REFLECTION_FORBIDDEN_PACKAGES = (
     "friday.recovery",
 )
 # ...nor reference these symbols anywhere in its source (Req 5.2).
-_REFLECTION_FORBIDDEN_SYMBOLS = ("FridayMemory", "MemoryStore")
+_REFLECTION_FORBIDDEN_SYMBOLS = ("MemoryStore",)
 
 # Competence and Recovery must not import the memory controller (Req 5.3).
 _MEMORY_CONTROLLER_MODULE = "friday.memory.controller"
@@ -63,7 +63,6 @@ _BANNED_SITE_NAMES = (
 # Chapter-docstring expectations: module path (relative to friday/) → chapter no.
 _CHAPTER_DOCSTRING_MODULES = {
     "cognition/reflection.py": 13,
-    "memory/runtime.py": 14,
     "competence/model.py": 28,
     "recovery/engine.py": 34,
 }
@@ -72,7 +71,6 @@ _CHAPTER_DOCSTRING_MODULES = {
 _M8_FILE_SET = (
     "cognition/reflection.py",
     "cognition/__init__.py",
-    "memory/runtime.py",
     "competence/model.py",
     "competence/__init__.py",
     "recovery/engine.py",

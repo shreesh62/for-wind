@@ -180,7 +180,7 @@ def test_b_terminal_argv0_spoof_and_safe_read(tmp_path):
     from friday.terminal import TerminalRunner
     runner = TerminalRunner(tmp_path)
     assert not runner.run(["./git", "status"]).ok
-    (tmp_path / "a.txt").write_text("hi")
+    (tmp_path / "a.txt").write_text("hi", encoding="utf-8")
     assert runner.run(["cat", "a.txt"]).ok
 
 
@@ -215,7 +215,7 @@ def test_b_routine_secret_not_persisted(tmp_path):
     store.record("login", "browser", [RoutineStep(
         action="type", target="password", text="hunter2secret")])
     assert "hunter2secret" not in \
-        (tmp_path / "routines.json").read_text()
+        (tmp_path / "routines.json").read_text(encoding="utf-8")
 
 
 def test_b_csrf_and_client_approval_ignored(tmp_path):
@@ -252,12 +252,12 @@ def test_b_profile_import_strips_authority(tmp_path):
     store.create(profile)
     dest = tmp_path / "export.toml"
     store.export_profile("owner", dest)
-    text = dest.read_text()
+    text = dest.read_text(encoding="utf-8")
     assert "limitless" in text  # exported TOML carries the preset
     text = re.sub(r"standing_rules\s*=\s*\[\]",
                   'standing_rules = [{id = "r1", toggle = "shopping", '
                   'action_pattern = "pay*"}]', text)
-    dest.write_text(text)
+    dest.write_text(text, encoding="utf-8")
     imported = store.import_profile(dest, overwrite=True)
     assert imported.autonomy_preset != "limitless"
     assert not imported.standing_rules
@@ -271,7 +271,7 @@ def test_c_daemon_stale_control_no_replay(tmp_path):
     state = tmp_path / "daemon-state"
     state.mkdir()
     (state / "control.json").write_text(json.dumps(
-        {"action": "stop", "ts": time.time() - 1000, "id": "old"}))
+        {"action": "stop", "ts": time.time() - 1000, "id": "old"}), encoding="utf-8")
     daemon = JarvisDaemon(panel, state_dir=state)
     daemon._control_tick()
     assert not daemon._stop.is_set()
@@ -332,7 +332,7 @@ def test_d_corrupt_profile_boots_degraded(tmp_path):
     profile = Profile(user_name="Owner")
     store.create(profile)
     toml = next(tmp_path.rglob("profile.toml"))
-    toml.write_text("not [valid toml")
+    toml.write_text("not [valid toml", encoding="utf-8")
     panel = PanelState(store=ProfileStore(tmp_path))
     assert panel.degraded_notices
 
@@ -352,7 +352,7 @@ def test_d_duckdb_external_access_refused(tmp_path):
     pytest.importorskip("duckdb")
     from friday.abilities.adapters import DataAdapter
     csv_path = tmp_path / "d.csv"
-    csv_path.write_text("a,b\n1,2\n3,4\n")
+    csv_path.write_text("a,b\n1,2\n3,4\n", encoding="utf-8")
     adapter = DataAdapter()
     assert adapter.csv_summary(csv_path)["rows"] == 2
     with pytest.raises(Exception):
@@ -372,7 +372,7 @@ def test_d_registry_honesty():
 
 def test_d_panel_a11y_static():
     html = (Path(__file__).resolve().parents[2]
-            / "friday/ui/panel.html").read_text()
+            / "friday/ui/panel.html").read_text(encoding="utf-8")
     assert 'role="dialog"' in html and 'aria-modal="true"' in html
     assert "Escape" in html
     assert html.count("aria-label") >= 20

@@ -14,6 +14,45 @@ from friday.models.router import ModelCapability, ModelResponse, ModelRouter
 from friday.models.providers.nvidia_provider import NvidiaProvider, NvidiaConfig
 
 
+def _stream_client(responses):
+    """AsyncClient mock for the provider's streaming capped POST:
+    client.stream(...) yields a response with aiter_raw()."""
+    import json as _json
+    queue = list(responses) if isinstance(responses, list) \
+        else [responses]
+
+    class _StreamResp:
+        def __init__(self, mock):
+            self.status_code = mock.status_code
+            self.headers = getattr(mock, "headers", {}) or {}
+            if isinstance(self.headers, MagicMock):
+                self.headers = {}
+            try:
+                body = _json.dumps(mock.json()).encode()
+            except Exception:
+                body = str(getattr(mock, "text", "") or "").encode()
+            self._body = body
+
+        async def aiter_raw(self):
+            yield self._body
+
+    class _StreamCtx:
+        def __init__(self, mock):
+            self._resp = _StreamResp(mock)
+
+        async def __aenter__(self):
+            return self._resp
+
+        async def __aexit__(self, *a):
+            return False
+
+    client = AsyncMock()
+    client.stream = lambda *a, **kw: _StreamCtx(queue.pop(0))
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    return client
+
+
 def _run(coro):
     """Helper to run async coroutines in tests."""
     try:
@@ -86,12 +125,8 @@ class TestNvidiaProvider:
             "usage": {"total_tokens": 30, "prompt_tokens": 10, "completion_tokens": 20},
         }
 
-        mock_client_instance = AsyncMock()
-        mock_client_instance.post.return_value = mock_response
-        mock_client_instance.__aenter__ = AsyncMock(return_value=mock_client_instance)
-        mock_client_instance.__aexit__ = AsyncMock(return_value=False)
-
-        mock_httpx.AsyncClient.return_value = mock_client_instance
+        mock_httpx.AsyncClient.return_value = _stream_client(
+            mock_response)
 
         result = _run(provider.complete("What is the meaning of life?"))
 
@@ -119,12 +154,8 @@ class TestNvidiaProvider:
             "usage": {"total_tokens": 5},
         }
 
-        mock_client_instance = AsyncMock()
-        mock_client_instance.post.side_effect = [mock_rate_limited, mock_success]
-        mock_client_instance.__aenter__ = AsyncMock(return_value=mock_client_instance)
-        mock_client_instance.__aexit__ = AsyncMock(return_value=False)
-
-        mock_httpx.AsyncClient.return_value = mock_client_instance
+        mock_httpx.AsyncClient.return_value = _stream_client(
+            [mock_rate_limited, mock_success])
 
         result = _run(provider.complete("Test"))
         assert result.text == "OK"
@@ -139,12 +170,8 @@ class TestNvidiaProvider:
         mock_response.status_code = 500
         mock_response.text = "Internal Server Error"
 
-        mock_client_instance = AsyncMock()
-        mock_client_instance.post.return_value = mock_response
-        mock_client_instance.__aenter__ = AsyncMock(return_value=mock_client_instance)
-        mock_client_instance.__aexit__ = AsyncMock(return_value=False)
-
-        mock_httpx.AsyncClient.return_value = mock_client_instance
+        mock_httpx.AsyncClient.return_value = _stream_client(
+            mock_response)
 
         with pytest.raises(RuntimeError, match="500"):
             _run(provider.complete("Test"))

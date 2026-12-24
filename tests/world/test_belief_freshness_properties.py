@@ -68,6 +68,10 @@ def _expected_freshness(observed_at: float, now: float, half_life: float) -> flo
     are bit-for-bit, not merely approximate.
     """
     elapsed = now - observed_at
+    # Negative stamps and far-future observations are unknown,
+    # never fresh (hardened KnowledgeAging semantics).
+    if observed_at < 0 or now < 0 or elapsed < -60.0:
+        return 0.0
     if elapsed <= 0.0:
         return 1.0
     if half_life <= 0.0:
@@ -144,9 +148,13 @@ def test_property_1_freshness_correctness(observed_at, half_life, delta):
     # (Req 1.1) Always within the closed interval [0, 1].
     assert 0.0 <= result <= 1.0
 
-    # (Req 1.4) Freshest (1.0) at or before the observation instant.
-    if now <= observed_at:
+    # (Req 1.4) Freshest (1.0) at or before the observation
+    # instant, within clock-skew tolerance and with known
+    # (non-negative) stamps; unknown stamps are 0.0.
+    if now <= observed_at and now >= 0 and delta >= -60.0:
         assert result == 1.0
+    if now < 0 or delta < -60.0:
+        assert result == 0.0
 
     # (Req 1.2, 1.7) Otherwise equals the clamped half-life formula bit-for-bit.
     assert result == _expected_freshness(observed_at, now, half_life)
@@ -190,7 +198,11 @@ def test_property_2_half_life_anchor_and_monotonicity(observed_at, half_life, d1
     at_half_life = belief.freshness(observed_at + half_life)
     assert math.isclose(at_half_life, 0.5, rel_tol=1e-6, abs_tol=1e-6)
 
-    # Monotonicity: for t1 <= t2, freshness(t1) >= freshness(t2).
+    # Monotonicity: for t1 <= t2, freshness(t1) >= freshness(t2),
+    # over known stamps (negative/far-future stamps are unknown
+    # 0.0 by design, which is not a decay curve).
+    assume(observed_at + min(d1, d2) >= 0)
+    assume(min(d1, d2) >= -60.0)
     t1 = observed_at + min(d1, d2)
     t2 = observed_at + max(d1, d2)
     f1 = belief.freshness(t1)
@@ -284,7 +296,13 @@ def test_property_5_refresh_cost_clamped(refresh_cost, confidence):
         refresh_cost=refresh_cost,
     )
     assert 0.0 <= belief.refresh_cost <= 1.0
-    assert belief.refresh_cost == max(0.0, min(1.0, refresh_cost))
+    # Finite costs clamp; a corrupt infinite cost is unknown
+    # 0.0, never clamped into maximum refresh priority.
+    if math.isfinite(refresh_cost):
+        assert belief.refresh_cost == max(
+            0.0, min(1.0, refresh_cost))
+    else:
+        assert belief.refresh_cost == 0.0
 
 
 # --------------------------------------------------------------------------- #

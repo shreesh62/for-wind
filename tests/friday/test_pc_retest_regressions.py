@@ -39,15 +39,17 @@ def test_provider_green_persists_across_restart(tmp_path):
     backend = InMemoryBackend()
     prof = Profile(user_name="Alice")
     state = tmp_path / "provider-status.json"
-    state.write_text(_json.dumps({"nvidia": {
-        "state": "green", "detail": "working",
-        "checked_at": _time.time(), "models_seen": 33}}))
     broker = CredentialBroker(prof, backend=backend)
     v1 = KeyVault(ProviderRegistry(), broker, lambda *a: None,
                   state_path=state)
     v1.store_key("nvidia", "nvapi-testvalue123")
+    # Green recorded for THIS key survives restart (a new
+    # key would clear it: untested key, no inherited green).
+    state.write_text(_json.dumps({"nvidia": {
+        "state": "green", "detail": "working",
+        "checked_at": _time.time(), "models_seen": 33}}), encoding="utf-8")
     v2 = KeyVault(ProviderRegistry(),
                   CredentialBroker(prof, backend=backend),
                   lambda *a: None, state_path=state)
     assert v2.status("nvidia").state == "green"
-    assert "testvalue" not in state.read_text()
+    assert "testvalue" not in state.read_text(encoding="utf-8")

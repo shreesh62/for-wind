@@ -24,7 +24,7 @@ def _udd(tmp_path, cache, last="Default"):
         if ".." not in d:
             (root / d).mkdir(parents=True, exist_ok=True)
     (root / "Local State").write_text(json.dumps(
-        {"profile": {"info_cache": cache, "last_used": last}}))
+        {"profile": {"info_cache": cache, "last_used": last}}), encoding="utf-8")
     return str(root)
 
 
@@ -94,7 +94,7 @@ def test_local_state_traversal_and_corruption(tmp_path):
         r = tmp_path / f"c{i}"
         (r / "Default").mkdir(parents=True)
         (r / "Profile 1").mkdir()
-        (r / "Local State").write_text(content)
+        (r / "Local State").write_text(content, encoding="utf-8")
         found = cp.discover_profiles(str(r))  # never raises
         assert all(cp._PROFILE_DIR_RE.match(p.directory)
                    for p in found)
@@ -102,7 +102,7 @@ def test_local_state_traversal_and_corruption(tmp_path):
 
 def test_symlink_chrome_to_chromium_refused(tmp_path):
     fake = tmp_path / "chromium"
-    fake.write_text("x")
+    fake.write_text("x", encoding="utf-8")
     link = tmp_path / "chrome"
     link.symlink_to(fake)
     assert not cp.is_real_chrome_executable(str(link))
@@ -164,10 +164,10 @@ def test_devtools_active_port_malformed(tmp_path):
     for content in ("", "abc\n", "0\n/devtools/x\n",
                     "99999\n/devtools/x\n", "9222\nevil\n",
                     "-5\n/devtools/x\n"):
-        (root / "DevToolsActivePort").write_text(content)
+        (root / "DevToolsActivePort").write_text(content, encoding="utf-8")
         assert cp.devtools_active_port(str(root)) is None
     (root / "DevToolsActivePort").write_text(
-        "9222\n/devtools/browser/abc\n")
+        "9222\n/devtools/browser/abc\n", encoding="utf-8")
     assert cp.devtools_active_port(str(root))["port"] == 9222
 
 
@@ -193,7 +193,7 @@ def test_generic_cdp_port_not_mislabelled(udd, monkeypatch):
 def test_stale_autoconnect_falls_through(udd, monkeypatch):
     from friday.actions import chrome_launcher as launcher
     (tmp := __import__("pathlib").Path(udd) / "DevToolsActivePort")
-    tmp.write_text("9333\n/devtools/browser/abc\n")
+    tmp.write_text("9333\n/devtools/browser/abc\n", encoding="utf-8")
     monkeypatch.setattr(launcher, "cdp_reachable",
                         lambda port=9222, **k: port == 9333)
     monkeypatch.setattr(launcher, "_find_chrome_exe",

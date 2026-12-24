@@ -9,10 +9,7 @@ spreadsheet goals now produce real tabular files.
 from __future__ import annotations
 
 import csv
-import tempfile
-from pathlib import Path
 
-import pytest
 
 from friday.planner.query_extractor import extract_search_query
 from friday.actions.file_tool import FileTool
@@ -71,7 +68,7 @@ class TestPlannerUsesFocusedQuery:
 
 class TestSpreadsheetOutput:
     def test_csv_is_real_tabular_file(self, tmp_path):
-        tool = FileTool()
+        tool = FileTool(output_dir=str(tmp_path))
         path = tmp_path / "laptops.csv"
         content = "Model | Price | GPU\nAcer Nitro | 75000 | RTX 4050\nLenovo LOQ | 80000 | RTX 4060"
         result = tool.create_file(str(path), content)
@@ -85,7 +82,7 @@ class TestSpreadsheetOutput:
         assert len(rows) == 3
 
     def test_comma_separated_content_parses(self, tmp_path):
-        tool = FileTool()
+        tool = FileTool(output_dir=str(tmp_path))
         path = tmp_path / "data.csv"
         result = tool.create_file(str(path), "a,b,c\n1,2,3")
         assert result.is_success
@@ -95,7 +92,7 @@ class TestSpreadsheetOutput:
         assert rows[1] == ["1", "2", "3"]
 
     def test_markdown_separator_row_skipped(self, tmp_path):
-        tool = FileTool()
+        tool = FileTool(output_dir=str(tmp_path))
         path = tmp_path / "t.csv"
         content = "| Name | Score |\n|------|-------|\n| Alice | 90 |"
         tool.create_file(str(path), content)

@@ -72,6 +72,6 @@ def test_benchmark_module_entrypoint(tmp_path):
     proc = subprocess.run(
         [sys.executable, "-m", "friday.benchmarks", "capability",
          "--baseline", str(tmp_path / "baseline.json")],
-        cwd=ROOT, capture_output=True, text=True, timeout=120)
+        cwd=ROOT, capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace")
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout)["capability"]["domains"]

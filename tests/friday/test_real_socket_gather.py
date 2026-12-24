@@ -80,6 +80,7 @@ def test_gather_fetches_real_localhost_pages(local_server, monkeypatch):
 
     # Real network path requires dry-run OFF (conftest forces it on).
     monkeypatch.setenv("FRIDAY_DRY_RUN", "0")
+    monkeypatch.setenv("JARVIS_DRY_RUN", "0")
 
     # Supply the search step (external backend); everything downstream is real.
     def _fake_search(query, *, timeout=10.0, max_results=10):
@@ -95,10 +96,14 @@ def test_gather_fetches_real_localhost_pages(local_server, monkeypatch):
     monkeypatch.setattr(web_search, "http_search", _fake_search)
 
     evidence = ExecutionEvidence()
-    result = web_search.gather("renewable energy", evidence, max_sources=3)
+    result = web_search.gather("renewable energy", evidence, max_sources=3,
+                               allow_loopback=True)  # hermetic test server only
 
     gathered = evidence.of_kind(EvidenceKind.GATHERED_INFO)
-    sources = evidence.of_kind(EvidenceKind.SOURCE_URL)
+    # Loopback URLs are recorded but are not public-source
+    # evidence (evidence law), so read the raw artifacts.
+    sources = [a for a in evidence.artifacts
+               if a.kind == EvidenceKind.SOURCE_URL]
     gathered_sources = {a.source for a in gathered}
 
     # The real 200 page was fetched and its text extracted (from a real socket).

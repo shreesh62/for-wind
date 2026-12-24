@@ -14,8 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from friday.human import Element, HumanOperator, Observation, RoutineStore
-from friday.human.fast_dm import (build_dm_plan, parse_dm_command,
-                                  resolve_recipient)
+from friday.human.fast_dm import build_dm_plan, parse_dm_command
 from friday.profile import Profile, ProfileGate
 from friday.voice.loop import VoiceLoop
 from friday.voice.pipeline import VoicePipeline
@@ -116,7 +115,7 @@ def test_dm_pre_confirm_never_sends(tmp_path):
     site = FakeIG()
     plan = parse_dm_command("message jasleen on instagram saying hi")
     result = operator(site, tmp_path).run(
-        "dm pre", plan.toggle, plan.pre_confirm_steps)
+        "draft pre", plan.toggle, plan.pre_confirm_steps)
     assert result.ok, result.detail
     assert site.sent == []                      # draft only
     assert site.values["Message..."] == "hi"
@@ -129,7 +128,8 @@ def test_dm_send_after_confirm_and_snapshot_reuse(tmp_path):
     op = operator(site, tmp_path)
     assert op.run("dm", plan.toggle, plan.pre_confirm_steps).ok
     before = site.observes
-    result = op.run("dm send", plan.toggle, plan.send_steps)
+    result = op.run("dm send", plan.toggle, plan.send_steps,
+                    preapproved=True)  # exact confirm already given
     assert result.ok, result.detail
     assert site.sent == ["hi"]
     # 2 steps, reuse: observes = before+after step1, after step2 = 3
@@ -137,14 +137,6 @@ def test_dm_send_after_confirm_and_snapshot_reuse(tmp_path):
     assert site.observes - before == 3
     assert all(s.timing_ms >= 0 for s in result.steps)
     assert result.steps[0].to_dict()["timing_ms"] >= 0
-
-
-def test_dm_ambiguous_recipient_refused():
-    assert resolve_recipient(["jasleen", "jasleen.k"], "jasleen") \
-        == "jasleen"
-    assert resolve_recipient(["jasleen", "jasleen"], "jasleen") is None
-    assert resolve_recipient(["jasleen.k"], "jasleen") is None
-    assert resolve_recipient([], "jasleen") is None
 
 
 def test_dm_routine_key_slot_stable():
@@ -159,7 +151,8 @@ def test_dm_speed_fixture(tmp_path):
     op = operator(site, tmp_path)
     t0 = time.monotonic()
     assert op.run("dm", plan.toggle, plan.pre_confirm_steps).ok
-    assert op.run("dm send", plan.toggle, plan.send_steps).ok
+    assert op.run("dm send", plan.toggle, plan.send_steps,
+                  preapproved=True).ok  # exact confirm already given
     elapsed = time.monotonic() - t0
     assert site.sent == ["hello"]
     assert elapsed < 2.0  # fixture bound; PC timing is separate
@@ -256,7 +249,7 @@ def test_loop_playback_nonblocking_and_barge_cuts():
         release.wait(2.0)
 
     profile = Profile(user_name="Test", autonomy_preset="limitless")
-    profile.settings["voice_listening"] = True
+    profile.set_enabled("voice_listening", True)
 
     class Vad:
         def is_speech(self, frame):

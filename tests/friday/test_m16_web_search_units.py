@@ -3,7 +3,7 @@
 Request-shape + fallback order (P5), best-effort page-fetch skip (P6), browser-path
 parity + unchanged defaults (P11), and backward-compatible signatures (P12).
 
-All HTTP is MOCKED via a spy httpx patched onto ``friday.capabilities.web_search``.
+All HTTP is MOCKED via a spy pinned_fetch patched onto ``friday.capabilities.web_search``.
 No test performs a live network call. Non-dry-run paths patch ``FRIDAY_DRY_RUN`` and
 a spy client together so no real request is ever issued.
 """
@@ -22,48 +22,37 @@ from friday.verification.evidence_law import EvidenceKind, ExecutionEvidence
 
 
 # --------------------------------------------------------------------------- #
-# Fake httpx (spy)
+# Fake pinned_fetch (spy)
 # --------------------------------------------------------------------------- #
 
 
 class _Resp:
     def __init__(self, status_code=200, text=""):
+        self.status = status_code
         self.status_code = status_code
         self.text = text
-
-
-class _SpyClient:
-    def __init__(self, handler):
-        self._handler = handler
-        self.calls = []
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-    def post(self, url, **kw):
-        self.calls.append(("POST", url, kw))
-        return self._handler("POST", url, kw)
-
-    def get(self, url, **kw):
-        self.calls.append(("GET", url, kw))
-        return self._handler("GET", url, kw)
+        self.headers = {}
+        self.final_url = ""
+        self.truncated = False
 
 
 class _SpyHttpx:
-    def __init__(self, handler):
-        self._handler = handler
-        self.clients = []
+    """Stands in for ``pinned_fetch`` — a recording callable."""
 
-    def Client(self, *a, **kw):
-        c = _SpyClient(self._handler)
-        self.clients.append(c)
-        return c
+    def __init__(self, handler) -> None:
+        self._handler = handler
+        self._calls = []
+
+    def __call__(self, method, url, **kw):
+        self._calls.append((method, url, kw))
+        return self._handler(method, url, kw)
+
+    @property
+    def call_count(self) -> int:
+        return len(self._calls)
 
     def calls(self):
-        return [c for client in self.clients for c in client.calls]
+        return list(self._calls)
 
 
 def _mk_results_html(hits):
@@ -85,8 +74,8 @@ _SEARCH_HTML = _mk_results_html([
 
 class _EnvHttpxPatch:
     def __init__(self, spy, dry_run="0"):
-        self._p1 = mock.patch.object(web_search, "httpx", spy)
-        self._p2 = mock.patch.dict(os.environ, {"FRIDAY_DRY_RUN": dry_run})
+        self._p1 = mock.patch.object(web_search, "pinned_fetch", spy)
+        self._p2 = mock.patch.dict(os.environ, {"FRIDAY_DRY_RUN": dry_run, "JARVIS_DRY_RUN": dry_run})
 
     def __enter__(self):
         self._p1.start()
@@ -118,7 +107,7 @@ class TestProperty5RequestShapeAndFallback:
             return _Resp(200, _SEARCH_HTML)
 
         spy = _SpyHttpx(handler)
-        with mock.patch.object(web_search, "httpx", spy):
+        with _EnvHttpxPatch(spy):
             outcome = http_search_helper(query="quantum computing")
 
         assert outcome.ok is True
@@ -138,7 +127,7 @@ class TestProperty5RequestShapeAndFallback:
             return _Resp(200, _SEARCH_HTML)  # lite endpoint
 
         spy = _SpyHttpx(handler)
-        with mock.patch.object(web_search, "httpx", spy):
+        with _EnvHttpxPatch(spy):
             outcome = http_search_helper(query="fallback test")
 
         assert outcome.ok is True
@@ -153,7 +142,7 @@ class TestProperty5RequestShapeAndFallback:
             return _Resp(200, _SEARCH_HTML)
 
         spy = _SpyHttpx(handler)
-        with mock.patch.object(web_search, "httpx", spy):
+        with _EnvHttpxPatch(spy):
             outcome = http_search_helper(query="raise then fallback")
 
         assert outcome.ok is True
@@ -164,7 +153,7 @@ class TestProperty5RequestShapeAndFallback:
             return _Resp(500, "boom")
 
         spy = _SpyHttpx(handler)
-        with mock.patch.object(web_search, "httpx", spy):
+        with _EnvHttpxPatch(spy):
             outcome = http_search_helper(query="everything fails")
 
         assert outcome.ok is False
@@ -176,7 +165,7 @@ class TestProperty5RequestShapeAndFallback:
             raise RuntimeError("network down")
 
         spy = _SpyHttpx(handler)
-        with mock.patch.object(web_search, "httpx", spy):
+        with _EnvHttpxPatch(spy):
             outcome = http_search_helper(query="all raise")
 
         assert outcome.ok is False
@@ -184,7 +173,7 @@ class TestProperty5RequestShapeAndFallback:
 
 
 def http_search_helper(query):
-    """Thin call-through so the patched module-level httpx is used."""
+    """Thin call-through so the patched module-level pinned_fetch is used."""
     return web_search.http_search(query)
 
 
@@ -283,18 +272,12 @@ class TestProperty11BrowserParityAndDefaults:
         assert b.half_life_seconds == 86400.0
         assert b.ttl_seconds is None
 
-    def test_worldmodel_defaults_unchanged(self):
-        from friday.world.world_model import WorldModel
-
-        sig = inspect.signature(WorldModel.__init__)
-        assert sig.parameters["decay_rate"].default == 0.01
-        assert sig.parameters["staleness_threshold"].default == 0.1
 
     def test_browsercontroller_and_research_defaults_unchanged(self):
         from friday.actions.browser_controller import BrowserController
 
         bc_sig = inspect.signature(BrowserController.__init__)
-        assert bc_sig.parameters["remote_debug_port"].default == 9222
+        assert bc_sig.parameters["remote_debug_port"].default is None  # ephemeral, no fixed CDP port
         # Real-Chrome-only: default now requires real Chrome (never
         # a fresh Chromium fallback).
         assert bc_sig.parameters["require_real_chrome"].default is True

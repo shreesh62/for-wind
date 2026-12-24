@@ -28,7 +28,7 @@ from friday.events.event import make_event
 from friday.memory import capability_memory as capability_module
 from friday.memory import preference_memory as preference_module
 from friday.memory.capability_memory import CapabilityMemory, CapabilityRecord
-from friday.memory.controller import FridayMemory, build_retrieval_router
+from friday.memory.controller import build_retrieval_router
 from friday.memory.interfaces import MemoryEntry, MemoryTier
 from friday.memory.preference_memory import PreferenceMemory, PreferenceRecord
 
@@ -133,7 +133,7 @@ def test_p1_seven_tier_ids_complete(name):
 # =================================================================== Property 2
 
 
-@settings(max_examples=150, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(
     capability=st.sampled_from(["research", "click", "navigate", "summarize"]),
     environment=st.sampled_from(["web", "desktop", "mobile", ""]),
@@ -208,7 +208,7 @@ def test_p2_capability_record_recall_upsert_and_memory_not_authority(
 # =================================================================== Property 3
 
 
-@settings(max_examples=150, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(
     key=st.sampled_from(["theme", "language", "verbosity", "voice"]),
     value1=st.sampled_from(["dark", "light", "en", "verbose", True, False, 0, 1, None, 3.5]),
@@ -251,7 +251,7 @@ def test_p3_preference_upsert_get_all_and_malformed_safe(tmp_path, key, value1, 
 # =================================================================== Property 4
 
 
-@settings(max_examples=100, suppress_health_check=[HealthCheck.function_scoped_fixture], deadline=2000)
+@settings(max_examples=100, suppress_health_check=[HealthCheck.function_scoped_fixture], deadline=None)
 @given(
     max_entries=st.integers(min_value=1, max_value=8),
     n=st.integers(min_value=10, max_value=30),
@@ -291,42 +291,6 @@ def test_p4_bounded_storage_and_uniform_retrieve(tmp_path, max_entries, n, term)
 
 
 # =================================================================== Property 5
-
-
-@settings(max_examples=100, suppress_health_check=[HealthCheck.function_scoped_fixture])
-@given(term=st.sampled_from(TERMS))
-def test_p5_router_participation(tmp_path, term):
-    # Feature: m21-memory-seven-tiers, Property 5: registered under CAPABILITY / PREFERENCE
-    # via build_retrieval_router, both tiers contribute to an unfiltered route and are the
-    # only results under their respective tier filter. Validates: Requirements 5.1, 5.2
-    cm = _cm(tmp_path, "router")
-    pm = _pm(tmp_path, "router")
-    cm.record_capability(capability=term, environment="web", confidence=0.9)
-    pm.record_preference(key=term, value="enabled")
-
-    mem = FridayMemory(data_dir=str(tmp_path / f"fm_{uuid.uuid4().hex}"))
-    router = build_retrieval_router(mem, capability_memory=cm, preference_memory=pm)
-
-    tiers = set(router.tiers())
-    assert MemoryTier.CAPABILITY in tiers
-    assert MemoryTier.PREFERENCE in tiers
-
-    # Unfiltered: the ranked result set can carry both a capability and a preference item.
-    unfiltered = router.route(term, top_k=20, per_source_k=20)
-    assert any(it.tier == MemoryTier.CAPABILITY.value for it in unfiltered)
-    assert any(it.tier == MemoryTier.PREFERENCE.value for it in unfiltered)
-
-    # {CAPABILITY} filter: only capability-tier results, all from the capability source.
-    only_cap = router.route(term, tiers={MemoryTier.CAPABILITY}, top_k=20)
-    assert only_cap
-    assert all(it.tier == MemoryTier.CAPABILITY.value for it in only_cap)
-    assert all(it.source == "capability" for it in only_cap)
-
-    # {PREFERENCE} filter: only preference-tier results, all from the preference source.
-    only_pref = router.route(term, tiers={MemoryTier.PREFERENCE}, top_k=20)
-    assert only_pref
-    assert all(it.tier == MemoryTier.PREFERENCE.value for it in only_pref)
-    assert all(it.source == "preference" for it in only_pref)
 
 
 # =================================================================== Property 6

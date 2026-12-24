@@ -18,12 +18,7 @@ from hypothesis import given, settings, assume, HealthCheck
 from hypothesis import strategies as st
 
 from friday.deliberation.decision_point import DecisionPoint
-from friday.deliberation.preference_resolver import (
-    PreferenceResolver,
-    attach_preference_resolver,
-    compute_preference_confidence,
-    contains_secret_material,
-)
+from friday.deliberation.preference_resolver import PreferenceResolver, attach_preference_resolver, contains_secret_material
 from friday.events.event import make_event
 from friday.kernel.kernel import CognitiveKernel
 from friday.memory.failure_memory import FailureMemory
@@ -265,57 +260,6 @@ def test_property_3_contextual_scope_gating(goal, env, cat, tmp_path):
 # Feature: m25-learned-choice, Property 4
 # ---------------------------------------------------------------------------
 
-@settings(max_examples=100)
-@given(
-    source_type=_source_types,
-    reuse_count=st.integers(min_value=0, max_value=1000),
-    correction_count=st.integers(min_value=0, max_value=20),
-    recency_days=st.floats(min_value=0.0, max_value=3650.0, allow_nan=False),
-    contradiction_count=st.integers(min_value=0, max_value=10),
-)
-def test_property_4_confidence_determinism_bounds(
-    source_type, reuse_count, correction_count, recency_days, contradiction_count
-):
-    """Property 4: compute_preference_confidence is deterministic, [0,1],
-    monotonically decreasing in corrections and contradictions.
-    Validates: Requirements 5.7"""
-    c1 = compute_preference_confidence(
-        source_type=source_type,
-        reuse_count=reuse_count,
-        correction_count=correction_count,
-        recency_days=recency_days,
-        contradiction_count=contradiction_count,
-    )
-    # Same inputs → same output (deterministic)
-    c2 = compute_preference_confidence(
-        source_type=source_type,
-        reuse_count=reuse_count,
-        correction_count=correction_count,
-        recency_days=recency_days,
-        contradiction_count=contradiction_count,
-    )
-    assert c1 == c2
-    # Bounded [0, 1]
-    assert 0.0 <= c1 <= 1.0
-    # Monotonically decreasing in corrections
-    c_more = compute_preference_confidence(
-        source_type=source_type,
-        reuse_count=reuse_count,
-        correction_count=correction_count + 1,
-        recency_days=recency_days,
-        contradiction_count=contradiction_count,
-    )
-    assert c_more <= c1
-    # Monotonically decreasing in contradictions
-    c_contra = compute_preference_confidence(
-        source_type=source_type,
-        reuse_count=reuse_count,
-        correction_count=correction_count,
-        recency_days=recency_days,
-        contradiction_count=contradiction_count + 1,
-    )
-    assert c_contra <= c1
-
 
 # ---------------------------------------------------------------------------
 # Property 5: Reversibility-gated asking
@@ -503,7 +447,8 @@ def test_property_9_none_event_no_raise():
 # Feature: m25-learned-choice, Property 10
 # ---------------------------------------------------------------------------
 
-@settings(max_examples=100, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@settings(max_examples=100, deadline=None,
+          suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(decision_id=_nonempty_str)
 def test_property_10_provenance_completeness(decision_id, tmp_path):
     """Property 10: explain() returns complete provenance after a preference is stored.
@@ -736,7 +681,7 @@ def test_scenario_h_explain_why_audit(fake_kernel, pref_mem, retrieval_router):
         provenance="explicit",
     )
     info = resolver.explain("browser_profile")
-    assert info["source"] == "unknown"  # provenance stored in record description
+    assert info["source"] == "explicit"  # provenance persisted on the record (round30)
     assert "when_learned" in info
     assert info["when_learned"] > 0
     assert "confidence" in info

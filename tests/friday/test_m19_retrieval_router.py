@@ -24,7 +24,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from friday.memory.controller import FridayMemory, build_retrieval_router
+from friday.memory.controller import build_retrieval_router
 from friday.memory.episodic import Episode
 from friday.memory.failure_memory import FailureMemory
 from friday.memory.interfaces import MemoryEntry, MemoryTier
@@ -225,7 +225,9 @@ def _dup_plan(draw):
 @given(plan=_dup_plan())
 def test_p3_provenance_dedup_and_json(plan):
     # Feature: m19-retrieval-router, Property 3: every item carries a registered
-    # source + a tier; duplicates (entry_id, else tier+content) appear at most once;
+    # source + a tier; duplicates (entry_id+content, else tier+content;
+    # ids are per-store, so same id with different content is distinct)
+    # appear at most once;
     # to_dict() survives json.dumps. Validates: Requirements 4.1, 4.2, 4.3
     mid = len(plan) // 2
     first, second = plan[:mid], plan[mid:]
@@ -249,7 +251,8 @@ def test_p3_provenance_dedup_and_json(plan):
         assert it.source in names            # provenance: registered source name
         assert it.tier and it.tier in valid_tiers  # provenance: tier present + valid
         json.dumps(it.to_dict())             # JSON-projectable (must not raise)
-        keys.append(it.entry_id or f"{it.tier}:{it.content}")
+        keys.append(f"{it.entry_id}:{it.content}" if it.entry_id
+                    else f"{it.tier}:{it.content}")
     # De-duplication: each dedup key appears at most once.
     assert len(keys) == len(set(keys))
 
@@ -357,34 +360,3 @@ def test_p6_failure_memory_participation(tmp_path, keyword):
 # ============================================================ Factory (Task 4.1)
 
 
-def test_factory_registers_tiers_and_route_has_provenance(tmp_path):
-    # Feature: m19-retrieval-router: build_retrieval_router over a real FridayMemory
-    # registers episodic/semantic/procedural sources; seeded items are retrievable
-    # through route with correct provenance; failure_memory adds a FAILURE source.
-    # Validates: Requirements 7.1
-    mem = FridayMemory(data_dir=str(tmp_path / "fm_data"))
-    mem.episodic.record(Episode(user_text="open chrome browser", assistant_response="done"))
-    mem.remember_fact("the sky is blue today", category="general")
-
-    router = build_retrieval_router(mem)
-    tiers = set(router.tiers())
-    assert {MemoryTier.EPISODIC, MemoryTier.SEMANTIC, MemoryTier.PROCEDURAL} <= tiers
-    assert router.source_count == 3
-
-    # Seeded episode retrievable with episodic provenance.
-    epi_res = router.route("chrome", top_k=10)
-    assert any(
-        it.source == "episodic" and it.tier == MemoryTier.EPISODIC.value for it in epi_res
-    )
-
-    # Seeded fact retrievable with semantic provenance.
-    fact_res = router.route("sky", top_k=10)
-    assert any(
-        it.source == "semantic" and it.tier == MemoryTier.SEMANTIC.value for it in fact_res
-    )
-
-    # Passing a failure_memory adds the FAILURE source.
-    fm = FailureMemory(store_path=str(tmp_path / "fail.json"))
-    router_with_failure = build_retrieval_router(mem, failure_memory=fm)
-    assert router_with_failure.source_count == 4
-    assert MemoryTier.FAILURE in set(router_with_failure.tiers())

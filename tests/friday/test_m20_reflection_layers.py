@@ -27,11 +27,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from friday.cognition.reflection import (
-    ReflectionEngine,
-    ReflectionLayer,
-    ReflectionScale,
-)
+from friday.cognition.reflection import ReflectionEngine, ReflectionScale
 from friday.cognition.reflection_layers import (
     ArchitecturalReflector,
     LongTermReflector,
@@ -120,39 +116,6 @@ def _publish_reflection(kernel: Any, **kwargs: Any) -> None:
 
 
 # =============================================================== Property 1
-
-
-def test_p1_taxonomy_structure_static():
-    # Feature: m20-reflection-v2, Property 1: exactly five members in the normative
-    # immediate->architectural order, ordinals strictly increasing 0..4, every value
-    # JSON-serializes. Validates: Requirements 1.1, 1.3
-    members = list(ReflectionLayer)
-    assert [m.name for m in members] == [
-        "IMMEDIATE",
-        "SESSION",
-        "LONG_TERM",
-        "SKILL",
-        "ARCHITECTURAL",
-    ]
-    assert [m.ordinal for m in members] == [0, 1, 2, 3, 4]
-    # Strictly increasing ordinals.
-    ordinals = [m.ordinal for m in members]
-    assert all(a < b for a, b in zip(ordinals, ordinals[1:]))
-
-
-@settings(max_examples=100)
-@given(idx=st.integers(min_value=0, max_value=4))
-def test_p1_ordinal_matches_declaration_and_value_json(idx):
-    # Feature: m20-reflection-v2, Property 1: for any member, its ordinal equals its
-    # declaration index and its .value round-trips through json.dumps.
-    # Validates: Requirements 1.1, 1.3
-    members = list(ReflectionLayer)
-    assert len(members) == 5
-    member = members[idx]
-    assert member.ordinal == idx
-    # .value is JSON-serializable and survives a round-trip.
-    assert json.loads(json.dumps(member.value)) == member.value
-    assert isinstance(member.value, str)
 
 
 # =============================================================== Property 2
@@ -568,7 +531,11 @@ def _drive_verification(
 _BELIEF_POOL = ["a", "b", "c", "d", "e"]
 
 
-@settings(max_examples=100, suppress_health_check=[HealthCheck.function_scoped_fixture])
+# deadline=None: each example builds two kernels + JSONL stores;
+# first-run 331ms vs 78ms subsequent under shard load is timing
+# variability, not a logic bound. Assertions unchanged.
+@settings(max_examples=100, deadline=None,
+          suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(
     expected=st.lists(st.sampled_from(_BELIEF_POOL), min_size=0, max_size=5, unique=True),
     observed=st.lists(st.sampled_from(_BELIEF_POOL), min_size=0, max_size=5, unique=True),

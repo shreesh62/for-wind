@@ -28,6 +28,7 @@ QUARANTINED = set()
 # - scripts/build_installer.py --dry-run (packaging gate; imports
 #   friday.shell.validate to validate the Tauri shell tree)
 # - python -m friday.overlay.harness (cursor/progress evidence)
+# - python -m friday.motor.harness (motor/Paint evidence)
 CLI_ONLY = {
     "friday.benchmarks.__main__",
     "friday.benchmarks.capability",
@@ -44,6 +45,9 @@ CLI_ONLY = {
     # python -m friday.overlay.harness (excessive cursor/progress
     # evidence harness; stream E other-cursor)
     "friday.overlay.harness",
+    # python -m friday.motor.harness (motor-skill evidence;
+    # simulated Paint routine + telemetry + abort/DPI checks)
+    "friday.motor.harness",
 }
 # Retired in the quarantine cleanup; must not resurrect. Their
 # production replacements are named in docs/legacy-quarantine.md.
@@ -149,7 +153,7 @@ def _modules():
 
 
 def _imports(name, path, mods):
-    tree = ast.parse(path.read_text(errors="replace"))
+    tree = ast.parse(path.read_text(errors="replace", encoding="utf-8"))
     deps, legacy = set(), set()
     is_pkg = path.name == "__init__.py"
     for node in ast.walk(tree):
@@ -210,6 +214,7 @@ def test_quarantine_allowlist_exact():
                             "friday.benchmarks.speed",
                             "friday.hardening.doctor",
                             "friday.overlay.harness",
+                            "friday.motor.harness",
                             "scripts.build_installer"])
     unreachable = prod - reach - (cli - reach)
     assert unreachable == QUARANTINED, (
@@ -261,9 +266,9 @@ def test_retired_source_helper_allows_runtime_remnants(tmp_path):
     # Actual source under a retired path still fails, whether
     # nested in a tree, a stray package.json outside
     # node_modules, or a retired single file.
-    (tmp_path / "core" / "evil.py").write_text("x = 1\n")
-    (tmp_path / "desktop_tauri" / "package.json").write_text("{}")
-    (tmp_path / "config.py").write_text("x = 1\n")
+    (tmp_path / "core" / "evil.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "desktop_tauri" / "package.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "config.py").write_text("x = 1\n", encoding="utf-8")
     assert _retired_source_offenders(tmp_path, paths) == [
         "core/evil.py", "desktop_tauri/package.json", "config.py"]
 
@@ -307,7 +312,7 @@ def test_entrypoints_delegate_to_one_main():
 def test_start_remote_server_refuses():
     proc = subprocess.run(
         [sys.executable, "start_remote_server.py"],
-        cwd=ROOT, capture_output=True, text=True, timeout=30)
+        cwd=ROOT, capture_output=True, text=True, timeout=30, encoding="utf-8", errors="replace")
     assert proc.returncode == 2
     assert "retired" in proc.stdout
 

@@ -1,8 +1,8 @@
 """M16 — Research Competence: Hypothesis property tests (P1-P10, P13).
 
-Every test MOCKS the HTTP layer (``friday.capabilities.web_search.httpx``) so the
+Every test MOCKS the HTTP layer (``friday.capabilities.web_search.pinned_fetch``) so the
 suite makes ZERO live network calls. The root conftest forces ``FRIDAY_DRY_RUN=1``;
-non-dry-run paths are exercised by locally patching ``os.environ`` AND a spy httpx so
+non-dry-run paths are exercised by locally patching ``os.environ`` AND a spy fetch so
 no real request ever occurs.
 
 Design source: .kiro/specs/m16-research-competence/design.md (Correctness Properties).
@@ -40,54 +40,37 @@ _LOWER = string.ascii_lowercase
 
 
 # --------------------------------------------------------------------------- #
-# Fake httpx (spy) — intercepts .post/.get, returns fake responses. No real I/O.
+# Fake pinned_fetch (spy) — intercepts fetch calls. No real I/O.
 # --------------------------------------------------------------------------- #
 
 
 class _Resp:
     def __init__(self, status_code: int = 200, text: str = "") -> None:
+        self.status = status_code
         self.status_code = status_code
         self.text = text
-
-
-class _SpyClient:
-    def __init__(self, handler) -> None:
-        self._handler = handler
-        self.calls = []
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-    def post(self, url, **kw):
-        self.calls.append(("POST", url, kw))
-        return self._handler("POST", url, kw)
-
-    def get(self, url, **kw):
-        self.calls.append(("GET", url, kw))
-        return self._handler("GET", url, kw)
+        self.headers = {}
+        self.final_url = ""
+        self.truncated = False
 
 
 class _SpyHttpx:
-    """Stands in for the ``httpx`` module — only exposes ``Client``."""
+    """Stands in for ``pinned_fetch`` — a recording callable."""
 
     def __init__(self, handler) -> None:
         self._handler = handler
-        self.clients = []
+        self._calls = []
 
-    def Client(self, *a, **kw):
-        c = _SpyClient(self._handler)
-        self.clients.append(c)
-        return c
+    def __call__(self, method, url, **kw):
+        self._calls.append((method, url, kw))
+        return self._handler(method, url, kw)
 
     @property
     def call_count(self) -> int:
-        return sum(len(c.calls) for c in self.clients)
+        return len(self._calls)
 
     def calls(self):
-        return [c for client in self.clients for c in client.calls]
+        return list(self._calls)
 
 
 def _make_handler(search_html, *, page_status=200, page_text="<html>page body text here</html>",
@@ -108,14 +91,15 @@ def _make_handler(search_html, *, page_status=200, page_text="<html>page body te
 
 
 def _patch(spy, dry_run="0"):
-    """Context: patch web_search.httpx + FRIDAY_DRY_RUN together."""
+    """Context: patch web_search.pinned_fetch + FRIDAY_DRY_RUN."""
     return _CombinedPatch(spy, dry_run)
 
 
 class _CombinedPatch:
     def __init__(self, spy, dry_run):
-        self._p1 = mock.patch.object(web_search, "httpx", spy)
-        self._p2 = mock.patch.dict(os.environ, {"FRIDAY_DRY_RUN": dry_run})
+        self._p1 = mock.patch.object(web_search, "pinned_fetch", spy)
+        self._p2 = mock.patch.dict(os.environ, {
+            "FRIDAY_DRY_RUN": dry_run, "JARVIS_DRY_RUN": dry_run})
 
     def __enter__(self):
         self._p1.start()

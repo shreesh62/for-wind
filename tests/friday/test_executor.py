@@ -4,11 +4,10 @@ import tempfile
 from unittest.mock import MagicMock
 import pytest
 
-from friday.executor import GoalExecutor, ExecutionContext, ExecutionResult
+from friday.executor import GoalExecutor, ExecutionContext
 from friday.actions.file_tool import FileTool
 from friday.planner.operator_planner import OperatorPlan, OperatorStep
 from friday.tools.registry import ToolCapability
-from friday.planner.decomposer import TaskStatus
 
 
 @pytest.fixture
@@ -64,7 +63,10 @@ class TestFileTool:
     def test_delete(self, tmp_dir):
         tool = FileTool(output_dir=tmp_dir)
         tool.create_file("temp.txt", "x")
-        result = tool.delete_file("temp.txt")
+        # Recycle is exact-approval gated, even for a file
+        # this tool just created.
+        assert not tool.delete_file("temp.txt").is_success
+        result = tool.delete_file("temp.txt", approved=True)
         assert result.is_success
 
     def test_html_format(self, tmp_dir):
@@ -222,8 +224,10 @@ class TestBuildWorldState:
         b.observe_interactive.side_effect = RuntimeError("context destroyed")
         ex = GoalExecutor(browser_controller=b)
         ws = ex._build_world_state()
-        # Falls back to empty elements but stays connected — no crash.
-        assert ws.browser_connected is True
+        # No crash, and unknown is not "connected with zero elements":
+        # a failed observe must not let adapters resolve targets
+        # against a blind browser state (audit callers11).
+        assert ws.browser_connected is False
         assert ws.browser_elements == []
 
     def test_world_state_no_browser_is_empty(self):

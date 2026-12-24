@@ -4,9 +4,9 @@ Static-analysis tests that structurally guarantee the M9 subsystem boundaries
 (Ch 15 learning proposes / memory decides + Axiom 15 site-agnosticism). They extend the M8 AST pattern (see
 ``test_m8_isolation.py``) with the M9 boundaries:
 
-1. ``friday/learning/*.py`` import NONE of ``friday.memory.controller``,
-   ``friday.memory.runtime``, or any ``friday.competence`` module, and reference
-   neither the ``FridayMemory`` nor ``MemoryStore`` symbol (Req 5.2). Learning
+1. ``friday/learning/*.py`` import NONE of ``friday.memory.controller``
+   or any ``friday.competence`` module, and do not reference
+   the ``MemoryStore`` symbol (Req 5.2). Learning
    proposes procedural writes ONLY by emitting the ``memory.candidate`` kernel
    event; it never touches memory directly.
 2. Each new M9 module carries a "Ch NN - ..." module docstring (Req 7.3).
@@ -37,11 +37,10 @@ _FRIDAY_ROOT = Path(__file__).resolve().parent.parent.parent / "friday"
 # it proposes procedural writes ONLY by emitting ``memory.candidate`` events.
 _LEARNING_FORBIDDEN_PACKAGES = (
     "friday.memory.controller",
-    "friday.memory.runtime",
     "friday.competence",
 )
 # ...nor reference these storage symbols anywhere in its source (Req 5.2).
-_LEARNING_FORBIDDEN_SYMBOLS = ("FridayMemory", "MemoryStore")
+_LEARNING_FORBIDDEN_SYMBOLS = ("MemoryStore",)
 
 
 # ---------------------------------------------------------------------------
@@ -69,9 +68,7 @@ _M9_FILE_SET = (
     "learning/engine.py",
     "learning/__init__.py",
     # Temporal (Ch 49 / Ch 9.22)
-    "temporal/clock.py",
     "temporal/aging.py",
-    "temporal/deadlines.py",
     "temporal/__init__.py",
 )
 
@@ -195,7 +192,7 @@ def _forbidden_symbol_hits(filepath: Path):
 
     Comment-only lines and lines inside docstrings are ignored so a module can
     document the very constraint it enforces (e.g. "MUST NOT reference
-    FridayMemory/MemoryStore") without tripping the check.
+    MemoryStore") without tripping the check.
     """
     source = filepath.read_text(encoding="utf-8", errors="replace")
     docstring_lines = _docstring_line_numbers(filepath)
@@ -219,16 +216,16 @@ def _m9_files():
 
 
 # ---------------------------------------------------------------------------
-# 1. Learning isolation - no memory controller/runtime or competence imports
+# 1. Learning isolation - no memory controller or competence imports
 # ---------------------------------------------------------------------------
 
 
-def test_learning_does_not_import_memory_controller_runtime_or_competence():
-    """No file in friday/learning/ imports memory.controller/runtime or competence.
+def test_learning_does_not_import_memory_controller_or_competence():
+    """No file in friday/learning/ imports memory.controller or competence.
 
     Learning proposes; Memory decides. The only way Learning touches memory is by
     emitting the ``memory.candidate`` kernel event, so no learning module may
-    import ``friday.memory.controller``, ``friday.memory.runtime``, or any
+    import ``friday.memory.controller`` or any
     ``friday.competence`` module (Req 5.2).
     """
     learning_dir = _FRIDAY_ROOT / "learning"
@@ -249,10 +246,10 @@ def test_learning_does_not_import_memory_controller_runtime_or_competence():
 
 
 def test_learning_does_not_reference_storage_symbols():
-    """No file in friday/learning/ references FridayMemory/MemoryStore in code (Req 5.2).
+    """No file in friday/learning/ references MemoryStore in code (Req 5.2).
 
     Docstrings/comments are excluded because learning modules legitimately
-    document this very constraint ("MUST NOT reference FridayMemory/MemoryStore")
+    document this very constraint ("MUST NOT reference MemoryStore")
     in their module docstrings.
     """
     learning_dir = _FRIDAY_ROOT / "learning"
@@ -273,8 +270,6 @@ def test_learning_does_not_reference_storage_symbols():
 # ---------------------------------------------------------------------------
 # 2. Background runtime imports only events + kernel.contracts + stdlib
 # ---------------------------------------------------------------------------
-
-
 
 
 # ---------------------------------------------------------------------------

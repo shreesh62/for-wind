@@ -175,9 +175,10 @@ def test_property8_implements_runtime_contract():
     assert runtime.name == "goal_execution"
     assert runtime.observe() == []
     assert runtime.tick(0) is None
-    assert runtime.shutdown() is None
     health = runtime.health()
     assert health["status"] in ("ok", "degraded")
+    assert runtime.shutdown() is None
+    assert runtime.health()["status"] == "stopped"
 
 
 def test_property8_checkpoint_restore_round_trips():

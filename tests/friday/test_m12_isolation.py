@@ -24,6 +24,10 @@ _FRIDAY_ROOT = Path(__file__).resolve().parent.parent.parent / "friday"
 _EXECUTION_ALLOWED_FRIDAY_PREFIXES = (
     "friday.events",
     "friday.kernel.contracts",
+    # Leaf utilities (no operator/memory/bridge imports):
+    "friday.exc_note",
+    "friday.secrets_text",
+    "friday.polling",
 )
 
 _EXECUTION_FORBIDDEN_PREFIXES = (
@@ -139,7 +143,12 @@ def test_memory_sink_imports_stdlib_only():
     violations = []
     for module in _parse_imports(path):
         if _top_level(module) == "friday":
-            violations.append(f"memory_sink imports friday module '{module}'")
+            if module not in ("friday.secrets_text",
+                              "friday.exc_note"):
+                # Leaf redaction/diagnostic utilities only;
+                # never memory/operator layers.
+                violations.append(
+                    f"memory_sink imports friday module '{module}'")
         elif not _is_stdlib(module):
             violations.append(f"memory_sink imports non-stdlib '{module}'")
     assert violations == [], "\n".join(violations)

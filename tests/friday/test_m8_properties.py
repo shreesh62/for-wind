@@ -24,7 +24,6 @@ from hypothesis import strategies as st
 from friday.cognition import ReflectionEngine, ReflectionScale
 from friday.competence.model import CompetenceModel, NEUTRAL_PRIOR
 from friday.deliberation.candidate import PredictedOutcome
-from friday.memory.runtime import MemoryDecision, MemoryRuntime
 from friday.recovery import RecoveryEngine, RecoveryLevel
 from friday.verification.evidence_law import ExecutionEvidence
 
@@ -62,41 +61,6 @@ def _is_non_decreasing(values: List[float], tol: float = 1e-9) -> bool:
 # --------------------------------------------------------------------------- #
 # Property 1 — Reflection never writes long-term memory directly
 # --------------------------------------------------------------------------- #
-
-
-@settings(max_examples=50, deadline=None)
-@given(expected=_beliefs, observed=_beliefs, confidence=_confidence,
-       verified=st.booleans())
-def test_property_1_reflection_never_writes_memory(
-    expected: List[str], observed: List[str], confidence: float, verified: bool
-) -> None:
-    """Property 1 — a ReflectionEngine constructed WITHOUT a kernel performs no
-    memory writes (it holds no memory store) and ``reflect`` is a pure function
-    of its inputs.
-
-    Validates: Requirements 1.1
-    """
-    engine = ReflectionEngine()  # no kernel attached
-
-    # The engine has no reference to any memory store — the ONLY channel to
-    # memory is emitting a kernel event, and no kernel is attached.
-    assert engine._kernel is None
-    for attr in vars(engine).values():
-        assert not isinstance(attr, MemoryRuntime)
-
-    record = _reflect(engine, expected, observed,
-                      confidence=confidence, verified=verified)
-    from friday.cognition.reflection import ReflectionRecord
-    assert isinstance(record, ReflectionRecord)
-
-    # Purity: two identical calls yield equal derived fields (ignore random id).
-    engine2 = ReflectionEngine()
-    record2 = _reflect(engine2, expected, observed,
-                       confidence=confidence, verified=verified)
-    assert record.prediction_error == record2.prediction_error
-    assert record.questions == record2.questions
-    assert record.verified == record2.verified
-    assert record.calibration_delta == record2.calibration_delta
 
 
 # --------------------------------------------------------------------------- #
@@ -142,56 +106,9 @@ def test_property_8_prediction_error_bounded(
 _verified_values = st.sampled_from([True, False, None, 1, "true", "True", 0])
 
 
-@settings(max_examples=50, deadline=None)
-@given(verified=_verified_values, has_hash=st.booleans(),
-       kind=st.sampled_from(["turn", "pattern", "fact", ""]))
-def test_property_2_verified_only_integration(
-    verified, has_hash: bool, kind: str
-) -> None:
-    """Property 2 — a candidate is REJECTED whenever ``verified`` is not exactly
-    True; ACCEPT/MERGE only occur when ``verified`` is exactly True (and not
-    contradicting).
-
-    Validates: Requirements 2.1
-    """
-    runtime = MemoryRuntime()
-    candidate = {"kind": kind, "content": "x"}
-    if verified is not None or True:
-        # Only set the key when not "missing"; None models the missing case.
-        if verified is not None:
-            candidate["verified"] = verified
-    if has_hash:
-        candidate["context_hash"] = "abc123"
-
-    verdict = runtime.decide(candidate)
-
-    if verified is True:
-        assert verdict.decision in (MemoryDecision.ACCEPT, MemoryDecision.MERGE)
-    else:
-        assert verdict.decision is MemoryDecision.REJECT
-
-
 # --------------------------------------------------------------------------- #
 # Property 7 — Memory never overrides a contradicting observation
 # --------------------------------------------------------------------------- #
-
-
-@settings(max_examples=50, deadline=None)
-@given(kind=st.sampled_from(["turn", "pattern", "fact"]),
-       has_hash=st.booleans())
-def test_property_7_reality_outranks_memory(kind: str, has_hash: bool) -> None:
-    """Property 7 — for any candidate (even verified=True), a contradicting
-    observation forces REJECT (reality outranks memory).
-
-    Validates: Requirements 2.2
-    """
-    runtime = MemoryRuntime()
-    candidate = {"verified": True, "kind": kind, "content": "x"}
-    if has_hash:
-        candidate["context_hash"] = "abc123"
-
-    verdict = runtime.decide(candidate, contradicting_observation=True)
-    assert verdict.decision is MemoryDecision.REJECT
 
 
 # --------------------------------------------------------------------------- #

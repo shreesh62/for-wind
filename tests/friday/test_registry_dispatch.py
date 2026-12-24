@@ -13,7 +13,6 @@ import os
 
 os.environ.setdefault("FRIDAY_DRY_RUN", "1")
 
-import pytest
 
 from friday.executor import ExecutionContext, GoalExecutor
 from friday.safety.action_gate import ActionGate
@@ -33,10 +32,15 @@ def _step(capability, target="t"):
 
 
 def _executor(registry=None):
-    # Approve everything so these tests isolate dispatch, not the permission gate.
-    return GoalExecutor(
+    # Approve everything so these tests isolate dispatch, not the
+    # permission gate; dry-run is off here because registry tools
+    # are (correctly) dry-blocked in _dispatch_via_registry and
+    # these tests pin the real dispatch behaviour.
+    executor = GoalExecutor(
         registry=registry, permission_gate=ActionGate(approval_fn=lambda p: True)
     )
+    executor._dry_run = False
+    return executor
 
 
 class _Outcome:
@@ -53,7 +57,8 @@ _UNHANDLED = ToolCapability.CHECK_PROCESS
 def test_unhandled_capability_without_registry_keeps_old_fallback():
     ctx = ExecutionContext(goal="g")
     out = _executor()._execute_step(_step(_UNHANDLED), ctx)
-    assert out.startswith("Executed:")
+    # Nothing ran: honest not-executed, never "Executed:" (fixes11).
+    assert out.startswith("Not executed:")
 
 
 def test_registered_handler_is_invoked_for_an_unhandled_capability():
@@ -137,7 +142,7 @@ def test_handlerless_registered_tool_does_not_claim_success():
     ctx = ExecutionContext(goal="g")
     out = _executor(registry)._execute_step(_step(_UNHANDLED), ctx)
     assert "custom.metadata_only" not in out
-    assert out.startswith("Executed:")
+    assert out.startswith("Not executed:")
 
 
 def test_builtin_handlers_keep_precedence_over_the_registry():
@@ -154,7 +159,8 @@ def test_builtin_handlers_keep_precedence_over_the_registry():
     ctx = ExecutionContext(goal="g")
     out = _executor(registry)._execute_step(_step(ToolCapability.GENERATE_TEXT), ctx)
     assert not calls, "a built-in capability must keep using its built-in handler"
-    assert "Generated" in out
+    # Built-in ran (honest no-model result), registry handler did not.
+    assert "Generation unavailable" in out
 
 
 def test_registry_lookup_failure_is_reported():

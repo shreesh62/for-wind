@@ -268,7 +268,12 @@ def test_report_renders_probe_assertions_and_reason():
 # --------------------------------------------------------------------------- #
 # Crash probe end-to-end: real subprocess, real kill, real event log (Req 2.x)
 # --------------------------------------------------------------------------- #
-def test_crash_probe_kills_a_real_process_and_restores_the_goal():
+def test_crash_probe_kills_a_real_process_and_restores_the_goal(
+        monkeypatch):
+    # Hermetic child (offline stub, temp store): the live
+    # script dry-run guard would abort it before any event.
+    monkeypatch.delenv("FRIDAY_DRY_RUN", raising=False)
+    monkeypatch.delenv("JARVIS_DRY_RUN", raising=False)
     probe = get_probe("crash.restart_restore")
     scenario = _scenario("crash.restart_restore")
     with tempfile.TemporaryDirectory() as workdir:

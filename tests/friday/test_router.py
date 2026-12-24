@@ -221,12 +221,13 @@ class TestRequestRouter:
         assert "error" in result.response.lower()
 
     def test_no_handler_returns_empty(self):
-        """Router works without handlers (returns empty response)."""
+        """No handler: explicit message, never silent empty."""
         router = RequestRouter()
         result = router.route("Hello")
 
         assert result.mode == RequestMode.JARVIS
-        assert result.response == ""
+        assert result.response == \
+            "No assistant handler is configured."
 
     def test_context_passed_to_handler(self):
         """Context dict is passed to handlers."""

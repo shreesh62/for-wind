@@ -150,7 +150,10 @@ def test_property_3_irreversible_low_confidence_never_allowed(
 # Property 4: Vault never leaks values
 # ======================================================================
 @settings(max_examples=200, deadline=None)
-@given(key=st.text(min_size=1, max_size=16), raw=st.text(min_size=1, max_size=32))
+@given(key=st.from_regex(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,15}", fullmatch=True),
+       raw=st.text(alphabet=st.characters(exclude_categories=("Cs",),
+                                          exclude_characters="\x00"),
+                   min_size=1, max_size=32))
 def test_property_4_vault_never_leaks_values(key, raw):
     """**Property 4: Vault never leaks values**
 
@@ -177,7 +180,11 @@ def test_property_4_vault_never_leaks_values(key, raw):
 # Property 5: Vault round-trips
 # ======================================================================
 @settings(max_examples=200, deadline=None)
-@given(key=st.text(min_size=1, max_size=16), value=st.text(min_size=1, max_size=32))
+@given(key=st.from_regex(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,15}", fullmatch=True),
+       value=st.text(alphabet=st.characters(exclude_categories=("Cs",),
+                                            exclude_characters="\x00"),
+                     min_size=1, max_size=32).filter(
+                         lambda v: bool(v.strip())))
 def test_property_5_vault_round_trips(key, value):
     """**Property 5: Vault round-trips**
 

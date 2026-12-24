@@ -43,7 +43,7 @@ class TestEnvHandling:
 
             env_path = first_run.ensure_env()
             assert env_path.exists()
-            content = env_path.read_text()
+            content = env_path.read_text(encoding="utf-8")
             assert "REMOTE_API_KEY" in content
 
     def test_ensure_env_preserves_existing(self, monkeypatch):
@@ -52,10 +52,10 @@ class TestEnvHandling:
             monkeypatch.setattr(first_run, "ROOT", tmp_root)
 
             existing = tmp_root / ".env"
-            existing.write_text("REMOTE_API_KEY=my-existing-key\n")
+            existing.write_text("REMOTE_API_KEY=my-existing-key\n", encoding="utf-8")
 
             env_path = first_run.ensure_env()
-            assert "my-existing-key" in env_path.read_text()
+            assert "my-existing-key" in env_path.read_text(encoding="utf-8")
 
 
 class TestConnectivity:

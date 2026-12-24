@@ -156,7 +156,7 @@ def test_onboarding_not_complete_early(tmp_path, monkeypatch):
 
 # XSS: panel escapes + CSP + no localStorage key
 def test_panel_xss_defences(client):
-    html = (ROOT / "friday/ui/panel.html").read_text()
+    html = (ROOT / "friday/ui/panel.html").read_text(encoding="utf-8")
     assert "const esc" in html
     assert "localStorage.getItem" not in html
     assert "sessionStorage" in html
@@ -171,7 +171,7 @@ def test_panel_xss_defences(client):
 
 # auth dead-end + router UI present in panel
 def test_panel_has_auth_and_router_ui():
-    html = (ROOT / "friday/ui/panel.html").read_text()
+    html = (ROOT / "friday/ui/panel.html").read_text(encoding="utf-8")
     assert 'id="apiKey"' in html and 'id="authBox"' in html
     assert "Model providers" in html and "data-save-key" in html
     assert "groq" not in html.lower()

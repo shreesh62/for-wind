@@ -19,6 +19,33 @@ from friday.actions.chrome_profiles import (
 )
 from friday.config import browser_config as bc
 
+_CHROME_ENV_VARS = (
+    "JARVIS_CHROME_PROFILE", "FRIDAY_CHROME_PROFILE",
+    "JARVIS_CHROME_USER_DATA_DIR", "FRIDAY_CHROME_USER_DATA_DIR",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_chrome_env(tmp_path, monkeypatch):
+    """Host Chrome env/home must never leak into these tests.
+
+    On a machine with a real Chrome profile discoverable (the
+    owner's PC), an unisolated resolve correctly returns the
+    primary profile; tests that mean "nothing configured" have
+    to say so for every env var, not just one of them, and
+    discovery itself (HOME / LOCALAPPDATA / XDG_CONFIG_HOME)
+    must point at an empty tmp home. Tests that want a
+    configured value set it explicitly afterwards.
+    """
+    for var in _CHROME_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    home = tmp_path / "host-home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("LOCALAPPDATA", str(home / "AppData" / "Local"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+
 
 def _make_user_data(tmp_path: Path, profiles: dict) -> Path:
     """Create a fake Chrome User Data dir with a Local State + profile dirs."""
@@ -116,10 +143,31 @@ class TestResolveBrowserChoice:
         assert "explicit fallback" in explicit.label
 
     def test_none_when_unset_and_no_dedicated(self, tmp_path, monkeypatch):
+        # "None" requires nothing configured AND no real profile
+        # discoverable; point discovery at an empty dir so a host
+        # with real Chrome (the owner's PC) cannot leak its
+        # primary profile into this assertion.
         monkeypatch.setenv("FRIDAY_CONFIG_DIR", str(tmp_path))
-        monkeypatch.delenv("FRIDAY_CHROME_PROFILE", raising=False)
-        choice = bc.resolve_browser_choice(use_dedicated_if_unset=False)
+        monkeypatch.setenv("JARVIS_CHROME_USER_DATA_DIR",
+                           str(tmp_path / "no-chrome"))
+        choice = bc.resolve_browser_choice(
+            use_dedicated_if_unset=False, home=tmp_path)
         assert choice.source == "none"
+        assert not choice.is_dedicated_fallback
+
+    def test_primary_when_unset_and_discoverable(
+            self, tmp_path, monkeypatch):
+        # The PC condition: nothing configured, real Chrome
+        # profile discoverable -> primary, never none/dedicated.
+        monkeypatch.setenv("FRIDAY_CONFIG_DIR", str(tmp_path))
+        udd = _make_user_data(
+            tmp_path, {"Default": "Other", "Profile 1": "Owner"})
+        monkeypatch.setenv("JARVIS_CHROME_USER_DATA_DIR", str(udd))
+        choice = bc.resolve_browser_choice(
+            use_dedicated_if_unset=False, home=tmp_path)
+        assert choice.source == "primary"
+        assert choice.profile_directory in ("Default", "Profile 1")
+        assert not choice.is_dedicated_fallback
 
     def test_no_profile_hardcoded_in_source(self):
         """Guard: the owner's profile name must never appear in source files."""

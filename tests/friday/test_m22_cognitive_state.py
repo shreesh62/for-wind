@@ -470,12 +470,15 @@ def test_p6_module_imports_only_events_and_stdlib():
     matches = forbidden.findall(source)
     assert matches == [], f"forbidden import found: {matches}"
 
-    # The only friday.* import allowed is friday.events (if any friday import exists).
+    # The only friday.* imports allowed are friday.events and
+    # the friday.secrets_text leaf (stdlib-only redaction).
     friday_imports = re.findall(
         r"^\s*(?:import|from)\s+(friday\.[\w.]+)", source, re.MULTILINE
     )
     for imp in friday_imports:
-        assert imp.startswith("friday.events"), f"unexpected friday import: {imp}"
+        assert imp.startswith(("friday.events",
+                                "friday.secrets_text")), \
+            f"unexpected friday import: {imp}"
 
 
 def test_p6_manager_fully_usable_without_kernel():

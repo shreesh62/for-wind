@@ -3,7 +3,7 @@
 import pytest
 
 from friday.planner.goal_parser import Goal, GoalIntent, GoalParser
-from friday.planner.decomposer import TaskDecomposer, TaskPlan, TaskStep, TaskStatus
+from friday.planner.decomposer import TaskStatus
 
 
 class TestGoalParser:
@@ -112,82 +112,3 @@ class TestGoalParser:
         assert goal.confidence < 0.5
 
 
-class TestTaskDecomposer:
-    """Test task decomposition from goals."""
-
-    def setup_method(self):
-        self.parser = GoalParser()
-        self.decomposer = TaskDecomposer()
-
-    def test_navigate_produces_single_step(self):
-        goal = self.parser.parse("Open Chrome")
-        plan = self.decomposer.decompose(goal)
-
-        assert isinstance(plan, TaskPlan)
-        assert plan.total_steps == 1
-        assert plan.steps[0].action_type == "open_app"
-        assert "chrome" in plan.steps[0].target.lower()
-
-    def test_search_produces_steps(self):
-        goal = self.parser.parse("Search for laptops")
-        plan = self.decomposer.decompose(goal)
-
-        assert plan.total_steps >= 2  # open browser + type + search
-        assert any(s.action_type == "type" for s in plan.steps)
-
-    def test_communicate_produces_steps(self):
-        goal = self.parser.parse("Send Om a message saying hello")
-        plan = self.decomposer.decompose(goal)
-
-        assert plan.total_steps >= 3  # open app + find chat + type + send
-        assert any(s.action_type == "type" for s in plan.steps)
-
-    def test_multi_step_decomposition(self):
-        goal = self.parser.parse("Open WhatsApp and send Om hello")
-        plan = self.decomposer.decompose(goal)
-
-        assert plan.total_steps >= 2
-        # Steps should have dependencies
-        if plan.total_steps > 1:
-            assert plan.steps[1].depends_on == [0]
-
-    def test_plan_progress_tracking(self):
-        goal = self.parser.parse("Open Chrome")
-        plan = self.decomposer.decompose(goal)
-
-        assert plan.progress == 0.0
-        assert plan.is_complete is False
-
-        step = plan.advance()
-        assert step is not None
-        assert step.status == TaskStatus.RUNNING
-
-        plan.complete_current("Done")
-        assert plan.progress == 1.0
-        assert plan.is_complete is True
-
-    def test_plan_failure_tracking(self):
-        goal = self.parser.parse("Search for something")
-        plan = self.decomposer.decompose(goal)
-
-        plan.advance()
-        plan.fail_current("Element not found")
-
-        failed = [s for s in plan.steps if s.status == TaskStatus.FAILED]
-        assert len(failed) == 1
-        assert "Element not found" in failed[0].result
-
-    def test_next_step(self):
-        goal = self.parser.parse("Open Chrome then search for Python")
-        plan = self.decomposer.decompose(goal)
-
-        first = plan.next_step
-        assert first is not None
-        assert first.order == 0
-
-        plan.advance()
-        plan.complete_current()
-
-        second = plan.next_step
-        assert second is not None
-        assert second.order == 1

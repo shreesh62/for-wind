@@ -283,7 +283,7 @@ SALES_ROWS = [
 
 def write_sales(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="") as fh:
+    with path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh)
         writer.writerow(["order_id", "date", "region", "product",
                          "customer", "amount", "status"])
@@ -343,7 +343,7 @@ def test_chat_data_missing_file_honest_no_fabrication(tmp_path):
 def test_inline_csv_exact(tmp_path):
     path = write_sales(tmp_path / "sales.csv")
     text = ("Analyse this sales data, total revenue:\n"
-            + path.read_text())
+            + path.read_text(encoding="utf-8"))
     out = chat_data_answer(text, [])
     assert out is not None and out["ok"]
     assert_sales_facts(out["facts"])
@@ -492,10 +492,11 @@ def test_form_double_submit_blocked():
     site = FormSite()
     op = form_operator(site)
     assert op.run("register for event", "browser",
-                  submit_steps()).ok
+                  submit_steps(),
+                  preapproved=True).ok
     site.url = "about:blank"
     second = op.run("register for event", "browser",
-                    submit_steps())
+                    submit_steps(), preapproved=True)
     assert not second.ok
     assert "double-submit guard" in second.steps[-1].evidence
     assert site.clicks.count("Submit") == 1   # no duplicate created
@@ -506,11 +507,13 @@ def test_form_explicit_failure_releases_guard_for_retry():
     site.submit_outcome = "error"             # validation 422 page
     op = form_operator(site)
     assert not op.run("register for event", "browser",
-                      submit_steps()).ok
+                      submit_steps(),
+                  preapproved=True).ok
     site.submit_outcome = "success"           # corrected retry
     site.url = "about:blank"
     assert op.run("register for event", "browser",
-                  submit_steps()).ok
+                  submit_steps(),
+                  preapproved=True).ok
     assert site.clicks.count("Submit") == 2
 
 
@@ -519,10 +522,11 @@ def test_form_unverified_submit_blocks_identical_retry():
     site.submit_outcome = "silent"            # may have landed
     op = form_operator(site)
     assert not op.run("register for event", "browser",
-                      submit_steps()).ok
+                      submit_steps(),
+                  preapproved=True).ok
     site.url = "about:blank"
     second = op.run("register for event", "browser",
-                    submit_steps())
+                    submit_steps(), preapproved=True)
     assert not second.ok
     assert "submitted_unverified" in second.steps[-1].evidence
     assert site.clicks.count("Submit") == 1

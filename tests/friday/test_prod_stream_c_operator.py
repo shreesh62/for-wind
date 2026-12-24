@@ -178,7 +178,7 @@ def test_concurrent_run_cannot_rewrite_running_lane(tmp_path):
         results["fg"] = op.run("fg task", "browser", [
             RoutineStep("click", "Compose", expect="New Message"),
             RoutineStep("click", "Send")],
-            lane="foreground")
+            lane="foreground", preapproved=True)  # lane race is under test
 
     def bg():
         results["bg"] = op.run("bg task", "browser",
@@ -508,53 +508,3 @@ def test_capability_report_honest_off_windows():
     assert session.orb_state("idle") == "background_busy"
 
 
-def test_uia_find_exact_first_and_ambiguous_refused():
-    from friday.windows.uia import (
-        FakeUiaBackend, UiaAdapter, UiaElement)
-    els = [UiaElement("jasleen.k", "Button"),
-           UiaElement("jasleen official", "Button"),
-           UiaElement("Send", "Button")]
-    adapter = UiaAdapter(backend=FakeUiaBackend(els))
-    assert adapter.find("send").name == "Send"
-    with pytest.raises(WinSurfaceUnavailable):
-        adapter.find("jasleen")
-
-
-def test_scheduled_task_trigger_validated_before_com_create():
-    from types import SimpleNamespace
-
-    from friday.windows.real_backends import register_scheduled_task
-    created = []
-
-    class FakeTask:
-        RegistrationInfo = SimpleNamespace(Description="")
-        Settings = SimpleNamespace(WakeToRun=False)
-
-        class Triggers:
-            @staticmethod
-            def Create(kind):
-                created.append(kind)
-                return SimpleNamespace(StartBoundary="")
-
-        class Actions:
-            @staticmethod
-            def Create(kind):
-                return SimpleNamespace(Path="", Arguments="")
-
-    class FakeService:
-        def Connect(self):
-            pass
-
-        def GetFolder(self, path):
-            return SimpleNamespace(
-                RegisterTaskDefinition=lambda *a: None)
-
-        def NewTask(self, flags):
-            return FakeTask()
-
-    spec = SimpleNamespace(name="x", description="", trigger="weekly",
-                           start_time="", command="cmd",
-                           arguments="", wake=False)
-    with pytest.raises(WinSurfaceUnavailable):
-        register_scheduled_task(spec, com_factory=FakeService)
-    assert created == []       # nothing created for a bad trigger

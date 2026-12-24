@@ -19,12 +19,16 @@ from friday.voice.smart_turn import SmartTurnDetector, log_mel
 
 
 class FakeOperator:
+    """Mirrors the real HumanOperator.run contract, including
+    preapproved (the exact-approval hard-floor path)."""
+
     def __init__(self):
         self.runs = []
 
-    def run(self, goal, toggle, steps):
+    def run(self, goal, toggle, steps, *, preapproved=False):
         self.runs.append((goal, toggle,
-                          [(s.action, s.target) for s in steps]))
+                          [(s.action, s.target) for s in steps],
+                          preapproved))
         return SimpleNamespace(ok=True, detail="")
 
 
@@ -51,10 +55,14 @@ def test_dm_conversation_preopen_then_confirm_sends():
     while not op.runs and time.time() < deadline:
         time.sleep(0.01)
     assert op.runs and op.runs[0][0].endswith(":draft")
-    assert all(not g.endswith(":send") for g, _, _ in op.runs)
+    assert op.runs[0][3] is False  # draft is never preapproved
+    assert all(not g.endswith(":send") for g, *_ in op.runs)
     out = engine.handle("yes")
     assert out["status"] == "done", out
     assert op.runs[-1][0].endswith(":send")
+    # The exact confirm reaches the operator as preapproved,
+    # so the hard floor does not park it for a second approval.
+    assert op.runs[-1][3] is True
 
 
 def test_dm_conversation_no_never_sends():
@@ -64,7 +72,7 @@ def test_dm_conversation_no_never_sends():
     out = engine.handle("no")
     assert out["status"] == "cancelled"
     time.sleep(0.05)
-    assert all(not g.endswith(":send") for g, _, _ in op.runs)
+    assert all(not g.endswith(":send") for g, *_ in op.runs)
 
 
 def test_dm_toggle_off_denied_no_preopen():
@@ -79,6 +87,53 @@ def test_dm_toggle_off_denied_no_preopen():
     assert out["status"] in ("denied", "confirm")
     if out["status"] == "denied":
         assert op.runs == []
+
+
+def test_dm_legacy_operator_without_preapproved_never_sends():
+    """Holdout: an operator that cannot accept preapproved
+    must not receive the confirmed send ungated, and the
+    confirm turn must not crash with TypeError."""
+    class LegacyOperator:
+        def __init__(self):
+            self.runs = []
+
+        def run(self, goal, toggle, steps):
+            self.runs.append(goal)
+            return SimpleNamespace(ok=True, detail="")
+
+    op = LegacyOperator()
+    engine = engine_with(op)
+    out = engine.handle(
+        "message priya on whatsapp saying meeting moved")
+    assert out["status"] == "confirm", out
+    deadline = time.time() + 2
+    while not op.runs and time.time() < deadline:
+        time.sleep(0.01)
+    out = engine.handle("yes")
+    assert out["status"] == "failed", out
+    assert "did not send" in out["answer"]
+    assert all(not g.endswith(":send") for g in op.runs)
+
+
+def test_dm_operator_raising_on_send_is_unverified_not_crash():
+    """Holdout: a send that raises mid-flight is unverified
+    (check the thread), never a crash or a claimed send."""
+    class ExplodingOperator(FakeOperator):
+        def run(self, goal, toggle, steps, *, preapproved=False):
+            if goal.endswith(":send"):
+                raise RuntimeError("surface vanished")
+            return super().run(goal, toggle, steps,
+                               preapproved=preapproved)
+
+    op = ExplodingOperator()
+    engine = engine_with(op)
+    engine.handle("message jasleen on instagram saying hi")
+    deadline = time.time() + 2
+    while not op.runs and time.time() < deadline:
+        time.sleep(0.01)
+    out = engine.handle("yes")
+    assert out["status"] == "unverified", out
+    assert "no duplicate" in out["answer"]
 
 
 def test_sse_parse_deltas_and_error():
@@ -101,6 +156,8 @@ def test_sse_parse_deltas_and_error():
 def test_pipeline_speak_stream_first_sentence_early():
     profile = Profile(user_name="Test", language="hinglish",
                       autonomy_preset="limitless")
+    # Voice is explicit opt-in only; a preset never opens it.
+    profile.set_enabled("voice_listening", True)
     played = []
     brain_done = []
 

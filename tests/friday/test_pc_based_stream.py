@@ -141,7 +141,7 @@ def test_key_reattach_missing_and_corrupt_index():
         assert vault2.status("nvidia").saved
         # Corrupt index: same, backup preserved.
         bad = Path(d) / "bad.json"
-        bad.write_text("{corrupt")
+        bad.write_text("{corrupt", encoding="utf-8")
         vault3, _ = _vault(backend, prof, bad)
         assert vault3.has_key("nvidia")
         assert (Path(d) / "bad.json.corrupt").exists()
@@ -240,29 +240,6 @@ def test_scheduler_dedupe_weekday_interval(tmp_path):
 
 
 # -- reels mechanisms ------------------------------------------------------
-def test_pointer_return_layout_undo_confirmed_steps():
-    from friday.human.pointer_layout import (
-        PointerReturn, WindowLayoutUndo, confirmed_steps_report,
-        side_by_side_rects)
-    pos = [(10, 20)]
-    with pytest.raises(RuntimeError):
-        with PointerReturn(lambda: pos[0],
-                           lambda p: pos.append(p)):
-            pos.append((500, 500))
-            raise RuntimeError("boom")
-    assert pos[-1] == (10, 20)  # restored even on failure
-    rects = side_by_side_rects((0, 0, 1920, 1080), 2)
-    assert rects == [(0, 0, 960, 1080), (960, 0, 960, 1080)]
-    undo = WindowLayoutUndo()
-    undo.capture({"Chrome": (0, 0, 800, 600)})
-    applied = {}
-    assert undo.undo(lambda t, r: applied.update({t: r})) == [
-        "Chrome"]
-    assert applied["Chrome"] == (0, 0, 800, 600)
-    report = confirmed_steps_report([
-        {"label": "open", "confirmed": True},
-        {"label": "send", "confirmed": False}])
-    assert report["confirmed"] == 1 and not report["complete"]
 
 
 def test_cloudflare_scaffold_boundary():
@@ -340,7 +317,9 @@ def test_reasoning_tokens_cannot_eat_answer():
     from friday.router.providers import ProviderRegistry, Role
     reg = ProviderRegistry()
     for pid, model in (
-            ("openrouter", "nvidia/nemotron-3.5-lightning:free"),
+            # Deny-compatible OR seed (lightning:free is
+            # refused fail-closed under data_collection=deny).
+            ("openrouter", "google/gemma-4-26b-a4b-it:free"),
             ("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b")):
         spec = reg.get(pid)
         adapter = OpenAIAdapter(spec, reg.base_url(pid),

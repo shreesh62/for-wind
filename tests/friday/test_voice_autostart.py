@@ -22,12 +22,24 @@ def test_nonproduction_never_opens_mic(tmp_path):
 
 
 def test_production_autostart_gates(tmp_path, monkeypatch):
+    # Maintenance runs set JARVIS_DISABLE_VOICE_AUTOSTART=1 (voice
+    # off/last); the gate must honour it, and this test must not
+    # depend on the ambient environment either way.
+    monkeypatch.delenv("JARVIS_DISABLE_VOICE_AUTOSTART", raising=False)
     panel = _panel(tmp_path, production=True)
+    monkeypatch.setenv("JARVIS_DISABLE_VOICE_AUTOSTART", "1")
+    assert panel._maybe_autostart_voice() == {"status": "env_disabled"}
+    assert panel.voice_loop.status()["running"] is False
+    monkeypatch.delenv("JARVIS_DISABLE_VOICE_AUTOSTART")
     # No models in tmp profile: honest skip, no mic thread.
     assert panel.voice_autostart["status"] in (
         "models_missing", "toggle_off", "started", "already_running")
     if panel.voice_autostart["status"] == "models_missing":
         assert panel.voice_loop.status()["running"] is False
+    # Fresh profile: voice listening OFF by default in every
+    # preset; mic never opens before explicit opt-in.
+    assert panel._maybe_autostart_voice() == {"status": "toggle_off"}
+    panel.profile.set_enabled("voice_listening", True)
     # Ready + enabled + fake start proves wiring without mic.
     panel.voice_components = {"ready": True, "components": {}, "files": {}}
     monkeypatch.setattr(panel.voice_loop, "start",
@@ -49,6 +61,7 @@ def test_wake_and_transcript_logged(caplog):
             return "what is the time in Thane"
 
     profile = Profile(user_name="Test User", autonomy_preset="limitless")
+    profile.set_enabled("voice_listening", True)  # explicit opt-in
     pipe = VoicePipeline(profile, wake=Wake(), vad=Vad(), stt=Stt(),
                          on_command=lambda text: "It is evening.")
     frame = b"\x00\x10" * 512

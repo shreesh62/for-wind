@@ -151,45 +151,5 @@ def test_recording_failure_does_not_fail_the_goal():
 # --------------------------------------------------------------------------- #
 # FridayMemory provides a real recording path
 # --------------------------------------------------------------------------- #
-def test_friday_memory_records_a_goal_episode():
-    from friday.memory import FridayMemory
-
-    with tempfile.TemporaryDirectory() as data_dir:
-        memory = FridayMemory(data_dir=data_dir)
-        assert memory.episodic.total_episodes == 0
-        memory.record_episode({
-            "goal": "research something",
-            "summary": "done",
-            "completed": True,
-            "created_files": ["out.txt"],
-        })
-        assert memory.episodic.total_episodes == 1
-        episode = memory.episodic.recent(5)[0]
-        assert episode.user_text == "research something"
-        assert episode.action_success is True
-        assert "out.txt" in episode.assistant_response
 
 
-def test_operator_records_into_real_friday_memory():
-    """End-to-end: the production memory object is a valid Operator collaborator."""
-    from friday.memory import FridayMemory
-
-    with tempfile.TemporaryDirectory() as data_dir:
-        memory = FridayMemory(data_dir=data_dir)
-        before = memory.episodic.total_episodes
-        _operator(memory).run("write a short note")
-        assert memory.episodic.total_episodes == before + 1
-        assert memory.episodic.recent(1)[0].user_text == "write a short note"
-
-
-def test_a_recorded_goal_is_recallable_by_the_next_run():
-    """Continuity: the whole point is that goal N+1 can see goal N."""
-    from friday.memory import FridayMemory
-
-    with tempfile.TemporaryDirectory() as data_dir:
-        memory = FridayMemory(data_dir=data_dir)
-        _operator(memory).run("research quantum computing")
-        context = memory.get_context("quantum computing").to_prompt_string()
-        assert "quantum" in context.lower(), (
-            f"prior goal not visible in recalled context: {context[:200]!r}"
-        )

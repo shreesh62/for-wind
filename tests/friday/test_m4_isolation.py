@@ -38,8 +38,14 @@ _FRIDAY_ROOT = Path(__file__).resolve().parent.parent.parent / "friday"
 # Each entry: subsystem label -> (directory-or-file, allowed friday prefixes,
 # extra top-level modules allowed beyond stdlib). ``friday.events`` is allowed
 # everywhere; each subsystem may also import its own package.
-_SAFETY_ALLOWED_FRIDAY = ("friday.events", "friday.safety")
-_COGNITION_STATE_ALLOWED_FRIDAY = ("friday.events",)
+# friday.exc_note / friday.secrets_text are leaf utilities
+# (stdlib only, no subsystem imports): typed-error notes and
+# redaction are safety primitives, not subsystem coupling.
+_SAFETY_ALLOWED_FRIDAY = (
+    "friday.events", "friday.safety",
+    "friday.exc_note", "friday.secrets_text")
+_COGNITION_STATE_ALLOWED_FRIDAY = (
+    "friday.events", "friday.exc_note", "friday.secrets_text")
 
 # keyring is the ONLY optional non-stdlib top-level import permitted (safety).
 _SAFETY_EXTRA_TOPLEVEL = ("keyring",)

@@ -137,7 +137,7 @@ def test_doctor_tampered_audit_chain_fails(tmp_path):
     good = doctor_report(auth_enabled=True, toggles={},
                          audit_path=path)
     assert _statuses(good)["audit_chain"] == "ok"
-    path.write_text(path.read_text().replace('"x": 1', '"x": 2'))
+    path.write_text(path.read_text(encoding="utf-8").replace('"x": 1', '"x": 2'), encoding="utf-8")
     bad = doctor_report(auth_enabled=True, toggles={},
                         audit_path=path)
     assert _statuses(bad)["audit_chain"] == "fail"
@@ -186,7 +186,8 @@ def test_ambiguous_asks_with_candidates_without_retry_tax(tmp_path):
     op = operator(site, tmp_path)
     result = op.run("click send", "browser", [
         RoutineStep("open", "https://example.test/", expect="Inbox"),
-        RoutineStep("click", "Send")])
+        RoutineStep("click", "Send")],
+        preapproved=True)  # ambiguity is under test
     assert not result.ok and result.status == "needs_choice"
     step = result.steps[-1]
     assert step.attempts == 1  # no blind retries on ambiguity

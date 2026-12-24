@@ -270,7 +270,7 @@ def test_panel_voice_settings_preview_persist(tmp_path, monkeypatch):
         tts = KokoroTTS("hinglish", engine=FakeEngine())
         panel.voice_components["components"]["tts"] = tts
         played = []
-        panel.voice.play = played.append
+        panel.voice.play = lambda audio: played.append(audio) or True
         r = c.post("/api/panel/voice/preview", json={"voice": "af_bella"})
         assert r.status_code == 200 and r.json()["voice"] == "af_bella"
         assert r.json()["lang"] == "en-us" and played

@@ -97,21 +97,15 @@ def _load(name, rel):
     return mod
 
 
-def test_first_run_provider_honesty(monkeypatch):
+def test_first_run_provider_honesty(monkeypatch, tmp_path):
     first_run = _load("first_run_streama", "packaging/first_run.py")
     monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
-    monkeypatch.setattr("dotenv.load_dotenv",
-                        lambda *a, **k: False, raising=False)
-    # test_connectivity loads .env from cwd; run from a temp cwd
-    # with no .env so only the (absent) env var counts.
-    cwd = os.getcwd()
-    try:
-        os.chdir(ROOT / "packaging")
-        result = first_run.test_connectivity()
-    finally:
-        os.chdir(cwd)
-    if not os.getenv("NVIDIA_API_KEY"):
-        assert result["any_provider"] is False
+    # test_connectivity reads ROOT/.env (never the caller's
+    # cwd, never a stale exported variable): point ROOT at an
+    # empty tree so no provider key is visible.
+    monkeypatch.setattr(first_run, "ROOT", tmp_path)
+    result = first_run.test_connectivity()
+    assert result["any_provider"] is False
 
 
 def test_build_installer_validates_shell_not_legacy(tmp_path,
@@ -123,14 +117,14 @@ def test_build_installer_validates_shell_not_legacy(tmp_path,
     assert any(k.startswith("shell/") for k in build.REQUIRED_PINS)
     assert not any("desktop_tauri" in k
                    for k in build.REQUIRED_PINS)
-    src = (ROOT / "scripts/build_installer.py").read_text()
+    src = (ROOT / "scripts/build_installer.py").read_text(encoding="utf-8")
     assert '"npm", "--prefix", "shell"' in src
     assert "desktop_tauri run" not in src
 
 
 def test_requirements_windows_only_markers():
     for rel in ("requirements.txt", "requirements-312.txt"):
-        for line in (ROOT / rel).read_text().splitlines():
+        for line in (ROOT / rel).read_text(encoding="utf-8").splitlines():
             if line.startswith(("pywinauto==", "uiautomation==",
                                 "pygetwindow==")):
                 assert 'platform_system == "Windows"' in line, \

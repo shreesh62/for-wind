@@ -162,9 +162,12 @@ def test_suspend_wait_is_bounded(store_dir):
     """A goal suspended and never resumed must not pin a thread forever."""
     kernel = _kernel(store_dir)
     runtime = GoalExecutionRuntime(lambda _t: _Outcome())
-    kernel.register_runtime(runtime)
+    # Suspend a not-yet-executed goal: registering first would
+    # execute it synchronously to a terminal state, which can
+    # no longer be interrupted (pinned above).
     goal_id = kernel.submit_goal("a goal")
-    kernel.interrupt_goal(goal_id)
+    assert kernel.interrupt_goal(goal_id) is True
+    kernel.register_runtime(runtime)
 
     started = time.perf_counter()
     waited = runtime._await_resume(goal_id, timeout=0.3)
