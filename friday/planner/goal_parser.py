@@ -7,6 +7,13 @@ The parser extracts:
 - Constraints (timing, conditions)
 
 Works at Level 2-3 complexity. Level 0-1 don't need planning.
+
+Wiring truth (fix98 audit): this serves the legacy Level 2-3
+Operator lane only (friday.operator.Operator via bridge/kernel
+execution, through OperatorPlanner). The main panel lane is
+friday.brain.planner.GoalPlanner + the human operator; nothing
+there imports this module. It is live code on that legacy lane,
+not dead code, and not the primary planner.
 """
 
 from __future__ import annotations
@@ -100,18 +107,32 @@ class Goal:
                 self.intent = GoalIntent.UNKNOWN
         elif not isinstance(self.intent, GoalIntent):
             self.intent = GoalIntent.UNKNOWN
-        self.parameters = [p for p in self.parameters
-                           if isinstance(p, GoalParameter)][:50] \
-            if isinstance(self.parameters, (list, tuple)) else []
-        self.sub_goals = [g for g in self.sub_goals
-                          if isinstance(g, Goal)][:50] \
-            if isinstance(self.sub_goals, (list, tuple)) else []
+        # Cap while scanning: materialising a huge corrupt
+        # collection just to slice 50 is the DoS, not the cap.
+        def _capped(items, kind):
+            out = []
+            if isinstance(items, (list, tuple)):
+                for item in items:
+                    if isinstance(item, kind):
+                        out.append(item)
+                        if len(out) >= 50:
+                            break
+            return out
+        self.parameters = _capped(self.parameters, GoalParameter)
+        self.sub_goals = _capped(self.sub_goals, Goal)
         _constraints = {}
         if isinstance(self.constraints, dict):
-            for k, v in list(self.constraints.items())[:50]:
+            for _examined, (k, v) in enumerate(
+                    self.constraints.items()):
+                if _examined >= 50:
+                    break
+                # Non-string keys are corrupt identity; str(k)
+                # on a hostile key can raise or leak.
+                if not isinstance(k, str):
+                    continue
                 # Keys colliding after truncation are ambiguous:
                 # first wins, never a silent overwrite.
-                _key = str(k)[:100]
+                _key = k[:100]
                 if _key not in _constraints:
                     _constraints[_key] = v[:500] \
                         if isinstance(v, str) else ""
@@ -170,7 +191,7 @@ class Goal:
         identity: first-match must not pick e.g. a recipient.
         """
         params = self.parameters if isinstance(
-            self.parameters, list) else []
+            self.parameters, (list, tuple)) else []
         values = [p.value for p in params[:50]
                   if isinstance(p, GoalParameter) and p.name == name
                   and isinstance(p.value, str)]
@@ -189,7 +210,7 @@ _NAVIGATE_PATTERNS = [
 _COMMUNICATE_PATTERNS = [
     (r"(?:send|message|text|dm)\s+(.+?)(?:\s+(?:saying|that|with message)\s+(.+))?$", "send"),
     (r"(?:email|mail)\s+(.+?)(?:\s+(?:about|saying|with subject)\s+(.+))?$", "email"),
-    (r"(?:call|ring)\s+(.+)", "call"),
+    (r"(?:call|ring)\s+(.+?)(?:\s+saying\s+(.+))?$", "call"),
 ]
 
 _SEARCH_PATTERNS = [
@@ -200,12 +221,6 @@ _CREATE_PATTERNS = [
     (r"(?:create|make|build|generate)\s+(.+)", "create"),
     (r"(?:write|draft|compose)\s+(.+)", "write"),
 ]
-
-_APP_KEYWORDS = {
-    "chrome", "whatsapp", "instagram", "gmail", "spotify",
-    "notepad", "vscode", "terminal", "explorer", "youtube",
-    "amazon", "twitter", "discord", "telegram", "excel",
-}
 
 
 class GoalParser:
@@ -259,11 +274,23 @@ class GoalParser:
             sub_goals = [self._parse_single(step) for step in steps]
             # Overall intent is the last meaningful step
             primary_intent = sub_goals[-1].intent if sub_goals else GoalIntent.UNKNOWN
+            # A prohibition clause must ride on the parent goal,
+            # not hide in a sub-goal a consumer may never read:
+            # "open chrome and do not send anything" is not a
+            # plain navigate plan.
+            _prohibitions = [
+                g.constraints["prohibition"] for g in sub_goals
+                if isinstance(g.constraints, dict)
+                and g.constraints.get("prohibition")]
+            _constraints = (
+                {"prohibition": "; ".join(_prohibitions)[:500]}
+                if _prohibitions else {})
 
             return Goal(
                 raw_text=text,
                 intent=primary_intent,
                 sub_goals=sub_goals,
+                constraints=_constraints,
                 confidence=min(g.confidence for g in sub_goals) * 0.9,
             )
 
@@ -278,35 +305,72 @@ class GoalParser:
         not navigation. A leading negation is a prohibition, never
         the command it negates.
         """
-        text_lower = text.lower().strip().replace(
+        # Match case-insensitively on the original text so
+        # recipient/message/target case survives ("Mom",
+        # "Hello World", a case-sensitive path or code).
+        body = text.strip().replace(
             "\u2019", "'").replace("\u2018", "'")
-        body = re.sub(r"^(?:please|kindly)[, ]+", "", text_lower)
+        body = re.sub(r"^(?:please|kindly)[, ]+", "", body,
+                      flags=re.IGNORECASE)
+        # "don't forget to X" / "make sure to X" instruct X;
+        # they are not a prohibition of X / creating "sure".
+        body = re.sub(
+            r"^(?:do[-\s]+not|don'?t|dont|never)\s+forget\s+to\s+",
+            "", body, flags=re.IGNORECASE)
+        body = re.sub(r"^make\s+sure\s+(?:to\s+)?", "", body,
+                      flags=re.IGNORECASE)
+        if re.match(r"not\s+to\b", body, flags=re.IGNORECASE):
+            return Goal(raw_text=text, intent=GoalIntent.UNKNOWN,
+                        target=text, confidence=0.3,
+                        constraints={"prohibition": text})
 
         if re.match(
                 r"(?:do[-\s]+not|don'?t|dont|cannot|can'?t|couldn'?t|"
                 r"shouldn'?t|mustn'?t|never(?:[-\s]+ever)?|without|"
                 r"avoid|refrain(?:\s+from)?|no\s+\w+ing|mat)\b",
-                body):
+                body, flags=re.IGNORECASE):
             return Goal(raw_text=text, intent=GoalIntent.UNKNOWN,
                         target=text, confidence=0.3,
                         constraints={"prohibition": text})
 
         # Research/complex first: it describes the whole clause.
         if re.match(r"(?:research|compare|analyze|analyse|"
-                    r"summarize all|summarise all)\b", body):
+                    r"summarize all|summarise all)\b", body,
+                    flags=re.IGNORECASE):
             return Goal(raw_text=text, intent=GoalIntent.RESEARCH,
                         target=text, confidence=0.7)
 
         for pattern, _ in _NAVIGATE_PATTERNS:
-            match = re.match(pattern, body)
+            match = re.match(pattern, body, flags=re.IGNORECASE)
             if match:
                 return Goal(raw_text=text, intent=GoalIntent.NAVIGATE,
                             target=match.group(1).strip(),
                             confidence=0.85)
 
+        # "send a message to <recipient> saying <message>":
+        # the generic patterns read the recipient as
+        # "a message to mom".
+        m = re.match(
+            r"send\s+(?:a\s+|an\s+)?"
+            r"(?:message|text|dm|email|mail)\s+to\s+(.+?)"
+            r"(?:\s+(?:saying|that|with message|about)\s+(.+))?$",
+            body, flags=re.IGNORECASE)
+        if m:
+            recipient = m.group(1).strip()
+            params = [GoalParameter(name="recipient",
+                                    value=recipient)]
+            if m.group(2):
+                params.append(GoalParameter(
+                    name="message", value=m.group(2).strip()))
+            return Goal(raw_text=text,
+                        intent=GoalIntent.COMMUNICATE,
+                        target=recipient, parameters=params,
+                        confidence=0.8)
+
         # "send <message> to <recipient>" before the generic send.
-        m = re.match(r"send\s+(.+?)\s+to\s+(.+)$", body)
-        if m and m.group(1).strip() not in (
+        m = re.match(r"send\s+(.+?)\s+to\s+(.+)$", body,
+                     flags=re.IGNORECASE)
+        if m and m.group(1).strip().lower() not in (
                 "a message", "message", "an email", "email", "a text",
                 "text", "a dm", "dm"):
             recipient = m.group(2).strip()
@@ -320,7 +384,7 @@ class GoalParser:
                 confidence=0.8)
 
         for pattern, action in _COMMUNICATE_PATTERNS:
-            match = re.match(pattern, body)
+            match = re.match(pattern, body, flags=re.IGNORECASE)
             if match:
                 recipient = match.group(1).strip()
                 message = match.group(2).strip() \
@@ -337,7 +401,7 @@ class GoalParser:
                             confidence=0.8)
 
         for pattern, _ in _SEARCH_PATTERNS:
-            match = re.match(pattern, body)
+            match = re.match(pattern, body, flags=re.IGNORECASE)
             if match:
                 query = match.group(1).strip()
                 return Goal(raw_text=text, intent=GoalIntent.SEARCH,
@@ -347,14 +411,21 @@ class GoalParser:
                             confidence=0.8)
 
         for pattern, _ in _CREATE_PATTERNS:
-            match = re.match(pattern, body)
+            match = re.match(pattern, body, flags=re.IGNORECASE)
             if match:
                 return Goal(raw_text=text, intent=GoalIntent.CREATE,
                             target=match.group(1).strip(),
                             confidence=0.75)
 
+        if re.match(r"(?:delete|remove|move|rename|copy|"
+                    r"organize|organise|archive|trash)\b", body,
+                    flags=re.IGNORECASE):
+            return Goal(raw_text=text, intent=GoalIntent.MANAGE,
+                        target=body, confidence=0.75)
+
         if re.match(r"(?:play|pause|stop|resume|mute|unmute|"
-                    r"volume\b.*|set\s+(?:the\s+)?volume)\b", body):
+                    r"volume\b.*|set\s+(?:the\s+)?volume)\b", body,
+                    flags=re.IGNORECASE):
             return Goal(raw_text=text, intent=GoalIntent.CONTROL,
                         target=text, confidence=0.75)
 
@@ -362,22 +433,57 @@ class GoalParser:
                     target=text, confidence=0.4)
 
     def _split_steps(self, text: str) -> List[str]:
-        """Split multi-step commands into individual steps."""
-        # Split on connectors
+        """Split multi-step commands into individual steps.
+
+        Connectors inside a quoted span or inside message
+        content ("send mom saying wait then open chrome") are
+        content, not steps: splitting there executed the
+        message text as a command.
+        """
+        # Message content runs to the end of the clause.
+        marker = re.search(
+            r"\b(?:send|message|text|dm|email|mail)\b[^.]*?"
+            r"\b(?:saying|with message)\s+",
+            text, flags=re.IGNORECASE)
+        tail = ""
+        head = text
+        if marker:
+            head, tail = text[:marker.end()], text[marker.end():]
+        # Mask quoted spans (length-preserving) so connectors
+        # inside quotes do not split.
+        masked = re.sub(
+            r"'[^']*'|\"[^\"]*\"",
+            lambda m: "x" * len(m.group(0)), head)
         connectors = [
             r"\s+and then\s+",
             r"\s+then\s+",
             r"\s+after that\s+",
             r"\s+followed by\s+",
-            r"\s+and\s+(?=(?:open|send|click|type|search|navigate|download|create|message|email|research|compare|analyze|write|do[-\s]+not|don'?t|never|refrain|avoid))",
+            r"\s+and\s+(?=(?:open|send|click|type|search|navigate|download|create|message|email|tell|call|research|compare|analyze|write|delete|remove|move|rename|copy|close|play|pause|stop|do[-\s]+not|don'?t|never|refrain|avoid))",
+            # Punctuation clauses are steps too: "open chrome,
+            # delete files" must not hide the second command
+            # inside the first step's target.
+            r"\s*[,;]\s+(?=(?:open|send|click|type|search|navigate|download|create|message|email|tell|call|research|compare|analyze|write|delete|remove|move|rename|copy|close|play|pause|stop|do[-\s]+not|don'?t|never|refrain|avoid)\b)",
+            r"\.\s+(?=(?:open|send|click|type|search|navigate|download|create|message|email|tell|call|research|compare|analyze|write|delete|remove|move|rename|copy|close|play|pause|stop|do[-\s]+not|don'?t|never|refrain|avoid)\b)",
         ]
-
-        parts = [text]
+        parts = [head]
+        masked_parts = [masked]
         for connector in connectors:
-            new_parts = []
-            for part in parts:
-                split = re.split(connector, part, flags=re.IGNORECASE)
-                new_parts.extend(s.strip() for s in split if s.strip())
-            parts = new_parts
-
+            new_parts, new_masked = [], []
+            for part, mpart in zip(parts, masked_parts):
+                spans, last = [], 0
+                for m in re.finditer(connector, mpart,
+                                     flags=re.IGNORECASE):
+                    spans.append((last, m.start()))
+                    last = m.end()
+                spans.append((last, len(part)))
+                for a, b in spans:
+                    if part[a:b].strip():
+                        new_parts.append(part[a:b].strip())
+                        new_masked.append(mpart[a:b].strip())
+            parts, masked_parts = new_parts, new_masked
+        if tail and parts:
+            parts[-1] = parts[-1] + " " + tail
+        elif tail:
+            parts = [head + tail]
         return parts

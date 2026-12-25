@@ -39,6 +39,25 @@ def _redact(value, limit=256):
         return "[withheld]"
 
 
+def _aria_hidden(elem) -> bool:
+    """aria-hidden/hidden DOM node: present in markup, not
+    perceivable, so its text/role is not screen evidence."""
+    attrs = getattr(elem, "attributes", None)
+    if not isinstance(attrs, dict):
+        return False
+    for key, value in attrs.items():
+        if not isinstance(key, str):
+            continue
+        name = key.strip().lower().replace("_", "-")
+        if name == "aria-hidden" and str(value).strip().lower() \
+                in ("true", "1", "yes"):
+            return True
+        if name == "hidden" and str(value).strip().lower() \
+                not in ("false", "0", "no"):
+            return True
+    return False
+
+
 def _typed_list(value, kind, limit):
     if not isinstance(value, (list, tuple)):
         return []
@@ -189,6 +208,17 @@ class WorldState:
             for elem in list(collection)[:2000]:
                 if flag and getattr(elem, flag, None) is not True:
                     continue
+                if flag is None:
+                    # OCR: zero/NaN-confidence text is a guess
+                    # the sensor itself disowns, not evidence.
+                    conf = getattr(elem, "confidence", None)
+                    if not (isinstance(conf, (int, float))
+                            and not isinstance(conf, bool)
+                            and math.isfinite(float(conf))
+                            and conf > 0):
+                        continue
+                if _aria_hidden(elem):
+                    continue
                 text = getattr(elem, "text", None)
                 if isinstance(text, str) and text:
                     parts.append(text[:4000])
@@ -272,7 +302,33 @@ class WorldState:
         if not isinstance(text, str):
             return False
         needle = text.strip().lower()
-        return bool(needle) and needle in self.all_text.lower()
+        if not needle:
+            return False
+        # Per-element: a phrase spanning two unrelated
+        # elements' joined text was never on screen.
+        for collection, flag in (
+                (self.ui_elements, "enabled"),
+                (self.ocr_regions, None),
+                (self.browser_elements, "visible")):
+            if not isinstance(collection, (list, tuple)):
+                continue
+            for elem in list(collection)[:2000]:
+                if flag and getattr(elem, flag, None) is not True:
+                    continue
+                if flag is None:
+                    conf = getattr(elem, "confidence", None)
+                    if not (isinstance(conf, (int, float))
+                            and not isinstance(conf, bool)
+                            and math.isfinite(float(conf))
+                            and conf > 0):
+                        continue
+                if _aria_hidden(elem):
+                    continue
+                etext = getattr(elem, "text", None)
+                if isinstance(etext, str) and \
+                        needle in etext[:4000].lower():
+                    return True
+        return False
 
     def diff_from(self, previous: "WorldState") -> Dict[str, bool]:
         """Compute what changed between two world states."""
@@ -603,6 +659,20 @@ class WorldStateBuilder:
             if note not in self.sensor_errors:
                 self.sensor_errors.append(note)
         self._browser_elements = _typed_list(elements, BrowserElement, 2000)
+        # Dropped malformed rows / corrupt url-title shapes are
+        # partial perception, never silently complete (same
+        # honesty as _extend_capped for the other sources).
+        malformed = (
+            (url is not None and not isinstance(url, str))
+            or (title is not None and not isinstance(title, str))
+            or not isinstance(elements, (list, tuple))
+            or len(self._browser_elements) < min(
+                len(elements) if isinstance(
+                    elements, (list, tuple)) else 0, 2000))
+        if malformed:
+            note = "browser state partial: malformed rows dropped"
+            if note not in self.sensor_errors:
+                self.sensor_errors.append(note)
         self._browser_connected = connected is True
         if (self._browser_connected or self._browser_elements) \
                 and PerceptionSource.BROWSER not in self._sources:
@@ -637,6 +707,50 @@ class WorldStateBuilder:
                 self.sensor_errors[:32])
 
         return state
+
+    @staticmethod
+    def _has_modal_overlay(state: WorldState) -> bool:
+        """Real modal evidence from element identity, not text.
+
+        Browser: visible dialog/alertdialog role, <dialog>
+        tag, or aria-modal=true.  Desktop: UIA Window/Dialog
+        control with a dialog class (#32770 is the Win32
+        dialog class) or dialog/modal class name.  An article
+        mentioning "modal" is content, never an overlay.
+        Hidden/disabled elements do not count.
+        """
+        for elem in state.browser_elements[:2000]:
+            if getattr(elem, "visible", None) is not True \
+                    or _aria_hidden(elem):
+                continue
+            role = str(getattr(elem, "role", "") or "").strip().lower()
+            tag = str(getattr(elem, "tag", "") or "").strip().lower()
+            attrs = getattr(elem, "attributes", None)
+            aria_modal = ""
+            if isinstance(attrs, dict):
+                for key, value in attrs.items():
+                    if isinstance(key, str) and key.strip().lower() \
+                            .replace("_", "-") == "aria-modal":
+                        aria_modal = str(value).strip().lower()
+            if role in ("dialog", "alertdialog") or tag == "dialog" \
+                    or aria_modal == "true":
+                return True
+        for elem in state.ui_elements[:2000]:
+            if getattr(elem, "enabled", None) is not True:
+                continue
+            from friday.perception.types import _canonical_kind
+            kind = _canonical_kind(
+                getattr(elem, "control_type", ""))
+            cls = str(getattr(elem, "class_name", "") or "") \
+                .strip().lower()
+            if cls == "#32770":
+                return True
+            if kind in ("dialog", "modal") or (
+                    kind == "window" and any(
+                        token in cls for token in (
+                            "dialog", "modal", "popup"))):
+                return True
+        return False
 
     def _compute_derived_facts(self, state: WorldState) -> DerivedFacts:
         """Analyze raw perception to derive high-level facts."""
@@ -690,5 +804,5 @@ class WorldStateBuilder:
             possible_consent_dialog=_has(consent_keywords),
             possible_loading=_has(loading_keywords),
             has_text_input_focused=has_text_input,
-            has_modal_overlay=False,  # Requires visual analysis (future)
+            has_modal_overlay=self._has_modal_overlay(state),
         )

@@ -19,15 +19,12 @@ from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 from friday.human.perception import (
     DOM_SNAPSHOT_JS, Element, Observation, observation_from_dom,
-    observation_from_uia,
+    observation_from_uia, reading_source,
 )
+from friday.errors import SurfaceUnavailable
 from friday.exc_note import exc_note
 
 log = logging.getLogger("jarvis.surfaces")
-
-
-class SurfaceUnavailable(RuntimeError):
-    """Adapter cannot run here (wrong OS / dependency not installed)."""
 
 
 class TaskCancelled(SurfaceUnavailable):
@@ -90,6 +87,30 @@ DELIVERY_NOT_DELIVERED = "not_delivered"
 DELIVERY_UNVERIFIED = "delivered_unverified"
 DELIVERY_VERIFIED = "delivered_verified"
 DELIVERY_UNCERTAIN = "delivery_uncertain"
+
+# Media round 4 state actions (crazy82), verified by
+# exact state/identity re-read in _media4_control.
+_MEDIA4_ACTIONS = frozenset((
+    "queue_add", "queue_next", "up_next", "queue_show",
+    "autoplay_on", "autoplay_off", "crossfade_on",
+    "crossfade_off", "gapless_on", "gapless_off",
+    "lyrics_show", "lyrics_hide", "karaoke_on",
+    "karaoke_off", "subtitles_on", "subtitles_off",
+    "subtitles_language", "audio_output", "cast_to",
+    "cast_stop", "miniplayer_on", "miniplayer_off",
+    "pip_on", "pip_off", "like", "dislike", "save_library",
+    "playlist_create", "playlist_add", "resume_position",
+    "chapter_to", "live_edge", "premiere_notify",
+    # Media round 5 (crazy108).
+    "queue_remove", "queue_clear", "queue_move_top",
+    "playlist_remove", "audio_track", "seek_percent",
+    "fullscreen_on", "fullscreen_off", "quality_set",
+    "skip_segment", "watch_later_add", "sleep_timer",
+    "sleep_timer_off", "episode_next", "episode_previous",
+    "episode_to",
+    # Media round 6 (crazy130).
+    "skip_ad", "playlist_play", "queue_move_bottom",
+    "watch_later_remove", "unlike"))
 
 _PATTERN_IFACES = {
     "invoke": "iface_invoke",
@@ -501,6 +522,19 @@ def ssrf_refusal(target: str) -> Optional[str]:
     return None
 
 
+def utf16_units(text: str) -> list:
+    """UTF-16 code units for SendInput KEYEVENTF_UNICODE.
+
+    wScan is a single WORD: an astral character (most emoji)
+    cannot ride in one unit and must go as its surrogate pair,
+    or it truncates to a wrong glyph. BMP text (Devanagari
+    included) is one unit per character, combining marks and
+    joiners preserved exactly."""
+    raw = str(text or "").encode("utf-16-le", "surrogatepass")
+    return [int.from_bytes(raw[i:i + 2], "little")
+            for i in range(0, len(raw), 2)]
+
+
 def submit_keys_in(text: str) -> str:
     """Newline/tab/control characters that act as Enter/Tab (or
     worse) when typed into a focused app. Typing them raw can
@@ -546,6 +580,12 @@ class BrowserSurface:
         self._resolver = None  # injectable for hermetic tests
         self.last_locator_error = ""
         self.last_surface_error = ""
+        # Tab identity (browser29): context + own-tab flag are
+        # set by connect_cdp; defaults keep injected-page
+        # surfaces from inventing a context to reopen in.
+        self._context = None
+        self._own_tab = False
+        self._page_crashed = False
 
     @classmethod
     def connect_cdp(cls, endpoint: str, *,
@@ -573,6 +613,14 @@ class BrowserSurface:
         # Playwright API naming only; endpoint verified real Chrome.
         browser = pw.chromium.connect_over_cdp(endpoint)
         contexts = list(getattr(browser, "contexts", None) or [])
+        if len(contexts) > 1:
+            # First-match could be another profile's session
+            # mislabelled as the selected one (browser29,
+            # aligned with BrowserController).
+            raise SurfaceUnavailable(
+                "verified Chrome endpoint exposes multiple "
+                "browser contexts; refusing to guess which is "
+                "your selected profile")
         if not contexts:
             raise SurfaceUnavailable(
                 "verified Chrome endpoint exposes no browser "
@@ -592,6 +640,7 @@ class BrowserSurface:
         surface._browser = browser
         surface._context = context
         surface._own_tab = True
+        surface._watch_popups(context)
         return surface
 
     @classmethod
@@ -633,8 +682,106 @@ class BrowserSurface:
                 "(chrome://inspect/#remote-debugging) and connect first")
         return self._page
 
-    def observe(self) -> Observation:
+    def _page_closed(self) -> bool:
+        page = self._page
+        if page is None:
+            return True
+        try:
+            return page.is_closed() is True
+        except Exception as exc:
+            # Unknown is not proven closed (crazy74, aligning
+            # with BrowserController): a page without an
+            # is_closed check, or whose check errors, is not
+            # thereby a dead tab.  The live operation itself
+            # surfaces the typed error if the page is gone;
+            # only an exact True refuses/reopens here.
+            _record_error(self, "last_surface_error",
+                          "page closed check", exc)
+            return False
+
+    def _watch_popups(self, context) -> None:
+        """Adopt only popups opened by our working tab
+        (target=_blank flow), re-verifying identity at
+        decision time; user tabs and internal pages never
+        hijack the surface (browser29)."""
+        def _on_page(page):
+            current = self._page
+            if current is None or self._page is not current:
+                return
+            try:
+                opener = page.opener()
+            except Exception as exc:
+                # Unknown provenance: no hijack, and named.
+                _record_error(self, "last_surface_error",
+                              "popup opener check", exc)
+                return
+            try:
+                url = page.url or ""
+            except Exception as exc:
+                # Unknown URL could be an internal page:
+                # never adopt on an unreadable identity.
+                _record_error(self, "last_surface_error",
+                              "popup url check", exc)
+                return
+            if opener is current and not str(url).strip(
+                    ).lower().startswith((
+                        "chrome://", "chrome-extension://",
+                        "devtools://", "chrome-untrusted://",
+                        "view-source:")):
+                if self._page is current:
+                    self._page = page
+                    self._own_tab = True
+                    self._page_crashed = False
+                    self._watch_crash(page)
+        try:
+            context.on("page", _on_page)
+        except Exception as exc:
+            self.last_surface_error = (
+                f"popup watch unavailable: {_exc_note(exc)}")
+        self._watch_crash(self._page)
+
+    def _watch_crash(self, page) -> None:
+        if page is None:
+            return
+        def _on_crash(_page=page):
+            if self._page is _page:
+                self._page_crashed = True
+        try:
+            page.on("crash", _on_crash)
+        except Exception as exc:
+            # Crash detection is unavailable, not silently
+            # assumed: a crashed tab must not read as live.
+            self.last_surface_error = (
+                f"crash watch unavailable: {_exc_note(exc)}")
+
+    def _require_live_page(self, *, reopen: bool = False) -> Any:
+        """Working page, or honest closed-tab refusal.
+
+        Only open() may reopen (fresh own tab in the same
+        context, never the user's focused tab); observe/click
+        on a fresh blank would fake an empty page."""
         page = self._require_page()
+        if not self._page_closed() and \
+                getattr(self, "_page_crashed", False) is not True:
+            return page
+        if reopen and getattr(self, "_context", None) is not None:
+            try:
+                fresh = self._context.new_page()
+            except Exception as exc:
+                raise SurfaceUnavailable(
+                    "working tab closed/crashed and own-tab "
+                    f"reopen failed: {_exc_note(exc)}") from exc
+            self._page = fresh
+            self._own_tab = True
+            self._page_crashed = False
+            self._watch_crash(fresh)
+            return fresh
+        raise SurfaceUnavailable(
+            "working tab closed/crashed; open a page to "
+            "reopen a fresh own tab")
+
+    def observe(self) -> Observation:
+        page = self._require_live_page()
         return observation_from_dom(page.evaluate(DOM_SNAPSHOT_JS))
 
     def open(self, target: str) -> None:
@@ -660,7 +807,8 @@ class BrowserSurface:
                 target, resolver=self._resolver)
             if refusal:
                 raise SurfaceUnavailable(refusal)
-        self._require_page().goto(target, wait_until="domcontentloaded")
+        self._require_live_page(reopen=True).goto(
+            target, wait_until="domcontentloaded")
         return f"evidence: browser navigated to {target}"
 
     def _locator(self, element: Element) -> Any:
@@ -842,6 +990,10 @@ def parse_key_combo(key: str):
     main = parts[-1]
     if main in _KEY_NAMES:
         main = _KEY_NAMES[main]
+    elif main in ("=", "-") and modifiers:
+        # Browser zoom chords (ctrl+= / ctrl+-): the only
+        # punctuation mains on the allowlist (crazy74).
+        pass
     elif re.fullmatch(r"f(?:[1-9]|1[0-2])", main):
         main = main.upper()
     elif len(main) == 1 and main.isalnum():
@@ -866,6 +1018,61 @@ def _pywinauto_keys(modifiers, main: str) -> str:
         # No ^/%/+ spelling for the Windows key in send_keys.
         return "{LWIN down}" + prefix + body + "{LWIN up}"
     return prefix + body
+
+
+def filename_in_text(filename, text) -> bool:
+    """True when ``filename`` occurs in ``text`` as itself, not
+    as a substring of a neighbour name: old-notes.txt,
+    notes.txt.bak and xnotes.txt are different files from
+    notes.txt, however often titles/dialog bodies contain the
+    target string inside them.  Path separators, quotes,
+    spaces and editor markers around the name are fine; a
+    word character, hyphen or dot glued to either side, or an
+    extra extension after it, makes it a different identity.
+    A sentence-final dot ("cannot find notes.txt.") still
+    counts: only a dot followed by extension characters is a
+    longer filename."""
+    name = str(filename or "").strip()
+    if not name or not isinstance(text, str) or not text:
+        return False
+    return re.search(
+        r"(?<![\w.\-])" + re.escape(name)
+        + r"(?![\w\-])(?!\.[A-Za-z0-9])",
+        text, re.IGNORECASE) is not None
+
+
+def _app_title_shape(title, app) -> bool:
+    """Window title shaped like the app itself ("Paint",
+    "drawing.png - Paint", "CapCut - project"), never a
+    tutorial/article title merely containing the app name."""
+    low = " ".join(str(title or "").strip().lower().split())
+    name = str(app or "").strip().lower()
+    if not low or not name:
+        return False
+    return (low == name
+            or low.endswith(" - " + name)
+            or low.endswith(" \u2013 " + name)
+            or low.endswith(" \u2014 " + name)
+            or low.startswith(name + " - ")
+            or low.startswith(name + " \u2013 ")
+            or low.startswith(name + " \u2014 "))
+
+
+# Generic Windows hosts that can carry another app's window
+# (UWP frame host): title identity may speak for these, but a
+# known different app process (a browser tab titled like the
+# app) must never be focused as that app.
+_GENERIC_HOST_PROCESSES = frozenset({
+    "applicationframehost.exe", "shellexperiencehost.exe"})
+
+
+def _app_window_match(process, title, app, processes) -> bool:
+    proc = str(process or "").strip().lower()
+    if proc in processes:
+        return True
+    if proc and proc not in _GENERIC_HOST_PROCESSES:
+        return False
+    return _app_title_shape(title, app)
 
 
 # ------------------------------------------------- file dialog identity
@@ -1091,6 +1298,7 @@ class DesktopSurface:
                  cleanup_ledger_path=None,
                  window_closer=None, window_minimizer=None,
                  window_mover=None, window_maximizer=None,
+                 monitor_lister=None,
                  clock=None,
                  chrome_profile_directory: str = "",
                  chrome_profile_discoverer=None,
@@ -1258,6 +1466,12 @@ class DesktopSurface:
         self._window_minimizer = window_minimizer
         self._window_mover = window_mover
         self._window_maximizer = window_maximizer
+        # Monitor enumeration (crazy99): injectable for VM
+        # fakes; production is list_monitors_ctypes.  Absent/
+        # failed enumeration = placement unverified, never an
+        # assumed primary work area.
+        self._monitor_lister = monitor_lister
+        self.last_monitor_list_error = ""
         self._awareness_running = False
         self._awareness_last = None
         self._awareness_last_at = None
@@ -1437,6 +1651,55 @@ class DesktopSurface:
         self.last_window_list_error = "; ".join(errors)
         return rows
 
+    def _monitors(self):
+        if self._monitor_lister is not None:
+            try:
+                rows = list(self._monitor_lister() or [])
+                self.last_monitor_list_error = ""
+                return rows
+            except Exception as exc:
+                if isinstance(exc, TaskCancelled):
+                    raise
+                self.last_monitor_list_error = _exc_note(exc)
+                return []
+        from friday.windows.app_launch import (
+            list_monitors_ctypes)
+        errors = []
+        rows = list_monitors_ctypes(errors=errors)
+        self.last_monitor_list_error = "; ".join(errors)
+        return rows
+
+    def _window_state_snapshot(self):
+        """Enumerated windows + monitors as judge rows for
+        Observation.window_state (crazy99).  Completeness is
+        False when either enumeration failed/partial: absence
+        from such a snapshot proves nothing."""
+        from friday.human.window_state import build_window_state
+        windows = self._windows()
+        monitors = self._monitors()
+        complete = not self.last_window_list_error \
+            and not self.last_monitor_list_error
+        state = build_window_state(
+            windows, monitors, complete=complete)
+        # Fullscreen derivation: rect covering a whole monitor
+        # (not just its work area) while not maximized is a
+        # fullscreen-exclusive window that swallows placement
+        # chords; maximized covers only the work area.
+        for row in state["windows"]:
+            if row.get("fullscreen") is None \
+                    and row.get("rect") \
+                    and row.get("maximized") is not True:
+                for mon in state["monitors"]:
+                    rect, mon_rect = row["rect"], mon["rect"]
+                    if all(abs(rect[i] - mon_rect[i]) <= 2
+                           for i in range(4)):
+                        row["fullscreen"] = True
+                        break
+                else:
+                    if state["monitors"]:
+                        row["fullscreen"] = False
+        return state
+
     def _audio_backend(self):
         if self._audio is None:
             from friday.windows.audio import AudioAdapter
@@ -1609,6 +1872,67 @@ class DesktopSurface:
         return outcome
 
     # -- observation --------------------------------------------------
+    @staticmethod
+    def _uia_state_attrs(ctrl) -> dict:
+        """Toggle/selection/expand/range state as aria attrs.
+
+        Shuffle/repeat/captions state on the desktop lives in
+        UIA patterns, not the accessible name (crazy42); a
+        snapshot without it cannot tell on from off, so a
+        landed toggle verifies as no-change.  Best-effort per
+        pattern: unreadable means absent, never fatal."""
+        attrs = {}
+        iface = _safe_iface(ctrl, "iface_toggle")
+        if iface is not None:
+            try:
+                state = int(iface.CurrentToggleState)
+                attrs["aria-pressed"] = {
+                    0: "false", 1: "true", 2: "mixed"}[state]
+            except Exception as exc:
+                if isinstance(exc, TaskCancelled):
+                    raise
+                log.debug("UIA toggle state unreadable: %s",
+                          _exc_note(exc))
+        iface = _safe_iface(ctrl, "iface_selection_item")
+        if iface is not None:
+            try:
+                attrs["aria-selected"] = (
+                    "true" if iface.CurrentIsSelected
+                    else "false")
+            except Exception as exc:
+                if isinstance(exc, TaskCancelled):
+                    raise
+                log.debug("UIA selection state unreadable: %s",
+                          _exc_note(exc))
+        iface = _safe_iface(ctrl, "iface_expand_collapse")
+        if iface is not None:
+            try:
+                state = int(iface.CurrentExpandCollapseState)
+                # 0 collapsed, 1 expanded, 2 partially
+                # expanded, 3 leaf (no state to report).
+                if state in (0, 1, 2):
+                    attrs["aria-expanded"] = (
+                        "false" if state == 0 else "true")
+            except Exception as exc:
+                if isinstance(exc, TaskCancelled):
+                    raise
+                log.debug("UIA expand state unreadable: %s",
+                          _exc_note(exc))
+        iface = _safe_iface(ctrl, "iface_range_value")
+        if iface is not None:
+            try:
+                value = float(iface.CurrentValue)
+                if value == value and abs(value) != float("inf"):
+                    attrs["aria-valuenow"] = (
+                        str(int(value))
+                        if value == int(value) else repr(value))
+            except Exception as exc:
+                if isinstance(exc, TaskCancelled):
+                    raise
+                log.debug("UIA range value unreadable: %s",
+                          _exc_note(exc))
+        return attrs
+
     def observe(self) -> Observation:
         try:
             win = self._win()
@@ -1621,7 +1945,8 @@ class DesktopSurface:
             return Observation(
                 "desktop", "", "", (),
                 "", source="uia-unavailable",
-                truncated=True)
+                truncated=True,
+                window_state=self._window_state_snapshot())
         title = ""
         incomplete = False
         try:
@@ -1677,6 +2002,7 @@ class DesktopSurface:
                     "enabled": bool(info.enabled),
                     "bounds": (rect.left, rect.top,
                                rect.width(), rect.height()),
+                    "attrs": self._uia_state_attrs(ctrl),
                 })
             except Exception as exc:
                 if isinstance(exc, TaskCancelled):
@@ -1714,9 +2040,37 @@ class DesktopSurface:
                 raise
             _record_error(self, "last_observe_error",
                           "observe", exc)
+        # Window/monitor enumeration (crazy99): identity +
+        # geometry read-back for exact window verification.
+        # Foreground identity and its monitor's work area also
+        # ride in geometry for existing consumers.
+        state = self._window_state_snapshot()
+        process = ""
+        from friday.human.window_state import (
+            foreground_row, monitor_for_rect)
+        fg = foreground_row(state)
+        if fg is not None:
+            process = fg.get("process") or ""
+            geometry["window_hwnd"] = fg["hwnd"]
+            geometry["window_pid"] = fg["pid"]
+            if fg.get("rect"):
+                if "window_rect_screen" not in geometry:
+                    geometry["window_rect_screen"] = list(
+                        fg["rect"])
+                mon = monitor_for_rect(
+                    fg["rect"], state.get("monitors") or [])
+                if mon is not None:
+                    geometry["monitor_rect"] = list(mon["rect"])
+                    geometry["monitor_work_area"] = list(
+                        mon["work_area"])
+                    if mon.get("dpi"):
+                        geometry["monitor_dpi"] = mon["dpi"]
+            if fg.get("minimized") is True:
+                geometry["window_minimized"] = True
         obs = observation_from_uia(
             title, rows, geometry=geometry, truncated=truncated,
-            total_seen=total_seen)
+            total_seen=total_seen, process=process,
+            window_state=state)
         return self._maybe_ocr_merge(obs)
 
     def _maybe_ocr_merge(self, obs: Observation) -> Observation:
@@ -1770,7 +2124,8 @@ class DesktopSurface:
                 e.label for e in ocr_elements)).strip(),
             screenshot_ref=obs.screenshot_ref, source="uia+ocr",
             geometry=obs.geometry, truncated=obs.truncated,
-            total_seen=obs.total_seen, process=obs.process)
+            total_seen=obs.total_seen, process=obs.process,
+            window_state=obs.window_state)
 
     def ground_vision(self, description: str):
         """Vision grounding fallback for a named target UIA+OCR
@@ -1793,6 +2148,12 @@ class DesktopSurface:
         closed loop, OCR fallback, desktop awareness) without
         rebuilding the surface or restarting JARVIS."""
         settings = dict(settings or {})
+        # Protected canonical roots for the file lanes
+        # (crazy119): profile roots ride live settings; the
+        # mechanisms add install + env themselves.
+        from friday.protected_roots import collect_protected_roots
+        self._protected_roots = collect_protected_roots(
+            settings=settings)
         from friday.windows.app_launch import \
             normalize_preferred_apps
         self.preferred_apps = normalize_preferred_apps({
@@ -2112,7 +2473,8 @@ class DesktopSurface:
         from friday.windows.app_launch import (
             protocol_allowed, resolve_app, resolve_folder,
             spec_for_protocol)
-        spec = resolve_folder(target)
+        spec = resolve_folder(
+            target, preferred_apps=self.preferred_apps)
         if spec is not None:
             return spec
         resolver = self._app_resolver or resolve_app
@@ -2127,7 +2489,9 @@ class DesktopSurface:
             launch = resolved[0]
             if protocol_allowed(launch):
                 return spec_for_protocol(launch)
-            return resolve_folder(launch) or resolver(launch)
+            return resolve_folder(
+                launch,
+                preferred_apps=self.preferred_apps) or resolver(launch)
 
     def _launch_plan(self, spec, argument: str):
         """(launch_target, launch_argument, approved, strict_new).
@@ -2199,6 +2563,53 @@ class DesktopSurface:
             approved = spec.target if spec.kind in (
                 "exe", "shortcut") else ""
             return spec, spec.target, argument, approved, False
+        # Open-with (crazy75): the chosen app is the identity,
+        # never the file type's default. "open report.pdf in
+        # word" used to drop "word" and open whatever owned
+        # .pdf; an unresolvable chosen app refuses honestly
+        # instead of substituting a similar/default app.
+        _ow = _re_profile.fullmatch(
+            r"open-with:([a-z0-9][a-z0-9 +.#-]{0,60})",
+            str(argument or "").strip().lower())
+        if str(argument or "").strip().lower().startswith(
+                "open-with:"):
+            if _ow is None or spec.kind not in ("path", "folder"):
+                exc = SurfaceUnavailable(
+                    "open-with needs a named app and a file "
+                    "path; refusing to open the default app "
+                    "instead")
+                exc.retryable = False
+                raise exc
+            app_name = " ".join(_ow.group(1).split())
+            try:
+                chosen = self._resolve_named(app_name)
+            except Exception as exc:
+                if isinstance(exc, TaskCancelled):
+                    raise
+                err = SurfaceUnavailable(
+                    f"chosen app {app_name!r} not found; "
+                    "refusing to open the file in a "
+                    "different app")
+                err.retryable = False
+                raise err from exc
+            if chosen is None or chosen.kind not in (
+                    "exe", "shortcut"):
+                err = SurfaceUnavailable(
+                    f"chosen app {app_name!r} is not a "
+                    "launchable app; refusing to open the "
+                    "file in a different app")
+                err.retryable = False
+                raise err
+            combined = LaunchSpec(
+                f"{chosen.name} - {spec.name}",
+                chosen.target, chosen.kind,
+                chosen.process_names,
+                tuple(chosen.title_hints)
+                + (spec.name.lower(),),
+                "open-with", spec.target,
+                chosen.aumid_hints)
+            return (combined, chosen.target, spec.target,
+                    chosen.target, False)
         # Profile-preferred file manager (apps.file_manager): folder
         # and file-manager tasks go to the user's chosen app, not
         # forced Explorer. Empty setting = OS default behaviour.
@@ -2312,6 +2723,18 @@ class DesktopSurface:
         if text.lower().startswith(("http://", "https://")):
             from urllib.parse import urlparse
             return urlparse(text).hostname or "a website"
+        # An explicit open-with identity is the label
+        # (crazy109): "Downloads in Explorer" must not be
+        # labelled with the profile's RustyFiles, and a file
+        # opened in WordPad is not just the file name.
+        _ow_label = str(argument or "").strip().lower()
+        if _ow_label.startswith("open-with:"):
+            _app = _ow_label[len("open-with:"):].strip()
+            if _app:
+                _base = text.replace("\\", "/").rstrip(
+                    "/").rsplit("/", 1)[-1] or text
+                return (f"{_base} in "
+                        f"{resolved_display_name(_app)}")
         pref_manager = self.preferred_apps.get("file_manager", "")
         if pref_manager and ("\\" in text or "/" in text):
             from pathlib import Path as _Path
@@ -2386,19 +2809,34 @@ class DesktopSurface:
         needle = str(fragment or "").strip().lower()
         if not needle:
             return None
-        matches = []
+        from friday.human.window_state import (
+            resolve_window_target, window_row)
+        rows = []
         for win in self._windows():
             title = str(getattr(win, "title", "") or "")
-            if needle not in title.lower():
+            if not filename_in_text(needle, title):
                 continue
-            rect = self._usable_rect(win)
-            if rect is not None:
-                matches.append(
-                    (bool(getattr(win, "foreground", False)), rect))
-        if not matches:
+            if self._usable_rect(win) is None:
+                continue
+            row = window_row(win)
+            if row is not None:
+                rows.append(row)
+        if not rows:
             return None
-        matches.sort(key=lambda item: not item[0])
-        return matches[0][1]
+        # Identity judge (crazy99): a unique window resolves;
+        # identical twins are ambiguous and only the
+        # foreground twin (the one the user is looking at)
+        # may anchor -- never a guessed background twin.
+        got, _reason = resolve_window_target(rows, needle)
+        if got is None:
+            foreground = [r for r in rows
+                          if r.get("foreground") is True]
+            if len(foreground) != 1:
+                return None
+            got = foreground[0]
+        import types as _types
+        return self._usable_rect(
+            _types.SimpleNamespace(rect=got.get("rect")))
 
     def foreground_window_rect(self):
         """Rect of the current foreground window, or None."""
@@ -2433,14 +2871,17 @@ class DesktopSurface:
                 getattr(win, "app_process", "")
                 or getattr(win, "process", "") or "").lower()
             foreground = bool(getattr(win, "foreground", False))
-            if needle and needle in title:
+            if needle and filename_in_text(needle, title):
                 rank = 0 if foreground else 1
             elif process in self._EDITOR_PROCESSES and (
-                    not title or title.strip(" -") in generic
-                    or any(title.startswith(g + " -")
-                           or title.endswith("- " + g)
-                           and title.split(" - ")[0].strip()
-                           in generic for g in generic)):
+                    not title.strip(" -")
+                    or all(part.strip() in generic
+                           for part in title.split(" - ")
+                           if part.strip())):
+                # Every title segment generic ("Untitled -
+                # Notepad"): an editor naming any real document
+                # ("Notepad - private.txt") is a neighbour,
+                # never a generic anchor.
                 rank = 2 if foreground else 3
             else:
                 continue
@@ -3840,10 +4281,21 @@ class DesktopSurface:
         write is deterministic and idempotent (same content), so
         a retry can never duplicate or corrupt the note."""
         from pathlib import Path as _Path
+        if not isinstance(content, str):
+            # str(None) would write the literal text "None"
+            # and read-back would "verify" a corrupt note.
+            raise SurfaceUnavailable(
+                "refusing to write non-text content")
         raw = str(path or "").strip().strip("\"'")
         if not raw or any(ch in raw for ch in '\n\r"<>|&;`'):
             raise SurfaceUnavailable(
                 f"refusing file path {path!r}")
+        from friday.human.file_mutation import (
+            FileMutationError, _validate_spelling)
+        try:
+            _validate_spelling(raw, "write path")
+        except FileMutationError as exc:
+            raise SurfaceUnavailable(str(exc)) from exc
         if raw.startswith("\\\\") or raw.startswith("//"):
             raise SurfaceUnavailable(
                 f"refusing UNC file path {path!r}")
@@ -3851,6 +4303,20 @@ class DesktopSurface:
             raise SurfaceUnavailable(
                 f"refusing alternate-data-stream path {path!r}")
         target = _Path(raw).expanduser()
+        if target.is_symlink():
+            raise SurfaceUnavailable(
+                f"refusing to write through link {raw!r}; "
+                "name its target explicitly")
+        if target.is_dir():
+            raise SurfaceUnavailable(
+                f"refusing to write over folder {raw!r}")
+        if target.is_file() and not (
+                target.stat().st_mode & 0o222):
+            err = SurfaceUnavailable(
+                f"{target.name} is read-only; refusing to "
+                "overwrite it")
+            err.retryable = False
+            raise err
         raw = str(target)
         # Modal recovery at the START of the write: a stale
         # cannot-find modal already up in the editor host
@@ -3868,7 +4334,7 @@ class DesktopSurface:
                 + _exc_note(exc))
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(str(content), encoding="utf-8",
+            target.write_text(content, encoding="utf-8",
                               newline="")
             # Exact read-back from bytes: text-mode reads
             # translate line endings, masking/faking a
@@ -3880,12 +4346,12 @@ class DesktopSurface:
                 f"could not write {raw}: {_exc_note(exc)}")
             err.retryable = False
             raise err
-        if written != str(content):
+        if written != content:
             err = SurfaceUnavailable(
                 f"write to {raw} did not read back exactly")
             err.retryable = False
             raise err
-        self._record_jarvis_file(raw, str(content))
+        self._record_jarvis_file(raw, content)
         name = _Path(raw.replace("\\", "/")).name or raw
         self._check_cancelled()
         # A pre-existing stale modal in the foreground editor
@@ -3913,7 +4379,7 @@ class DesktopSurface:
         except Exception as exc:
             err = SurfaceUnavailable(
                 f"wrote {name} exactly "
-                f"({len(str(content))} chars) but opening it in "
+                f"({len(content)} chars) but opening it in "
                 f"Notepad failed: {_exc_note(exc)}")
             err.retryable = False
             raise err
@@ -3941,7 +4407,7 @@ class DesktopSurface:
             err.retryable = False
             raise err
         return (f"evidence: wrote {name} exactly "
-                f"({len(str(content))} chars, parent folder "
+                f"({len(content)} chars, parent folder "
                 f"ensured, read back verified){modal_note}; "
                 f"{evidence}")
 
@@ -3988,7 +4454,7 @@ class DesktopSurface:
         low = title.lower()
         if foreground or process in self._EDITOR_PROCESSES:
             return 0
-        if keep_name and keep_name in low:
+        if keep_name and filename_in_text(keep_name, low):
             return 0
         if any(phrase in low for phrase in _DIALOG_KEYWORDS):
             return 0
@@ -4078,7 +4544,7 @@ class DesktopSurface:
             process, title, foreground, _hwnd = \
                 self._info_identity(info)
             exact = bool(keep_name
-                         and keep_name in title.lower())
+                         and filename_in_text(keep_name, title))
             ranked.append(((tier, 0 if exact else 1,
                             0 if foreground else 1,
                             0 if process in
@@ -4336,7 +4802,7 @@ class DesktopSurface:
                 _record_error(self, "last_scan_error",
                               "_window_tier", exc)
                 title = ""
-        if keep_name and keep_name in title:
+        if keep_name and filename_in_text(keep_name, title):
             return 0
         if any(phrase in title for phrase in _DIALOG_KEYWORDS):
             return 0
@@ -4450,6 +4916,19 @@ class DesktopSurface:
                             "group", "custom", "tab"):
                     return 1
                 return 4
+            if priority_mode == "editor":
+                # Editor-content proof: the document/edit value
+                # is the evidence, so it must not starve behind
+                # a cap full of tab/toolbar chrome (dialog
+                # ordering deliberately puts it last).
+                if role == "document":
+                    return 0
+                if role == "edit":
+                    return 1
+                if role in ("window", "pane", "group",
+                            "custom", "tab"):
+                    return 2
+                return 3
             if priority_mode == "media":
                 if role in ("edit", "combobox", "searchbox"):
                     return 0
@@ -4493,6 +4972,11 @@ class DesktopSurface:
         def relevant(stack):
             if priority_mode == "tabs":
                 return any(role in ("tabitem", "tab item",
+                                    "window", "pane", "group",
+                                    "custom", "tab")
+                           for _p, _c, _d, _n, role in stack)
+            if priority_mode == "editor":
+                return any(role in ("document", "edit",
                                     "window", "pane", "group",
                                     "custom", "tab")
                            for _p, _c, _d, _n, role in stack)
@@ -5010,7 +5494,8 @@ class DesktopSurface:
             if button_name is None:
                 continue
             hay = " ".join([cand["title"]] + cand["texts"]).lower()
-            if keep_name and keep_name in hay and not keep_exists:
+            if keep_name and filename_in_text(keep_name, hay) \
+                    and not keep_exists:
                 continue
             cand = dict(cand)
             cand["dismiss_button"] = button_name
@@ -5289,9 +5774,23 @@ class DesktopSurface:
                 host_hwnd, attempts=3) == "foreground"
         if host is not None:
             self._focus_window(host)
+        # Candidate identity is each button's real element
+        # name, never its dict key: keys like "close"/"close2"
+        # made two identical Close buttons look unique, so
+        # the gate proceeded blind with zero vision calls.
+        # Unreadable names fall back to the key on both sides.
+        _chosen_label = self._element_name(button) \
+            or str(decision.button)
+        _dialog_candidates = []
+        for _key, _ctrl in (cand.get("buttons") or {}).items():
+            _cand = self._vision_candidate(_ctrl, kind="button")
+            if not _cand.label:
+                from dataclasses import replace as _dc_replace
+                _cand = _dc_replace(_cand, label=str(_key))
+            _dialog_candidates.append(_cand)
         _decision = self._vision_gate_before(
             Expectation(
-                action="dismiss", label=decision.button,
+                action="dismiss", label=_chosen_label,
                 kind="button", consequential=True,
                 window_rect=self._window_rect_tuple(host)
                 if host is not None else
@@ -5301,11 +5800,7 @@ class DesktopSurface:
                 # Proof: dialog-gone structured scan after
                 # every activation method below.
                 after_proof=True),
-            [type(self._vision_candidate(ctrl, kind="button"))(
-                label=name, kind="button", role="button",
-                bounds=self._ctrl_bounds(ctrl))
-             for name, ctrl in
-             (cand.get("buttons") or {}).items()],
+            _dialog_candidates,
             foreground=True if host_foreground else None,
             occluded=None)
         if _decision is not None and not _decision.ok:
@@ -5555,7 +6050,8 @@ class DesktopSurface:
                 # A genuinely missing target's own error is
                 # surfaced, never swallowed as "stale".
                 if decision.kind == "missing_file" and keep_name \
-                        and keep_name in snapshot.body.lower() \
+                        and filename_in_text(
+                            keep_name, snapshot.body) \
                         and not keep_exists \
                         and not self._jarvis_file(keep_path):
                     record = decision.to_dict()
@@ -5850,7 +6346,7 @@ class DesktopSurface:
             if not is_editor:
                 continue
             exact = bool(keep_name
-                         and keep_name in title.lower())
+                         and filename_in_text(keep_name, title))
             infos.append(((0 if exact else 1,
                            0 if foreground else 1), info))
         infos.sort(key=lambda item: item[0])
@@ -5978,7 +6474,8 @@ class DesktopSurface:
             return None, truncated
         # The keep file's own genuinely-missing error is the
         # user's fact, not stale clutter to swallow.
-        if keep_name and keep_name in hay and not keep_exists:
+        if keep_name and filename_in_text(keep_name, hay) \
+                and not keep_exists:
             return None, truncated
         button_name = stale_dialog_dismiss_button(
             "", texts, list(buttons))
@@ -6150,7 +6647,7 @@ class DesktopSurface:
             selected = modal["selected_tab"].lower()
             may_foreground = (
                 not keep_name or not selected
-                or keep_name in selected)
+                or filename_in_text(keep_name, selected))
             gone = False
             tried = []
             for method in ("invoke", "click_input",
@@ -6329,6 +6826,27 @@ class DesktopSurface:
         import ctypes
         return bool(ctypes.windll.user32.ShowWindow(
             int(hwnd), 6))  # SW_MINIMIZE, reversible
+
+    def _move_window_hwnd(self, hwnd, x, y, w, h) -> bool:
+        """Move/resize one window by handle (layout restore).
+        Injected mover in tests; production SetWindowPos with
+        SWP_NOZORDER|SWP_NOACTIVATE so focus never steals."""
+        try:
+            if self._window_mover is not None:
+                return bool(self._window_mover(
+                    int(hwnd), int(x), int(y), int(w), int(h)))
+            if sys.platform != "win32":
+                return False
+            import ctypes
+            return bool(ctypes.windll.user32.SetWindowPos(
+                int(hwnd), 0, int(x), int(y), int(w), int(h),
+                0x0014))
+        except Exception as exc:
+            if isinstance(exc, TaskCancelled):
+                raise
+            _record_error(self, "last_focus_error",
+                          "_move_window_hwnd", exc)
+            return False
 
     def desktop_awareness_pass(self, reason: str = "task",
                                keep_path: str = "",
@@ -6569,13 +7087,64 @@ class DesktopSurface:
                         minimized += 1
                     else:
                         preserved += 1
+            # Stranded-window layout restore (crazy99): a
+            # monitor disconnected since the last inventory
+            # can leave a window entirely off-screen.  Only
+            # exact-identity windows whose saved monitor is
+            # gone AND whose current rect is on no remaining
+            # monitor are clamped back into a work area;
+            # reused hwnds and windows Windows already moved
+            # are never touched.
+            layout_restored = 0
+            previous = getattr(
+                self, "_awareness_inventory", None)
+            if previous is not None \
+                    and getattr(previous, "windows", None):
+                try:
+                    from friday.human.window_state import (
+                        layout_restore_plan, monitor_for_rect,
+                        monitor_row)
+                    monitors = [m for m in (
+                        monitor_row(m)
+                        for m in self._monitors()) if m]
+                    if monitors:
+                        current_by_hwnd = {
+                            w["hwnd"]: w
+                            for w in inventory.windows}
+                        for item in layout_restore_plan(
+                                previous.windows,
+                                inventory.windows,
+                                monitors=monitors):
+                            if item["action"] != "restore" \
+                                    or not item["adjusted"] \
+                                    or not item["rect"]:
+                                continue
+                            live = current_by_hwnd.get(
+                                item["hwnd"])
+                            if live is None or not live["rect"] \
+                                    or live["minimized"]:
+                                continue
+                            if monitor_for_rect(
+                                    live["rect"],
+                                    monitors) is not None:
+                                continue  # already on-screen
+                            x, y, w, h = item["rect"]
+                            if self._move_window_hwnd(
+                                    item["hwnd"], x, y, w, h):
+                                layout_restored += 1
+                except Exception as exc:
+                    if isinstance(exc, TaskCancelled):
+                        raise
+                    _record_error(
+                        self, "last_awareness_error",
+                        "layout_restore", exc)
             # Vision/OCR when structure is ambiguous: modal
             # survived, clutter occludes the editor, or actions
             # were taken and the tidy end state needs a look.
             # Target crop only, neighbour tabs redacted, local
             # OCR only for editor hosts.
             actions = dismissed + stale_closed \
-                + closed_windows + minimized
+                + closed_windows + minimized + layout_restored
             foreground = next(
                 (w for w in inventory.windows
                  if w["foreground"]), None)
@@ -6632,6 +7201,7 @@ class DesktopSurface:
                 "duplicates": duplicates,
                 "minimized": minimized,
                 "closed_windows": closed_windows,
+                "layout_restored": layout_restored,
                 "diff": diff, "diag": diag,
                 "ledger_corrupt": ledger.corrupt,
             }
@@ -6954,8 +7524,8 @@ class DesktopSurface:
                                          "save_changes")
                 or "did not dismiss" in str(
                     entry.get("reason") or "")
-                or (keep_name and keep_name in str(
-                    entry.get("app") or "").lower())]
+                or (keep_name and filename_in_text(
+                    keep_name, str(entry.get("app") or "")))]
             if blocking:
                 entry = blocking[0]
                 body = " ".join(
@@ -7123,8 +7693,11 @@ class DesktopSurface:
                 1.0, remaining)
             for name, ctrl in self._file_tabs(
                     win, deadline=slice_deadline):
-                if name.lower() == wanted or \
-                        name.lower().startswith(wanted + " "):
+                _tab_low = name.lower()
+                if _tab_low == wanted or (
+                        _tab_low.startswith(wanted)
+                        and _tab_low[len(wanted):].strip()
+                        in ("\u25cf", "\u2022", "*", "(modified)")):
                     return win, ctrl
             title = str(getattr(win, "_jarvis_title", "")
                         or getattr(win, "title", "") or "")
@@ -7137,14 +7710,16 @@ class DesktopSurface:
                     _record_error(self, "last_scan_error",
                                   "_find_file_tab", exc)
                     title = ""
-            if wanted in title.lower() and title_hit[0] is None:
+            if filename_in_text(wanted, title) \
+                    and title_hit[0] is None:
                 title_hit = (win, None)
         # OS window list fallback (UIA tree unavailable): title
         # identity still proves the file window exists.
         if title_hit[0] is None and host_win is None:
             for info in self._windows():
-                if wanted in str(getattr(info, "title", "")
-                                 or "").lower():
+                if filename_in_text(
+                        wanted, str(getattr(info, "title", "")
+                                    or "")):
                     return info, None
         return title_hit
 
@@ -7177,8 +7752,9 @@ class DesktopSurface:
         while True:
             self._check_cancelled()
             for info in self._windows():
-                if wanted in str(getattr(info, "title", "")
-                                 or "").lower():
+                if filename_in_text(
+                        wanted, str(getattr(info, "title", "")
+                                    or "")):
                     self._record_target(info)
                     return win, tab, True
             try:
@@ -7189,7 +7765,7 @@ class DesktopSurface:
                 _record_error(self, "last_scan_error",
                               "_select_exact_file_tab", exc)
                 title = ""
-            if wanted in title.lower():
+            if filename_in_text(wanted, title):
                 self._record_target(win)
                 return win, tab, True
             # UIA selection state, when exposed, is proof even
@@ -7383,9 +7959,8 @@ class DesktopSurface:
             # counters=0 beside a rescued/errored reopen.
             rect = None
             for info in self._windows():
-                if filename.lower() in str(
-                        getattr(info, "title", "")
-                        or "").lower():
+                if filename_in_text(filename, str(
+                        getattr(info, "title", "") or "")):
                     r = self._info_rect_xyxy(info)
                     if r and r[2] > r[0] and r[0] > -30000:
                         rect = (int(r[0]), int(r[1]),
@@ -7416,18 +7991,82 @@ class DesktopSurface:
                     f"[attempts: transient verify error: "
                     f"{diag}]")
 
+    @staticmethod
+    def _editor_value(ctrl):
+        """Readable editor text or None when unreadable.
+
+        Real UIA editors expose the buffer through different
+        patterns (Value, LegacyIAccessible, Text) and fakes /
+        legacy wrappers through ``value``/``get_value()``; all
+        are the same evidence shape.  ``None`` (unreadable) is
+        distinct from ``""`` (a readable empty buffer): an
+        unreadable editor beside an empty file proves nothing.
+        A non-string value is corrupt, never stringified into
+        a plausible buffer.
+        """
+        for attr in ("iface_value", "iface_legacy"):
+            iface = _safe_iface(ctrl, attr)
+            if iface is None:
+                continue
+            try:
+                value = iface.CurrentValue
+            except Exception as exc:
+                if isinstance(exc, TaskCancelled):
+                    raise
+                continue
+            if isinstance(value, str):
+                return value
+            if value is None:
+                continue
+            return None
+        iface = _safe_iface(ctrl, "iface_text")
+        if iface is not None:
+            try:
+                value = iface.DocumentRange.GetText(-1)
+            except Exception as exc:
+                if isinstance(exc, TaskCancelled):
+                    raise
+                value = None
+            if isinstance(value, str):
+                return value
+            if value is not None:
+                return None
+        for attr in ("get_value", "value"):
+            try:
+                value = getattr(ctrl, attr, None)
+                if callable(value):
+                    value = value()
+            except Exception as exc:
+                if isinstance(exc, TaskCancelled):
+                    raise
+                continue
+            if isinstance(value, str):
+                return value
+            if value is not None:
+                return None
+        return None
+
     def _editor_content_exact(self, win, raw) -> bool:
         """True only when a readable editor document/edit
         value equals the file on disk exactly (line-ending
         and final-newline normalisation only).  Unreadable
         value, unreadable disk, or different content are all
         not proof -- a same-named tab from another folder
-        must never pass as this file."""
+        must never pass as this file.
+
+        Document values outrank Edit values (a find box or
+        rename field holding the file text beside a different
+        document is not the document), and two readable
+        non-empty candidates that disagree are ambiguous,
+        never an exact proof by cherry-picking one.
+        """
         from pathlib import Path as _Path
         try:
             disk = _Path(str(raw)).expanduser() \
                 .read_bytes().decode("utf-8")
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            _record_error(self, "last_write_recovery_error",
+                          "_editor_content_exact disk", exc)
             return False
 
         def norm(text):
@@ -7435,31 +8074,55 @@ class DesktopSurface:
                 "\r\n", "\n").replace(
                 "\r", "\n").rstrip("\n")
 
-        if win is None or not hasattr(win, "descendants") \
-                and not hasattr(win, "children"):
+        if win is None:
             return False
-        import time as _time
-        try:
-            rows = self._collect_controls(
-                win, cap=120,
-                deadline=_time.monotonic() + 1.5)
-        except Exception:
-            return False
-        for row in rows:
-            _name, role = self._ctrl_name_role(row["ctrl"])
-            if role.lower() not in ("document", "edit"):
-                continue
+        ctrls = []
+        _name, win_role = self._ctrl_name_role(win)
+        if win_role.lower() in ("document", "edit"):
+            ctrls.append(win)
+        if hasattr(win, "descendants") or \
+                hasattr(win, "children"):
+            import time as _time
             try:
-                iface = row["ctrl"].iface_value
-                value = str(iface.CurrentValue or "") \
-                    if iface is not None else ""
-            except Exception:
+                rows = self._collect_controls(
+                    win, cap=300, priority_mode="editor",
+                    deadline=_time.monotonic() + 1.5)
+            except Exception as exc:  # noqa: BLE001
+                if isinstance(exc, TaskCancelled):
+                    raise
+                _record_error(self, "last_write_recovery_error",
+                              "_editor_content_exact scan", exc)
+                return False
+            ctrls.extend(row["ctrl"] for row in rows)
+        if not ctrls:
+            return False
+        readable = []
+        seen = set()
+        for ctrl in ctrls:
+            if id(ctrl) in seen:
                 continue
-            if value and norm(value) == norm(disk):
-                return True
-            if not disk.strip() and not value.strip():
-                return True
-        return False
+            seen.add(id(ctrl))
+            _name, role = self._ctrl_name_role(ctrl)
+            role = role.lower()
+            if role not in ("document", "edit"):
+                continue
+            value = self._editor_value(ctrl)
+            if value is not None:
+                readable.append((role, value))
+        documents = [v for role, v in readable
+                     if role == "document"]
+        candidates = documents or [v for _role, v in readable]
+        if not candidates:
+            return False
+        wanted = norm(disk)
+        if not any(norm(value) == wanted
+                   for value in candidates):
+            return False
+        # Ambiguity: another readable non-empty candidate with
+        # different content means the exact one may be a
+        # neighbour/split pane, not the selected document.
+        return all(norm(value) == wanted or not value.strip()
+                   for value in candidates)
 
     def _reopen_end_state(self, filename, raw):
         """(verified, note): the conclusive bundle that may
@@ -7485,8 +8148,8 @@ class DesktopSurface:
                            "against disk")
         foreground = ""
         for info in self._windows():
-            if filename.lower() in str(
-                    getattr(info, "title", "") or "").lower():
+            if filename_in_text(filename, str(
+                    getattr(info, "title", "") or "")):
                 state = self._bring_hwnd_foreground(
                     int(getattr(info, "hwnd", 0) or 0),
                     attempts=3)
@@ -7667,8 +8330,8 @@ class DesktopSurface:
         # reopened" and makes visual evidence impossible.
         foreground_note = ""
         for _info in self._windows():
-            if filename.lower() in str(
-                    getattr(_info, "title", "") or "").lower():
+            if filename_in_text(filename, str(
+                    getattr(_info, "title", "") or "")):
                 state = self._bring_hwnd_foreground(
                     int(getattr(_info, "hwnd", 0) or 0),
                     attempts=3)
@@ -7830,9 +8493,8 @@ class DesktopSurface:
 
         def bring_forward():
             for info in self._windows():
-                if filename.lower() in str(
-                        getattr(info, "title", "")
-                        or "").lower():
+                if filename_in_text(filename, str(
+                        getattr(info, "title", "") or "")):
                     state = self._bring_hwnd_foreground(
                         int(getattr(info, "hwnd", 0) or 0),
                         attempts=3)
@@ -7914,6 +8576,12 @@ class DesktopSurface:
                               "media_control", exc)
         if action == "spotify_search_play":
             return self._spotify_search_play(audio, text)
+        if action in ("set_speed", "speed_up", "speed_down",
+                      "loop_one", "loop_all", "loop_off",
+                      "shuffle_on", "shuffle_off", "download",
+                      "chapter_next", "chapter_previous") or \
+                action in _MEDIA4_ACTIONS:
+            return self._media_state_control(audio, action, text)
         if action not in ("play", "pause", "next", "previous",
                           "now_playing", "seek_back",
                           "seek_forward", "seek_to"):
@@ -8056,12 +8724,7 @@ class DesktopSurface:
                     anchor=claim_anchor)
             return result
         # now_playing: read-only, current session.
-        try:
-            return audio.media(action, prefer_app="")
-        except Exception:
-            if self._audio_injected:
-                raise
-            raise
+        return audio.media(action, prefer_app="")
 
     def _claim_anchor(self, action, before):
         """Genuine track a next/resume claim is measured
@@ -8078,8 +8741,13 @@ class DesktopSurface:
             anchor = before if self._media_genuine_track(
                 before) else None
             remembered = self._remembered_media()
+            # A genuine track already playing IS the current
+            # playback; a stale remembered paused session
+            # from another app must not hijack the claim.
             if self._media_genuine_track(remembered) and \
-                    not remembered.playing and (
+                    not remembered.playing and not (
+                        anchor is not None and anchor.playing) \
+                    and (
                         anchor is None or
                         (remembered.title,
                          remembered.artist or "") !=
@@ -8426,6 +9094,11 @@ class DesktopSurface:
             # episode/show item: not the resumed track and
             # not its legitimate successor.
             return False
+        if cls._same_base_song(before, media):
+            # A version of the paused song starting is not
+            # the paused recording resuming, and not a queue
+            # successor either.
+            return False
         pos = cls._finite_number(
             getattr(before, "position_s", None))
         dur = cls._finite_number(
@@ -8475,7 +9148,8 @@ class DesktopSurface:
 
     def _final_transport_proof(self, audio, action, media,
                                prefer_app="",
-                               reject_insertion=False):
+                               reject_insertion=False,
+                               expected=None, elapsed_s=0.0):
         """(proven, note, final_media): the last read-back
         decides pause/resume, not the attempt history.
 
@@ -8505,6 +9179,19 @@ class DesktopSurface:
                 f"final read-back still "
                 f"{'playing' if first.playing else 'paused'}: "
                 f"{self._pause_label(first)}"), first
+        if want_playing and expected is not None and (
+                getattr(expected, "title", "") or "").strip() \
+                and not self._transport_identity_ok(
+                    expected, first, action,
+                    elapsed_s=elapsed_s):
+            # A different session/track playing at the final
+            # read is not the resumed track, however clean
+            # its timeline shape: identity flipped between
+            # the ladder's verified sample and this proof.
+            return False, (
+                "final read-back is a different identity "
+                f"than the resume target: "
+                f"{self._pause_label(first)}"), first
         if want_playing and reject_insertion and \
                 self._media_insertion_reason(
                     first, previous=media):
@@ -8524,6 +9211,8 @@ class DesktopSurface:
                 "state verified in final read-back "
                 "(no timeline reported)"), first
         last = first
+        paused_seen = {}
+        paused_samples = 0
         for _attempt in range(10):
             self._sleep(0.35)
             current = self._safe_now_playing(
@@ -8552,21 +9241,45 @@ class DesktopSurface:
             same = self._media_key(current) == \
                 self._media_key(first)
             if not want_playing:
-                if same and pos > first_pos + 0.5:
+                # One sample 0.35s later cannot tell frozen
+                # from advancing at normal speed under a
+                # stale paused flag (+0.35s sits inside any
+                # rounding tolerance).  Judge movement over
+                # spaced samples of the same identity, and
+                # remember identities already seen so an
+                # A->B->A flip cannot reset the clock.
+                key = self._media_key(current)
+                seen_pos = paused_seen.setdefault(key, pos)
+                if pos > seen_pos + 0.5:
                     return False, (
                         "final read-back paused flag but "
-                        f"position advancing ({first_pos:.0f}s "
+                        f"position advancing ({seen_pos:.0f}s "
                         f"-> {pos:.0f}s): "
                         f"{self._pause_label(current)}"), current
                 if same:
-                    return True, (
-                        "paused and position frozen in final "
-                        f"read-back ({pos:.0f}s)"), current
+                    paused_samples += 1
+                    if paused_samples >= 3:
+                        return True, (
+                            "paused and position frozen in "
+                            f"final read-back ({pos:.0f}s)"
+                        ), current
+                    continue
                 # Identity changed to another paused item:
                 # pause-any is still satisfied, judged on
-                # the new item's own frozen sample next.
+                # the new item's own frozen samples next.
                 first, first_pos = current, pos
+                paused_samples = 1
                 continue
+            if want_playing and expected is not None and (
+                    getattr(expected, "title", "")
+                    or "").strip() and not \
+                    self._transport_identity_ok(
+                        expected, current, action,
+                        elapsed_s=elapsed_s):
+                return False, (
+                    "final read-back is a different identity "
+                    "than the resume target: "
+                    f"{self._pause_label(current)}"), current
             if not same:
                 if self._media_insertion_reason(
                         current, previous=first):
@@ -9017,7 +9730,11 @@ class DesktopSurface:
             try:
                 rect = window.rectangle()
                 bottom = rect.top + rect.height()
-            except Exception:
+            except Exception as exc:  # noqa: BLE001
+                if isinstance(exc, TaskCancelled):
+                    raise
+                _record_error(self, "last_media_surface_error",
+                              "_click_pause_control rect", exc)
                 bottom = None
             found = []
             for row in rows or []:
@@ -9102,7 +9819,15 @@ class DesktopSurface:
             if before is None or not before_key[0].strip() or (
                     action == "play"
                     and not remembered.playing
-                    and before_key != remembered_key):
+                    and before_key != remembered_key
+                    and not (before is not None
+                             and before.playing
+                             and self._media_genuine_track(
+                                 before))):
+                # Current genuine playback is the resume
+                # target already satisfied; only a paused /
+                # blank / insertion generic read lets the
+                # remembered paused track take over.
                 target = remembered
         source = str(getattr(target, "source_app", "")
                      or "").strip().lower()
@@ -9154,7 +9879,8 @@ class DesktopSurface:
 
         def finish(current, how):
             note = self._verify_transport(
-                audio, action, target, prefer_app=prefer)
+                audio, action, target, prefer_app=prefer,
+                elapsed_s=self._clock() - target_sampled_at)
             if not (note.startswith("resume verified")
                     or note.startswith(
                         "playing state verified")):
@@ -9173,7 +9899,11 @@ class DesktopSurface:
                             action == "play" and target
                             is not None and
                             self._media_genuine_track(
-                                target)))
+                                target)),
+                        expected=target if action == "play"
+                        else None,
+                        elapsed_s=self._clock()
+                        - target_sampled_at)
                 if not proven:
                     # An insertion final is escaped, not
                     # merely errored over: wait/skip past it
@@ -9493,7 +10223,8 @@ class DesktopSurface:
         return result
 
     def _verify_transport(self, audio, action, before,
-                          prefer_app="") -> str:
+                          prefer_app="",
+                          elapsed_s=0.0) -> str:
         """Play/pause end-state proof beyond the playing flag.
 
         Resume near the end of a track: the position wraps /
@@ -9514,6 +10245,16 @@ class DesktopSurface:
             return ""  # vision/transport layer judges mismatch
         if action == "pause":
             return "paused state verified in GSMTC read-back"
+        if before is not None and (
+                getattr(before, "title", "") or "").strip() \
+                and not self._transport_identity_ok(
+                    before, media, action,
+                    elapsed_s=elapsed_s):
+            # A different identity playing mid-track is a
+            # different session that got resumed; its
+            # position relative to the paused sample proves
+            # nothing about the target track.
+            return ""
         if self._media_genuine_track(before) and \
                 self._media_insertion_reason(
                     media, previous=before):
@@ -9570,6 +10311,13 @@ class DesktopSurface:
                 return ""
             if (current.title, current.artist) != \
                     (first.title, first.artist):
+                if before is not None and (
+                        getattr(before, "title", "")
+                        or "").strip() and not \
+                        self._transport_identity_ok(
+                            before, current, action,
+                            elapsed_s=elapsed_s):
+                    return ""
                 return ("resume verified: track ended and "
                         f"queue advanced to {current.title} "
                         "by " f"{current.artist}, playing")
@@ -9784,8 +10532,6 @@ class DesktopSurface:
             media, before)
         if reject:
             return False
-        kind = ""
-        structured_ok = True if not kind else None
         decision = self._vision_gate_after(
             Expectation(
                 action=action, kind="track", consequential=True,
@@ -9793,12 +10539,11 @@ class DesktopSurface:
                 after="a different track is playing and "
                       "advancing in the now-playing bar",
                 neighbours_safe=True),
-            structured_ok=structured_ok,
+            structured_ok=True,
             structured_reason="identity changed, playing and "
-            "advancing" if structured_ok else
-            f"end state kind may be {kind}",
+            "advancing",
             observed_label=getattr(media, "title", "") or "",
-            observed_kind=kind)
+            observed_kind="")
         return decision is None or decision.ok
 
     # Trailing words/phrases that denote a version of a song,
@@ -9822,8 +10567,12 @@ class DesktopSurface:
         "live version", "cover version", "karaoke version",
         "instrumental version", "remix version",
         "sped up", "slowed down", "speed up", "bass boosted",
+        "bass boost", "pitch shifted", "pitch shift",
         "8d audio", "a cappella", "lo fi",
+        "orchestral version", "string quartet",
         "nightcore", "remix", "remixed", "cover", "karaoke",
+        "orchestral", "reprise", "interlude", "reimagined",
+        "stripped", "vault",
         "tribute", "instrumental", "acoustic", "unplugged",
         "live", "demo", "mashup", "bootleg", "acapella",
         "lofi", "reverb", "boosted", "sped", "slowed",
@@ -9850,6 +10599,23 @@ class DesktopSurface:
             if len(core[-1]) == 4 and core[-1].isdigit() and \
                     1900 <= int(core[-1]) <= 2099:
                 core = core[:-1]
+                changed = True
+                continue
+            # Version tails naming a place or a remixer
+            # without a separator: "<song> live at <venue>",
+            # "<song> remix by <name>".  The marker must sit
+            # after a real title word, so a song whose title
+            # itself starts with the marker keeps it.
+            tail_at = None
+            for i in range(1, len(core) - 1):
+                if core[i] in ("live", "remix", "remixed",
+                               "cover", "version", "edit",
+                               "mix") and core[i + 1] in (
+                                   "at", "from", "in", "by"):
+                    tail_at = i
+                    break
+            if tail_at is not None:
+                core = core[:tail_at]
                 changed = True
                 continue
             for phrase in phrases:
@@ -9879,6 +10645,22 @@ class DesktopSurface:
         or a remix of a different base, keeps a different
         key and passes."""
         core, quals = cls._title_parts(title)
+        core = cls._strip_base_qualifiers(core)
+        # Strong version labelling written as a prefix
+        # without a separator ("Slowed <song>", "Nightcore
+        # <song>") is the same upload shape as the suffix.
+        # Only unambiguous speed/format markers strip here:
+        # a leading "live"/"acoustic" can be the real title
+        # ("Live Forever Young" is not "Forever Young").
+        for phrase in (("slowed", "down"), ("sped", "up"),
+                       ("speed", "up"), ("bass", "boosted"),
+                       ("8d", "audio"), ("lo", "fi"),
+                       ("slowed",), ("nightcore",),
+                       ("lofi",), ("sped",)):
+            if len(core) > len(phrase) and \
+                    tuple(core[:len(phrase)]) == phrase:
+                core = core[len(phrase):]
+                break
         core = cls._strip_base_qualifiers(core)
         artist_words = cls._norm_words(artist)
         for marker in cls._FEAT_MARKERS:
@@ -9930,8 +10712,38 @@ class DesktopSurface:
     @classmethod
     def _same_base_song(cls, before, after) -> bool:
         before_key = cls._media_base_key(before)
-        return bool(before_key) and \
-            before_key == cls._media_base_key(after)
+        if not before_key:
+            return False
+        if before_key == cls._media_base_key(after):
+            return True
+        # Cover/episode upload naming the original in the
+        # title field: "<song> by <original artist>" under a
+        # different artist field is still that song.  The
+        # embedded name must match the before artist when
+        # that is known, so a different song whose title
+        # merely contains "by" ("Stand by Me" after
+        # "Stand") is not swallowed.
+        for first, second in ((before, after),
+                              (after, before)):
+            key_words = cls._media_base_key(first).split()
+            title_words = cls._norm_words(
+                getattr(second, "title", "") or "")
+            at = len(key_words)
+            if title_words[:at] != key_words or \
+                    title_words[at:at + 1] != ["by"] or \
+                    len(title_words) <= at + 1:
+                continue
+            embedded = title_words[at + 1:]
+            first_artist = cls._norm_words(
+                getattr(first, "artist", "") or "")
+            if not first_artist or \
+                    embedded == first_artist or \
+                    cls._segment_matches(embedded,
+                                         first_artist) or \
+                    cls._segment_matches(first_artist,
+                                         embedded):
+                return True
+        return False
 
     @classmethod
     def _skip_identity_changed(cls, before, after) -> bool:
@@ -9957,7 +10769,7 @@ class DesktopSurface:
         before_key = cls._media_base_key(before)
         after_key = cls._media_base_key(after)
         return bool(before_key and after_key
-                    and before_key != after_key)
+                    and not cls._same_base_song(before, after))
 
     @classmethod
     def _same_song_version_transition(cls, before, after) -> bool:
@@ -10086,6 +10898,18 @@ class DesktopSurface:
             media = self._safe_now_playing(audio, prefer_app=prefer)
             if media is not None and (media.title or "").strip():
                 last = media
+                # Same-base non-track transition (episode
+                # titled "Song by Artist", empty artist, show
+                # in album): identity-change is False by base
+                # title, but it is still an episode landing,
+                # not an unchanged press or a version.  Report
+                # the reject so callers cycle methods/escape
+                # instead of version-skipping it 25 times.
+                _reject = self._skip_landing_reject_reason(
+                    media, before)
+                if _reject and self._media_key(media) != \
+                        self._media_key(before):
+                    return _reject, media
                 if self._skip_identity_changed(before, media):
                     if first_changed_at is None:
                         first_changed_at = self._clock()
@@ -10275,11 +11099,36 @@ class DesktopSurface:
                 last = media
                 if self._skip_identity_changed(before, media):
                     return "changed", media
+                # An episode/ad/insertion landing whose title
+                # shares the before base ("First Tune by
+                # Singer One", empty artist, show in album)
+                # is a non-track transition, not a same-song
+                # version: classifying it "version" kept
+                # pressing the media session 25 times and
+                # never cycled to the app transport control.
+                # "changed" lets _verify_skip classify it and
+                # the caller cycle methods, bounded as always.
+                _reject = self._skip_landing_reject_reason(
+                    media, before)
+                if _reject and self._media_key(media) != \
+                        self._media_key(pre):
+                    return "changed", media
                 elapsed = self._clock() - started
-                if self._version_transition_vs(
-                        pre, media, elapsed_s=elapsed) or \
+                # A landing already counted (same key as the
+                # pre-press sample) must not recount as a
+                # fresh version on every no-op press just
+                # because it differs from the original track:
+                # that loop burned all 25 version skips on
+                # one unchanged episode.  Restart/album moves
+                # against ``pre`` still count.
+                if not _reject and (
                         self._version_transition_vs(
-                            before, media, elapsed_s=elapsed):
+                            pre, media, elapsed_s=elapsed) or (
+                            self._media_key(media) !=
+                            self._media_key(pre) and
+                            self._version_transition_vs(
+                                before, media,
+                                elapsed_s=elapsed))):
                     return "version", media
                 # Same base song as the genuine before-track
                 # surfacing after an insertion/version was
@@ -12058,6 +12907,7 @@ class DesktopSurface:
         queue_jumps = 0
         queue_note = ""
         non_track_landings = 0
+        identity_moved = False
 
         def evidence(media, how):
             # Last gate on every route into evidence: an
@@ -12193,7 +13043,8 @@ class DesktopSurface:
             changed identity -- goes through here, so no
             route abandons the escape mid-versions."""
             nonlocal version_skips, pre, session_worked
-            nonlocal method_index
+            nonlocal method_index, identity_moved
+            identity_moved = True
             if not version_skips:
                 # Same title+artist landing is identity
                 # ambiguity: pixels get consulted once,
@@ -12229,7 +13080,8 @@ class DesktopSurface:
             pressing next only walks episodes -- engage the
             bounded context escape instead.  Returns verified
             jumped media or None."""
-            nonlocal non_track_landings, pre
+            nonlocal non_track_landings, pre, identity_moved
+            identity_moved = True
             non_track_landings += 1
             pre = media or last
             notes.append(
@@ -12252,6 +13104,14 @@ class DesktopSurface:
                 if result is False:
                     notes.append(f"{label}: no control found")
                     method_index += 1
+                    if method_index >= len(attempts) and \
+                            identity_moved:
+                        # A method already moved identity
+                        # (episode/version landing): cycling
+                        # past absent controls must return to
+                        # it, bounded by presses/deadline,
+                        # not abandon the skip.
+                        method_index = 0
                     continue
             except Exception as exc:
                 if getattr(exc, "cancelled", False):
@@ -12512,6 +13372,8 @@ class DesktopSurface:
                     break
                 continue
             method_index += 1
+            if method_index >= len(attempts) and identity_moved:
+                method_index = 0
         # Final grace poll: a late identity change must not
         # be errored over (and must not trigger another skip).
         status, media = self._verify_skip(
@@ -12626,7 +13488,9 @@ class DesktopSurface:
                 return (f"evidence: playback paused: "
                         f"{media.title} by {media.artist} "
                         "(media key, GSMTC verified)")
-            if action == "play" and media.playing and not (
+            if action == "play" and media.playing and \
+                    self._transport_identity_ok(
+                        before, media, action) and not (
                     self._media_genuine_track(before) and
                     self._media_insertion_reason(
                         media, previous=before)):
@@ -14309,30 +15173,6 @@ class DesktopSurface:
             + ("; ".join(notes) if notes else "no round ran"))
         return None
 
-    def _retry_candidate_once(self, audio, query, cand_name,
-                              tried, deadline):
-        """Re-click the same candidate after a promo modal was
-        dismissed (its first click was intercepted).  Returns
-        the verified MediaState or None."""
-        before_key = self._media_key(
-            self._safe_now_playing(audio))
-        clicked = self._click_track_row(
-            query, exclude=tried, deadline=deadline,
-            activation="invoke")
-        if clicked is None or clicked[0] in ("excluded",
-                                             "rejected"):
-            return None
-        kind, _name = clicked
-        self._spotify_expected_duration_s = \
-            self._parse_duration_text(_name)
-        if kind == "row" and not getattr(
-                self, "_spotify_quick_search_open", False) and \
-                self._spotify_foreground_state != "background":
-            self.press_key("Enter")
-        return self._poll_spotify_playback(
-            audio, query, before_key=before_key,
-            deadline=deadline)
-
     @staticmethod
     def _media_key(media):
         if media is None or not (media.title or "").strip():
@@ -14434,14 +15274,29 @@ class DesktopSurface:
             # track by a real artist carrying its album
             # metadata (a short interlude, a long symbol
             # title) still is.
-            meta_words = cls._norm_words(
-                getattr(media, "album", "") or "") + \
+            meta_fields = [
                 cls._norm_words(
-                    getattr(media, "subtitle", "") or "") + \
-                cls._norm_words(
-                    getattr(media, "album_artist", "") or "")
+                    getattr(media, field, "") or "")
+                for field in ("album", "subtitle",
+                              "album_artist")]
+            meta_words = [w for words in meta_fields
+                          for w in words]
+            meta_joined = " " + " ".join(meta_words) + " "
+            # Album metadata only vouches for a symbol title
+            # when it is release metadata: an advertiser
+            # repeating its own name as the album, or explicit
+            # sponsored/advertisement metadata, is the
+            # insertion naming itself, not a release.
+            advertiser_meta = bool(artist_words) and any(
+                words == artist_words
+                for words in meta_fields if words)
+            explicit_meta = any(
+                f" {phrase} " in meta_joined
+                for phrase in ("advertisement", "sponsored",
+                               "commercial break", "ad break"))
             if artist_words and not artist_is_app \
-                    and meta_words:
+                    and meta_words and not advertiser_meta \
+                    and not explicit_meta:
                 return ""
             if short or not artist_words or artist_is_app:
                 return ("placeholder advertisement identity "
@@ -14522,6 +15377,21 @@ class DesktopSurface:
             # names the insertion; a long real track whose
             # title merely contains the word is not an ad.
             return "advertisement identity (advertisement)"
+        # Countdown / ad-pod wording names the break itself:
+        # "Ad will end in 0:05", "Your video will play after
+        # this ad", "Ad 1 of 2".  Ad-length, artist-less or
+        # app-branded playback carrying it is the insertion;
+        # a long real track by a real artist whose title
+        # merely talks about an ad is not.
+        countdown = any(
+            phrase in joined for phrase in (
+                " ad will end ", " ad ends in ",
+                " after this ad ", " skip ad in ",
+                " your ad will end ")) or bool(re.search(
+                    r"^\s*ad\s+\d+\s+of\s+\d+\s*$", joined))
+        if countdown and (short or artist_is_app
+                          or not artist_words):
+            return "advertisement identity (ad countdown)"
         strong = [p for p in cls._AD_STRONG_PHRASES
                   if f" {p} " in joined]
         if strong and (artist_is_app or not artist_words):
@@ -14568,7 +15438,9 @@ class DesktopSurface:
         ad_context = any(
             phrase in f" {n} " for n in names for phrase in (
                 " advertisement ", " sponsored ", " ad break ",
-                " your ad "))
+                " your ad ", " ad will end ", " ad ends in ",
+                " after this ad ", " ads by ")) or any(
+            re.search(r"\bad \d+ of \d+\b", n) for n in names)
         for name, ctrl in buttons:
             words = self._norm_words(name)
             joined = " ".join(words)
@@ -14586,6 +15458,1371 @@ class DesktopSurface:
                 owner_hwnd=self._spotify_hwnd,
                 consequential=True, after_proof=True, expect_kind="button"))
         return False
+
+    # -- playback-state controls (crazy57) -------------------
+    # Speed / loop / shuffle / download / chapter state lives
+    # in the app's own controls, not GSMTC.  One general lane:
+    # read the control's label + toggle state, click only
+    # when the read state is not the target, re-read after
+    # every click, and claim only the re-read state.  An
+    # unreadable state (bare "Repeat", no toggle pattern) is
+    # refused, never cycled blind: loop-one and loop-all are
+    # different end states and a blind cycle lands on either.
+    @staticmethod
+    def _repeat_mode(name, pressed=None):
+        words = DesktopSurface._norm_words(name)
+        if not any(w in words for w in ("repeat", "loop")):
+            return None
+        joined = " ".join(words)
+        # Action labels name the NEXT state: "Enable repeat
+        # one" is offered while repeat-all is current.
+        if joined.startswith(("enable repeat one",
+                              "enable loop one")):
+            return "all"
+        if joined.startswith(("enable repeat", "enable loop")):
+            return "off"
+        if joined.startswith(("disable repeat",
+                              "disable loop")):
+            return "one"
+        if any(p in joined for p in (
+                "repeat one", "loop one", "repeat 1",
+                "loop 1")):
+            return "one"
+        if any(p in joined for p in ("repeat all", "loop all")):
+            return "all"
+        if any(p in joined for p in ("repeat off", "loop off")):
+            return "off"
+        return {"mixed": "one", "true": "all",
+                "false": "off"}.get(pressed, "unknown")
+
+    @staticmethod
+    def _shuffle_mode(name, pressed=None):
+        words = DesktopSurface._norm_words(name)
+        if "shuffle" not in words:
+            return None
+        joined = " ".join(words)
+        if joined.startswith("enable shuffle"):
+            return "off"
+        if joined.startswith("disable shuffle"):
+            return "on"
+        if "shuffle on" in joined:
+            return "on"
+        if "shuffle off" in joined:
+            return "off"
+        return {"true": "on", "false": "off"}.get(
+            pressed, "unknown")
+
+    @staticmethod
+    def _speed_rate(name):
+        m = re.search(r"(\d+(?:\.\d+)?)\s*x\b",
+                      str(name or "").lower())
+        if m:
+            return float(m.group(1))
+        m = re.search(r"speed[^0-9]{0,16}(\d+(?:\.\d+)?)\s*%",
+                      str(name or "").lower())
+        return float(m.group(1)) / 100.0 if m else None
+
+    def _media_state_elements(self):
+        try:
+            _window, elements = self._spotify_elements()
+        except Exception as exc:
+            if isinstance(exc, TaskCancelled):
+                raise
+            raise SurfaceUnavailable(
+                "media state controls unreadable: "
+                + _exc_note(exc))
+        return list(elements or [])
+
+    def _click_state_control(self, ctrl):
+        return bool(self._click_control(
+            ctrl, prefer_invoke=True,
+            owner_hwnd=getattr(self, "_spotify_hwnd", None),
+            consequential=True, after_proof=True,
+            expect_kind="button"))
+
+    def _media_state_control(self, audio, action, text=""):
+        if action in ("loop_one", "loop_all", "loop_off",
+                      "shuffle_on", "shuffle_off"):
+            return self._media_toggle_control(action)
+        if action in ("set_speed", "speed_up", "speed_down"):
+            return self._media_speed_control(action, text)
+        if action == "download":
+            return self._media_download_control()
+        if action in _MEDIA4_ACTIONS:
+            return self._media4_control(audio, action, text)
+        return self._media_chapter_control(audio, action)
+
+    def _media_toggle_control(self, action):
+        is_loop = action.startswith("loop_")
+        target = action.split("_", 1)[1]
+        mode_of = self._repeat_mode if is_loop \
+            else self._shuffle_mode
+        label = "repeat" if is_loop else "shuffle"
+        # Loop cycles off->all->one->off (<=2 clicks to any
+        # mode); shuffle toggles (1).  One spare re-read.
+        for _attempt in range(4):
+            found = None
+            for ctrl in self._media_state_elements():
+                name = self._element_name(ctrl)
+                pressed = self._uia_state_attrs(ctrl).get(
+                    "aria-pressed")
+                mode = mode_of(name, pressed)
+                if mode is not None:
+                    found = (ctrl, name, mode)
+                    break
+            if found is None:
+                raise SurfaceUnavailable(
+                    f"no {label} control found; {action} "
+                    "not claimed")
+            ctrl, name, mode = found
+            if mode == target:
+                return (f"evidence: {label} {target} "
+                        f"(read-back button {name!r})")
+            if mode == "unknown":
+                raise SurfaceUnavailable(
+                    f"{label} state unreadable from button "
+                    f"{name!r} (no mode label or toggle "
+                    f"state); refusing to cycle blind, "
+                    f"{action} not claimed")
+            if not self._click_state_control(ctrl):
+                raise SurfaceUnavailable(
+                    f"{label} control {name!r} could not be "
+                    f"clicked; {action} not claimed")
+        raise SurfaceUnavailable(
+            f"{label} did not reach {target} after bounded "
+            "clicks; not claimed")
+
+    def _speed_controls(self):
+        """(options, cycling, current) from the element scan.
+
+        options: [(rate, ctrl)] bare-rate menu choices;
+        cycling: (rate, ctrl) a speed button naming its
+        current rate; current: the selected/named rate."""
+        options, cycling, current = [], None, None
+        for ctrl in self._media_state_elements():
+            name = self._element_name(ctrl)
+            rate = self._speed_rate(name)
+            if rate is None or not 0.25 <= rate <= 4.0:
+                continue
+            words = self._norm_words(name)
+            bare = bool(re.fullmatch(
+                r"\d+(?:\.\d+)?\s*x(?:\s+speed)?",
+                name.strip().lower()))
+            if bare:
+                options.append((rate, ctrl))
+                state = self._uia_state_attrs(ctrl)
+                if state.get("aria-pressed") == "true" or \
+                        state.get("aria-selected") == "true" or \
+                        getattr(ctrl, "selected", False):
+                    current = rate
+            elif "speed" in words:
+                cycling = (rate, ctrl)
+                current = rate
+        if len(options) == 1 and cycling is None:
+            # A lone bare-rate button cycles presets.
+            cycling = options[0]
+            if current is None:
+                current = options[0][0]
+            options = []
+        return options, cycling, current
+
+    def _media_speed_control(self, action, text=""):
+        def fmt(rate):
+            return "%gx" % rate
+
+        options, cycling, current = self._speed_controls()
+        if action == "set_speed":
+            try:
+                target = float(str(text or "").strip())
+            except (TypeError, ValueError):
+                raise SurfaceUnavailable(
+                    f"playback speed {text!r} is not a rate; "
+                    "not claimed")
+            if not 0.25 <= target <= 4.0:
+                raise SurfaceUnavailable(
+                    f"playback speed {fmt(target)} out of "
+                    "range; not claimed")
+            if current is not None and \
+                    abs(current - target) < 0.01:
+                return (f"evidence: playback speed "
+                        f"{fmt(current)} (read-back)")
+            chosen = next(
+                (ctrl for rate, ctrl in options
+                 if abs(rate - target) < 0.01), None)
+            if chosen is not None:
+                if not self._click_state_control(chosen):
+                    raise SurfaceUnavailable(
+                        "speed option could not be clicked; "
+                        "not claimed")
+                _o, _c, now = self._speed_controls()
+                if now is not None and abs(now - target) < 0.01:
+                    return (f"evidence: playback speed "
+                            f"{fmt(now)} (settled read-back)")
+                raise SurfaceUnavailable(
+                    f"speed option clicked but read-back is "
+                    f"{fmt(now) if now else 'unreadable'}, "
+                    f"not {fmt(target)}; not claimed")
+            if cycling is None:
+                raise SurfaceUnavailable(
+                    "no readable playback speed control; "
+                    f"{fmt(target)} not claimed")
+            start = cycling[0]
+            seen = {start}
+            for _attempt in range(8):
+                if not self._click_state_control(cycling[1]):
+                    break
+                _o, cycling, now = self._speed_controls()
+                if now is None or cycling is None:
+                    break
+                if abs(now - target) < 0.01:
+                    return (f"evidence: playback speed "
+                            f"{fmt(now)} (settled read-back)")
+                if now in seen:
+                    break  # full cycle: rate not offered
+                seen.add(now)
+            raise SurfaceUnavailable(
+                f"playback speed {fmt(target)} not reached "
+                f"by cycling (started {fmt(start)}); "
+                "not claimed")
+        # Relative step: current must be readable, and the
+        # re-read rate must actually move the asked way.
+        if current is None:
+            raise SurfaceUnavailable(
+                "current playback speed unreadable; "
+                f"{action} not claimed")
+        up = action == "speed_up"
+        if options:
+            rates = sorted(rate for rate, _c in options)
+            nxt = [r for r in rates
+                   if r > current + 0.01] if up else \
+                [r for r in rates if r < current - 0.01]
+            if not nxt:
+                raise SurfaceUnavailable(
+                    f"playback speed already "
+                    f"{'highest' if up else 'lowest'} offered "
+                    f"({fmt(current)}); {action} not claimed")
+            want = nxt[0] if up else nxt[-1]
+            chosen = next(ctrl for rate, ctrl in options
+                          if rate == want)
+            if not self._click_state_control(chosen):
+                raise SurfaceUnavailable(
+                    "speed option could not be clicked; "
+                    "not claimed")
+        elif cycling is not None:
+            if not self._click_state_control(cycling[1]):
+                raise SurfaceUnavailable(
+                    "speed control could not be clicked; "
+                    "not claimed")
+        else:
+            raise SurfaceUnavailable(
+                "no readable playback speed control; "
+                f"{action} not claimed")
+        _o, _c, now = self._speed_controls()
+        if now is not None and ((now > current + 0.01) if up
+                                else (now < current - 0.01)):
+            return (f"evidence: playback speed "
+                    f"{fmt(current)} -> {fmt(now)} "
+                    "(settled read-back)")
+        raise SurfaceUnavailable(
+            f"playback speed did not move "
+            f"{'up' if up else 'down'} from {fmt(current)} "
+            f"(read-back "
+            f"{fmt(now) if now else 'unreadable'}); "
+            "not claimed")
+
+    def _media_download_control(self):
+        clicked = False
+        for _attempt in range(6):
+            state, ctrl = None, None
+            for cand in self._media_state_elements():
+                words = self._norm_words(
+                    self._element_name(cand))
+                joined = " ".join(words)
+                if joined in ("downloaded", "remove download") \
+                        or "available offline" in joined:
+                    state, ctrl = "downloaded", cand
+                    break
+                if "downloading" in words:
+                    state, ctrl = "downloading", cand
+                elif "download" in words and \
+                        "failed" not in words and state is None:
+                    state, ctrl = "download", cand
+                elif "download" in words and \
+                        "failed" in words and state is None:
+                    state, ctrl = "failed", cand
+            if state == "downloaded":
+                return ("evidence: downloaded (read-back "
+                        "download badge/control)")
+            if state == "failed":
+                raise SurfaceUnavailable(
+                    "download failed in the app; downloaded "
+                    "not claimed")
+            if state == "download" and not clicked:
+                if not self._click_state_control(ctrl):
+                    raise SurfaceUnavailable(
+                        "download control could not be "
+                        "clicked; downloaded not claimed")
+                clicked = True
+                continue
+            if state is None:
+                raise SurfaceUnavailable(
+                    "no download control found; downloaded "
+                    "not claimed")
+            # Downloading is progress, not the end state:
+            # bounded re-reads, then honest refusal.
+            self._sleep(0.45)
+        raise SurfaceUnavailable(
+            "still downloading after bounded re-reads; "
+            "downloaded not claimed")
+
+    def _media_chapter_control(self, audio, action):
+        want = "next chapter" if action == "chapter_next" \
+            else "previous chapter"
+        before = self._safe_now_playing(audio, prefer_app="")
+        ctrl = None
+        for cand in self._media_state_elements():
+            joined = " ".join(self._norm_words(
+                self._element_name(cand)))
+            if joined in (want, want.replace(
+                    " chapter", "") + " chapter"):
+                ctrl = cand
+                break
+        if ctrl is None:
+            # A generic Next skips the episode/track, not
+            # the chapter; never substitute it.
+            raise SurfaceUnavailable(
+                f"no {want!r} control found; a generic "
+                "next/previous would skip the item, so "
+                f"{action} not claimed")
+        if not self._click_state_control(ctrl):
+            raise SurfaceUnavailable(
+                f"{want!r} control could not be clicked; "
+                f"{action} not claimed")
+        after = self._safe_now_playing(audio, prefer_app="")
+        before_title = (getattr(before, "title", "") or "")
+        after_title = (getattr(after, "title", "") or "")
+        if not after_title or after_title == before_title:
+            raise SurfaceUnavailable(
+                f"{want} clicked but chapter identity did "
+                f"not change ({before_title!r}); "
+                f"{action} not claimed")
+        nums = [int(n) for n in re.findall(
+            r"chapter\s+(\d+)", before_title.lower())] + \
+            [int(n) for n in re.findall(
+                r"chapter\s+(\d+)", after_title.lower())]
+        if len(nums) == 2 and (
+                (action == "chapter_next" and nums[1] <= nums[0])
+                or (action == "chapter_previous"
+                    and nums[1] >= nums[0])):
+            raise SurfaceUnavailable(
+                f"chapter moved the wrong way "
+                f"({before_title!r} -> {after_title!r}); "
+                f"{action} not claimed")
+        artist = getattr(after, "artist", "") or ""
+        return (f"evidence: chapter "
+                f"{'next' if action == 'chapter_next' else 'previous'}"
+                f": {after_title}"
+                + (f" by {artist}" if artist else "")
+                + f" (was {before_title})")
+
+    # -- media round 4 state controls (crazy82) ----------------
+    def _media4_elements(self):
+        return [(ctrl, self._element_name(ctrl))
+                for ctrl in self._media_state_elements()]
+
+    @classmethod
+    def _norm_join(cls, value):
+        return " ".join(cls._norm_words(value))
+
+    def _media4_selected(self, ctrl):
+        attrs = self._uia_state_attrs(ctrl)
+        return attrs.get("aria-selected") == "true" or \
+            attrs.get("aria-pressed") == "true" or \
+            bool(getattr(ctrl, "selected", False))
+
+    def _media4_current(self, audio):
+        media = self._safe_now_playing(audio, prefer_app="")
+        title = (getattr(media, "title", "") or "").strip()
+        artist = (getattr(media, "artist", "") or "").strip()
+        identity = title + (f" by {artist}" if artist else "")
+        return media, identity
+
+    def _media4_control(self, audio, action, text=""):
+        text = str(text or "").strip()
+        if action in ("autoplay_on", "autoplay_off",
+                      "crossfade_on", "crossfade_off",
+                      "gapless_on", "gapless_off",
+                      "lyrics_show", "lyrics_hide",
+                      "karaoke_on", "karaoke_off",
+                      "subtitles_on", "subtitles_off",
+                      "miniplayer_on", "miniplayer_off",
+                      "pip_on", "pip_off",
+                      "fullscreen_on", "fullscreen_off"):
+            return self._media4_toggle(action, text)
+        if action in ("queue_remove", "queue_clear",
+                      "queue_move_top", "playlist_remove",
+                      "skip_segment", "watch_later_add",
+                      "sleep_timer", "sleep_timer_off",
+                      "episode_next", "episode_previous",
+                      "episode_to",
+                      # Media round 6 (crazy130).
+                      "skip_ad", "playlist_play",
+                      "queue_move_bottom",
+                      "watch_later_remove"):
+            return self._media5_control(audio, action, text)
+        if action == "seek_percent":
+            return self._media5_seek_percent(audio, text)
+        if action in ("like", "dislike", "save_library",
+                      "unlike"):
+            return self._media4_mark(audio, action, text)
+        if action in ("queue_add", "queue_next"):
+            return self._media4_queue(audio, action, text)
+        if action in ("up_next", "queue_show"):
+            return self._media4_queue_read(action)
+        if action in ("subtitles_language", "audio_output",
+                      "cast_to", "playlist_add", "chapter_to",
+                      "audio_track", "quality_set"):
+            return self._media4_choice(audio, action, text)
+        if action == "playlist_create":
+            return self._media4_playlist_create(text)
+        if action == "cast_stop":
+            return self._media4_cast_stop()
+        if action == "resume_position":
+            return self._media4_resume(audio)
+        if action == "live_edge":
+            return self._media4_live_edge()
+        return self._media4_premiere_notify()
+
+    _MEDIA4_TOGGLES = {
+        "autoplay": (("autoplay",), "autoplay", "on", "off"),
+        "crossfade": (("crossfade",), "crossfade", "on", "off"),
+        "gapless": (("gapless playback", "gapless"),
+                    "gapless", "on", "off"),
+        "lyrics": (("lyrics",), "lyrics", "shown", "hidden"),
+        "karaoke": (("karaoke mode", "karaoke"),
+                    "karaoke", "on", "off"),
+        "subtitles": (("subtitles", "captions", "cc"),
+                      "subtitles", "on", "off"),
+        "miniplayer": (("miniplayer",), "miniplayer",
+                       "open", "closed"),
+        "pip": (("picture in picture", "pip"),
+                "picture-in-picture", "on", "off"),
+        "fullscreen": (("fullscreen", "full screen"),
+                       "fullscreen", "on", "off"),
+    }
+
+    def _media4_toggle_state(self, family):
+        """(ctrl, name, state|None, secs|None) for the
+        shortest element naming the family; state None is
+        a bare label with no readable state."""
+        phrases = self._MEDIA4_TOGGLES[family][0]
+        found = []
+        for ctrl, name in self._media4_elements():
+            norm = self._norm_join(name)
+            phrase = next(
+                (p for p in phrases
+                 if f" {p} " in f" {norm} "), None)
+            if phrase is None:
+                continue
+            state, secs = None, None
+            m = re.search(
+                r"crossfade\s+(\d+(?:\.\d+)?)\s*"
+                r"(?:seconds?|secs?)\b", norm)
+            if m:
+                state, secs = True, float(m.group(1))
+            elif norm.startswith(("enable " + phrase,
+                                  "show " + phrase,
+                                  "open " + phrase)):
+                state = False
+            elif norm.startswith(("disable " + phrase,
+                                  "hide " + phrase,
+                                  "close " + phrase)):
+                state = True
+            else:
+                tail = norm.split(phrase, 1)[1].strip()
+                first = tail.split()[:1]
+                if first and first[0] in (
+                        "on", "enabled", "shown", "open",
+                        "visible"):
+                    state = True
+                elif first and first[0] in (
+                        "off", "disabled", "hidden", "closed"):
+                    state = False
+                else:
+                    pressed = self._uia_state_attrs(
+                        ctrl).get("aria-pressed")
+                    state = {"true": True,
+                             "false": False}.get(pressed)
+            found.append((len(norm), ctrl, name, state, secs))
+        if not found:
+            return None, "", None, None
+        found.sort(key=lambda item: item[0])
+        _len, ctrl, name, state, secs = found[0]
+        return ctrl, name, state, secs
+
+    def _media4_toggle(self, action, text):
+        family = action.rsplit("_", 1)[0]
+        _phrases, label, on_word, off_word = \
+            self._MEDIA4_TOGGLES[family]
+        want = action.rsplit("_", 1)[1] in ("on", "show")
+        want_secs = None
+        if action == "crossfade_on" and text:
+            try:
+                want_secs = float(text)
+            except ValueError:
+                raise SurfaceUnavailable(
+                    f"crossfade {text!r} is not a duration; "
+                    "not claimed")
+        for _attempt in range(3):
+            ctrl, name, state, secs = \
+                self._media4_toggle_state(family)
+            if ctrl is None:
+                raise SurfaceUnavailable(
+                    f"no {label} control found; {action} "
+                    "not claimed")
+            if state is want and (
+                    want_secs is None or secs is not None
+                    and abs(secs - want_secs) < 0.01):
+                evidence = f"{label} {on_word if want else off_word}"
+                if want_secs is not None:
+                    evidence = (f"crossfade "
+                                f"{'%g' % want_secs} seconds")
+                return f"evidence: {evidence} (read-back)"
+            if state is None:
+                raise SurfaceUnavailable(
+                    f"{label} state unreadable from button "
+                    f"{name!r} (no state label or toggle "
+                    f"state); refusing to toggle blind, "
+                    f"{action} not claimed")
+            if state is want and want_secs is not None:
+                # On at the wrong duration: only an exact
+                # duration option may change it.
+                option = next(
+                    (c for c, n in self._media4_elements()
+                     if self._norm_join(n) in (
+                         f"{'%g' % want_secs} seconds",
+                         f"{'%g' % want_secs} second",
+                         f"{'%g' % want_secs}s")), None)
+                if option is None:
+                    raise SurfaceUnavailable(
+                        f"crossfade is on at {secs}s and no "
+                        f"{'%g' % want_secs}s option is "
+                        "readable; not claimed")
+                ctrl = option
+            if not self._click_state_control(ctrl):
+                raise SurfaceUnavailable(
+                    f"{label} control {name!r} could not be "
+                    f"clicked; {action} not claimed")
+        raise SurfaceUnavailable(
+            f"{label} did not reach "
+            f"{on_word if want else off_word} after bounded "
+            "clicks; not claimed")
+
+    def _media4_mark(self, audio, action, text=""):
+        """Like/dislike/save: the offered inverse action is
+        the current state; clicking it would undo."""
+        shapes = {
+            "like": (("unlike", "liked",
+                      "remove from liked songs"), ("like",),
+                     "liked"),
+            # Unlike (crazy130): Like offered is the
+            # settled not-liked state; clicking it would
+            # re-like.
+            "unlike": (("like",),
+                       ("unlike", "remove from liked songs",
+                        "liked"),
+                       "unliked; not liked"),
+            "dislike": (("undislike", "disliked",
+                         "remove dislike"), ("dislike",),
+                        "disliked"),
+            "save_library": (
+                ("saved to library", "saved to your library",
+                 "in your library", "remove from library",
+                 "remove from your library"),
+                ("save to library", "save to your library",
+                 "save"), "saved to library"),
+        }
+        done_names, offer_names, label = shapes[action]
+        _media, identity = self._media4_current(audio)
+        if text and self._norm_join(identity) != \
+                self._norm_join(text):
+            # A named like/unlike (crazy130) acts on that
+            # recording only; the current item is a
+            # neighbour, so marking it proves nothing.
+            raise SurfaceUnavailable(
+                f"current item {identity!r} is not the "
+                f"named {text!r}; {action} not claimed")
+        suffix = f": {identity}" if identity else ""
+        for _attempt in range(3):
+            done = offer = None
+            for ctrl, name in self._media4_elements():
+                norm = self._norm_join(name)
+                if norm in done_names or any(
+                        norm.startswith(d + " ")
+                        for d in done_names):
+                    done = ctrl
+                elif norm in offer_names or any(
+                        norm.startswith(o + " ")
+                        for o in offer_names):
+                    offer = ctrl
+            if done is not None:
+                return f"evidence: {label}{suffix} (read-back)"
+            if offer is None:
+                raise SurfaceUnavailable(
+                    f"no {label} control found; {action} "
+                    "not claimed")
+            if not self._click_state_control(offer):
+                raise SurfaceUnavailable(
+                    f"{action} control could not be clicked; "
+                    "not claimed")
+        raise SurfaceUnavailable(
+            f"{action} clicked but {label} state did not "
+            "read back; not claimed")
+
+    def _media4_queue(self, audio, action, query):
+        marker = "up next" if action == "queue_next" \
+            else "queued"
+        _media, identity = self._media4_current(audio)
+        want = self._norm_join(query or identity)
+        verbs = ("play next",) if action == "queue_next" \
+            else ("add to queue", "queue")
+        for _attempt in range(3):
+            for _ctrl, name in self._media4_elements():
+                norm = self._norm_join(name)
+                for prefix in (marker, "added to queue",
+                               "in queue"):
+                    if norm.startswith(prefix + " "):
+                        got = norm[len(prefix):].strip()
+                        if want and got == want:
+                            return (f"evidence: {marker}: "
+                                    f"{query or identity} "
+                                    "(read-back)")
+                        if not want and got:
+                            return (f"evidence: {marker}: "
+                                    f"{name.split(':', 1)[-1].strip()}"
+                                    " (read-back)")
+            button = None
+            for ctrl, name in self._media4_elements():
+                norm = self._norm_join(name)
+                for verb in verbs:
+                    if norm == verb and not query:
+                        button = ctrl
+                    elif norm.startswith(verb + " ") and \
+                            norm[len(verb):].strip() == \
+                            self._norm_join(query):
+                        button = ctrl
+            if button is None:
+                raise SurfaceUnavailable(
+                    f"no exact {verbs[0]!r} control for "
+                    f"{query or identity or 'current item'!r}"
+                    f"; {action} not claimed")
+            if not self._click_state_control(button):
+                raise SurfaceUnavailable(
+                    f"queue control could not be clicked; "
+                    f"{action} not claimed")
+        raise SurfaceUnavailable(
+            f"{action} clicked but queued identity did not "
+            "read back; not claimed")
+
+    def _media4_queue_read(self, action):
+        for _attempt in range(2):
+            elements = self._media4_elements()
+            rows, opener = [], None
+            for index, (ctrl, name) in enumerate(elements):
+                norm = self._norm_join(name)
+                if norm.startswith("up next "):
+                    rows.append(
+                        name.split(":", 1)[-1].strip()
+                        if ":" in name else
+                        name[len("up next"):].strip())
+                elif norm == "up next" and \
+                        index + 1 < len(elements):
+                    rows.append(elements[index + 1][1])
+                elif norm == "queue empty":
+                    return "evidence: queue empty (read-back)"
+                elif norm in ("queue", "open queue",
+                              "show queue"):
+                    opener = ctrl
+            rows = [r for r in rows if r and
+                    not self._norm_join(r).startswith(
+                        "now playing")]
+            if rows:
+                if action == "up_next":
+                    return f"evidence: up next: {rows[0]}"
+                return "evidence: queue: " + "; ".join(rows)
+            if opener is None or _attempt:
+                break
+            if not self._click_state_control(opener):
+                break
+        raise SurfaceUnavailable(
+            "up-next identity unreadable from the queue "
+            "surface; not claimed")
+
+    def _media4_choice_evidence(self, action, text, audio):
+        """Settled evidence string for a choice, or ""."""
+        want = self._norm_join(text)
+        for _ctrl, name in self._media4_elements():
+            norm = self._norm_join(name)
+            if action == "subtitles_language":
+                for phrase in ("subtitles", "captions"):
+                    if norm.startswith(phrase + " ") and \
+                            norm[len(phrase):].strip() == want:
+                        return f"evidence: subtitles: {text}"
+            elif action == "audio_output":
+                for phrase in ("audio output",
+                               "output device",
+                               "playing on", "sound output"):
+                    if norm.startswith(phrase + " ") and \
+                            norm[len(phrase):].strip() == want:
+                        return (f"evidence: audio output: "
+                                f"{text}")
+            elif action == "cast_to":
+                if norm == "casting to " + want:
+                    return f"evidence: casting to {text}"
+            elif action == "audio_track":
+                for phrase in ("audio track", "audio language"):
+                    if norm.startswith(phrase + " ") and \
+                            norm[len(phrase):].strip() == want:
+                        return (f"evidence: audio track: "
+                                f"{text}")
+            elif action == "quality_set":
+                if norm.startswith("quality ") and \
+                        norm[len("quality"):].strip() == want:
+                    return f"evidence: quality: {text}"
+            elif action == "playlist_add":
+                if norm.startswith(
+                        "added to playlist " + want + " "):
+                    _m, identity = self._media4_current(audio)
+                    return (f"evidence: added to playlist "
+                            f"{text}: {identity}")
+                if norm.startswith(
+                        "already in playlist " + want) and \
+                        "duplicate not added" in norm:
+                    return (f"evidence: already in playlist "
+                            f"{text}; duplicate not added")
+        if action == "chapter_to":
+            media, _identity = self._media4_current(audio)
+            title = (getattr(media, "title", "") or "")
+            nums = re.findall(r"chapter\s+(\d+)\b",
+                              title.lower())
+            if nums and nums[0] == text:
+                return f"evidence: chapter {text}: {title}"
+        return ""
+
+    def _media4_choice(self, audio, action, text):
+        if not text:
+            raise SurfaceUnavailable(
+                f"{action} needs an exact named choice; "
+                "not claimed")
+        openers = {
+            "subtitles_language": ("subtitles", "captions",
+                                   "cc"),
+            "audio_output": ("audio output", "output device",
+                             "sound output"),
+            "cast_to": ("cast", "connect to a device",
+                        "cast to"),
+            "playlist_add": ("add to playlist",),
+            "chapter_to": ("chapters", "chapter list"),
+            "audio_track": ("audio track", "audio language"),
+            "quality_set": ("quality", "video quality"),
+        }[action]
+        opened = clicked = False
+        for _attempt in range(5):
+            evidence = self._media4_choice_evidence(
+                action, text, audio)
+            if evidence:
+                return evidence
+            elements = self._media4_elements()
+            # Duplicate-playlist prompt: keep one copy.
+            if action == "playlist_add":
+                prompt = any(
+                    self._norm_join(n).startswith(
+                        "already in playlist "
+                        + self._norm_join(text))
+                    for _c, n in elements)
+                keep = next(
+                    (c for c, n in elements
+                     if self._norm_join(n) in (
+                         "dont add", "do not add")), None)
+                if prompt and keep is not None:
+                    if not self._click_state_control(keep):
+                        break
+                    continue
+                if prompt:
+                    raise SurfaceUnavailable(
+                        f"already in playlist {text!r} and "
+                        "no keep-one answer is readable; "
+                        "duplicate not added, add not claimed")
+            option = None
+            for ctrl, name in elements:
+                norm = self._norm_join(name)
+                if action == "chapter_to":
+                    words = norm.split()
+                    if words[:2] == ["chapter", text]:
+                        option = ctrl
+                        break
+                elif norm == self._norm_join(text):
+                    option = ctrl
+                    break
+            if option is not None:
+                if self._media4_selected(option):
+                    labels = {
+                        "subtitles_language":
+                            f"evidence: subtitles: {text}",
+                        "audio_output":
+                            f"evidence: audio output: {text}",
+                        "cast_to":
+                            f"evidence: casting to {text}",
+                        "playlist_add":
+                            "evidence: added to playlist "
+                            f"{text}: "
+                            + self._media4_current(audio)[1],
+                        "chapter_to":
+                            f"evidence: chapter {text}: "
+                            + self._media4_current(audio)[1],
+                        "audio_track":
+                            f"evidence: audio track: {text}",
+                        "quality_set":
+                            f"evidence: quality: {text}",
+                    }
+                    # A selected chapter row is not the
+                    # playing chapter; audio must agree.
+                    if action != "chapter_to":
+                        return labels[action]
+                if clicked:
+                    break
+                if not self._click_state_control(option):
+                    break
+                clicked = True
+                continue
+            if not opened:
+                opener = next(
+                    (c for c, n in elements
+                     if self._norm_join(n) in openers), None)
+                if opener is not None and \
+                        self._click_state_control(opener):
+                    opened = True
+                    continue
+            break
+        raise SurfaceUnavailable(
+            f"exact choice {text!r} for {action} did not "
+            "read back as selected/settled; not claimed")
+
+    def _media5_seek_percent(self, audio, text):
+        """Percent seek (crazy108): percent of a known
+        duration, identity and position read back.  A live
+        stream with no duration has no percent position;
+        refusing beats seeking to a guessed second."""
+        try:
+            pct = float(str(text or "").strip())
+        except ValueError:
+            raise SurfaceUnavailable(
+                f"seek percent {text!r} is not a percent; "
+                "not claimed")
+        if not 0 <= pct <= 100:
+            raise SurfaceUnavailable(
+                f"seek percent {pct:g} out of range; "
+                "not claimed")
+        media, identity = self._media4_current(audio)
+        duration = self._finite_number(
+            getattr(media, "duration_s", None))
+        if not identity or not duration or duration <= 0:
+            raise SurfaceUnavailable(
+                "duration unreadable (live or unknown "
+                "length); percent seek not claimed")
+        target = int(round(pct / 100.0 * duration))
+        audio.media("seek_to", prefer_app="",
+                    text=str(target))
+        after, after_identity = self._media4_current(audio)
+        position = self._finite_number(
+            getattr(after, "position_s", None))
+        if after_identity != identity or position is None \
+                or abs(position - target) > max(
+                    3.0, duration * 0.015):
+            raise SurfaceUnavailable(
+                f"seek to {pct:g}% read back at "
+                f"{position} on {after_identity!r}, not "
+                f"{target}s on {identity!r}; not claimed")
+        return (f"evidence: seek_percent {pct:g}%: "
+                f"position {position:g}s of {duration:g}s: "
+                f"{identity}")
+
+    def _media5_control(self, audio, action, text):
+        """Round-5 state controls (crazy108): exact button,
+        exact settled read-back, neighbour never clicked."""
+        _media, identity = self._media4_current(audio)
+        if action in ("episode_next", "episode_previous",
+                      "episode_to"):
+            return self._media5_episode(audio, action, text)
+        playlist = song = ""
+        if action == "playlist_remove":
+            playlist, _sep, song = text.partition("|")
+        want_display = text or identity
+        if action == "playlist_remove":
+            want_display = song or identity
+        want = self._norm_join(want_display)
+
+        def evidence_for(name):
+            norm = self._norm_join(name)
+            if action == "queue_remove":
+                prefix = "removed from queue"
+                if norm.startswith(prefix + " ") and \
+                        norm[len(prefix):].strip() == want:
+                    return (f"evidence: removed from queue: "
+                            f"{want_display}")
+            elif action == "queue_clear":
+                if norm in ("queue cleared queue empty",
+                            "queue cleared", "queue empty"):
+                    return ("evidence: queue cleared; "
+                            "queue empty (read-back)")
+            elif action == "queue_move_top":
+                if norm.startswith("queue order "):
+                    order = name.split(":", 1)[-1]
+                    first = order.split("|")[0].strip()
+                    if self._norm_join(first) == want:
+                        return f"evidence: {name}"
+            elif action == "playlist_remove":
+                prefix = ("removed from playlist "
+                          + self._norm_join(playlist))
+                if norm.startswith(prefix + " ") and \
+                        norm[len(prefix):].strip() == want:
+                    return (f"evidence: removed from "
+                            f"playlist {playlist}: "
+                            f"{want_display}")
+            elif action == "skip_segment":
+                if norm == f"skipped {text}":
+                    return f"evidence: skipped {text}"
+            elif action == "watch_later_add":
+                for prefix in ("added to watch later",
+                               "saved to watch later"):
+                    if norm.startswith(prefix + " ") and \
+                            norm[len(prefix):].strip() == want:
+                        return (f"evidence: added to watch "
+                                f"later: {want_display}")
+                prefix = "already in watch later"
+                if norm.startswith(prefix + " ") and \
+                        "duplicate not added" in norm and \
+                        norm[len(prefix):].strip().startswith(
+                            want):
+                    return (f"evidence: already in watch "
+                            f"later: {want_display}; "
+                            "duplicate not added")
+            elif action == "sleep_timer":
+                label = ("end of track"
+                         if text == "end_of_track"
+                         else f"{text} minutes")
+                if norm == f"sleep timer {label}":
+                    return f"evidence: sleep timer: {label}"
+            elif action == "sleep_timer_off":
+                if norm == "sleep timer off":
+                    return "evidence: sleep timer off"
+            elif action == "skip_ad":
+                if norm.startswith("ad skipped"):
+                    return f"evidence: {name}"
+            elif action == "playlist_play":
+                if norm == "playlist playing " + want:
+                    return (f"evidence: playlist playing: "
+                            f"{text}")
+            elif action == "queue_move_bottom":
+                if norm.startswith("queue order "):
+                    order = name.split(":", 1)[-1]
+                    last = order.split("|")[-1].strip()
+                    if self._norm_join(last) == want:
+                        return f"evidence: {name}"
+            elif action == "watch_later_remove":
+                prefix = "removed from watch later"
+                if norm.startswith(prefix + " ") and \
+                        norm[len(prefix):].strip() == want:
+                    return (f"evidence: removed from "
+                            f"watch later: {want_display}")
+            return ""
+
+        def button_for(ctrl, name):
+            norm = self._norm_join(name)
+            if action == "queue_remove":
+                return norm in (
+                    "remove from queue",
+                    "remove from queue " + want) and (
+                    bool(text) == norm.endswith(want)
+                    or not text)
+            if action == "queue_clear":
+                return norm in ("clear queue", "clear the queue")
+            if action == "queue_move_top":
+                return norm in (
+                    "move to top of queue " + want,
+                    "move to top " + want)
+            if action == "playlist_remove":
+                base = ("remove from playlist "
+                        + self._norm_join(playlist))
+                return norm in (base, base + " " + want)
+            if action == "skip_segment":
+                return norm == f"skip {text}"
+            if action == "watch_later_add":
+                return norm in (
+                    "add to watch later",
+                    "add to watch later " + want,
+                    "watch later") and (
+                    not text or norm.endswith(want)
+                    or norm == "add to watch later")
+            if action == "sleep_timer":
+                label = ("end of track"
+                         if text == "end_of_track"
+                         else f"{text} minutes")
+                return norm in (label, f"sleep timer {label}",
+                                "stop after this song")
+            if action == "sleep_timer_off":
+                return norm in ("sleep timer off",
+                                "cancel sleep timer")
+            if action == "skip_ad":
+                # Exact only: "skip ad in 5" is a
+                # countdown, not yet skippable (crazy130).
+                return norm == "skip ad"
+            if action == "playlist_play":
+                return norm in (
+                    "play playlist " + want,
+                    "play " + want + " playlist")
+            if action == "queue_move_bottom":
+                return norm in (
+                    "move to bottom of queue " + want,
+                    "move to bottom " + want)
+            if action == "watch_later_remove":
+                base = "remove from watch later"
+                return norm == base + " " + want or (
+                    not text and norm == base)
+            return False
+
+        clicked = False
+        for _attempt in range(3):
+            elements = self._media4_elements()
+            for _ctrl, name in elements:
+                evidence = evidence_for(name)
+                if evidence:
+                    return evidence
+            # A selected exact option is settled state for
+            # the sleep timer (its menu names the choice).
+            if action in ("sleep_timer", "sleep_timer_off"):
+                label = ("off" if action == "sleep_timer_off"
+                         else "end of track"
+                         if text == "end_of_track"
+                         else f"{text} minutes")
+                sleep_context = any(
+                    "sleep timer" in self._norm_join(n)
+                    or "stop playback after"
+                    in self._norm_join(n)
+                    for _c, n in elements)
+                for ctrl, name in elements:
+                    if self._norm_join(name) == label and \
+                            self._media4_selected(ctrl) and (
+                            sleep_context or clicked):
+                        return ("evidence: sleep timer"
+                                + (" off" if label == "off"
+                                   else f": {label}"))
+            if clicked:
+                break
+            button = next(
+                (c for c, n in elements if button_for(c, n)),
+                None)
+            if button is None:
+                raise SurfaceUnavailable(
+                    f"no exact {action} control for "
+                    f"{want_display or text!r}; not claimed")
+            if not self._click_state_control(button):
+                break
+            clicked = True
+        raise SurfaceUnavailable(
+            f"{action} clicked but exact state did not "
+            "read back; not claimed")
+
+    def _media5_episode(self, audio, action, text):
+        def code_of(title):
+            found = re.search(
+                r"\bs(\d{1,2})e(\d{1,3})\b",
+                str(title or ""), re.IGNORECASE)
+            if found:
+                return (int(found.group(1)),
+                        int(found.group(2)))
+            found = re.search(
+                r"\bepisode\s+(\d+)\b", str(title or ""),
+                re.IGNORECASE)
+            return (0, int(found.group(1))) if found else None
+
+        media, identity = self._media4_current(audio)
+        before_title = getattr(media, "title", "") or ""
+        if action == "episode_to":
+            code, _sep, show = text.partition("|")
+            code = code.strip().upper()
+            if code_of(before_title) == code_of(code) and (
+                    not show or self._norm_join(show)
+                    in self._norm_join(before_title)):
+                return (f"evidence: episode: {code}: "
+                        f"{before_title}")
+            row = None
+            for ctrl, name in self._media4_elements():
+                norm = self._norm_join(name)
+                if code.lower() in norm.split() and (
+                        not show or self._norm_join(show)
+                        in norm):
+                    row = ctrl
+                    break
+            if row is None:
+                raise SurfaceUnavailable(
+                    f"no exact {code} episode row"
+                    + (f" for {show!r}" if show else "")
+                    + "; not claimed")
+            if not self._click_state_control(row):
+                raise SurfaceUnavailable(
+                    f"{code} row could not be clicked; "
+                    "not claimed")
+            after, _identity = self._media4_current(audio)
+            after_title = getattr(after, "title", "") or ""
+            if code_of(after_title) != code_of(code) or (
+                    show and self._norm_join(show) not in
+                    self._norm_join(after_title)):
+                raise SurfaceUnavailable(
+                    f"episode read back as {after_title!r}, "
+                    f"not {code}; not claimed")
+            return (f"evidence: episode: {code}: "
+                    f"{after_title}")
+        word = "next" if action == "episode_next" \
+            else "previous"
+        before_code = code_of(before_title)
+        if before_code is None:
+            raise SurfaceUnavailable(
+                "current episode identity unreadable; "
+                f"{action} not claimed")
+        button = next(
+            (c for c, n in self._media4_elements()
+             if self._norm_join(n) == f"{word} episode"),
+            None)
+        if button is None:
+            raise SurfaceUnavailable(
+                f"no exact {word!r} episode control; a "
+                "generic next/previous would skip the item, "
+                f"so {action} not claimed")
+        if not self._click_state_control(button):
+            raise SurfaceUnavailable(
+                f"{word} episode control could not be "
+                f"clicked; {action} not claimed")
+        after, _identity = self._media4_current(audio)
+        after_title = getattr(after, "title", "") or ""
+        after_code = code_of(after_title)
+        ok = after_code is not None and (
+            after_code == (before_code[0],
+                           before_code[1] + 1)
+            or after_code == (before_code[0] + 1, 1)) \
+            if word == "next" else \
+            after_code == (before_code[0],
+                           before_code[1] - 1)
+        if not ok:
+            raise SurfaceUnavailable(
+                f"episode moved {before_title!r} -> "
+                f"{after_title!r}, not the {word} episode; "
+                f"{action} not claimed")
+        return (f"evidence: episode {word}: {after_title} "
+                f"(was {before_title})")
+
+    def _media4_playlist_create(self, name):
+        if not name:
+            raise SurfaceUnavailable(
+                "playlist_create needs an exact name; "
+                "not claimed")
+        want = self._norm_join(name)
+        for ctrl, el_name in self._media4_elements():
+            role = str(getattr(
+                getattr(ctrl, "element_info", None),
+                "control_type", "") or "").lower()
+            if self._norm_join(el_name) == want and \
+                    role not in ("edit", "button"):
+                raise SurfaceUnavailable(
+                    f"playlist {name!r} already exists; "
+                    "creation not claimed and no duplicate "
+                    "made")
+        opened = False
+        for _attempt in range(4):
+            elements = self._media4_elements()
+            for _ctrl, el_name in elements:
+                if self._norm_join(el_name) == \
+                        "playlist created " + want:
+                    return (f"evidence: playlist created: "
+                            f"{name}")
+            edit = next(
+                (c for c, n in elements
+                 if "playlist name" in self._norm_join(n)
+                 or self._norm_join(n) in (
+                     "name your playlist", "playlist title")),
+                None)
+            if edit is None and not opened:
+                create = next(
+                    (c for c, n in elements
+                     if self._norm_join(n) in (
+                         "create playlist", "new playlist")),
+                    None)
+                if create is not None and \
+                        self._click_state_control(create):
+                    opened = True
+                    continue
+                break
+            if edit is None:
+                break
+            try:
+                edit.iface_value.CurrentValue = name
+            except Exception as exc:
+                if isinstance(exc, TaskCancelled):
+                    raise
+                log.debug("playlist name value set failed: %s",
+                          _exc_note(exc))
+            try:
+                edit.value = name
+            except Exception as exc:
+                if isinstance(exc, TaskCancelled):
+                    raise
+                log.debug("playlist name attr set failed: %s",
+                          _exc_note(exc))
+            if str(getattr(edit, "value", "") or "") != name:
+                raise SurfaceUnavailable(
+                    "playlist name field did not read back "
+                    f"{name!r}; creation not claimed")
+            confirm = next(
+                (c for c, n in elements
+                 if self._norm_join(n) in (
+                     "create", "save", "done")), None)
+            if confirm is None:
+                break
+            if not self._click_state_control(confirm):
+                break
+            # Created row/toast must read back exactly.
+            for _ctrl, el_name in self._media4_elements():
+                norm = self._norm_join(el_name)
+                if norm == "playlist created " + want or \
+                        norm == want:
+                    return (f"evidence: playlist created: "
+                            f"{name}")
+            break
+        raise SurfaceUnavailable(
+            f"playlist {name!r} creation did not read "
+            "back; not claimed")
+
+    def _media4_cast_stop(self):
+        for _attempt in range(3):
+            elements = self._media4_elements()
+            norms = [self._norm_join(n) for _c, n in elements]
+            if any(n in ("not casting", "casting stopped",
+                         "cast disconnected") for n in norms):
+                return "evidence: casting stopped (read-back)"
+            stop = next(
+                (c for c, n in elements
+                 if self._norm_join(n) in (
+                     "stop casting", "disconnect cast",
+                     "stop cast", "disconnect")), None)
+            if stop is None:
+                if any(n == "cast" for n in norms) and not any(
+                        n.startswith("casting to")
+                        for n in norms):
+                    return ("evidence: casting stopped "
+                            "(read-back)")
+                raise SurfaceUnavailable(
+                    "no stop-casting control readable; "
+                    "cast_stop not claimed")
+            if not self._click_state_control(stop):
+                break
+        raise SurfaceUnavailable(
+            "casting did not read back as stopped; "
+            "not claimed")
+
+    def _media4_resume(self, audio):
+        media, identity = self._media4_current(audio)
+        position = self._finite_number(
+            getattr(media, "position_s", None))
+        if position is None or position <= 5 or not identity:
+            raise SurfaceUnavailable(
+                "saved resume position unreadable or at "
+                "the start; resume_position not claimed")
+        if not getattr(media, "playing", False):
+            resume = next(
+                (c for c, n in self._media4_elements()
+                 if self._norm_join(n).startswith(
+                     ("resume", "continue watching",
+                      "continue listening"))), None)
+            if resume is not None:
+                if not self._click_state_control(resume):
+                    raise SurfaceUnavailable(
+                        "resume control could not be "
+                        "clicked; not claimed")
+            else:
+                audio.media("play", prefer_app="")
+            media, identity = self._media4_current(audio)
+            now = self._finite_number(
+                getattr(media, "position_s", None))
+            if not getattr(media, "playing", False) or \
+                    now is None or now < position - 2:
+                raise SurfaceUnavailable(
+                    "playback did not resume at the saved "
+                    f"position ({position:.0f}s); "
+                    "not claimed")
+            position = now
+        secs = int(round(position))
+        stamp = (f"{secs // 3600}:{(secs % 3600) // 60:02d}:"
+                 f"{secs % 60:02d}" if secs >= 3600
+                 else f"{secs // 60}:{secs % 60:02d}")
+        return f"evidence: resumed at {stamp}: {identity}"
+
+    def _media4_live_edge(self):
+        for _attempt in range(3):
+            elements = self._media4_elements()
+            if any("live edge" in self._norm_join(n)
+                   and "behind" not in self._norm_join(n)
+                   for _c, n in elements):
+                return "evidence: at live edge; LIVE"
+            jump = next(
+                (c for c, n in elements
+                 if self._norm_join(n) in (
+                     "jump to live", "go to live",
+                     "go to live edge", "live edge")), None)
+            if jump is None:
+                # A behind-live indicator is the jump
+                # control only when it is a button; the
+                # same words as status text are not.
+                jump = next(
+                    (c for c, n in elements
+                     if self._norm_join(n).startswith(
+                         "behind live")
+                     and str(getattr(
+                         getattr(c, "element_info", None),
+                         "control_type", "") or ""
+                     ).lower() == "button"), None)
+            if jump is None:
+                raise SurfaceUnavailable(
+                    "no live-edge control readable (seeking "
+                    "a live stream is not a substitute); "
+                    "live_edge not claimed")
+            if not self._click_state_control(jump):
+                break
+        raise SurfaceUnavailable(
+            "live edge did not read back; not claimed")
+
+    def _media4_premiere_notify(self):
+        for _attempt in range(3):
+            elements = self._media4_elements()
+            if any(self._norm_join(n).startswith(
+                    ("reminder set", "notifications on",
+                     "notification on"))
+                   for _c, n in elements):
+                return ("evidence: reminder set for "
+                        "premiere (read-back)")
+            notify = next(
+                (c for c, n in elements
+                 if self._norm_join(n) in (
+                     "notify me", "set reminder",
+                     "remind me")), None)
+            if notify is None:
+                raise SurfaceUnavailable(
+                    "no premiere reminder control readable; "
+                    "premiere_notify not claimed")
+            if not self._click_state_control(notify):
+                break
+        raise SurfaceUnavailable(
+            "premiere reminder did not read back as set; "
+            "not claimed")
 
     def _confirm_advancing(self, audio, query, media,
                            deadline=None):
@@ -14942,73 +17179,6 @@ class DesktopSurface:
                 "unverified (accessibility scan truncated)")
         return media
 
-    def _recover_overlay_open_exact(self, audio, query, media,
-                                    deadline=None):
-        """Overlay open/unverified but exact track playing:
-        see the surface (OCR/vision crop when a reader is
-        available), bounded close recovery, re-verify exact
-        identity + playing + advancing, then done -- with the
-        overlay note explicit when it survives.  Returns None
-        only when exact playback itself cannot be proven or
-        pixels contradict it."""
-        from friday.human.vision_loop import Expectation
-        current = self._safe_now_playing(audio) or media
-        if current is None or not current.playing or \
-                not self._exact_media(current, query):
-            return None
-        loop = getattr(self, "_vision_loop", None)
-        if loop is not None and loop.reader_available:
-            # Evidence lands in last_vision_evidence via the
-            # gate; the verdict itself does not veto (below).
-            self._vision_gate_after(
-                Expectation(
-                    action="play", label=query, kind="track",
-                    consequential=True,
-                    window_rect=self._spotify_rect_tuple(),
-                    after="the requested track is playing in "
-                          "the now-playing bar",
-                    neighbours_safe=True),
-                structured_ok=None,
-                structured_reason="exact track playing but "
-                "quick-search overlay still open",
-                observed_label=getattr(current, "title", ""))
-            # A pixel mismatch (overlay rows/highlight read as
-            # now-playing) does not veto structured split
-            # title+artist+kind+advancing proof; it is noted
-            # and the end state is re-proven below.
-        if self._close_quick_search_overlay(
-                max(deadline or 0, self._clock() + 8.0)):
-            current = self._safe_now_playing(audio)
-            if current is not None and current.playing and \
-                    self._exact_media(current, query):
-                confirmed = self._confirm_advancing(
-                    audio, query, current,
-                    deadline=self._clock() + 6.0)
-                if confirmed is not None:
-                    self._spotify_overlay_stuck = False
-                    self._spotify_identity_note = (
-                        "overlay closed on recovery; exact "
-                        "track re-verified playing")
-                    return confirmed
-            return None
-        # Bounded recovery exhausted.  Re-prove the end state
-        # itself (identity + playing + advancing/wrap/end);
-        # a leftover overlay does not veto it.
-        current = self._safe_now_playing(audio)
-        if current is not None and current.playing and \
-                self._exact_media(current, query):
-            confirmed = self._confirm_advancing(
-                audio, query, current,
-                deadline=self._clock() + 6.0)
-            if confirmed is not None:
-                self._spotify_overlay_stuck = True
-                self._spotify_identity_note = (
-                    "exact track verified playing and "
-                    "advancing; quick-search overlay remained "
-                    "open after bounded close recovery "
-                    "(overlay close not verified)")
-                return confirmed
-        return None
 
     def _settled_advancing(self, audio, query, media,
                            deadline=None):
@@ -15329,7 +17499,11 @@ class DesktopSurface:
         "originally performed", "in the style of",
         "made famous", "clean version", "piano version",
         "guitar version", "lofi", "lo fi", "reverb",
-        "8d audio", "bass boosted",
+        "8d audio", "bass boosted", "bass boost",
+        "pitch shifted", "orchestral", "reimagined",
+        "stripped", "radio version", "from the vault",
+        "vault version", "spedup", "lyrics", "lyric video",
+        "official video", "music video", "shorts",
     )
     # Qualifier words that still denote the same recording.
     _BENIGN_QUALIFIERS = frozenset((
@@ -15526,6 +17700,31 @@ class DesktopSurface:
         # Anything else (slowed, cover, karaoke, an unknown
         # version word) is a different recording.
         for segment in cand_quals:
+            # A credit/source segment does not launder a
+            # version marker hiding inside it: "(feat. X,
+            # slowed)", "(with X, slowed)" and "(from the
+            # slowed sessions)" are other recordings, and
+            # "(from the vault)" is a vault recording, not a
+            # soundtrack credit.
+            markers = cls._variant_markers_in(segment)
+            if markers and not all(
+                    set(marker.split()) <= set(req_qual_words)
+                    for marker in markers):
+                return False
+            if "vault" in segment and \
+                    "vault" not in req_qual_words:
+                return False
+            # "<artist> Version" is a re-recording naming
+            # whose version it is; the artist words being
+            # the requested artist does not make it the
+            # requested recording.  Benign-only version
+            # segments ("original/single version") carry no
+            # proper name and stay same-recording.
+            if "version" in segment and \
+                    "version" not in req_qual_words and any(
+                        word in req_artist_words
+                        for word in segment):
+                return False
             if segment[0] in cls._FEAT_MARKERS or \
                     segment[0] == "with":
                 continue  # "(with X)" co-artist credit
@@ -15647,7 +17846,10 @@ class DesktopSurface:
             getattr(media, "subtitle", "") or "")
         if "podcast" in genre_words or \
                 "podcast" in subtitle_words or \
-                "episode" in subtitle_words:
+                "episode" in subtitle_words or \
+                "audiobook" in genre_words or \
+                "audiobook" in subtitle_words or \
+                "chapter" in subtitle_words:
             return "podcast/episode session"
         artist = (getattr(media, "artist", "") or "").strip()
         album = (getattr(media, "album", "") or "").strip()
@@ -15665,6 +17867,88 @@ class DesktopSurface:
                     "(episode/show shape"
                     + (f", show/album {album!r}" if album
                        else "") + ")")
+        long_form = duration is not None and \
+            duration >= cls._LONG_FORM_S
+        if m and artist and long_form:
+            # An episode about a song may report its host or
+            # show in the artist field instead of leaving it
+            # empty: the combined title names the song's
+            # artist, the artist field names someone else,
+            # and the timeline is episode-length.  A combined
+            # title whose embedded artist is the artist field
+            # (or a co-credit of it) is a redundant track
+            # title, and a short combined title is a cover
+            # upload judged by base-song identity, not here.
+            embedded = cls._norm_words(m.group("artist"))
+            main, featured = cls._artist_parts(artist)
+            if embedded and not any(
+                    cls._segment_matches(embedded, segment)
+                    or cls._segment_matches(segment, embedded)
+                    for segment in main + featured):
+                return ("combined title naming a different "
+                        "artist than the artist field, "
+                        "long-form (episode/show shape"
+                        + (f", show/album {album!r}"
+                           if album else "") + ")")
+        if long_form and artist:
+            title_words = cls._norm_words(title)
+            artist_words = cls._norm_words(artist)
+            album_words = cls._norm_words(album)
+            # Episode numbering in a long-form title, or the
+            # show named in title, artist AND album fields,
+            # is a show item however the fields are split.  A
+            # long track keeps its own title and a release
+            # album distinct from the artist/show name.
+            episode_numbered = any(
+                word in ("episode", "ep")
+                and any(w.isdigit()
+                        for w in title_words[i:i + 3])
+                for i, word in enumerate(title_words)) or any(
+                # S01E10 as one token, or S1 E10 split: the
+                # season/episode code is episode numbering
+                # however the session spells it.
+                re.fullmatch(r"s\d{1,2}e\d{1,3}", word)
+                or (re.fullmatch(r"s\d{1,2}", word)
+                    and i + 1 < len(title_words)
+                    and re.fullmatch(
+                        r"e\d{1,3}", title_words[i + 1]))
+                for i, word in enumerate(title_words))
+            show_named = bool(
+                artist_words and artist_words == album_words
+                and len(title_words) > len(artist_words)
+                and (title_words[:len(artist_words)]
+                     == artist_words
+                     or title_words[-len(artist_words):]
+                     == artist_words))
+            # Audiobook/podcast chapter numbering (crazy57):
+            # "Chapter 12", "Ch. 12", "Book 2, Chapter 5",
+            # "Chapter Twelve", or the chapter named in the
+            # album field under a book title.  Long-form only:
+            # a short song literally called "Chapter 12" is a
+            # track and still matches its request.
+            _number_words = (
+                "one", "two", "three", "four", "five", "six",
+                "seven", "eight", "nine", "ten", "eleven",
+                "twelve", "thirteen", "fourteen", "fifteen",
+                "sixteen", "seventeen", "eighteen", "nineteen",
+                "twenty")
+
+            def _numbered(words, markers):
+                return any(
+                    word in markers and i + 1 < len(words)
+                    and (words[i + 1].isdigit()
+                         or words[i + 1] in _number_words)
+                    for i, word in enumerate(words))
+
+            chapter_numbered = (
+                _numbered(title_words, ("chapter", "ch"))
+                or _numbered(album_words, ("chapter", "ch")))
+            if episode_numbered or show_named \
+                    or chapter_numbered:
+                return ("long-form episode/show shape "
+                        f"({duration:.0f}s"
+                        + (f", show/album {album!r}"
+                           if album else "") + ")")
         if duration is not None and \
                 duration >= cls._LONG_FORM_S and not artist:
             return ("long-form session with empty artist "
@@ -15768,15 +18052,21 @@ class DesktopSurface:
         """Trailing m:ss / h:mm:ss in a row label -> seconds,
         or None.  Only a trailing duration counts: a title
         that itself contains a time-like token is not a
-        length advertisement."""
+        length advertisement.  The m:ss form keeps counting
+        minutes past the hour (a 62:03 episode is not a
+        2:03 track), so minutes are unbounded there while
+        the h:mm:ss form keeps both fields clock-shaped."""
         m = re.search(
-            r"(?:^|\s)(?:(\d+):)?([0-5]?\d):([0-5]\d)\s*$",
+            r"(?:^|\s)(?:(\d+):([0-5]\d):([0-5]\d)"
+            r"|(\d+):([0-5]\d))\s*$",
             str(text or "").strip())
         if not m:
             return None
-        hours = int(m.group(1) or 0)
-        return float(hours * 3600 + int(m.group(2)) * 60
-                     + int(m.group(3)))
+        if m.group(1) is not None:
+            return float(int(m.group(1)) * 3600
+                         + int(m.group(2)) * 60
+                         + int(m.group(3)))
+        return float(int(m.group(4)) * 60 + int(m.group(5)))
 
     def _identity_reason(self, media, query: str):
         return self._track_identity_reason(
@@ -15811,7 +18101,10 @@ class DesktopSurface:
             return True
         duration = cls._finite_number(
             getattr(media, "duration_s", None))
-        if duration is None or not 0 < duration < 60:
+        # Ad-length is the same bound the explicit ad shapes
+        # use: a slogan insertion at 75s with no release
+        # metadata is not made a track by passing 60s.
+        if duration is None or not 0 < duration <= 90:
             return False
         meta = " ".join(str(getattr(media, field, "") or "")
                         for field in ("album", "subtitle",
@@ -16764,9 +19057,25 @@ class DesktopSurface:
             return 0, False
         if role == "button" and words[:1] != ["play"] and any(
                 lowered.startswith(prefix) for prefix in (
-                    "add to", "save to", "like", "follow",
+                    "add to", "save to", "like", "unlike",
+                    "dislike", "follow",
                     "share", "remove from", "go to", "credits",
-                    "queue", "download", "pin")):
+                    "queue", "download", "pin", "cast",
+                    "subtitles", "captions", "lyrics",
+                    "karaoke", "miniplayer",
+                    "picture in picture", "picture-in-picture",
+                    # Round-5 state controls (crazy108).
+                    "skip intro", "skip recap", "skip credits",
+                    "watch later", "fullscreen", "full screen",
+                    "quality", "audio track", "sleep timer",
+                    "clear queue", "move to top",
+                    # Round-6 state controls (crazy130).
+                    "skip ad", "move to bottom",
+                    "remove from watch later",
+                    # Download-state controls (crazy57): the
+                    # badge/remove button is not the row.
+                    "remove download", "downloaded",
+                    "downloading")):
             return 0, False
         # Two readings: a Play control ("Play <title> by
         # <artist>") and a plain row/title, whose own first
@@ -16785,6 +19094,50 @@ class DesktopSurface:
                 if score > best[0]:
                     best = (score, is_play)
         return best
+
+    # Playback-state / queue badges that can trail a row:
+    # the row is the queued/autoplay/now-playing item or a
+    # premiere/live-stream card, not the plain search result.
+    _ROW_STATE_PHRASES = (
+        "up next", "now playing", "in queue", "autoplay",
+        "queued", "premiere", "watching now", "live now",
+        # Download/offline badges (crazy57): state on the
+        # row, not identity -- a downloaded/downloading/
+        # failed row is a fallback, never above the plain
+        # exact row, and the badge is never playback proof.
+        "downloaded", "available offline", "downloading",
+        "download failed", "not downloaded",
+        # Liked/library/subtitle/live badges (crazy82):
+        # state on the row, never above the plain exact
+        # row and never playback proof.
+        "liked", "in your library", "saved to library",
+        "subtitles", "captions", "live",
+        # Paywall/unavailable/explicit badges (crazy108):
+        # state on the row, never above the plain exact
+        # row; a premium/unavailable row is a fallback
+        # GSMTC must prove, not the preferred click.
+        "premium", "unavailable", "not available",
+        "explicit", "watch later", "rent")
+
+    @classmethod
+    def _tail_is_variant_or_state(cls, words, req_title) -> bool:
+        """Unrequested version marker or queue/live badge in
+        a row tail (crazy42).  Demote, never reject: an album
+        legitimately named "Live" stays reachable as a
+        fallback GSMTC can prove, but it must not outrank
+        the exact row by having a shorter tail."""
+        if not words:
+            return False
+        _core, req_quals = cls._title_parts(req_title)
+        req_qual_words = {w for q in req_quals for w in q}
+        markers = cls._variant_markers_in(words)
+        if any(not set(marker.split()) <= req_qual_words
+               for marker in markers):
+            return True
+        joined = " " + " ".join(words) + " "
+        return any(f" {phrase} " in joined
+                   and not set(phrase.split()) <= req_qual_words
+                   for phrase in cls._ROW_STATE_PHRASES)
 
     @classmethod
     def _candidate_score_for(cls, cand_text, is_play, role,
@@ -16842,11 +19195,21 @@ class DesktopSurface:
                 if extra[-1] in ("episode", "podcast") and \
                         extra[-1] not in req_words:
                     return 0
+                # A sponsored/ad label in the tail is an ad
+                # card naming the track, not the track row.
+                if any(w in ("sponsored", "advertisement")
+                       and w not in req_words for w in extra) \
+                        or extra[-1] == "ad":
+                    return 0
                 separated = extra[0] in (
                     "feat", "ft", "featuring", "with", "and") \
                     or "," in cand_artist \
                     or "&" in cand_artist
-                if not separated:
+                if not separated or \
+                        cls._tail_is_variant_or_state(
+                            extra, req_title):
+                    # A comma does not launder a queue/live
+                    # badge into a co-credit (crazy42).
                     score = min(score, 120)
             # A long-form advertised duration is episode
             # shape until GSMTC proves split-field identity:
@@ -16907,6 +19270,18 @@ class DesktopSurface:
             (v for v in req_variants
              if v and rest[:len(v)] == v), None)
         score = 100
+        # A requested version qualifier (live/remix/...)
+        # absent from the row demotes the plain row below
+        # the exact version row; it stays a fallback GSMTC
+        # can judge, never a tie the plain row wins by
+        # appearing first (crazy130).
+        _wanted_quals = {
+            w for q in _req_quals for w in q
+            if w not in cls._BENIGN_QUALIFIERS}
+        _cand_qual_words = {
+            w for q in cand_quals for w in q}
+        _demote_tail = bool(
+            _wanted_quals - _cand_qual_words)
         if is_play:
             score += 60
         if not rest:
@@ -16928,6 +19303,27 @@ class DesktopSurface:
                                      "episode") and \
                     len(rest) <= 2:
                 return 0
+            # Sponsored/ad label after the artist (before or
+            # after the album column, duration digits aside)
+            # is an ad card naming the track: it must never
+            # outrank the exact row.  A bare "ad" only counts
+            # as the trailing label, so an album whose name
+            # merely contains the word stays a track row.
+            tail_words = [w for w in rest if not w.isdigit()]
+            if tail_words and (
+                    any(w in ("sponsored", "advertisement")
+                        and w not in req_core
+                        for w in tail_words)
+                    or tail_words[-1] == "ad"):
+                return 0
+            # Variant/live/queue tail after the artist
+            # ("<title> <artist> Live 3:34"): the album column
+            # is not proven, and its short tail otherwise
+            # outranks the exact album row (crazy42).  Demote
+            # to fallback rank; GSMTC decides if clicked.
+            _demote_tail = _demote_tail or \
+                cls._tail_is_variant_or_state(
+                    tail_words, req_title)
             if rest and rest[-1] == "track" and len(rest) <= 2:
                 score += 20
                 rest = rest[:-1]
@@ -16987,6 +19383,8 @@ class DesktopSurface:
                 tail[-1] not in cls._norm_words(req_artist):
             return 0
         score = max(1, score + cls._role_bonus(role, is_play))
+        if _demote_tail:
+            score = min(score, 120)
         advertised = cls._parse_duration_text(cand_text)
         if advertised is not None and \
                 advertised >= cls._LONG_FORM_S:
@@ -17022,35 +19420,63 @@ class DesktopSurface:
         unknown (no owner/centre/rects to judge by)."""
         if centre is None or not owner_hwnd:
             return None
+        try:
+            x, y = centre
+            if isinstance(x, bool) or isinstance(y, bool) \
+                    or not isinstance(x, (int, float)) \
+                    or not isinstance(y, (int, float)) \
+                    or x != x or y != y \
+                    or abs(x) == float("inf") \
+                    or abs(y) == float("inf"):
+                return None  # corrupt point: unknown
+        except (TypeError, ValueError) as exc:
+            log.debug("occlusion point unreadable: %s",
+                      _exc_note(exc))
+            return None
         wins = self._windows()
         owner = None
-        index = -1
-        for i, info in enumerate(wins):
-            if int(getattr(info, "hwnd", 0) or 0) \
-                    == int(owner_hwnd):
-                owner, index = info, i
+        for info in wins:
+            try:
+                hwnd = int(getattr(info, "hwnd", 0) or 0)
+            except (TypeError, ValueError) as exc:
+                log.debug("occlusion hwnd unreadable: %s",
+                          _exc_note(exc))
+                continue
+            if hwnd == int(owner_hwnd):
+                owner = info
                 break
         if owner is None:
             return None
         rect = self._info_rect_xyxy(owner)
         if rect is None:
             return None
-        x, y = centre
         if not (rect[0] <= x < rect[2]
                 and rect[1] <= y < rect[3]):
             return True  # stale/off-window element geometry
-        for info in wins[:index]:
-            if getattr(info, "minimized", False):
+        # Judge through window_state.point_occluded (crazy99):
+        # z-order plus the topmost band wherever enumerated.
+        # Own click-through overlay / transparent windows hide
+        # nothing and are excluded before judging.
+        from friday.human.window_state import (
+            point_occluded, window_row)
+        rows = []
+        for info in wins:
+            if getattr(info, "transparent", False):
                 continue
             if str(getattr(info, "title", "") or "").strip() \
-                    == "JARVIS overlay":
-                continue  # own click-through cursor/card
-            other = self._info_rect_xyxy(info)
-            if other is not None and \
-                    other[0] <= x < other[2] and \
-                    other[1] <= y < other[3]:
-                return True
-        return False
+                    == "JARVIS overlay" or str(
+                        getattr(info, "class_name", "")
+                        or "").lower() in (
+                            "jarvisvirtualcursor",
+                            "jarvisprogresscard"):
+                continue
+            row = window_row(info)
+            if row is not None and row.get("rect"):
+                rows.append(row)
+        target = window_row(owner)
+        if target is None:
+            return None
+        return point_occluded((x, y), target, rows)
 
     @staticmethod
     def _pattern_offered(ctrl, method):
@@ -19038,13 +21464,6 @@ class DesktopSurface:
         if self._spotify_foreground_state != "background":
             self._repair_search_query(query, deadline=deadline)
 
-    # Backwards-compatible single-route helpers (navigate +
-    # click one candidate), kept for older callers.
-    def _spotify_via_search_uri(self, query: str,
-                                exclude=()) -> str:
-        return self._spotify_via(
-            self._spotify_navigate_search_uri, query, exclude,
-            "search page showed no playable exact track result")
 
     def _spotify_via_ctrl_k(self, query: str,
                             exclude=()) -> str:
@@ -19106,7 +21525,12 @@ class DesktopSurface:
         from friday.human.vision_loop import (
             Candidate, Expectation, is_consequential_label)
         self._vision_begin()
-        _source = (element.attrs or {}).get("source", "uia")
+        # Source spelling never decides the lane (crazy117):
+        # "OCR"/"screenshot_ocr" are readings like "ocr".
+        _source = reading_source(element.attrs) or (
+            (element.attrs or {}).get("source", "uia")
+            if isinstance((element.attrs or {}).get(
+                "source", "uia"), str) else "uia")
         _consequential = is_consequential_label(
             element.label, element.role) or \
             _source in ("ocr", "vision")
@@ -19148,8 +21572,7 @@ class DesktopSurface:
         # OCR/vision-grounded element: no UIA twin to re-resolve,
         # click its observed bounds centre via the real pointer
         # (foreground lane owns this; pointer restored after).
-        if (element.attrs or {}).get("source") in ("ocr", "vision") \
-                and element.bounds:
+        if _source in ("ocr", "vision") and element.bounds:
             bx, by, bw, bh = element.bounds
             cx, cy = bx + bw / 2, by + bh / 2
             # No focus restore: the click may intentionally
@@ -19366,6 +21789,8 @@ class DesktopSurface:
         "media_previous": 0xB1, "media_stop": 0xB2,
         "volume_up": 0xAF, "volume_down": 0xAE,
         "volume_mute": 0xAD,
+        # Browser zoom mains (crazy74): OEM plus/minus.
+        "=": 0xBB, "-": 0xBD,
         **{f"f{i}": 0x6F + i for i in range(1, 13)},
     }
     _MODIFIERS = {"ctrl": 0x11, "control": 0x11, "alt": 0x12,
@@ -19380,9 +21805,29 @@ class DesktopSurface:
         # CapCut editing chords (split/import/export/ripple
         # delete); still a closed list, not "any chord".
         ("ctrl", "b"), ("ctrl", "i"), ("ctrl", "e"),
+        # Text-editing chords (crazy63): underline, document
+        # start/end, delete-word. Same closed-list rule.
+        ("ctrl", "u"), ("ctrl", "end"), ("ctrl", "home"),
+        ("ctrl", "backspace"),
+        # crazy114: plain-text paste / redo / save-as were
+        # planned (crazy61/63) but refused here, and word/
+        # line cursor+selection chords had no lane at all.
+        ("ctrl", "shift", "v"), ("ctrl", "shift", "z"),
+        ("ctrl", "shift", "s"),
+        ("ctrl", "left"), ("ctrl", "right"),
+        ("ctrl", "shift", "left"), ("ctrl", "shift", "right"),
+        ("shift", "home"), ("shift", "end"),
+        ("shift", "left"), ("shift", "right"),
         ("ctrl", "shift", "d"),
         ("ctrl", "tab"), ("ctrl", "shift", "tab"),
         ("ctrl", "shift", "t"), ("ctrl", "shift", "n"),
+        # Browser chrome chords (crazy74): back/forward,
+        # bookmark/history/downloads/bookmarks-manager, zoom,
+        # hard refresh.  Closed list, same rule.
+        ("alt", "left"), ("alt", "right"),
+        ("ctrl", "d"), ("ctrl", "h"), ("ctrl", "j"),
+        ("ctrl", "shift", "o"), ("ctrl", "f5"),
+        ("ctrl", "="), ("ctrl", "-"), ("ctrl", "0"),
         ("alt", "f4"), ("alt", "tab"), ("shift", "tab"),
         # Quick-search overlay play shortcut (advertised in
         # the overlay itself: Shift+Enter plays the
@@ -19390,6 +21835,15 @@ class DesktopSurface:
         ("shift", "enter"),
         ("win", "l"), ("win", "d"), ("win", "e"),
         ("win", "down"), ("win", "up"),
+        # Snap left/right, clipboard history, notification
+        # panel: fixed OS chords, same closed-list rule.
+        ("win", "left"), ("win", "right"),
+        ("win", "v"), ("win", "n"),
+        # Task View and move-window-to-next/previous display
+        # (crazy59): fixed OS chords, read-back verified by
+        # the executor, same closed-list rule.
+        ("win", "tab"),
+        ("win", "shift", "left"), ("win", "shift", "right"),
     }
 
     def _send_vk(self, codes) -> None:
@@ -19422,19 +21876,19 @@ class DesktopSurface:
                         ("u", _U)]
 
         user32 = ctypes.windll.user32
-        for ch in str(text):
+        for unit in utf16_units(text):
             for flags in (0x0004, 0x0004 | 0x0002):
                 inp = _Input()
                 inp.type = 1  # INPUT_KEYBOARD
                 inp.u.ki.wVk = 0
-                inp.u.ki.wScan = ord(ch)
+                inp.u.ki.wScan = unit
                 inp.u.ki.dwFlags = flags
                 if not user32.SendInput(
                         1, ctypes.byref(inp),
                         ctypes.sizeof(inp)):
                     raise OSError(
                         "SendInput unicode failed for "
-                        f"{ch!r}")
+                        f"U+{unit:04X}")
 
     def press_key(self, key: str) -> str:
         parts = tuple(part.strip().lower()
@@ -19516,23 +21970,54 @@ class DesktopSurface:
         from friday.windows.audio import AudioAdapter
         adapter = AudioAdapter()
         if text in ("mute", "unmute", "up", "down"):
-            # Endpoint mute/step via media keys, then read back the
-            # level so the evidence is still a measured value.
-            self.press_key({"mute": "volume_mute",
-                            "unmute": "volume_mute",
-                            "up": "volume_up",
-                            "down": "volume_down"}[text])
+            # Media keys are TOGGLES/steps, not set-state: read
+            # the endpoint first and press only on a proven
+            # mismatch, then read back.  Blind volume_mute for
+            # "unmute" muted an already-unmuted endpoint, and a
+            # step that did not move read as success (crazy43).
+            endpoint = adapter._real()
             try:
-                backend = adapter._real()
-                level = float(backend._ep()
-                              .GetMasterVolumeLevelScalar())
-                return (f"volume {text}; endpoint volume "
-                        f"read-back: {level:.2f}")
+                if text in ("mute", "unmute"):
+                    want = text == "mute"
+                    muted = endpoint.is_muted()
+                    if not isinstance(muted, bool):
+                        raise SurfaceUnavailable(
+                            "mute state unreadable; refusing "
+                            "to guess-toggle")
+                    if muted is not want:
+                        self.press_key("volume_mute")
+                        muted = endpoint.is_muted()
+                    if muted is not want:
+                        raise SurfaceUnavailable(
+                            f"volume {text} did not land "
+                            "(mute read-back mismatch)")
+                    level = float(endpoint.get_volume())
+                    return (f"evidence: volume "
+                            f"{'muted' if muted else 'unmuted'} "
+                            f"at {round(level * 100)}% "
+                            "(endpoint read-back)")
+                before = float(endpoint.get_volume())
+                at_bound = (before >= 0.999 if text == "up"
+                            else before <= 0.001)
+                if not at_bound:
+                    self.press_key(
+                        "volume_up" if text == "up"
+                        else "volume_down")
+                after = float(endpoint.get_volume())
+                moved = (after > before + 1e-9 if text == "up"
+                         else after < before - 1e-9)
+                if not moved and not at_bound:
+                    raise SurfaceUnavailable(
+                        f"volume {text} did not move the "
+                        f"endpoint (read-back {after:.2f})")
+                return (f"evidence: volume {text}; endpoint "
+                        f"volume read-back: {after:.2f}")
+            except SurfaceUnavailable:
+                raise
             except Exception as exc:
-                return (f"volume key sent: {text} "
-                        "(read-back failed: "
-                        + _exc_note(exc)
-                        + "; level unverified)")
+                raise SurfaceUnavailable(
+                    f"volume {text} unverified: "
+                    + _exc_note(exc)) from exc
         level = self._finite_number(text)
         if level is None:
             raise SurfaceUnavailable(
@@ -19541,38 +22026,334 @@ class DesktopSurface:
 
     def set_brightness(self, target: str) -> str:
         """WMI monitor brightness with read-back; honest failure
-        on panels that do not expose it (external monitors)."""
-        fraction = self._finite_number(target)
-        if fraction is None:
-            raise SurfaceUnavailable(
-                f"brightness level {target!r} "
-                "not a finite number")
-        level = max(0, min(100, round(fraction * 100)))
+        on panels that do not expose it (external monitors).
+        Relative up/down reads the current level first and
+        steps it by 10, clamped, never guessing a level."""
+        text = str(target).strip().lower()
+        fraction = None
+        if text not in ("up", "down"):
+            fraction = self._finite_number(target)
+            if fraction is None:
+                raise SurfaceUnavailable(
+                    f"brightness level {target!r} "
+                    "not a finite number")
+        level = max(0, min(100, round(fraction * 100))) \
+            if fraction is not None else None
         try:
             import win32com.client
             wmi = win32com.client.GetObject(
                 r"winmgmts:\\.\root\wmi")
-            methods = wmi.ExecQuery(
-                "SELECT * FROM WmiMonitorBrightnessMethods")
-            done = False
-            for method in methods:
-                method.WmiSetBrightness(1, level)
-                done = True
-            if not done:
+            # Per-display identity: rows/methods pair by query
+            # order.  Last-row-wins read-back claimed success
+            # while another display never moved, a relative
+            # step flattened differing displays to one level,
+            # and a read-back disagreeing with the request
+            # still returned success wording (crazy43).
+            def _levels():
+                out = []
+                for row in wmi.ExecQuery(
+                        "SELECT * FROM WmiMonitorBrightness"):
+                    value = int(row.CurrentBrightness)
+                    if not 0 <= value <= 100:
+                        raise SurfaceUnavailable(
+                            "brightness read-back corrupt")
+                    out.append(value)
+                return out
+
+            methods = list(wmi.ExecQuery(
+                "SELECT * FROM WmiMonitorBrightnessMethods"))
+            if not methods:
                 raise SurfaceUnavailable(
                     "no WMI brightness method on this display")
-            current = None
-            for row in wmi.ExecQuery(
-                    "SELECT * FROM WmiMonitorBrightness"):
-                current = int(row.CurrentBrightness)
-            if current is None:
-                return f"brightness set to {level} (no read-back)"
-            return f"brightness read-back: {current / 100:.2f}"
+            if level is None:
+                before = _levels()
+                if len(before) != len(methods):
+                    raise SurfaceUnavailable(
+                        "no WMI brightness read-back on this "
+                        "display; relative step refused")
+                targets = [max(0, min(100, b + (
+                    10 if text == "up" else -10)))
+                    for b in before]
+            else:
+                targets = [level] * len(methods)
+            for method, target in zip(methods, targets):
+                method.WmiSetBrightness(1, target)
+            current = _levels()
+            if len(current) != len(targets) or any(
+                    abs(c - t) > 2
+                    for c, t in zip(current, targets)):
+                raise SurfaceUnavailable(
+                    "brightness read-back "
+                    f"{current} does not match requested "
+                    f"{targets}; not claiming the level")
+            shown = current[0]
+            return (f"evidence: brightness read-back: "
+                    f"{shown / 100:.2f}")
         except SurfaceUnavailable:
             raise
         except Exception as exc:
             raise SurfaceUnavailable(
                 f"brightness control unavailable: {_exc_note(exc)}") from exc
+
+    # -- settings toggles / file mutation (fix98) -------------------
+    def settings_toggle(self, name: str, desired: str) -> str:
+        """Allowlisted Settings page toggle with UIA state
+        read before click, click only on mismatch, read-back
+        verify (friday.human.os_actions owns the decision
+        logic; this supplies the real UIA control)."""
+        from friday.human.os_actions import (
+            SettingsToggleError, run_settings_toggle)
+        want = {"on": True, "off": False}.get(
+            str(desired or "").strip().lower())
+        if want is None:
+            raise SurfaceUnavailable(
+                f"settings toggle desired state {desired!r} "
+                "is not on/off")
+
+        def find_control(spec):
+            try:
+                win = self._win()
+                descendants = list(win.descendants())[:900]
+            except Exception as exc:
+                if isinstance(exc, TaskCancelled):
+                    raise
+                _record_error(self, "last_settings_error",
+                              "settings_toggle find", exc)
+                return None
+            by_label = {}
+            for ctrl in descendants:
+                try:
+                    info = ctrl.element_info
+                    label = str(info.name or "").strip()
+                    role = str(info.control_type or "")
+                except Exception as exc:
+                    if isinstance(exc, TaskCancelled):
+                        raise
+                    continue
+                # Some builds suffix the state ("Night light,
+                # Off"); the identity is the label before it.
+                label = re.sub(
+                    r"[,\:]\s*(on|off)$", "", label,
+                    flags=re.IGNORECASE).strip()
+                if label in spec.labels:
+                    by_label.setdefault(label, []).append(
+                        (ctrl, role))
+            if spec.kind == "radio":
+                # Exactly one of each: duplicate Dark/Light
+                # pairs (search row + real radios) are
+                # ambiguous identity, never first-wins.
+                ons = by_label.get(spec.on_label, [])
+                offs = by_label.get(spec.off_label, [])
+                if len(ons) != 1 or len(offs) != 1:
+                    return None
+                on, off = ons[0], offs[0]
+
+                class _Radio:
+                    def read_state(_self):
+                        # Both selected is a conflicting
+                        # read-back, neither is indeterminate:
+                        # only exactly one selected proves
+                        # state (crazy76). First-wins claimed
+                        # "on" from a corrupt pair and could
+                        # click on an unproven state.
+                        selected = []
+                        for entry, value in ((on, True),
+                                             (off, False)):
+                            iface = _safe_iface(
+                                entry[0],
+                                "iface_selection_item")
+                            if iface is None:
+                                return None
+                            try:
+                                if iface.CurrentIsSelected:
+                                    selected.append(value)
+                            except Exception as exc:  # noqa: BLE001
+                                if isinstance(exc, TaskCancelled):
+                                    raise
+                                _record_error(
+                                    self, "last_settings_error",
+                                    "settings radio read", exc)
+                                return None
+                        return selected[0] \
+                            if len(selected) == 1 else None
+
+                    def click(_self):
+                        ctrl = (on if want else off)[0]
+                        iface = _safe_iface(
+                            ctrl, "iface_selection_item")
+                        if iface is not None:
+                            iface.Select()
+                        else:
+                            ctrl.click_input()
+
+                return _Radio()
+            # Identity is label + toggle pattern, exactly one:
+            # a same-named heading is skipped for the real
+            # switch, and two toggle-patterned same-label
+            # controls (search row + switch, quick-settings
+            # twin) are ambiguous -- clicking the first flips
+            # who-knows-what (crazy43).
+            candidates = [
+                entry for label in spec.labels
+                for entry in by_label.get(label, [])
+                if _safe_iface(entry[0], "iface_toggle")
+                is not None]
+            if len(candidates) != 1:
+                return None
+            ctrl = candidates[0][0]
+
+            class _Toggle:
+                def read_state(_self):
+                    iface = _safe_iface(ctrl, "iface_toggle")
+                    if iface is None:
+                        return None
+                    try:
+                        state = int(iface.CurrentToggleState)
+                    except Exception as exc:  # noqa: BLE001
+                        if isinstance(exc, TaskCancelled):
+                            raise
+                        _record_error(self, "last_settings_error",
+                                      "settings toggle read", exc)
+                        return None
+                    return {0: False, 1: True}.get(state)
+
+                def click(_self):
+                    if self._pattern_offered(ctrl, "toggle"):
+                        ctrl.toggle()
+                    else:
+                        ctrl.click_input()
+
+            return _Toggle()
+
+        try:
+            return run_settings_toggle(
+                name, want,
+                open_page=lambda uri: self.open(uri),
+                find_control=find_control)
+        except SettingsToggleError as exc:
+            err = SurfaceUnavailable(str(exc))
+            err.retryable = False
+            raise err from exc
+
+    def file_mutate(self, op: str, source: str, dest: str,
+                    confirmed: bool = False) -> str:
+        """Confined, verified mkdir/rename/copy/move/delete
+        (recycle) in the user's home tree; see
+        friday.human.file_mutation for the mechanism."""
+        from friday.human.file_mutation import (
+            FileMutationError, mutate_file)
+        self._check_cancelled()
+        try:
+            return mutate_file(
+                op, source, dest, confirmed=confirmed is True,
+                protected_roots=getattr(
+                    self, "_protected_roots", None))
+        except FileMutationError as exc:
+            err = SurfaceUnavailable(str(exc))
+            err.retryable = False
+            raise err from exc
+
+    def file_operation(self, op: str, **kwargs) -> dict:
+        """Confined file operations round 2 (crazy54): archive
+        extraction, duplicate finding, bulk-rename preview /
+        gated apply, name/content search, recent files and
+        disk space; see friday.human.file_ops. Bulk rename
+        apply still needs its preview token and exact
+        confirmation inside that lane."""
+        from friday.human import file_ops
+        ops = {
+            "extract_archive": file_ops.extract_archive,
+            "find_duplicates": file_ops.find_duplicates,
+            "preview_bulk_rename":
+                file_ops.preview_bulk_rename,
+            "apply_bulk_rename": file_ops.apply_bulk_rename,
+            "search_files": file_ops.search_files,
+            "recent_files": file_ops.recent_files,
+            "disk_space": file_ops.disk_space,
+            "file_properties": file_ops.file_properties,
+            "compress_archive": file_ops.compress_archive,
+            "preview_empty_folders":
+                file_ops.preview_empty_folders,
+            "apply_empty_cleanup":
+                file_ops.apply_empty_cleanup,
+        }
+        handler = ops.get(op)
+        if handler is None:
+            err = SurfaceUnavailable(
+                f"unknown file operation {op!r}")
+            err.retryable = False
+            raise err
+        self._check_cancelled()
+        # A new preview attempt replaces the user's intent
+        # even when it fails (crazy109): confirming afterwards
+        # must not apply the stale earlier preview.
+        if op == "preview_bulk_rename":
+            self._bulk_rename_plan = None
+        if op == "preview_empty_folders":
+            self._empty_cleanup_plan = None
+        if op == "apply_empty_cleanup" \
+                and kwargs.get("plan") is None:
+            kwargs["plan"] = getattr(
+                self, "_empty_cleanup_plan", None)
+            if kwargs["plan"] is None:
+                err = SurfaceUnavailable(
+                    "no empty-folder preview to confirm; "
+                    "preview the cleanup first, nothing was "
+                    "recycled")
+                err.retryable = False
+                raise err
+        if op == "apply_bulk_rename" \
+                and kwargs.get("plan") is None:
+            # Confirm split across runs binds to the plan this
+            # surface last previewed; no preview, no apply.
+            kwargs["plan"] = getattr(
+                self, "_bulk_rename_plan", None)
+            if kwargs["plan"] is None:
+                err = SurfaceUnavailable(
+                    "no bulk rename preview to confirm; "
+                    "preview the rename first, nothing was "
+                    "renamed")
+                err.retryable = False
+                raise err
+        if op in ("extract_archive", "compress_archive",
+                  "apply_bulk_rename", "apply_empty_cleanup"):
+            kwargs.setdefault(
+                "protected_roots",
+                getattr(self, "_protected_roots", None))
+        try:
+            result = handler(**kwargs)
+        except file_ops.FileOpsError as exc:
+            if op == "apply_bulk_rename":
+                # Stale/tampered plan: the stash must not be
+                # confirmable twice; re-preview is the way back.
+                self._bulk_rename_plan = None
+            if op == "apply_empty_cleanup":
+                self._empty_cleanup_plan = None
+            err = SurfaceUnavailable(str(exc))
+            err.retryable = False
+            raise err from exc
+        if op == "preview_bulk_rename":
+            self._bulk_rename_plan = result
+            return {"preview": result.preview_lines(),
+                    "token": result.token,
+                    "unchanged": result.unchanged,
+                    "skipped": result.skipped,
+                    "plan": result}
+        if op == "apply_bulk_rename":
+            self._bulk_rename_plan = None
+        if op == "preview_empty_folders":
+            self._empty_cleanup_plan = result
+            from pathlib import Path as _Path
+            return {"root": file_ops._display(
+                        result.root, _Path.home()),
+                    "folders": result.folders,
+                    "token": result.token,
+                    "complete": result.complete,
+                    "skipped": result.skipped,
+                    "plan": result}
+        if op == "apply_empty_cleanup":
+            self._empty_cleanup_plan = None
+        return result
 
     # -- motor layer / Paint -------------------------------------------
     def _paint_elements(self):
@@ -19631,8 +22412,9 @@ class DesktopSurface:
             process = str(getattr(info, "process", "")
                           or "").lower()
             title = str(getattr(info, "title", "") or "")
-            if process not in ("mspaint.exe", "paint.exe") \
-                    and "paint" not in title.lower():
+            if not _app_window_match(
+                    process, title, "paint",
+                    ("mspaint.exe", "paint.exe")):
                 continue
             hwnd = int(getattr(info, "hwnd", 0) or 0)
             if not hwnd:
@@ -20016,8 +22798,8 @@ class DesktopSurface:
             process = str(getattr(info, "process", "")
                           or "").lower()
             title = str(getattr(info, "title", "") or "")
-            if process != "capcut.exe" \
-                    and "capcut" not in title.lower():
+            if not _app_window_match(
+                    process, title, "capcut", ("capcut.exe",)):
                 continue
             hwnd = int(getattr(info, "hwnd", 0) or 0)
             if not hwnd:
@@ -20290,7 +23072,41 @@ class OcrFallback:
         return self._backend or str(
             self.backend_status().get("backend") or "")
 
+    @staticmethod
+    def _frame_state(image_path) -> str:
+        """\"blank\"/\"corrupt\" for a real frame file, else "".
+
+        A blank/black/transparent frame proves no absence and
+        a corrupt frame proves nothing at all (crazy117):
+        engine rows claimed from either are fabrication.  A
+        path that does not exist is the injected-engine
+        contract (fakes/remotes) and is not judged here."""
+        try:
+            from pathlib import Path
+            if not isinstance(image_path, (str, Path)) \
+                    or not Path(image_path).is_file():
+                return ""
+            from PIL import Image
+            with Image.open(image_path) as img:
+                img.verify()
+        except ImportError:
+            return ""
+        except Exception:
+            return "corrupt"
+        try:
+            from friday.human.vision_loop import assess_blank
+            return "blank" if assess_blank(
+                str(image_path)) is True else ""
+        except Exception:
+            return ""
+
     def read(self, image_path: str) -> Observation:
+        _frame = self._frame_state(image_path)
+        if _frame == "corrupt":
+            self.last_error = "OCR frame corrupt/unreadable"
+            raise SurfaceUnavailable(
+                "OCR frame corrupt/unreadable; "
+                "screen state unverified")
         if self._engine is None and not self._engine_failed:
             # Prefer the cheap warm backend when it exists:
             # cold-loading RapidOCR/ONNX under memory pressure
@@ -20312,6 +23128,15 @@ class OcrFallback:
                 return self._tesseract(image_path)
         if self._engine is None:
             return self._tesseract(image_path)
+        if _frame == "blank":
+            # Blank/black/transparent frame: no absence proof,
+            # and any rows an engine claims from it are
+            # fabrication.  (The tesseract lane reads a real
+            # blank frame as empty itself.)
+            self.last_error = "OCR frame blank/black"
+            return Observation(
+                surface="desktop", title="ocr", elements=(),
+                text="", source="ocr", truncated=True)
         try:
             result, _ = self._engine(image_path)
         except Exception as exc:
@@ -20321,21 +23146,68 @@ class OcrFallback:
             return self._tesseract(image_path)
         self._backend = "rapidocr"
         rows = []
-        for i, line in enumerate(result or []):
-            # RapidOCR box is 4 corner points; width/height were
-            # hard-coded 0, so OCR elements had no click centre.
-            pts = line[0] or []
-            xs = [v for v in (DesktopSurface._finite_number(
-                pt[0]) for pt in pts) if v is not None]
-            ys = [v for v in (DesktopSurface._finite_number(
-                pt[1]) for pt in pts) if v is not None]
-            if len(xs) != len(pts) or len(ys) != len(pts):
-                continue  # non-finite OCR geometry: skip word
+        for line in (
+                result if isinstance(result, (list, tuple))
+                else []):
+            # RapidOCR row is [box, text, score]; a corrupt row
+            # (wrong shape, unreadable points, non-text label)
+            # or a low/unknown score is not a clickable label
+            # and must not crash the whole read.
+            if not isinstance(line, (list, tuple)) \
+                    or len(line) < 3:
+                continue
+            pts, label = line[0], line[1]
+            score = DesktopSurface._finite_number(line[2])
+            if not isinstance(label, str) or not label.strip() \
+                    or score is None or not 0.3 <= score <= 1.0:
+                continue  # unknown/low confidence is not high
+            if not isinstance(pts, (list, tuple)) or not pts:
+                continue
+            xs, ys = [], []
+            for pt in pts:
+                if not isinstance(pt, (list, tuple)) \
+                        or len(pt) < 2:
+                    xs = ys = []
+                    break
+                x = DesktopSurface._finite_number(pt[0])
+                y = DesktopSurface._finite_number(pt[1])
+                if x is None or y is None:
+                    xs = ys = []
+                    break
+                xs.append(x)
+                ys.append(y)
+            if not xs or max(xs) <= min(xs) \
+                    or max(ys) <= min(ys):
+                continue  # degenerate geometry: no click centre
             bounds = (min(xs), min(ys), max(xs) - min(xs),
-                      max(ys) - min(ys)) if xs and ys else (0, 0, 0, 0)
-            rows.append({"ref": f"o{i}", "role": "text",
-                         "name": line[1], "bounds": bounds,
-                         "attrs": {"source": "ocr"}})
+                      max(ys) - min(ys))
+            # Implausible geometry (crazy117): sub-4px text
+            # is unreadable, a negative origin is fabricated
+            # for a screenshot, and a whole-screen box has no
+            # click centre that means the label.
+            if bounds[0] < 0 or bounds[1] < 0 \
+                    or bounds[2] < 4 or bounds[3] < 4 \
+                    or bounds[2] > 8192 or bounds[3] > 1024:
+                continue
+            # Rotated/vertical text (crazy117): reading order
+            # is uncertain, so the row is marked and its
+            # candidate score caps below exact.
+            import math as _math
+            _rotated = bounds[3] > 2 * bounds[2] \
+                and len(label.strip()) > 1
+            if len(xs) >= 2:
+                _angle = abs(_math.degrees(_math.atan2(
+                    ys[1] - ys[0], xs[1] - xs[0]))) % 180
+                if 25 < _angle < 155:
+                    _rotated = True
+            # Confidence rides along (crazy88): dropping it
+            # let a 0.42 read claim exact candidate identity.
+            _attrs = {"source": "ocr", "confidence": score}
+            if _rotated:
+                _attrs["rotated"] = True
+            rows.append({"ref": f"o{len(rows)}", "role": "text",
+                         "name": label.strip(), "bounds": bounds,
+                         "attrs": _attrs})
         obs = observation_from_uia("ocr", rows)
         return Observation(surface=obs.surface, title=obs.title,
                            elements=obs.elements, text=obs.text,
@@ -20376,33 +23248,51 @@ class OcrFallback:
         # so label matching sees phrases, not fragments.
         lines = {}
         order = []
-        for i, text in enumerate(data.get("text", [])):
+        if not isinstance(data, dict):
+            data = {}
+
+        def _col(name, i):
+            col = data.get(name)
+            return col[i] if isinstance(col, (list, tuple)) \
+                and i < len(col) else None
+
+        texts = data.get("text")
+        for i, text in enumerate(
+                texts if isinstance(texts, (list, tuple))
+                else []):
             word = str(text or "").strip()
             if not word:
                 continue
             conf = DesktopSurface._finite_number(
-                data["conf"][i]) \
-                if i < len(data.get("conf", [])) else None
-            if conf is None or 0 <= conf < 30:
-                continue  # unknown confidence is not high
-            key = (data.get("block_num", [0] * (i + 1))[i],
-                   data.get("par_num", [0] * (i + 1))[i],
-                   data.get("line_num", [0] * (i + 1))[i])
-            coords = [DesktopSurface._finite_number(
-                data[k][i]) for k in
-                ("left", "top", "width", "height")]
-            if any(v is None for v in coords):
+                _col("conf", i))
+            # -1 is tesseract's "no confidence" sentinel and
+            # >100 is impossible: both unknown, never high.
+            if conf is None or not 30 <= conf <= 100:
                 continue
+            key = tuple(_col(name, i) for name in
+                        ("block_num", "par_num", "line_num"))
+            if any(v is None for v in key):
+                continue  # truncated row: identity incomplete
+            coords = [DesktopSurface._finite_number(
+                _col(k, i)) for k in
+                ("left", "top", "width", "height")]
+            if any(v is None for v in coords) \
+                    or coords[0] < 0 or coords[1] < 0 \
+                    or coords[2] < 4 or coords[3] < 4 \
+                    or coords[2] > 8192 or coords[3] > 1024:
+                continue  # implausible geometry (crazy117)
             left, top = coords[0], coords[1]
             right = left + coords[2]
             bottom = top + coords[3]
             if key not in lines:
                 lines[key] = {"words": [], "left": left,
                               "top": top, "right": right,
-                              "bottom": bottom}
+                              "bottom": bottom, "conf": conf}
                 order.append(key)
             entry = lines[key]
             entry["words"].append(word)
+            # Line confidence is its weakest word (crazy88).
+            entry["conf"] = min(entry["conf"], conf)
             entry["left"] = min(entry["left"], left)
             entry["top"] = min(entry["top"], top)
             entry["right"] = max(entry["right"], right)
@@ -20416,7 +23306,8 @@ class OcrFallback:
                 "bounds": (entry["left"], entry["top"],
                            entry["right"] - entry["left"],
                            entry["bottom"] - entry["top"]),
-                "attrs": {"source": "ocr"}})
+                "attrs": {"source": "ocr",
+                          "confidence": entry["conf"] / 100.0}})
         obs = observation_from_uia("ocr", rows)
         return Observation(surface=obs.surface, title=obs.title,
                            elements=obs.elements, text=obs.text,

@@ -49,7 +49,7 @@ from friday.motor.plan import AbortToken, MotorPlan, MotorRefusal, MotorStep
 from friday.motor.primitives import drag_drop_plan, slider_plan
 from friday.motor.settle import element_signature, settle_poll
 from friday.motor.video_verify import (
-    ExportExpectation, ffmpeg_env, ffmpeg_filter_path,
+    ExportExpectation, drawtext_filter, ffmpeg_env,
     find_drawtext_font, probe_media, verify_export)
 from friday.overlay.geometry import Rect
 
@@ -1189,14 +1189,6 @@ def _click_plan(element: PaintElement, label: str) -> MotorPlan:
         name=label, delivery="foreground", space="screen",
         steps=[MotorStep("click", label=label,
                          point=element.bounds.center)])
-
-
-def _key_plan(key: str, label: str) -> MotorPlan:
-    return MotorPlan(
-        name=label, delivery="foreground", space="screen",
-        steps=[MotorStep("key", label=label, text=key),
-               MotorStep("observe", label="re-observe",
-                         checkpoint="capcut")])
 
 
 def playhead_plan(disc: CapCutDiscovery,
@@ -2480,12 +2472,8 @@ class SimulatedCapCutSurface(CapCutSurfaceAdapter):
                     "file for ffmpeg drawtext; none found in "
                     "the platform font folders (set "
                     "JARVIS_FONT_FILE to a .ttf/.otf)")
-            escaped = self.text.replace("\\", "\\\\") \
-                .replace(":", "\\:").replace("'", "\\'")
             filters.append(
-                f"{vout}drawtext="
-                f"fontfile={ffmpeg_filter_path(font)}:"
-                f"text='{escaped}':"
+                f"{vout}{drawtext_filter(font, self.text)}:"
                 "fontsize=64:fontcolor=white:borderw=2:"
                 "x=(w-text_w)/2:y=(h-text_h)/2:"
                 "enable='lt(t,3)'[vtext]")

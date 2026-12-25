@@ -260,7 +260,9 @@ class JSONFileStore(MemoryStore):
         For production, upgrade to embedding-based retrieval via
         NVIDIA nv-embed-v1 or local sentence-transformers.
         """
-        query_lower = str(query or "").lower()
+        if not isinstance(query, str) or len(query) > 10000:
+            return []
+        query_lower = query.lower()
         if not query_lower.strip():
             # "" is a substring of everything; an empty query
             # must not return arbitrary entries as relevant.
@@ -284,7 +286,15 @@ class JSONFileStore(MemoryStore):
             if len(cache) > 2 * len(entries) + 64:
                 cache.clear()
         for entry in entries:
-            if entry.expires_at is not None and now > entry.expires_at:
+            _exp = entry.expires_at
+            if _exp is not None and (
+                    isinstance(_exp, bool)
+                    or not isinstance(_exp, (int, float))
+                    or now > _exp):
+                continue  # corrupt expiry is not current
+            if isinstance(entry.timestamp, bool) or not isinstance(
+                    entry.timestamp, (int, float)) \
+                    or not isinstance(entry.content, str):
                 continue
             # Tokenising every entry on every query dominated
             # retrieve at scale; cache per entry, revalidated

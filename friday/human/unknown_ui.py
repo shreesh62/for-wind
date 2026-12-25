@@ -64,7 +64,7 @@ def _clean_source(url):
     """Source URL without credentials/query/fragment: a docs
     link must not persist a token into result or cache file."""
     if not isinstance(url, str) \
-            or not url.startswith(("http://", "https://")):
+            or not url.lower().startswith(("http://", "https://")):
         return ""
     from urllib.parse import urlsplit, urlunsplit
     try:
@@ -74,25 +74,63 @@ def _clean_source(url):
     if not parts.hostname:
         return ""
     host = parts.hostname
+    # "www." is a normal docs host prefix, not the
+    # sensitive-target marker _SENSITIVE uses it as;
+    # judge the rest of the host for token subdomains.
+    if _SENSITIVE.search(re.sub(r"^www\.", "", host)):
+        return ""  # token-bearing subdomain never persists
     try:
         port = parts.port
     except ValueError:
         return ""  # invalid port: unusable source, never crash
+    if ":" in host:
+        host = f"[{host}]"  # IPv6 literal needs brackets
     if port:
         host = f"{host}:{port}"
     path = parts.path
-    if _SENSITIVE.search(path):
+    from urllib.parse import unquote as _unquote
+    if _SENSITIVE.search(path) or _SENSITIVE.search(
+            _unquote(path)):
         path = "/"  # token-bearing path never persists
-    return urlunsplit((parts.scheme, host, path, "", ""))
+    return urlunsplit((parts.scheme.lower(), host, path, "", ""))
 
 
 def _norm(text: str) -> str:
-    return " ".join(str(text or "").lower().split())
+    # ASCII fast path (crazy104): NFKC is the identity on
+    # ASCII and no ASCII character is category Cf.
+    raw = str(text or "")
+    if raw.isascii():
+        return " ".join(raw.lower().split())
+    import unicodedata as _ud
+    cleaned = "".join(
+        ch for ch in _ud.normalize("NFKC", raw)
+        if _ud.category(ch) != "Cf")
+    return " ".join(cleaned.lower().split())
+
+
+# Hoisted (crazy104): rebuilt on every lookup() call.
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u0501": "d",
+    "\u0410": "a", "\u0412": "b", "\u0415": "e",
+    "\u041a": "k", "\u041c": "m", "\u041d": "h",
+    "\u041e": "o", "\u0420": "p", "\u0421": "c",
+    "\u0422": "t", "\u0425": "x",
+    "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
+    "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+    "\u03c7": "x", "\u03bd": "v", "\u03ba": "k"})
 
 
 def app_key(title: str = "", process: str = "") -> str:
-    raw = _norm(process if isinstance(process, str) and process
+    has_process = isinstance(process, str) and bool(process.strip())
+    raw = _norm(process if has_process
                 else title if isinstance(title, str) else "")
+    if has_process:
+        # A full path's directories are the user's folders,
+        # not the app identity: only the basename may name it.
+        raw = raw.replace("\\", "/").rsplit("/", 1)[-1]
     raw = re.sub(r"\.exe$", "", raw)
     # Whole-word identity only: "notgmailx"/"painting" are
     # not Gmail/Paint and must not inherit their docs domain.
@@ -100,10 +138,13 @@ def app_key(title: str = "", process: str = "") -> str:
     for known in _OFFICIAL:
         if known in words:
             return known
-    # First meaningful title word, bounded; never a file path
-    # and never a digit-bearing / sensitive token: a window
-    # title can be a document or account name, and the app
-    # word leaves the process in a search query.
+    if not has_process:
+        # A window title is a document/person name as often as
+        # an app name, and this word leaves the process in a
+        # search query: unknown title -> generic, never the
+        # first title word. Only a process name (the actual
+        # executable identity) may name an unknown app.
+        return "app"
     words = [w for w in re.split(r"[^a-z0-9]+", raw) if len(w) > 2]
     if words and words[0].isalpha() and len(words[0]) <= 32 \
             and not _SENSITIVE.search(words[0]):
@@ -112,6 +153,8 @@ def app_key(title: str = "", process: str = "") -> str:
 
 
 def build_query(app: str, action: str, target: str) -> str:
+    if isinstance(app, str) and app.strip().lower() in _OFFICIAL:
+        app = app.strip().lower()
     app = app if isinstance(app, str) and app in _OFFICIAL else \
         (app if isinstance(app, str) and app.isalpha()
          and len(app) <= 32
@@ -124,6 +167,18 @@ def build_query(app: str, action: str, target: str) -> str:
     target = str(target or "").strip()
     if len(target) > 128 or _SENSITIVE.search(target):
         target = ""
+    # Search-operator injection: a target carrying quotes,
+    # site:/inurl: operators or -exclusions must not rewrite
+    # the official-docs query into an attacker-chosen one.
+    target = re.sub(
+        r"(?i)\b(?:site|inurl|intitle|filetype|cache|related)"
+        r"\s*:\s*\S*", " ", target)
+    target = re.sub(r"(?i)(?<![a-z0-9])(?:or|and)\s+"
+                    r"(?=site\b|inurl\b)", " ", target)
+    target = target.replace("*", " ")
+    target = re.sub(r'["\'\u201c\u201d()]', " ", target)
+    target = re.sub(r"(?<!\w)-(?=\w)", " ", target)
+    target = " ".join(target.split())
     domain = _OFFICIAL.get(app)
     base = f"{app} {action} {target} control shortcut".strip()
     base = " ".join(base.split())[:256]
@@ -237,10 +292,17 @@ class UnknownUiHook:
     def _trim_cache(self) -> None:
         """Cap the cache (memory + persisted file) at the most
         recently learned entries; it previously grew forever."""
-        while len(self._cache) > self._cache_cap:
-            oldest = min(self._cache,
-                         key=lambda k: self._cache[k].learned_at)
-            del self._cache[oldest]
+        # Sort once (crazy104): the min-scan per eviction
+        # was O(n^2) when loading a full cache file.
+        # Stable sort keeps dict order among equal
+        # learned_at, the same eviction set min() chose.
+        excess = len(self._cache) - self._cache_cap
+        if excess > 0:
+            for oldest in sorted(
+                    self._cache,
+                    key=lambda k: self._cache[k].learned_at
+            )[:excess]:
+                del self._cache[oldest]
 
     def _save(self) -> None:
         if not self._cache_path:
@@ -310,9 +372,10 @@ class UnknownUiHook:
         _label_counts = {}
         for x in raw_labels:
             if isinstance(x, str) and x.strip() and len(x) <= 256:
-                _label_counts[_norm(x)] = \
-                    _label_counts.get(_norm(x), 0) + 1
-                labels[_norm(x)] = x
+                _nx = _norm(x)
+                _label_counts[_nx] = \
+                    _label_counts.get(_nx, 0) + 1
+                labels[_nx] = x
             else:
                 _labels_unknown = True
         # Duplicate labels are ambiguous: never a candidate.
@@ -320,18 +383,7 @@ class UnknownUiHook:
                   if _label_counts.get(k) == 1}
         # A homoglyph twin beside the exact label looks
         # identical to a human: neither is a candidate.
-        _conf = str.maketrans({
-            "\u0430": "a", "\u0435": "e", "\u043e": "o",
-            "\u0440": "p", "\u0441": "c", "\u0445": "x",
-            "\u0443": "y", "\u0456": "i", "\u0458": "j",
-            "\u0455": "s", "\u04bb": "h", "\u0501": "d",
-            "\u0410": "a", "\u0412": "b", "\u0415": "e",
-            "\u041a": "k", "\u041c": "m", "\u041d": "h",
-            "\u041e": "o", "\u0420": "p", "\u0421": "c",
-            "\u0422": "t", "\u0425": "x",
-            "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
-            "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
-            "\u03c7": "x", "\u03bd": "v", "\u03ba": "k"})
+        _conf = _CONFUSABLES
         _folded = {}
         for _k in labels:
             _folded.setdefault(_k.translate(_conf), []).append(_k)
@@ -339,6 +391,30 @@ class UnknownUiHook:
                   if len(_folded.get(k.translate(_conf), [])) == 1}
         if _labels_unknown:
             labels = {}  # suggestion only, never a candidate
+        def _unsafe_candidate(label):
+            # Docs/cache propose, scope decides (crazy117):
+            # a scope-widened or destructive control is never
+            # the candidate for a narrower target, however it
+            # was learned.  Same judgement as perception.find.
+            from friday.human.perception import (
+                scope_widened, sponsored_label)
+            if scope_widened(target, label):
+                return True
+            # A sponsored control is never the researched
+            # candidate (crazy140): docs naming the ad twin
+            # do not make it the organic target.
+            if sponsored_label(label) \
+                    and not sponsored_label(target):
+                return True
+            return bool(re.search(
+                r"(?i)\b(?:delete|remove|erase|wipe|pay|payment|"
+                r"checkout|purchase|buy|send|submit|post|publish|"
+                r"password|confirm order|place order|transfer|"
+                r"uninstall|format|shutdown|sign out|log out|"
+                r"reset|deactivate|revoke)\b"
+                r"|हटवा|मिटाएँ|मिटाओ|पाठवा|भेजें|खरेदी|खरीदें",
+                label))
+
         entry = self._cache.get(key)
         if entry and isinstance(entry.learned_at, (int, float)) \
                 and not isinstance(entry.learned_at, bool) \
@@ -351,11 +427,17 @@ class UnknownUiHook:
                 and not _SENSITIVE.search(entry.candidate) \
                 and not _SENSITIVE.search(entry.suggestion):
             cand = labels.get(_norm(entry.candidate), "")
+            if cand and _unsafe_candidate(cand):
+                # A cache learned before the scope judgement
+                # (or poisoned) never replays the wider action.
+                cand, entry_suggestion = "", cand
+            else:
+                entry_suggestion = entry.suggestion
             _sources = entry.sources if isinstance(
                 entry.sources, (list, tuple)) else ()
             return UnknownUiResult(
                 researched=True, candidate=cand,
-                suggestion="" if cand else entry.suggestion,
+                suggestion="" if cand else entry_suggestion,
                 sources=tuple(
                     cleaned for cleaned in (
                         _clean_source(x) for x in _sources[:16])
@@ -399,22 +481,49 @@ class UnknownUiHook:
         # name is only a suggestion. Target itself excluded.
         candidate, suggestion = "", ""
         _on_screen = []
-        for quoted in _QUOTED.findall(text):
-            q = quoted.strip()
+        _on_screen_spans = []
+        for _m in _QUOTED.finditer(text):
+            q = _m.group(1).strip()
             if _norm(q) == _norm(target):
                 continue
             if _norm(q) in labels:
                 if labels[_norm(q)] not in _on_screen:
                     _on_screen.append(labels[_norm(q)])
+                    _on_screen_spans.append(
+                        (_m.start(), _m.end()))
             elif not suggestion and len(q) >= 3 \
                     and not _SENSITIVE.search(q):
                 suggestion = q[:256]
-        if len(_on_screen) == 1:
-            candidate = _on_screen[0]
+        _safe_on_screen = [c for c in _on_screen
+                           if not _unsafe_candidate(c)]
+        # A documented SEQUENCE ("Delete account then
+        # Save") names steps in order: the first safe
+        # live step is the candidate. Alternatives or a
+        # bare list ("Export or Delete") are ambiguity.
+        _sequenced = len(_on_screen) > 1 and all(
+            re.search(
+                r"(?i)\b(?:then|next|after|followed by|"
+                r"phir|uske baad)\b",
+                text[_on_screen_spans[i][1]:
+                     _on_screen_spans[i + 1][0]])
+            for i in range(len(_on_screen_spans) - 1))
+        if _safe_on_screen and (
+                len(_on_screen) == 1 or _sequenced):
+            candidate = _safe_on_screen[0]
         elif len(_on_screen) > 1:
             # Docs naming two live controls is ambiguity, not
             # permission to click the first one mentioned.
-            suggestion = suggestion or _on_screen[0]
+            # Filtering out a destructive alternative
+            # ("Export or Delete") does not resolve which
+            # control the docs meant.
+            suggestion = suggestion or (
+                _safe_on_screen[0] if _safe_on_screen
+                else _on_screen[0])
+        elif _on_screen and not suggestion:
+            # The only documented live control is unsafe for
+            # this target: a suggestion to ask about, never
+            # a candidate to click.
+            suggestion = _on_screen[0]
         self._cache[key] = _CacheEntry(
             candidate=candidate, suggestion=suggestion,
             sources=tuple(sources or ()), learned_at=self._now())

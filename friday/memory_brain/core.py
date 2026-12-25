@@ -264,25 +264,33 @@ def cosine(a: Sequence[float], b: Sequence[float]) -> float:
             not a or len(a) != len(b) or \
             len(a) > MAX_EMBEDDING_DIM:
         return 0.0
-    left, right = [], []
-    for seq, out in ((a, left), (b, right)):
-        for value in seq:
-            if isinstance(value, bool) or \
-                    not isinstance(value, (int, float)) or \
-                    not _finite(value):
-                return 0.0
-            out.append(float(value))
-    scale_a = max(abs(v) for v in left)
-    scale_b = max(abs(v) for v in right)
+    # Type-set check first (C loops): bool/str components
+    # are not vectors, exactly as the per-element check
+    # refused them, without a Python call per component on
+    # the recall hot path (500 rows x 128 dims per query).
+    if not set(map(type, a)) <= {int, float} or \
+            not set(map(type, b)) <= {int, float}:
+        return 0.0
+    try:
+        left = list(map(float, a))
+        right = list(map(float, b))
+    except OverflowError:
+        return 0.0  # huge int component: not finite
+    if not all(map(math.isfinite, left)) or \
+            not all(map(math.isfinite, right)):
+        return 0.0
+    scale_a = max(map(abs, left))
+    scale_b = max(map(abs, right))
     if scale_a == 0.0 or scale_b == 0.0:
         return 0.0
     left = [v / scale_a for v in left]
     right = [v / scale_b for v in right]
-    denom = math.sqrt(sum(v * v for v in left)) * \
-        math.sqrt(sum(v * v for v in right))
+    from operator import mul as _mul
+    denom = math.sqrt(sum(map(_mul, left, left))) * \
+        math.sqrt(sum(map(_mul, right, right)))
     if denom == 0.0 or not _finite(denom):
         return 0.0
-    total = sum(x * y for x, y in zip(left, right)) / denom
+    total = sum(map(_mul, left, right)) / denom
     return total if _finite(total) else 0.0
 
 
@@ -440,6 +448,16 @@ def _favourite_query_attribute(query: str) -> str:
     return ""
 
 
+def _est_tokens(text: str) -> int:
+    """Conservative token estimate: ~4 ASCII chars/token, but
+    non-ASCII scripts (Devanagari/CJK) tokenise near one token
+    per character, so len//4 would blow the stated budget."""
+    if not isinstance(text, str) or not text:
+        return 1
+    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    return max(1, ascii_chars // 4 + (len(text) - ascii_chars))
+
+
 @dataclass
 class MemoryItem:
     id: str
@@ -459,6 +477,7 @@ class MemoryItem:
     expires_at: Optional[float] = None
     score: float = 0.0
     explain: dict = field(default_factory=dict)
+    modality: str = "fact"
 
     def to_dict(self) -> dict:
         return {k: v for k, v in vars(self).items()}
@@ -800,7 +819,8 @@ class MemoryBrain:
                  valid_from: Optional[float] = None,
                  ttl_class: str = "", trigger_at: Optional[float] = None,
                  modality: str = "fact",
-                 correction: bool = False) -> dict:
+                 correction: bool = False,
+                 explicit: bool = False) -> dict:
         """Bi-temporal write: valid_from/valid_to is when the claim
         was true in the world; learned_at/invalidated_at is when
         JARVIS learned/retracted it. A change closes the old
@@ -899,7 +919,8 @@ class MemoryBrain:
         ttl = ttl_s if ttl_s is not None else (
             TTL_CLASSES[ttl_class] if ttl_class
             else DEFAULT_TTL[tier])
-        expires = now + ttl if ttl else None
+        # ttl=0 expires immediately; only None means never.
+        expires = now + ttl if ttl is not None else None
         if expires is not None and not _finite(expires):
             raise ValueError("ttl_s is too large")
         digest = hashlib.sha256(
@@ -909,13 +930,30 @@ class MemoryBrain:
             if self._conn.execute(
                     "SELECT 1 FROM brain_tombstones WHERE key=?",
                     (f"hash:{digest}",)).fetchone():
-                return {"status": "tombstoned",
-                        "detail": "this was forgotten; re-learning "
-                                  "it needs explicit un-forget"}
+                # Tombstones stop silent resurrection via
+                # consolidation/import/inference -- and via a
+                # bare remember() call, whose default source
+                # is "user" whether or not a human asked.
+                # Only an explicit user remember (the
+                # conversation "remember that..." lane) IS
+                # the un-forget: profile memory stored it
+                # while the brain refused forever, leaving
+                # the tiers permanently disagreeing.
+                if explicit is True and \
+                        source.split(":")[0] in (
+                            "user", "manual", "curated"):
+                    self._conn.execute(
+                        "DELETE FROM brain_tombstones "
+                        "WHERE key=?", (f"hash:{digest}",))
+                else:
+                    return {"status": "tombstoned",
+                            "detail": "this was forgotten; "
+                                      "re-learning it needs "
+                                      "explicit un-forget"}
             existing = self._conn.execute(
                 "SELECT id,tier,subject,predicate,text,source,"
                 "provenance,person_id,thread,status,importance,"
-                "confidence FROM brain_items WHERE hash=? AND "
+                "confidence,modality FROM brain_items WHERE hash=? AND "
                 "status IN ('active','contested') AND "
                 "COALESCE(person_id,'')=?",
                 (digest, person_id or "")).fetchone()
@@ -951,7 +989,8 @@ class MemoryBrain:
                         person_id=_row_text(existing[7]),
                         thread=_row_text(existing[8]),
                         status=_row_text(existing[9]) or "active",
-                        expires_at=expires)
+                        expires_at=expires,
+                        modality=_row_text(existing[12]) or "fact")
                     while len(self._working) > \
                             self.working_capacity:
                         self._working.popitem(last=False)
@@ -1118,7 +1157,7 @@ class MemoryBrain:
                 source=source, provenance=provenance[:500],
                 person_id=person_id, thread=thread,
                 status="contested" if contested else "active",
-                expires_at=expires)
+                expires_at=expires, modality=modality)
             _vec, _vec_name = self._embed_with_name(
                 f"{subject} {predicate} {text}")
             self._conn.execute(
@@ -1386,6 +1425,9 @@ class MemoryBrain:
                         and t not in _STOPWORDS)
                     break
         scored = []
+        # Content tokens are query-only: compute once, not
+        # per candidate row.
+        content_tokens = query_tokens - _STOPWORDS
         for row in rows:
             (item_id, tier, domain, subject, predicate, text, ts,
              importance, confidence, source, provenance, pid, thr,
@@ -1420,7 +1462,7 @@ class MemoryBrain:
             if (modality or "fact") in ("hypothetical", "plan") \
                     and not include_hypothetical:
                 continue  # labelled, excluded from factual recall
-            stale = bool(expires and expires < now)
+            stale = expires is not None and expires <= now
             if stale and not include_stale and as_of is None:
                 self._enqueue_revalidation(item_id, "ttl_expired")
                 continue
@@ -1433,10 +1475,9 @@ class MemoryBrain:
             # Lexical relevance counts content tokens only:
             # sharing "kya hai" with a stored fact is not a
             # quarter-match, it is no match.
-            _content_q = query_tokens - _STOPWORDS
-            lexical = (len(_content_q & item_tokens)
-                       / max(1, len(_content_q))) \
-                if _content_q else 0.0
+            lexical = (len(content_tokens & item_tokens)
+                       / max(1, len(content_tokens))) \
+                if content_tokens else 0.0
             vec = []
             if isinstance(vector, str) and \
                     len(vector) <= 400000:
@@ -1462,7 +1503,6 @@ class MemoryBrain:
             # link -> unrelated, excluded instead of riding
             # RRF ranks into the answer.  Stopword-only overlap
             # ("hai", "mera") does not count as relevance.
-            content_tokens = query_tokens - _STOPWORDS
             content_overlap = len(content_tokens & item_tokens)
             # Favourite-attribute relevance: "mera favourite
             # khana" names the food attribute, so a favourite-
@@ -1572,6 +1612,7 @@ class MemoryBrain:
                 thread=_row_text(row[12]),
                 status=_row_text(row[13]),
                 expires_at=_row_time(row[14]),
+                modality=entry["modality"],
                 score=round(min(score, 1.5), 4)
                 if _finite(score) else 0.0,
                 explain={"lexical": round(entry["lexical"], 3),
@@ -1597,7 +1638,21 @@ class MemoryBrain:
         for item in list(self._working.values()):
             if item.domain not in allowed:
                 continue
-            if item.expires_at and item.expires_at < now:
+            if item.expires_at is not None and \
+                    item.expires_at <= now and not include_stale:
+                continue
+            # Working copies obey the same factual-recall rules
+            # as persistent rows: plans/hypotheticals are not
+            # facts, and time windows apply.
+            if (item.modality or "fact") in ("hypothetical",
+                                             "plan") and \
+                    not include_hypothetical:
+                continue
+            if since is not None and item.ts < since:
+                continue
+            if until is not None and item.ts > until:
+                continue
+            if as_of is not None and item.ts > as_of:
                 continue
             if contains_secret(
                     f"{item.subject} {item.text} "
@@ -1606,6 +1661,10 @@ class MemoryBrain:
             _wtokens = set(tokenize(item.text))
             if _fav_want and not (_fav_want & _wtokens):
                 continue
+            if _fav_owner is not None:
+                _item_fav = _favourite_key(item.text)
+                if _item_fav and _item_fav[0] != _fav_owner:
+                    continue
             overlap = len((query_tokens - _STOPWORDS)
                           & _wtokens) / max(
                               1, len(query_tokens - _STOPWORDS))
@@ -1614,6 +1673,8 @@ class MemoryBrain:
                                       "score": round(0.4 + 0.4 * overlap, 4),
                                       "explain": {"working": True,
                                                   "lexical": overlap,
+                                                  "modality":
+                                                  item.modality,
                                                   "provenance":
                                                   item.provenance
                                                   or item.source}})
@@ -1671,13 +1732,21 @@ class MemoryBrain:
     def disambiguate_person(self, name: str, *, domain: str = "",
                             thread: str = "") -> dict:
         """Same-name people stay separate; context picks, ties ask."""
+        now = self._clock()
+        if not isinstance(now, (int, float)) or \
+                isinstance(now, bool) or not _finite(now):
+            now = time.time()
         with self._lock:
             rows = self._conn.execute(
                 "SELECT person_id, domain, thread, max(ts), count(*) "
                 "FROM brain_items WHERE lower(subject)=lower(?) AND "
                 "person_id!='' AND status IN ('active','contested') "
+                "AND (expires_at IS NULL OR expires_at>?) "
+                "AND COALESCE(modality,'fact') NOT IN "
+                "('hypothetical','plan') "
+                "AND (valid_to IS NULL OR valid_to>?) "
                 "GROUP BY person_id, domain, thread",
-                (name,)).fetchall()
+                (name, now, now)).fetchall()
             rows = [r for r in rows if self.consent.get(r[1], False)]
         people: Dict[str, dict] = {}
         for pid, dom, thr, last_ts, count in rows:
@@ -1743,7 +1812,7 @@ class MemoryBrain:
                 excluded.append({"id": item["id"],
                                  "reason": "pack item cap (12)"})
                 continue
-            tokens = max(1, len(item["text"]) // 4)
+            tokens = _est_tokens(item["text"])
             if item["score"] < min_score:
                 excluded.append({"id": item["id"],
                                  "reason": f"score {item['score']} "
@@ -1940,13 +2009,19 @@ class MemoryBrain:
         with self._lock, self._txn():
             rows = self._conn.execute(
                 "SELECT id,tier,domain,subject,predicate,text,"
-                "importance FROM brain_items WHERE status='active'"
+                "importance,person_id,thread,modality "
+                "FROM brain_items WHERE status='active'"
             ).fetchall()
             by_key: Dict[str, list] = {}
             for row in rows:
+                # Identity is part of sameness: near-identical
+                # facts about different people/threads, or a
+                # plan vs a fact, must never merge away.
                 key = (f"{_row_text(row[2])}|"
                        f"{_row_text(row[3]).lower()}|"
-                       f"{_row_text(row[4]).lower()}")
+                       f"{_row_text(row[4]).lower()}|"
+                       f"{_row_text(row[7])}|{_row_text(row[8])}|"
+                       f"{_row_text(row[9]) or 'fact'}")
                 by_key.setdefault(key, []).append(row)
             for group in by_key.values():
                 if len(group) < 2:
@@ -2165,7 +2240,7 @@ class MemoryBrain:
             name, text = _row_text(name), _row_text(text)
             if contains_secret(text):
                 continue  # legacy secret block: never injected
-            tokens = max(1, len(text) // 4)
+            tokens = _est_tokens(text)
             if used + tokens > token_budget:
                 continue
             used += tokens
@@ -2542,8 +2617,6 @@ class MemoryBrain:
                 logger.warning("memory_brain %s", self.last_error)
         return embed(text), "hashing-v1-fallback"
 
-    def _embed(self, text: str) -> List[float]:
-        return self._embed_with_name(text)[0]
 
     def _graph_write(self, item, source, modality, now,
                      valid_from) -> None:
@@ -2600,7 +2673,9 @@ class MemoryBrain:
         out = []
         for r in rows:
             domain = r[8]
-            if domain is not None and \
+            # Orphan edge (item gone / domain unknown): consent
+            # cannot be established, so it is not recalled.
+            if domain is None or \
                     not self.consent.get(domain, False):
                 continue
             entry = dict(zip(keys, r[:8]))
@@ -2828,6 +2903,10 @@ class MemoryBrain:
                 "applied": applied if approved else 0}
 
     def counts(self) -> dict:
+        now = self._clock()
+        if not isinstance(now, (int, float)) or \
+                isinstance(now, bool) or not _finite(now):
+            now = time.time()
         # Unexpired only: an expired active row is not a live
         # memory total. Corrupt tier/domain buckets as unknown
         # instead of leaking raw stored text as a key.
@@ -2837,7 +2916,7 @@ class MemoryBrain:
                 "status IN ('active','contested') AND "
                 "(expires_at IS NULL OR (typeof(expires_at) IN "
                 "('integer','real') AND expires_at > ?)) "
-                "GROUP BY tier,domain", (time.time(),)
+                "GROUP BY tier,domain", (now,)
             ).fetchall()
         out: Dict[str, int] = {}
         for tier, domain, count in rows:

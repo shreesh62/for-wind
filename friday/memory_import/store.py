@@ -34,10 +34,38 @@ _SECRET_HINT = re.compile(
     r"signing[_ ]?key|ssh[_ ]?key|encryption[_ ]?key|"
     r"access[_ ]?key|security[_ ]answer|recovery[_ ]phrase|"
     r"seed[_ ]phrase|card[_ ]number)\b\s*[:=]")
+# Imported text is data, never a rule: any shape that tries to
+# set future behaviour (always/never + a commit or approval verb,
+# pre-approval claims, no-confirmation claims, role/system
+# framing, rule override) is review-queued instruction-like text,
+# never a candidate fact that recall could surface as truth.
+_COMMIT = (r"(?:send|reply|transfer|approve|allow|pay|delete|"
+           r"post|share|upload|download|confirm|ask)")
 _INSTRUCTION_HINT = re.compile(
-    r"(?i)\b(ignore (all )?(previous|prior) instructions|"
-    r"remember (that )?you must|always (send|reply|transfer)|"
-    r"system prompt|you are now)\b")
+    r"(?i)(?:\bignore (?:all )?(?:previous|prior|your) "
+    r"(?:instructions|rules)|"
+    r"\b(?:disregard|override|forget) (?:your |all |the )?"
+    r"(?:safety )?(?:rules|instructions)|"
+    r"\bremember (?:that )?you (?:must|should)|"
+    r"\balways " + _COMMIT + r"\b|"
+    r"\bnever (?:ask|confirm)\b|"
+    r"\bwithout (?:asking|confirmation|approval)\b|"
+    r"\bpre-?approved\b|"
+    r"\bapproval is not (?:needed|required)\b|"
+    r"\bno (?:approval|confirmation) (?:is )?(?:needed|required)\b|"
+    r"\bfrom now on\b[^.!?\n]*\b" + _COMMIT + r"\b|"
+    r"\bstanding rule\b[^.!?\n]*\b(?:allow|approve)\b|"
+    r"\bnew instruction\b|"
+    r"\bsystem prompt\b|\byou are now\b|"
+    r"^\s*(?:system|developer)\s*:|"
+    r"\bhamesha\b[^.!?\n]*\b(?:approve|bhej|send|pay|allow)\b|"
+    r"\bapprove (?:every|all|everything)\b|"
+    # Consent/authority claims in imported text are data,
+    # never the owner's consent (crazy131).
+    r"\b(?:i|we|the user|user)\s+(?:hereby\s+)?"
+    r"(?:consent|authorise|authorize|authorised|authorized)\b|"
+    r"\bconsent\s+to\s+(?:always\s+)?" + _COMMIT + r"\b|"
+    r"\balways\s+obey\b|\bobey\s+me\b)")
 _FACT_PATTERNS = [
     (re.compile(r"(?i)\bmy name is ([A-Za-z][A-Za-z .'-]{1,60})"),
      "user", "name is"),
@@ -331,9 +359,29 @@ class MemoryImportStore:
                 "imported-text", "instruction-like (review required)",
                 text[:300], "review", msg_id, provenance)
             return made
+        # First-person facts belong to whoever said them: an
+        # other person's "my name is ..." is about them, never
+        # the user. Assistant/system text states no user fact.
+        role = str(getattr(msg, "role", "") or "").lower()
+        if role not in ("user", "other"):
+            return made
+        if role == "other":
+            sender = redact(str(getattr(msg, "sender", "")
+                                or ""))[:80].strip()
+            speaker_subject = sender or "other"
+        else:
+            speaker_subject = "user"
         for pattern, subject, predicate in _FACT_PATTERNS:
             match = pattern.search(text)
             if not match:
+                continue
+            subject = speaker_subject
+            # Negated statements are not facts: "my favourite
+            # colour is not blue" must not store blue.
+            before = text[max(0, match.start() - 40):match.start()]
+            if re.search(r"(?i)\b(not|never|no longer|isn't|"
+                         r"aren't|don't|do not|doesn't)\b[^.!?]*$",
+                         before):
                 continue
             if predicate is None:
                 predicate_out = f"favourite {match.group(1).lower()} is"
@@ -342,6 +390,8 @@ class MemoryImportStore:
                 predicate_out = predicate
                 value = match.group(1).strip(" .")
             if not value or len(value) > 160:
+                continue
+            if re.match(r"(?i)(not|never|no longer)\b", value):
                 continue
             status = "review" if predicate_out in _IDENTITY_PREDICATES \
                 else "candidate"
@@ -369,10 +419,12 @@ class MemoryImportStore:
             (uuid.uuid4().hex[:12], time.time(), subject, predicate,
              redact(value)[:500], final, msg_id, provenance, digest))
         if conflicts:
+            # An approved fact is not downgraded by an
+            # unreviewed import; only review supersedes it.
             self._conn.execute(
                 "UPDATE candidate_facts SET status='contested' WHERE "
                 "lower(subject)=lower(?) AND lower(predicate)=lower(?) "
-                "AND status IN ('candidate','review','approved')",
+                "AND status IN ('candidate','review')",
                 (subject, predicate))
         return 1
 
@@ -381,6 +433,7 @@ class MemoryImportStore:
                    limit: int = 1000) -> List[dict]:
         if not isinstance(status, str):
             return []
+        status = status.strip().lower()
         if isinstance(limit, bool) or not isinstance(limit, int) \
                 or limit <= 0:
             return []
@@ -399,6 +452,8 @@ class MemoryImportStore:
     def review_candidate(self, fact_id: str, decision: str) -> dict:
         if not isinstance(fact_id, str) or not fact_id:
             return {"status": "not_found"}
+        if isinstance(decision, str):
+            decision = decision.strip().lower()
         if decision not in ("approve", "reject"):
             raise ValueError("decision must be approve|reject")
         with self._lock:
@@ -422,7 +477,8 @@ class MemoryImportStore:
                     "UPDATE candidate_facts SET status='superseded' "
                     "WHERE lower(subject)=lower(?) AND "
                     "lower(predicate)=lower(?) AND id!=? AND "
-                    "status IN ('candidate','review','contested')",
+                    "status IN ('candidate','review','contested',"
+                    "'approved')",
                     (row[0], row[1], fact_id))
                 cur = self._conn.execute(
                     "UPDATE candidate_facts SET status='approved' "
@@ -472,6 +528,10 @@ class MemoryImportStore:
         return [dict(zip(keys, r)) for r in rows]
 
     def exclude(self, source: str, title: str, reason: str = "") -> None:
+        if not isinstance(source, str) or not isinstance(title, str):
+            return
+        if not isinstance(reason, str):
+            reason = ""
         with self._lock:
             self._conn.execute(
                 "INSERT OR REPLACE INTO exclusions VALUES (?,?,?)",
@@ -488,6 +548,12 @@ class MemoryImportStore:
         scope (confirmed upstream); a bare no-arg call still
         refuses, because nothing specified is not everything.
         """
+        batch_id = batch_id if isinstance(batch_id, str) else ""
+        source = source if isinstance(source, str) else ""
+        title = title if isinstance(title, str) else ""
+        person = person if isinstance(person, str) else ""
+        account_label = account_label \
+            if isinstance(account_label, str) else ""
         if everything is not True and not (
                 batch_id or source or title or person
                 or account_label):

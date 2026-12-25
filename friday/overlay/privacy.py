@@ -16,7 +16,9 @@ them, and the redaction policy here is JARVIS's own, built on
 """
 from __future__ import annotations
 
+import hashlib
 import re
+import threading
 import unicodedata
 from typing import Optional
 from urllib.parse import urlparse
@@ -103,9 +105,23 @@ _SSN = re.compile(
 def _host_only(url: str) -> str:
     try:
         host = urlparse(url).hostname or ""
-    except Exception:
+    except ValueError:
+        # Malformed authority (e.g. bad IPv6 literal):
+        # host unknown, never the raw URL.
         host = ""
     return host or "a website"
+
+
+# The overlay re-renders the same label at display rate and
+# tick() reports it while idle, so re-running the full
+# redaction regex battery per frame made idle cost ~30us/tick
+# instead of near-zero.  Cache the *redacted* result keyed by
+# a digest of the input (never the raw text, which may carry
+# a secret): a changed label is a different digest and is
+# always re-redacted, so mutation cannot smuggle raw text in.
+_SAFE_TEXT_CACHE: dict = {}
+_SAFE_TEXT_CACHE_LOCK = threading.Lock()
+_SAFE_TEXT_CACHE_MAX = 128
 
 
 def safe_text(text: object, *, limit: int = MAX_DETAIL) -> str:
@@ -118,6 +134,28 @@ def safe_text(text: object, *, limit: int = MAX_DETAIL) -> str:
     except (OverflowError, ValueError):
         limit = MAX_DETAIL
     limit = max(0, min(1000, limit))
+    if limit == 0:
+        return ""
+    cache_key = None
+    if isinstance(text, str) and len(text) <= 2000:
+        cache_key = (hashlib.sha256(
+            text.encode("utf-8", "surrogatepass")).digest(),
+            limit)
+        with _SAFE_TEXT_CACHE_LOCK:
+            hit = _SAFE_TEXT_CACHE.get(cache_key)
+        if hit is not None:
+            return hit
+    result = _safe_text_compute(text, limit)
+    if cache_key is not None:
+        with _SAFE_TEXT_CACHE_LOCK:
+            if len(_SAFE_TEXT_CACHE) >= _SAFE_TEXT_CACHE_MAX:
+                _SAFE_TEXT_CACHE.pop(
+                    next(iter(_SAFE_TEXT_CACHE)), None)
+            _SAFE_TEXT_CACHE[cache_key] = result
+    return result
+
+
+def _safe_text_compute(text: object, limit: int) -> str:
     # Bound before regex work: a megabyte label must not pin
     # the overlay thread in redaction patterns.
     # Non-text is unknown; str() can leak/raise before bounding.
@@ -125,8 +163,16 @@ def safe_text(text: object, *, limit: int = MAX_DETAIL) -> str:
     # label from the redactor: normalise before redacting.
     raw = unicodedata.normalize("NFKC", text[:20000]) \
         if isinstance(text, str) else ""
-    raw = "".join(ch for ch in raw
-                  if unicodedata.category(ch) != "Cf")
+    # Cf (bidi/zero-width) plus Cc/Cs: null bytes, ANSI
+    # escapes and lone surrogates in a command must not reach
+    # overlay labels, progress events or logs (terminal/log
+    # injection, unencodable payloads). Whitespace controls
+    # stay; _WHITESPACE collapses them below.
+    raw = "".join(
+        ch for ch in raw
+        if unicodedata.category(ch) not in ("Cf", "Cs")
+        and (unicodedata.category(ch) != "Cc"
+             or ch in "\t\n\r\f\v"))
     raw = re.sub(
         r"(\*\*|__)(?=[A-Za-z])"
         r"|(?<![`])`(?=[A-Za-z])"
@@ -339,6 +385,42 @@ def step_label(action: str, target: object = "", *,
     if action == "video_edit":
         return f"Editing {label}".strip()[:MAX_LABEL] \
             if label else "Editing"
+    if action == "settings_toggle":
+        name = target.strip().lower().replace("_", " ")
+        if name in ("wifi", "bluetooth", "airplane mode",
+                    "night light", "dark mode"):
+            return f"Setting {name}"[:MAX_LABEL]
+        return "Changing a setting"
+    if action in ("create_folder", "rename_file", "copy_file",
+                  "move_file", "delete_file",
+                  "extract_archive", "find_duplicates",
+                  "preview_bulk_rename", "confirm_bulk_rename",
+                  "search_files", "list_recent_files",
+                  "check_disk_space", "file_properties",
+                  "compress_archive", "preview_empty_folders",
+                  "confirm_empty_cleanup"):
+        verb = {"create_folder": "Creating folder",
+                "rename_file": "Renaming",
+                "copy_file": "Copying",
+                "move_file": "Moving",
+                "delete_file": "Recycling",
+                "extract_archive": "Extracting",
+                "find_duplicates": "Finding duplicates in",
+                "preview_bulk_rename": "Previewing renames in",
+                "confirm_bulk_rename": "Renaming files in",
+                "search_files": "Searching files in",
+                "list_recent_files": "Listing recent files in",
+                "check_disk_space": "Checking disk space for",
+                "file_properties": "Checking properties of",
+                "compress_archive": "Compressing",
+                "preview_empty_folders":
+                    "Checking empty folders in",
+                "confirm_empty_cleanup":
+                    "Recycling empty folders in",
+                }[action]
+        name = safe_text(
+            re.split(r"[/\\]", target)[-1], limit=MAX_LABEL)
+        return f"{verb} {name}".strip()[:MAX_LABEL]
     if action == "write_file":
         name = re.split(r"[/\\]", target)[-1]
         name = safe_text(name, limit=MAX_LABEL)

@@ -21,8 +21,19 @@ cycle and never pulls the heavy subsystems until wiring is actually requested.
 
 from __future__ import annotations
 
+import threading
+import weakref
 from dataclasses import dataclass
 from typing import Any, Optional
+
+# Serialises attach across threads and remembers attached
+# kernels even when the marker attribute cannot be stored
+# on the kernel object (slots/frozen): a second attach must
+# never double-subscribe every consumer.
+_ATTACH_LOCK = threading.Lock()
+_ATTACHED: "weakref.WeakKeyDictionary[Any, Any]" = \
+    weakref.WeakKeyDictionary()
+_ATTACHED_IDS: dict = {}
 
 
 @dataclass
@@ -71,10 +82,32 @@ def attach_reactive_loop(
     are attached only when supplied (like ``failure_memory``); default ``None`` means
     they are not attached, so hermetic runs never write memory files unbidden.
     """
+    with _ATTACH_LOCK:
+        return _attach_locked(
+            kernel, recovery_engine=recovery_engine,
+            competence_model=competence_model,
+            reflection_engine=reflection_engine,
+            failure_log=failure_log,
+            failure_memory=failure_memory,
+            learning_engine=learning_engine,
+            capability_memory=capability_memory,
+            preference_memory=preference_memory,
+            enable_logging=enable_logging)
+
+
+def _attach_locked(kernel, *, recovery_engine, competence_model,
+                   reflection_engine, failure_log, failure_memory,
+                   learning_engine, capability_memory,
+                   preference_memory, enable_logging):
     # Idempotent per kernel: attaching twice would subscribe
     # every consumer twice (double recovery/reflection/
     # learning side effects per event).
     existing = getattr(kernel, "_reactive_loop_attached", None)
+    if existing is None:
+        try:
+            existing = _ATTACHED.get(kernel)
+        except TypeError:
+            existing = _ATTACHED_IDS.get(id(kernel))
     if isinstance(existing, ReactiveLoop):
         return existing
     if existing is not None:
@@ -107,6 +140,10 @@ def attach_reactive_loop(
         kernel._reactive_loop_attached = "attaching"
     except Exception:  # noqa: BLE001
         pass
+    try:
+        _ATTACHED[kernel] = "attaching"
+    except TypeError:
+        _ATTACHED_IDS[id(kernel)] = "attaching"
 
     # Order matters: failure memory subscribes FIRST so it records the failure
     # before recovery (attached next) publishes the nested `recovery.proposed` that
@@ -162,4 +199,8 @@ def attach_reactive_loop(
         kernel._reactive_loop_attached = loop
     except Exception:  # noqa: BLE001 - exotic kernel object
         pass
+    try:
+        _ATTACHED[kernel] = loop
+    except TypeError:
+        _ATTACHED_IDS[id(kernel)] = loop
     return loop

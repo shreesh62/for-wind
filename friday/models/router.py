@@ -14,123 +14,24 @@ The router:
 from __future__ import annotations
 
 import logging
-import math
+import threading
 import re
 import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional, Protocol
 from friday.exc_note import exc_note
+from friday.router.providers import is_free_model_id
 
 logger = logging.getLogger(__name__)
 
 
-
-def _canon(value) -> str:
-    """Canonical verdict/key spelling: fullwidth, zero-width,
-    camelCase and separator variants are one identity."""
-    if not isinstance(value, str):
-        return ""
-    import re as _re
-    import unicodedata as _ud
-    text = "".join(ch for ch in _ud.normalize("NFKC", value)
-                   if _ud.category(ch) != "Cf")
-    text = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
-    return _re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
-
-
-def _claim_ok(value) -> bool:
-    return value is True or (isinstance(value, int)
-                             and not isinstance(value, bool)
-                             and value == 1) or _canon(value) in (
-                                 "true", "yes", "on", "1", "ok",
-                                 "success", "done", "verified",
-                                 "completed", "passed", "finished",
-                                 "complete")
-
-
-def _flag_set(value) -> bool:
-    if value is None or value is False:
-        return False
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value != 0
-    if isinstance(value, str):
-        return _canon(value) not in (
-            "", "false", "no", "off", "0", "none", "error_free",
-            "no_error", "not_failed", "failure_free")
-    return True
-
-
-_FAILURE_STATUSES = frozenset({
-    "failed", "failure", "error", "denied", "killed",
-    "cancelled", "canceled", "partial", "incomplete", "unknown",
-    "timeout", "timed_out", "refused", "landed_unknown",
-    "needs_approval", "queued", "blocked", "paused",
-    "human_lane", "waiting", "not_completed", "not_done",
-    "pending", "running", "skipped", "unverified",
-    "not_started", "in_progress", "needs_choice", "incomplete",
-    "needs_choice", "awaiting_approval", "approval_needed"})
-
-
-def _record_failure(record) -> bool:
-    """Explicit failure evidence in a verdict record, under any
-    canonical key/status spelling. Benign error_free/error_code=0
-    and author/verification_status fields stay clean."""
-    if not isinstance(record, dict):
-        return True
-    for key, value in list(record.items())[:256]:
-        name = _canon(key)
-        if name in ("error", "errors", "failed", "is_failed", "has_failed",
-                    "truncated", "is_truncated", "landed_unknown",
-                    "needs_approval", "refusal", "refused",
-                    "blocked", "cancelled", "canceled"):
-            if _flag_set(value):
-                return True
-        elif name in ("error_code", "status_code", "http_status",
-                      "code"):
-            if isinstance(value, bool) or value is None:
-                if value is not None:
-                    return True
-            elif isinstance(value, (int, float)):
-                if value not in (0, 200, 201, 202, 204) and not (
-                        name == "code" and value == 0):
-                    # error_code=0 is benign; a bare code is only
-                    # failure evidence when it is an HTTP error.
-                    if name != "code" or value >= 400:
-                        return True
-            elif _canon(value) not in ("", "0", "ok", "success",
-                                       "none", "error_free"):
-                return True
-        elif name == "status":
-            if value is not None and not isinstance(value, str):
-                if isinstance(value, (int, float)) and not isinstance(
-                        value, bool):
-                    if value >= 400:
-                        return True
-                else:
-                    return True
-            elif _canon(value) in _FAILURE_STATUSES:
-                return True
-        elif name in ("ok", "success", "done", "verified",
-                      "completed", "passed", "finished",
-                      "complete", "is_done", "is_complete",
-                      "is_success", "succeeded"):
-            if not _claim_ok(value):
-                return True
-        elif name in ("finish_reason", "finishreason"):
-            if _canon(value) in ("length", "content_filter",
-                                 "error", "max_tokens", "refusal",
-                                 "incomplete", "failed"):
-                return True
-    return False
-
-def _is_finite_number(value) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(float(value))
-    except OverflowError:
-        return False
+from friday.verdict import FAILURE_STATUSES as _FAILURE_STATUSES  # noqa: F401  re-exported
+from friday.verdict import canon as _canon
+from friday.verdict import claim_ok as _claim_ok  # noqa: F401  re-exported
+from friday.verdict import flag_set as _flag_set  # noqa: F401  re-exported
+from friday.verdict import record_failure as _record_failure
+from friday.verdict import is_finite_number as _is_finite_number
 
 
 def _clean_int(value, default=0, lo=None, hi=None):
@@ -420,7 +321,24 @@ class ModelRouter:
         # structurally unusable. Skipped on later requests so a retired id is not
         # re-attempted on every single call.
         self._unavailable_models: Dict[str, str] = {}
+        # key -> epoch when the hold expires. A 429/410 hold is
+        # evidence about then, not forever: catalogues churn
+        # and rate limits reset, so the model is probed again
+        # after the hold instead of banned for process life.
+        self._unavailable_until: Dict[str, float] = {}
         self._failure_strikes: Dict[str, int] = {}
+        # Attempts in flight per provider, claimed before the
+        # await so concurrent calls cannot all pass the rate
+        # check against the same headroom.
+        self._inflight: Dict[str, int] = {}
+        self._inflight_lock = threading.Lock()
+        # Provider-level cooldown: 429/quota/auth failures are
+        # about the provider/key, not one model.  Burning
+        # every sibling model on the same bad key or exhausted
+        # quota, then re-hammering on the next call, wastes
+        # the free tier and extends rate limits.
+        self._provider_cooldown_until: Dict[str, float] = {}
+        self._provider_cooldown_reason: Dict[str, str] = {}
 
     @staticmethod
     def _is_available(provider) -> bool:
@@ -666,14 +584,16 @@ class ModelRouter:
                         "config", "settings", "headers"))
         provider = provider.strip() if isinstance(provider, str) else None
         model = model.strip() if isinstance(model, str) else None
-        if model and _name_has_token(model.split("/")[0], "groq"):
+        if model and any(_name_has_token(part, "groq")
+                         for part in model.split("/")):
             raise RuntimeError("groq models are refused")
-        if provider and _name_has_token(provider, "groq") \
-                and sensitivity is not None:
+        if provider and _name_has_token(provider, "groq"):
+            # No Groq on any sensitivity, tagged or not: an
+            # untagged legacy call is not a licence to route
+            # to a refused provider.
             raise RuntimeError("groq is not a supported provider")
         if provider and _name_has_token(provider, "openrouter") \
-                and model and not (model.endswith(":free")
-                                   and len(model) > len(":free")):
+                and model and not is_free_model_id(model):
             raise RuntimeError(
                 "openrouter model must be a :free model; "
                 "refusing a paid route")
@@ -712,12 +632,9 @@ class ModelRouter:
                 skipped.append(f"{provider_name}: unavailable")
                 continue
             lowered = provider_name.lower()
-            if sensitivity is not None and \
-                    _name_has_token(lowered, "groq"):
-                # Alias-aware: my-groq-proxy is Groq too.
-                # (Untagged legacy calls keep pinned behaviour;
-                # every product path tags sensitivity, and the
-                # registry/adapter refuse Groq hosts outright.)
+            if _name_has_token(lowered, "groq"):
+                # Alias-aware: my-groq-proxy is Groq too, on
+                # every call, tagged or untagged.
                 skipped.append(f"{provider_name}: groq refused")
                 continue
             if sensitivity in ("personal", "secret") and \
@@ -728,6 +645,17 @@ class ModelRouter:
             if self._is_rate_limited(provider_name):
                 skipped.append(f"{provider_name}: rate limited")
                 continue
+            if not provider and not model:
+                _cool = self._provider_cooldown_until.get(
+                    provider_name.lower(), 0.0)
+                if _is_finite_number(_cool) and \
+                        float(_cool) > time.time():
+                    skipped.append(
+                        f"{provider_name}: cooldown ("
+                        + self._provider_cooldown_reason.get(
+                            provider_name.lower(), "provider "
+                            "failure") + ")")
+                    continue
             if model:
                 candidate_models = [model]
             else:
@@ -736,15 +664,30 @@ class ModelRouter:
             if _name_has_token(lowered, "openrouter"):
                 candidate_models = [
                     c for c in candidate_models
-                    if isinstance(c, str) and c.endswith(":free")
-                    and len(c) > len(":free")]
+                    if is_free_model_id(c)]
                 if not candidate_models:
                     skipped.append(
                         "openrouter: no :free candidate")
                     continue
+            candidate_models = [
+                c for c in candidate_models
+                if not (isinstance(c, str) and any(
+                    _name_has_token(part, "groq")
+                    for part in c.split("/")))]
             for candidate in candidate_models:
                 if attempts >= 16:
                     break
+                # Claim rate headroom before the await, and
+                # re-check per candidate: failover within one
+                # call (or concurrent calls) must not walk
+                # past the per-minute cap one attempt at a time.
+                with self._inflight_lock:
+                    if self._is_rate_limited(provider_name):
+                        skipped.append(
+                            f"{provider_name}: rate limited")
+                        break
+                    self._inflight[provider_name] = \
+                        self._inflight.get(provider_name, 0) + 1
                 attempts += 1
                 try:
                     response = await p.complete(
@@ -808,6 +751,12 @@ class ModelRouter:
                         raise RuntimeError(
                             "provider returned an error response")
                     latency = (time.perf_counter() - start) * 1000
+                    self._note_model_success(
+                        provider_name, candidate or "")
+                    self._provider_cooldown_until.pop(
+                        provider_name.lower(), None)
+                    self._provider_cooldown_reason.pop(
+                        provider_name.lower(), None)
                     tokens = _clean_int(
                         getattr(response, "tokens_used", 0),
                         0, 0, 10_000_000)
@@ -851,7 +800,30 @@ class ModelRouter:
                     )
                     self._note_model_failure(
                         provider_name, candidate or "", last_error)
+                    _cool_s, _cool_why = \
+                        self._provider_failure_cooldown(
+                            last_error)
+                    if _cool_s:
+                        self._provider_cooldown_until[
+                            provider_name.lower()] = \
+                            time.time() + _cool_s
+                        self._provider_cooldown_reason[
+                            provider_name.lower()] = _cool_why
+                        if _cool_why == "auth failure":
+                            # Sibling models share this key:
+                            # trying them only burns attempts.
+                            break
+                        # 429/quota can be per-model: sibling
+                        # failover within this call is the
+                        # point; the cooldown stops the NEXT
+                        # call hammering if all of them fail
+                        # (a success above clears it).
                     continue
+                finally:
+                    with self._inflight_lock:
+                        self._inflight[provider_name] = max(
+                            0, self._inflight.get(
+                                provider_name, 0) - 1)
             if attempts >= 16:
                 break
 
@@ -943,9 +915,15 @@ class ModelRouter:
         ranked = list(dict.fromkeys(
             m.model_id for m in candidates))[:64]
         pname = _clean_text(getattr(provider, "name", None), 128)
+        self._prune_unavailable()
+        # Unavailable keys are recorded under the registered
+        # provider name, which may differ in case from
+        # provider.name; identity is case-insensitive here as
+        # in register_provider, or the hold never applies.
+        held = {k.lower() for k in self._unavailable_models}
         live = [
             mid for mid in ranked
-            if f"{pname}/{mid}" not in self._unavailable_models
+            if f"{pname}/{mid}".lower() not in held
         ]
         return live or ranked
 
@@ -961,6 +939,36 @@ class ModelRouter:
     # underlying reason, which is why this is deliberately reason-agnostic.
     _FAILURE_STRIKES = 2
 
+    @staticmethod
+    def _provider_failure_cooldown(error: str):
+        """(seconds, reason) for provider-level failures.
+
+        429/rate-limit and quota/auth failures indict the
+        provider/key, not the model: sibling models share
+        the fate.  Retry-After is honoured (bounded); quota
+        and auth get an hour before a re-probe, since neither
+        heals in seconds.
+        """
+        lowered = (error or "").lower()[:1000]
+        if re.search(
+                r"quota|insufficient[_ ]quota|billing|"
+                r"payment required|\b402\b", lowered):
+            return 3600.0, "quota exhausted"
+        if re.search(
+                r"\b429\b|rate.?limit|too many requests",
+                lowered):
+            m = re.search(
+                r"retry[- ]after[:\s]+([0-9]+)", lowered)
+            secs = float(m.group(1)) if m else 60.0
+            return max(5.0, min(secs, 3600.0)), "rate limited"
+        if re.search(
+                r"\b401\b|unauthorized|authentication|"
+                r"invalid api key|invalid_api_key|"
+                r"\b403\b[^.]*\b(?:forbidden|auth|key)\b",
+                lowered):
+            return 3600.0, "auth failure"
+        return 0.0, ""
+
     def _note_model_failure(self, provider_name: str, model_id: str, error: str) -> None:
         """Mark a model unavailable when it looks permanently or repeatedly broken."""
         if not model_id or model_id == "unknown":
@@ -970,12 +978,30 @@ class ModelRouter:
         if not provider_name or not model_id:
             return
         key = f"{provider_name}/{model_id}"
+        self._prune_unavailable()
         if key in self._unavailable_models:
             return
         lowered = (error or "").lower()[:1000]
-
-        if re.search(r"\b(404|410|400)\b|\bnot found\b|\bgone\b",
-                     lowered):
+        if re.search(
+                r"\b400\b", lowered) and re.search(
+                r"context (?:length|window)|prompt too long|"
+                r"too many tokens|token limit|max[_ ]tokens|"
+                r"temperature|invalid (?:parameter|request|"
+                r"argument)|request too large|payload too large",
+                lowered):
+            # Request-shape 400: this prompt/parameter set
+            # failed, not the model.  Banning it for 6h (or
+            # striking it) punishes the next, smaller prompt.
+            return
+        permanent = bool(re.search(
+            r"\b(404|410)\b|\bnot found\b|\bgone\b",
+            lowered)) or bool(
+            re.search(r"\b400\b", lowered) and re.search(
+                r"roles? must alternate|unsupported|"
+                r"not supported|invalid model|unknown model|"
+                r"template|system (?:prompt|role) (?:is )?not",
+                lowered))
+        if permanent:
             reason = error[:200]
         else:
             strikes = _clean_int(
@@ -989,13 +1015,43 @@ class ModelRouter:
             reason = f"failed {strikes} times: {error[:150]}"
 
         if len(self._unavailable_models) >= 1000:
-            self._unavailable_models.pop(
-                next(iter(self._unavailable_models)), None)
+            evicted = next(iter(self._unavailable_models))
+            self._unavailable_models.pop(evicted, None)
+            self._unavailable_until.pop(evicted, None)
         self._unavailable_models[key] = reason[:300]
+        # Retired/gone ids get a long hold (catalogue churn is
+        # daily); transient strikes/429 a short one. Either
+        # way the hold expires and the model is re-probed.
+        hold_s = 6 * 3600.0 if permanent else 3600.0
+        now = time.time()
+        self._unavailable_until[key] = \
+            now + hold_s if _is_finite_number(now) else 0.0
         logger.warning(
             "model %s marked unavailable for this process (%s); it will be skipped",
             key, reason[:120],
         )
+
+    def _prune_unavailable(self) -> None:
+        now = time.time()
+        if not _is_finite_number(now):
+            return
+        for key, until in list(self._unavailable_until.items()):
+            if _is_finite_number(until) and float(until) <= now:
+                self._unavailable_until.pop(key, None)
+                self._unavailable_models.pop(key, None)
+                self._failure_strikes.pop(key, None)
+
+    def _note_model_success(self, provider_name: str,
+                            model_id: str) -> None:
+        if not model_id or model_id == "unknown":
+            return
+        key = f"{_clean_text(provider_name, 128)}/" \
+            f"{_clean_text(model_id, 256)}"
+        # A success is fresh evidence: old strikes must not
+        # combine with one later failure into an instant ban.
+        self._failure_strikes.pop(key, None)
+        self._unavailable_models.pop(key, None)
+        self._unavailable_until.pop(key, None)
 
     @property
     def unavailable_models(self) -> Dict[str, str]:
@@ -1004,6 +1060,7 @@ class ModelRouter:
         Observable degradation: a caller/operator can see WHICH models dropped out
         rather than only noticing higher latency.
         """
+        self._prune_unavailable()
         return dict(self._unavailable_models)
 
     def _get_providers_for_capability(self, capability: ModelCapability) -> List[str]:
@@ -1047,7 +1104,10 @@ class ModelRouter:
                   and _is_finite_number(t)
                   and 0 <= now - float(t) < 60]
         self._rate_trackers[provider_name] = recent
-        return len(recent) >= 55  # Leave some headroom
+        inflight = self._inflight.get(provider_name, 0)
+        if not isinstance(inflight, int) or inflight < 0:
+            inflight = 0
+        return len(recent) + inflight >= 55  # Leave some headroom
 
     def _record_usage(self, record: UsageRecord) -> None:
         """Record a usage event (sanitised on the way in, so a

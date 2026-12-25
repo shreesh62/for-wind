@@ -39,6 +39,7 @@ from xml.sax.saxutils import escape as _xml_escape
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
+from friday.verdict import is_finite_number as _finite_number
 
 # Colour prototypes (mean-RGB nearest neighbour). Solid-colour
 # test media lands near these; real footage is judged only at
@@ -55,16 +56,6 @@ Runner = Callable[[List[str]], Tuple[int, str, str]]
 
 logger = logging.getLogger(__name__)
 last_media_error: str = ""
-
-
-def _finite_number(value) -> bool:
-    if isinstance(value, bool) or not isinstance(
-            value, (int, float)):
-        return False
-    try:
-        return math.isfinite(float(value))
-    except OverflowError:
-        return False
 
 
 def _safe_codec(value) -> str:
@@ -184,17 +175,43 @@ def find_drawtext_font(env=None) -> Optional[Path]:
     return sorted(found, key=rank)[0]
 
 
+def ffmpeg_filter_value(value) -> str:
+    """Quote one literal value as an ffmpeg filter option value.
+
+    Two parser layers apply: the filter-graph layer splits on
+    ``:``/``;``/``,`` and treats ``\\`` as an escape, and the
+    option-value layer re-parses the result.  A bare ``\\'``
+    inside single quotes therefore does not survive as an
+    apostrophe (verified against real ffmpeg 9.1: it fails or
+    renders different text).  The spelling that round-trips is
+    close-quote, triple-backslash-escaped quote, reopen-quote.
+    """
+    text = str(value).replace("\\", "\\\\").replace(":", "\\:")
+    text = text.replace("'", "'\\\\\\''")
+    return f"'{text}'"
+
+
 def ffmpeg_filter_path(path) -> str:
     """Quote a filesystem path as an ffmpeg filter option value.
 
-    Filter-graph parsing splits on ``:`` and treats ``\\`` as an
-    escape, so a raw Windows path (``C:\\Windows\\Fonts\\...``)
-    breaks the graph.  Forward slashes, an escaped drive colon
-    and single quotes around the value parse on every platform
+    Forward slashes (Windows accepts them, and a backslash would
+    be eaten as a filter escape), an escaped drive colon and
+    single quotes around the value parse on every platform
     (verified against real ffmpeg)."""
-    text = str(path).replace("\\", "/")
-    text = text.replace(":", "\\:").replace("'", "\\'")
-    return f"'{text}'"
+    return ffmpeg_filter_value(str(path).replace("\\", "/"))
+
+
+def drawtext_filter(font, text) -> str:
+    """A drawtext filter head rendering ``text`` literally.
+
+    ``expansion=none`` is load-bearing: without it drawtext
+    treats ``%`` as an expansion introducer, so ordinary text
+    like "100% done" fails the whole export ("Stray %") and
+    "%{localtime}" would render a timestamp instead of the
+    dictated words."""
+    return (f"drawtext=fontfile={ffmpeg_filter_path(font)}"
+            f":text={ffmpeg_filter_value(text)}"
+            ":expansion=none")
 
 
 def ffmpeg_env(env=None) -> Dict[str, str]:
@@ -811,9 +828,11 @@ def verify_export(path, expect: Optional[ExportExpectation] = None,
               f"[{expect.duration_min_s:.2f}, "
               f"{hi if hi != float('inf') else 'inf'}]")
     if expect.width or expect.height:
+        # 0 means "any" per dimension, as documented.
         check("resolution",
-              info.width == expect.width
-              and info.height == expect.height,
+              (not expect.width or info.width == expect.width)
+              and (not expect.height
+                   or info.height == expect.height),
               f"{info.width}x{info.height} "
               f"(want {expect.width}x{expect.height})")
     if expect.fps:
@@ -839,6 +858,19 @@ def verify_export(path, expect: Optional[ExportExpectation] = None,
                        if isinstance(t, (int, float))
                        and not isinstance(t, bool)
                        and math.isfinite(float(t)) and t >= 0]
+        if expect.forbidden_colours and not expect.colour_probes:
+            check("forbidden_colours", False,
+                  "forbidden colours requested but no colour "
+                  "probe times given; absence unproven")
+        if expect.expect_text and expect.text_probe_s is None:
+            _ocr_ok = bool(expect.ocr_text and
+                           expect.expect_text.lower()
+                           in expect.ocr_text.lower())
+            check("text_visible", _ocr_ok,
+                  "expected text "
+                  + ("found in supplied OCR" if _ocr_ok else
+                     "not proven: no text probe time and OCR "
+                     "does not contain it"))
         if expect.text_probe_s is not None:
             frame_times.append(expect.text_probe_s)
         stats_by_time: Dict[float, dict] = {}
@@ -893,6 +925,19 @@ def verify_export(path, expect: Optional[ExportExpectation] = None,
                           f"last frame dominant {stats['colour']} "
                           f"(want {expect.tail_colour}; "
                           "outro/watermark?)")
+        if expect.forbidden_colours and not expect.colour_probes:
+            check("forbidden_colours", False,
+                  "forbidden colours requested but no colour "
+                  "probe times given; absence unproven")
+        if expect.expect_text and expect.text_probe_s is None:
+            _ocr_ok = bool(expect.ocr_text and
+                           expect.expect_text.lower()
+                           in expect.ocr_text.lower())
+            check("text_visible", _ocr_ok,
+                  "expected text "
+                  + ("found in supplied OCR" if _ocr_ok else
+                     "not proven: no text probe time and OCR "
+                     "does not contain it"))
         if expect.text_probe_s is not None:
             _tp = expect.text_probe_s
             _tp_ok = isinstance(_tp, (int, float)) and \

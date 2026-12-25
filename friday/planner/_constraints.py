@@ -21,21 +21,33 @@ from typing import Iterable, Optional, Set
 # Consequential / surface categories, as word stems. Matching is
 # word-boundary based with common inflections, never substring.
 CATEGORY_WORDS = {
+    # Hindi (roman) action verbs are the same categories:
+    # "mat bhejo" prohibits communicating exactly like
+    # "do not send"; without them the negation looked bare
+    # and swallowed the following positive clause too.
     "communicate": (
         "email", "mail", "message", "dm", "send", "text", "reply",
-        "whatsapp", "telegram", "inbox", "gmail"),
+        "whatsapp", "telegram", "inbox", "gmail",
+        "bhej", "bhejo", "bhejna", "bhejiye", "bhejdo"),
     "payment": (
         "pay", "buy", "purchase", "order", "checkout", "payment",
-        "cart", "book", "reserve", "subscribe"),
-    "delete": ("delete", "remove", "erase", "trash", "uninstall"),
+        "cart", "book", "reserve", "subscribe", "transfer",
+        "kharid", "kharido", "kharidna", "kharidiye"),
+    "delete": ("delete", "remove", "erase", "trash", "uninstall",
+               "wipe", "format", "shutdown",
+               "hata", "hatao", "hatana", "mita", "mitao",
+               "mitana"),
     "file": (
         "save", "download", "upload", "attach", "file", "folder",
-        "document", "spreadsheet"),
+        "document", "spreadsheet", "edit"),
     "post": ("post", "share", "publish", "submit", "comment", "like",
              "follow"),
-    "open": ("open", "launch", "visit", "navigate"),
+    "open": ("open", "launch", "visit", "navigate",
+             "login", "log in", "sign in",
+             "khol", "kholo", "kholna", "kholiye"),
     "call": ("call", "ring", "dial"),
-    "run": ("run", "execute", "install"),
+    "run": ("run", "execute", "install",
+            "chala", "chalao", "chalana", "chalaiye"),
 }
 
 _INFLECT = r"(?:s|es|ed|ing|d)?"
@@ -57,6 +69,16 @@ _CATEGORY_RES = {name: _word_re(words)
                  for name, words in CATEGORY_WORDS.items()}
 
 
+def _normalize(text: str) -> str:
+    """NFKC + format-char strip: fullwidth/zero-width spellings
+    of a category or negation word are the same word."""
+    import unicodedata
+    text = unicodedata.normalize("NFKC", text)
+    return "".join(
+        ch for ch in text
+        if unicodedata.category(ch) != "Cf")
+
+
 def has_word(text: str, words: Iterable[str]) -> bool:
     """Word-boundary (with inflections) mention of any of ``words``."""
     if not isinstance(text, str) or not text:
@@ -66,35 +88,58 @@ def has_word(text: str, words: Iterable[str]) -> bool:
     # are malformed input, not words.
     if isinstance(words, str):
         words = (words,)
+    # Bounded scan: a huge/corrupt word iterable must not be
+    # materialised into a giant regex. Words longer than any
+    # real category stem are malformed, not patterns.
+    cleaned_list = []
     try:
-        cleaned = tuple(w for w in words if isinstance(w, str) and w)
+        for _examined, w in enumerate(words):
+            if _examined >= 10000 or len(cleaned_list) >= 256:
+                break
+            if isinstance(w, str) and 0 < len(w) <= 100:
+                # Word identity is spelling-invariant like the
+                # text side: "Email"/fullwidth is "email".
+                word = _normalize(w).strip().lower()
+                if word:
+                    cleaned_list.append(word)
     except TypeError:
         return False
+    cleaned = tuple(cleaned_list)
     if not cleaned:
         return False
-    return _word_re(cleaned).search(text.lower()) is not None
+    return _word_re(cleaned).search(
+        _normalize(text).lower()) is not None
 
 
 def categories_in(text: str) -> Set[str]:
     """Consequential categories mentioned in ``text``."""
     if not isinstance(text, str) or not text:
         return set()
-    low = text.lower()
+    low = _normalize(text).lower()
+    # Idiom, not a transaction: "pay (close) attention" must
+    # not read as a payment goal/prohibition.
+    low = re.sub(
+        r"\bpay(?:s|ing|ed)?\s+"
+        r"(?:close|full|careful|more|much|special|extra)?\s*"
+        r"attention\b", "heed", low)
     return {name for name, rx in _CATEGORY_RES.items()
             if rx.search(low)}
 
 
 _NEGATION_RE = re.compile(
     r"\b(?:do[-\s]+not|don'?t|dont|cannot|can'?t|couldn'?t|shouldn'?t"
-    r"|mustn'?t|won'?t|wouldn'?t|never(?:[-\s]+ever)?|not|without|avoid|refrain"
-    r"(?:\s+from)?|mat|no\s+need\s+to|no)\b(?![-\w])",
+    r"|mustn'?t|won'?t|wouldn'?t|isn'?t|aren'?t|doesn'?t|didn'?t"
+    r"|never(?:[-\s]+ever)?|not|without|avoid|refrain"
+    r"(?:\s+from)?|mat|nahi(?:n)?(?!\s+to\b)|no\s+need\s+to|no)\b(?![-\w])",
     re.IGNORECASE)
 # Postfix prohibition: "sending email is forbidden / not allowed"
 # prohibits the whole clause, though the negation trails the action.
 _POSTFIX_PROHIBITION_RE = re.compile(
     r"\b(?:is|are|was|were)\s+(?:strictly\s+|absolutely\s+)?"
     r"(?:forbidden|prohibited|banned|not\s+(?:allowed|permitted|okay|ok))"
-    r"\b|\b(?:forbidden|prohibited)\s*[:\-]",
+    r"\b|\b(?:isn'?t|aren'?t|wasn'?t|weren'?t)\s+"
+    r"(?:allowed|permitted|okay|ok)\b"
+    r"|\b(?:forbidden|prohibited)\s*[:\-]",
     re.IGNORECASE)
 # "not only X but also Y" and "whether or not" are not prohibitions;
 # "no-code" is excluded by the (?![-\w]) guard above, and a bare
@@ -119,7 +164,27 @@ def _split_negation(text: str) -> tuple:
     if not isinstance(text, str):
         return "", ""
     # Curly apostrophes (don’t/isn’t) are the same negation.
+    text = _normalize(text)
     text = text.replace("\u2019", "'").replace("\u2018", "'")
+    # A quoted instruction beside a write/report verb is
+    # content to reproduce, never a command to execute
+    # ("'chrome kholo' ye likho" requested opening chrome).
+    # The quoted span leaves both sides: it is neither the
+    # request nor a prohibition.  A quote with no such verb
+    # (a search query) stays untouched.
+    if re.search(r"\b(?:likho|likhna|write|type|batao|"
+                 r"quote)\b", text, re.IGNORECASE):
+        text = re.sub(r"'[^']*'|\"[^\"]*\"", " ", text)
+    # Reported speech beside an explicit prohibition is
+    # likewise content ("usne bola chrome kholo, tum mat
+    # kholo" kept the reported order as the request); the
+    # reporting clause drops, the prohibition stands.
+    if _NEGATION_RE.search(text):
+        text = re.sub(
+            r"\b(?:usne|unhone|mom ne|papa ne|he|she|they)\s+"
+            r"(?:bola|boli|kaha|kahi|said|told|bola hai|"
+            r"kaha hai)\b[^,;]*[,;]?\s*",
+            "", text, flags=re.IGNORECASE)
     positive, prohibited = [], []
     inherit_neg = False
     pending_neg = False  # pure negation segment ("do not, ...")
@@ -142,6 +207,14 @@ def _split_negation(text: str) -> tuple:
         if not seg:
             continue
         if pending_neg:
+            # A bare negation answered by an only/just clause
+            # ("nahi, sirf dekho") makes that clause the
+            # request, never the prohibited action.
+            if re.match(r"(?:sirf|only|bas|just)\b", seg,
+                        re.IGNORECASE):
+                positive.append(seg)
+                pending_neg = False
+                continue
             # "do not, under any circumstances, email anyone": the
             # parenthetical between a bare negation and its action
             # does not end the prohibition. It ends once a segment
@@ -158,12 +231,285 @@ def _split_negation(text: str) -> tuple:
             prohibited.append(seg)
             inherit_neg = True
             continue
+        # "instead of downloading, stream it" / "stream it
+        # instead of downloading" / "rather than calling,
+        # message mom": the instead-of clause is the
+        # prohibition, whichever side it sits on; it planned
+        # the download/call it replaced.
+        _instead = re.search(
+            r"\b(?:instead of|rather than|in place of)\b",
+            seg, re.IGNORECASE)
+        if _instead:
+            _head = seg[:_instead.start()].strip(" ,;")
+            _tail = seg[_instead.start():].strip()
+            if _head:
+                positive.append(_head)
+            if _tail:
+                prohibited.append(_tail)
+            continue
+        # Skip-ads is a prohibition on the ads, never the
+        # requested action ("skip the ads, play song" kept
+        # the ads clause as requested; "ads skip karo"
+        # likewise).  Skipping a song/track is the action
+        # itself and stays positive.
+        if re.fullmatch(
+                r"(?:skip|avoid)\s+(?:the\s+)?"
+                r"(?:ads?|advertisements?|commercials?)"
+                r"|(?:ads?|advertisements?|commercials?)\s+"
+                r"skip\s+(?:karo|kar\s+do|karna)",
+                seg, re.IGNORECASE):
+            prohibited.append(seg)
+            continue
+        _without = re.match(
+            r"without\s+(?:[a-z]+ing\s+)?"
+            r"(?:(?:a|an|the|any)\s+)?\S+"
+            r"(?=\s+\S)", seg, re.IGNORECASE)
+        if _without:
+            prohibited.append(_without.group(0).strip())
+            _rest = seg[_without.end():].strip(" ,;")
+            if _rest:
+                positive.append(_rest)
+            continue
+        # Hindi "bina <action> kiye/karke" (without doing X)
+        # and "<action> kiye bina": the bina span is the
+        # prohibition, the rest of the clause is requested.
+        # "bina download kiye search karo" planned a download.
+        # "bina <noun> ke" is the same without-shape for a
+        # thing, not an action ("bina internet ke dekho"
+        # kept the internet clause as requested).
+        _bina = re.search(
+            # "<noun> bina <verb-e/kiye> <rest>" and
+            # "<noun> ke bina <rest>": the noun before bina
+            # is the without-object ("phone bina chalaye
+            # batao", "internet ke bina batao" kept the
+            # whole clause as requested).  Trailing bina
+            # is the same shape after the positive verb
+            # ("batao bina phone", "dekho bina camera
+            # khole", "offline batao bina internet").
+            r"^\s*\S+\s+bina\s+.+?\s+(?:kiye|karke)\b"
+            r"|^\s*\S+\s+bina\s+[a-z]+e(?=\s+\S)"
+            r"|^\s*(?!ke\b)\S+\s+ke\s+bina\b"
+            r"|\bbina\s+\S+\s+[a-z]+e\s*$"
+            r"|\bbina\s+\S+\s*$"
+            r"|\bbina\s+.+?\s+(?:kiye|karke)\b"
+            r"|\b\S+(?:\s+\S+)?\s+(?:kiye|karke)\s+bina\b"
+            r"|\bbina\s+\S+(?:\s+\S+)?\s+ke\b"
+            # Bare "bina <verb> <rest>" is the same without-
+            # shape ("bina bole dekho", "bina puche dekho"
+            # kept the bina clause as requested).  With a
+            # named object the verb-e follows it ("bina
+            # phone chhuye batao", "bina camera khole
+            # batao"): eating only the noun stranded the
+            # prohibited verb as requested work.
+            r"|^\s*bina\s+\S+\s+[a-z]+e(?=\s+\S)"
+            r"|^\s*bina\s+\S+(?=\s+\S)",
+            seg, re.IGNORECASE)
+        if _bina:
+            prohibited.append(_bina.group(0).strip())
+            _rest = (seg[:_bina.start()] + " "
+                     + seg[_bina.end():]).strip(" ,;")
+            if _rest:
+                positive.append(_rest)
+            continue
+        # Exclusivity is a positive request for the named
+        # thing alone, never a prohibition of it: "chrome
+        # ke alawa kuch nahi kholo" / "notes.txt ke alawa
+        # kuch mat kholo" emptied the request, and "sirf
+        # chrome kholo aur kuch nahi" prohibited the open.
+        _excl = re.fullmatch(
+            r"(.+?)\s+ke\s+alawa\s+kuch\s+"
+            r"(?:aur\s+)?(?:nahi|nahin|mat|bhi\s+nahi)\s*(.*)",
+            seg, re.IGNORECASE)
+        if _excl:
+            positive.append(
+                (_excl.group(1).strip() + " "
+                 + _excl.group(2).strip()).strip())
+            prohibited.append("kuch aur")
+            continue
+        _excl_tail = re.fullmatch(
+            r"(.+?)\s+(?:aur\s+|and\s+)?"
+            r"(?:kuch\s+(?:aur\s+)?nahi|nothing\s+else|"
+            r"kuch\s+bhi\s+nahi)",
+            seg, re.IGNORECASE)
+        if _excl_tail and re.match(
+                r"(?:sirf|only|bas|keval)\b", seg,
+                re.IGNORECASE):
+            positive.append(_excl_tail.group(1).strip())
+            prohibited.append("kuch aur")
+            continue
+        # English except-exclusivity: "do not open
+        # anything except notes.txt" / "open nothing
+        # except chrome" request exactly the excepted
+        # object; both emptied or kept the nothing.
+        _except = re.fullmatch(
+            r"(?:do[-\s]+not|don'?t|dont|never)\s+"
+            r"([a-z]+)\s+(?:anything|everything)\s+"
+            r"(?:else\s+)?except\s+(.+)", seg,
+            re.IGNORECASE) or re.fullmatch(
+            r"([a-z]+)\s+nothing\s+(?:else\s+)?except\s+"
+            r"(.+)", seg, re.IGNORECASE)
+        if _except:
+            positive.append(
+                f"{_except.group(1)} "
+                f"{_except.group(2).strip()}")
+            prohibited.append("anything else")
+            continue
+        # "sirf padho likho mat": the sirf verb is the
+        # request, the second verb before mat is the
+        # prohibition; the whole clause was prohibited.
+        _sirf_mat = re.fullmatch(
+            r"(sirf|only|bas|keval)\s+"
+            r"(padho|dekho|batao|sunao|likho|read|look|"
+            r"listen|watch)\s+"
+            r"([a-z]+)\s+mat(?:\s+(?:karo|karna|kar))?",
+            seg, re.IGNORECASE)
+        if _sirf_mat:
+            positive.append(
+                f"{_sirf_mat.group(1)} {_sirf_mat.group(2)}")
+            prohibited.append(
+                f"{_sirf_mat.group(3)} mat")
+            continue
+        # Marathi postfix negation: "<verb> karu nako" /
+        # "करू नको" / bare "<verb> nako" prohibits the verb
+        # before it ("notes.txt delete karu nako" planned
+        # DELETE_FILE; "play karu nako" kept play requested).
+        # A named file before the verb stays as the object of
+        # any following positive clause ("fakt vach"); the
+        # next clause is fresh, never inherited-prohibited.
+        _nako = re.search(
+            r"\b(?:karu|karun)\s+(?:nako|nakos|naka)\b"
+            r"|करू\s+नको"
+            r"|\b\w+\s+(?:nako|nakos)\s*$",
+            seg, re.IGNORECASE)
+        if _nako:
+            _head = seg[:_nako.start()].strip(" ,;")
+            _file_head = re.search(
+                r"([\w][\w ._-]*\.(?:txt|md|pdf|docx|xlsx|"
+                r"csv|pptx|log|json|py|js|ts))\s+\S+$",
+                _head, re.IGNORECASE)
+            if _file_head:
+                positive.append(_file_head.group(1).strip())
+            prohibited.append(seg.strip())
+            continue
+        # Hindi postfix negation: "<action> mat karna/karo"
+        # or "<action> mat" -- the action precedes mat, so
+        # the generic head/tail split kept it as requested
+        # ("download mat karna" -> positive "download").
+        # Only when a category action precedes mat, so a
+        # noun "yoga mat kharido" is untouched.  A trailing
+        # "sirf/only ..." clause stays positive.
+        _mat = re.search(
+            r"\bmat(?:\s+(?:karna|karni|karne|karo|kar|"
+            r"kijiye|karna\s+hai|do|dena|dijiye))?\s*$"
+            # Any Hindi imperative/infinitive after mat is
+            # the prohibited verb (mat chhuo / mat dalo /
+            # mat hilao / mat bolo), not only the category
+            # verbs: the object before mat (screen, hath,
+            # password, awaaz) names no category, so the
+            # clause leaked as requested work.
+            r"|\bmat\s+(?:karna|karni|karne|karo|kar|kijiye|"
+            r"do|dena|dijiye|bhejo|bhej\w*|kholo|khol\w*|"
+            r"lagao|laga\w*|chalao|chala\w*|"
+            r"[a-z]+(?:o|na|iye))\b"
+            # "<object> mat <verb> karo" with a verb that
+            # names no category imperative ("internet mat
+            # use karo", "mic mat on karo", "paise mat
+            # kharch karo", "time mat waste karo"): the
+            # karo tail makes the whole clause the
+            # prohibition; the object leaked as requested.
+            # Noun-compound mat ("door mat saaf karo") is
+            # excluded by the _mat_noun guard below.
+            r"|\bmat\s+[a-z]+\s+(?:karo|karna|karni|karne|"
+            r"kar\s+do|kijiye)\b",
+            seg, re.IGNORECASE)
+        # Hindi "nahi" postfix is the same shape: "<action>
+        # nahi (hai)" / "<action> nahi karna (hai)" -- the
+        # action precedes nahi ("download nahi karna" kept
+        # download as requested).  Prefix "nahi <action>"
+        # has no category before it and falls through to
+        # the generic head/tail split below.
+        if not _mat:
+            _mat = re.search(
+                r"\bnahi(?:n)?(?!\s+to\b)(?:\s+(?:karna|karni|karne|"
+                r"karo|kar))?(?:\s+hai)?\b",
+                seg, re.IGNORECASE)
+        # Money/phone nouns are the action in "paise mat
+        # do" / "phone mat karo" though they name no
+        # category verb.  Same for the generic do-nothing
+        # ("kuch (bhi) mat karo"), no-retry ("retry /
+        # dobara try mat karo") and no-internet ("internet
+        # use mat karo") postfix shapes: the noun before
+        # mat is the prohibited thing.
+        # A noun-compound mat (yoga/door/welcome mat) or a
+        # bare determiner before it ("ek mat kharido") is a
+        # thing to act on, never the prohibition marker.
+        _mat_noun = bool(_mat) and bool(re.search(
+            r"\b(?:yoga|door|welcome|exercise|bath|floor|"
+            r"gym|ek|a|an|the|yeh|woh|mera|meri)\s*$",
+            seg[:_mat.start()].strip(), re.IGNORECASE)) \
+            and not categories_in(seg[:_mat.start()])
+        if _mat and not _mat_noun and (
+                categories_in(seg[:_mat.start()])
+                or categories_in(seg[_mat.start():])
+                or re.search(
+                    r"\b(?:paise|paisa|phone|kuch|retry|"
+                    r"dobara|internet|ads?)\b",
+                    seg[:_mat.start()], re.IGNORECASE)
+                # "<object> mat <imperative>" and bare
+                # "<verb> mat" are prohibitions whatever
+                # the object is ("hath mat lagao", "click
+                # mat karo", "bolo mat", "rukna mat").
+                or seg[:_mat.start()].strip()):
+            _tail = seg[_mat.end():].strip(" ,;")
+            _only = re.match(
+                r"(?:sirf|only|bas)\b.*", _tail, re.IGNORECASE)
+            prohibited.append(seg[:_mat.end()].strip())
+            if _only:
+                positive.append(_tail)
+            elif _tail:
+                prohibited.append(_tail)
+            inherit_neg = True
+            continue
+        # Negated clause + trailing positive imperative:
+        # "dont use phone batao", "no internet please
+        # batao", "never email anyone batao" prohibit the
+        # first clause and request the final verb, exactly
+        # like "without internet batao".  A word must sit
+        # between the negation and the final verb, so the
+        # negated verb itself ("dont batao") never leaks
+        # as the request.
+        _neg_pos = re.fullmatch(
+            r"(?:do[-\s]+not|don'?t|dont|never|no|avoid|"
+            r"refrain(?:\s+from)?)\s+\S+(?:\s+\S+)*?\s+"
+            r"(?:just\s+|sirf\s+|only\s+)?"
+            r"(batao|dekho|dikhao|chalao|sunao|padho|"
+            r"likho|samjhao|sanga)",
+            seg, re.IGNORECASE)
+        if _neg_pos:
+            prohibited.append(
+                seg[:_neg_pos.start(1)].strip(" ,;"))
+            positive.append(_neg_pos.group(1))
+            continue
         m = None
         _not_only = _NOT_ONLY_RE.search(seg)
         for _cand in _NEGATION_RE.finditer(seg):
             # Only the "not" of "not only" itself is exempt; a
             # second negation in the same clause still prohibits.
             if _not_only and _cand.start() == _not_only.start():
+                continue
+            # Noun-compound mat is not a negation either
+            # ("yoga mat kharido" kept only "yoga").
+            if _cand.group(0).lower() == "mat" and (
+                    re.search(
+                        r"\b(?:yoga|door|welcome|exercise|"
+                        r"bath|floor|gym|ek|a|an|the|yeh|"
+                        r"woh|mera|meri)\s*$",
+                        seg[:_cand.start()].strip(),
+                        re.IGNORECASE)
+                    or re.match(
+                        r"\s+(?:par|pe|ke|ki|ka|mein|me|"
+                        r"upar|neeche|paas)\b",
+                        seg[_cand.end():], re.IGNORECASE)):
                 continue
             m = _cand
             break
@@ -182,7 +528,17 @@ def _split_negation(text: str) -> tuple:
         if not head and not categories_in(tail):
             # Bare negation with no action yet: the action may be
             # in a following comma segment (parenthetical above).
-            pending_neg = True
+            # Only when the tail is negation + filler: "avoid
+            # clicking ads, open the article" already named its
+            # action (clicking), so the next clause is positive
+            # and must not be swallowed as the prohibited action.
+            _rest_words = re.findall(
+                r"[a-z]+", tail[m.end() - m.start():].lower())
+            if all(w in ("ever", "please", "at", "all",
+                         "under", "any", "circumstances",
+                         "now", "from")
+                   for w in _rest_words):
+                pending_neg = True
     return " ".join(positive), " ".join(prohibited)
 
 
@@ -198,7 +554,18 @@ def prohibited_text(text: str) -> str:
 
 def prohibited_categories(text: str) -> Set[str]:
     """Consequential categories the goal explicitly prohibits."""
-    return categories_in(prohibited_text(text))
+    _prohibited = prohibited_text(text)
+    cats = categories_in(_prohibited)
+    # Money/phone nouns carry the category in Hindi postfix
+    # prohibitions ("paise mat do", "phone mat karo") though
+    # they are not category verbs in positive text.
+    if re.search(r"\b(?:paise|paisa)\b", _prohibited,
+                 re.IGNORECASE):
+        cats.add("payment")
+    if re.search(r"\bphone\s+(?:mat|nahi|nahin)\b",
+                 _prohibited, re.IGNORECASE):
+        cats.add("call")
+    return cats
 
 
 def as_text(value, limit: int) -> Optional[str]:
@@ -224,8 +591,15 @@ def as_finite_float(value) -> Optional[float]:
             return None  # huge int: corrupt magnitude, not a float
         return out if math.isfinite(out) else None
     if isinstance(value, str):
+        text = value.strip()
+        # Model-output strictness: Python literal spellings
+        # ("1_000") and embedded spaces are not numbers a
+        # model was asked to emit.
+        if not text or "_" in text or any(
+                ch.isspace() for ch in text):
+            return None
         try:
-            out = float(value.strip())
+            out = float(text)
         except ValueError:
             return None
         return out if math.isfinite(out) else None
@@ -355,9 +729,13 @@ def explicit_failure(record, ignore=()) -> bool:
             if tokens[-1:] == ["free"] and len(tokens) == 2:
                 continue
             if norm in ("no_error", "without_error", "no_failure",
-                        "not_failed", "no_errors"):
+                        "not_failed", "no_errors", "without_errors",
+                        "no_failures", "without_failure"):
                 continue
-            if any(tok in _FAILURE_STATUSES for tok in tokens) \
+            if any(tok in _FAILURE_STATUSES
+                   or tok in ("error", "errors", "failure",
+                              "failures", "fail")
+                   for tok in tokens) \
                     or norm.startswith(("not_", "un")) and norm in (
                         "not_sent", "not_delivered", "not_verified",
                         "undelivered", "unverified", "unsuccessful"):
@@ -384,6 +762,14 @@ def explicit_failure(record, ignore=()) -> bool:
                     and not isinstance(value, bool) and value != 0:
                 return True
             if isinstance(value, (bytes, bytearray)) and value:
+                return True
+            # Any other present error value (an exception
+            # instance, a corrupt object) is an explicit
+            # error beside the success claim, never clean
+            # merely because its type was unlisted.
+            if not isinstance(value, (str, list, tuple, dict,
+                                      set, int, float, bytes,
+                                      bytearray)):
                 return True
     for name in _CODE_FIELDS:
         if name in ignore:

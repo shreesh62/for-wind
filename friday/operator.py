@@ -60,9 +60,16 @@ class OperatorOutcome:
         self.created_files = [f[:1000] for f in self.created_files
                               if isinstance(f, str)][:200] \
             if isinstance(self.created_files, (list, tuple)) else []
-        self.trace = [line[:1000] for line in self.trace
+        _raw_trace = [line[:1000] for line in self.trace
                       if isinstance(line, str)][:200] \
             if isinstance(self.trace, (list, tuple)) else []
+        try:
+            from friday.secrets_text import redact as _redact_t
+            self.trace = [_redact_t(line)[:1000]
+                          for line in _raw_trace]
+        except Exception:  # noqa: BLE001
+            self.trace = ["[trace withheld]"] if _raw_trace \
+                else []
         for attr in ("requirements_total", "requirements_met",
                      "iterations"):
             value = getattr(self, attr)
@@ -187,7 +194,8 @@ class Operator:
             settings=settings,
             settings_provider=settings_provider,
         )
-        self._observer = EnvironmentObserver()
+        self._observer = EnvironmentObserver(
+            browser_session=browser_controller)
 
     def run(self, goal: str) -> OperatorOutcome:
         """Run the full operator cycle toward a goal.
@@ -195,7 +203,10 @@ class Operator:
         Returns OperatorOutcome describing what was accomplished.
         """
         trace: List[str] = []
-        if not isinstance(goal, str) or not goal.strip():
+        import unicodedata as _ud
+        if not isinstance(goal, str) or not "".join(
+                c for c in goal
+                if _ud.category(c) != "Cf").strip():
             return OperatorOutcome(
                 goal if isinstance(goal, str) else "", False,
                 "empty goal refused; nothing was executed",
@@ -365,7 +376,7 @@ class Operator:
             trace.append(f"Iteration {iterations}: {met}/{total} requirements met")
 
             # COMPLETE if all requirements satisfied
-            if req_set.all_satisfied:
+            if req_set.all_satisfied is True:
                 trace.append("All requirements satisfied — goal complete")
                 break
 
@@ -383,7 +394,7 @@ class Operator:
                               if getattr(r, "satisfied", False) is True
                               and getattr(r, "blocking", True) is not False)
                     trace.append(f"Iteration {iterations}: after repair {met}/{total} met")
-                    if req_set.all_satisfied:
+                    if req_set.all_satisfied is True:
                         trace.append("All requirements satisfied after repair")
                         _fc = getattr(exec_result, "final_content", "")
                         if isinstance(_fc, str) and _fc:
@@ -445,7 +456,8 @@ class Operator:
         # requirements, a blocked wall, or a discovery failure
         # (fallback requirements may be incomplete) can never
         # read as goal-complete.
-        completed = bool(total > 0 and req_set.all_satisfied
+        completed = bool(total > 0
+                         and req_set.all_satisfied is True
                          and not blocked and not discovery_error
                          and getattr(req_set, "incomplete", False)
                          is False)

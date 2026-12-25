@@ -280,12 +280,13 @@ class FingerprintMonitor:
             for key in keys
             if last_components.get(key, "") != current_components.get(key, "")
         ]
-        changed.sort()
-
         if getattr(last, "ui_fingerprint", "") != getattr(current, "ui_fingerprint", ""):
             changed.append("ui_fingerprint")
 
-        return changed
+        # A component literally named ui_fingerprint must
+        # not duplicate the surface-digest entry, and the
+        # documented deterministic order is sorted overall.
+        return sorted(set(changed))
 
     def _emit_change(
         self,

@@ -1,25 +1,19 @@
-"""Memory Controller — unified access to all memory tiers.
+"""Retrieval-router factory over the singular memory tiers.
 
-Single interface for the rest of FRIDAY to interact with memory.
-Handles routing to the appropriate tier, cross-tier consolidation,
-and bridging to the existing legacy memory system.
-
-The retrieval-router factory below registers the persistent
-tiers (episodic/semantic/procedural) of a memory object plus
-any supplied failure/capability/preference memories.
+Registers the persistent tier views (episodic/semantic/
+procedural -- SingularMemory views over ProfileMemory kinds)
+of a memory object plus any supplied failure/capability/
+preference memories. The retired JSON tier stores are not
+constructed anywhere; a memory object without tier views
+simply registers no tier sources.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from friday.memory.interfaces import finite_float
 from friday.memory.retrieval_router import RetrievalRouter
-
-from friday.memory.working import WorkingMemory
-from friday.memory.episodic import EpisodicMemory
-from friday.memory.procedural import ProceduralMemory
-from friday.memory.semantic import SemanticMemory
 
 
 def build_retrieval_router(
@@ -33,10 +27,10 @@ def build_retrieval_router(
     """Build a Retrieval Router pre-registered with a memory object's tiers.
 
     Additive helper (M19 / A2.7, Design C3). Registers the *backing* ``MemoryStore``
-    of each persistent tier — the tier wrappers (EpisodicMemory / SemanticMemory /
-    ProceduralMemory) do not themselves expose the uniform
-    ``retrieve(query, top_k) -> List[MemoryEntry]`` surface, but their ``._store``
-    (a ``JSONFileStore``) does. When supplied, ``failure_memory`` (a ``FailureMemory``,
+    of each persistent tier view (SingularMemory views over
+    ProfileMemory kinds) — the views do not themselves expose
+    the uniform ``retrieve(query, top_k) -> List[MemoryEntry]``
+    surface, but their ``._store`` does. When supplied, ``failure_memory`` (a ``FailureMemory``,
     which exposes ``retrieve`` directly) is registered under ``MemoryTier.FAILURE``.
 
     This helper does not change the memory object's behaviour. Tier selection stays data-driven (Axiom 15): there is no

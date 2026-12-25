@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import math
-import urllib.request
 from typing import List, Sequence
 
 from friday.memory_brain.core import embed as hashing_embed
@@ -35,11 +34,8 @@ TIMEOUT_MIN_S = 0.1
 TIMEOUT_MAX_S = 60.0
 
 
-def _is_finite(value) -> bool:
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import is_finite as _is_finite
+from friday.verdict import is_finite_number as _finite_number
 
 
 def _clamp_timeout(timeout_s) -> float:
@@ -50,49 +46,57 @@ def _clamp_timeout(timeout_s) -> float:
     return min(max(float(timeout_s), TIMEOUT_MIN_S), TIMEOUT_MAX_S)
 
 
-def _finite_number(value) -> bool:
-    return not isinstance(value, bool) and \
-        isinstance(value, (int, float)) and _is_finite(value)
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A loopback endpoint must not redirect personal memory
-    traffic (or the response we trust) to another host: the
-    loopback/Cloudflare check on the configured URL is void
-    if urllib silently follows a 3xx elsewhere."""
-    def redirect_request(self, req, fp, code, msg, headers,
-                         newurl):
-        raise ValueError(
-            f"embedding/rerank endpoint redirected ({code}); "
-            "refusing to follow it off the configured host")
-
-
 def _post_json(url: str, payload: dict, timeout_s: float,
-               api_key: str = ""):
-    req = urllib.request.Request(
-        url, data=json.dumps(payload).encode(
-            "utf-8", "replace"),
-        headers={"Content-Type": "application/json",
-                 **({"Authorization": f"Bearer {api_key}"}
-                    if api_key else {})})
-    opener = urllib.request.build_opener(_NoRedirect)
-    with opener.open(req, timeout=timeout_s) as resp:
-        from friday.safety.web_fetch import capped_read
-        raw = capped_read(resp, 8_000_000)
-        try:
-            def _no_dupes(pairs):
-                obj = {}
-                for k, v in pairs:
-                    if k in obj:
-                        raise ValueError(
-                            "duplicate JSON key in response")
-                    obj[k] = v
-                return obj
-            return json.loads(raw.decode("utf-8"),
-                              object_pairs_hook=_no_dupes)
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise ValueError(
-                "endpoint returned a non-JSON response") from exc
+               api_key: str = "") -> dict:
+    """Pinned POST: resolve+validate+pin, no redirects followed.
+
+    A loopback endpoint must not redirect personal memory
+    traffic to another host, and "localhost" pins to 127.0.0.1
+    without DNS, so a poisoned hosts entry cannot steer local
+    memory text off-box. A Cloudflare host that rebinds private
+    is refused before connecting."""
+    from urllib.parse import urlparse
+    from friday.safety.web_fetch import FetchError, pinned_fetch
+    host = (urlparse(url).hostname or "").lower().rstrip(".")
+    loopback = host in ("127.0.0.1", "localhost", "::1") \
+        or host.endswith(".localhost") or host.startswith("127.")
+    try:
+        result = pinned_fetch(
+            "POST", url,
+            headers={"Content-Type": "application/json",
+                     **({"Authorization": f"Bearer {api_key}"}
+                        if api_key else {})},
+            body=json.dumps(payload).encode("utf-8", "replace"),
+            timeout=timeout_s, max_bytes=8_000_000,
+            allow_loopback=loopback, max_redirects=0)
+    except FetchError as exc:
+        raise ValueError(
+            f"embedding/rerank endpoint fetch refused/failed: "
+            f"{type(exc).__name__}") from exc
+    if result.status in (301, 302, 303, 307, 308):
+        raise ValueError(
+            f"embedding/rerank endpoint redirected "
+            f"({result.status}); refusing to follow it off the "
+            "configured host")
+    if result.status != 200:
+        raise ValueError(
+            f"embedding/rerank endpoint HTTP {result.status}")
+    if result.truncated:
+        raise ValueError("endpoint response exceeded byte cap")
+    try:
+        def _no_dupes(pairs):
+            obj = {}
+            for k, v in pairs:
+                if k in obj:
+                    raise ValueError(
+                        "duplicate JSON key in response")
+                obj[k] = v
+            return obj
+        return json.loads(result.body.decode("utf-8"),
+                          object_pairs_hook=_no_dupes)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(
+            "endpoint returned a non-JSON response") from exc
 
 
 def _require_text(value, what: str) -> str:

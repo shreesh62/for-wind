@@ -23,6 +23,7 @@ from friday.motor.paths import (
 from friday.motor.plan import (
     MotorPlan, MotorRefusal, Stroke, StrokeStyle, group_by_style,
     stroke_step)
+from friday.verdict import is_finite_number as _fin
 
 COLORS = {
     "black": (0, 0, 0), "white": (255, 255, 255),
@@ -46,17 +47,33 @@ def style(color: str = "black", size_px: float = 3.0,
                        rgb=COLORS[name])
 
 
-def _fin(v) -> bool:
-    try:
-        return not isinstance(v, bool) and \
-            isinstance(v, (int, float)) and math.isfinite(float(v))
-    except OverflowError:
-        return False
+def _point(value, what="point"):
+    if not isinstance(value, (list, tuple)) or len(value) != 2 \
+            or not all(_fin(v) for v in value):
+        raise MotorRefusal(f"{what} must be a finite (x, y) point")
+    return (float(value[0]), float(value[1]))
+
+
+def _positive(value, what):
+    if not _fin(value) or value <= 0:
+        raise MotorRefusal(f"{what} must be finite/positive")
+    return float(value)
 
 
 def _stroke(points, label, color="black", size=3.0, tool="pencil",
             closed=False, profile="linear", speed=900.0):
-    return Stroke(points=list(points), label=label,
+    pts = list(points)
+    # Canvas-normalised space is 0..1: a point outside it maps
+    # to a held-button drag outside the canvas window, onto
+    # whatever desktop/app sits there. Refuse, never clamp
+    # (clamping silently draws a different shape).
+    for pt in pts:
+        x, y = _point(pt, "stroke point")
+        if not (-1e-9 <= x <= 1.0 + 1e-9
+                and -1e-9 <= y <= 1.0 + 1e-9):
+            raise MotorRefusal(
+                "stroke point outside the canvas (0..1)")
+    return Stroke(points=pts, label=label,
                   style=style(color, size, tool), closed=closed,
                   profile=profile, speed_px_s=speed)
 
@@ -86,7 +103,10 @@ def polygon_stroke(points: Sequence[Point], label="polygon",
                    **kw) -> Stroke:
     if isinstance(points, (str, bytes, dict)) or points is None:
         raise MotorRefusal("polygon points must be a sequence")
-    return _stroke(list(points), label, closed=True, **kw)
+    pts = list(points)
+    if len(pts) < 3:
+        raise MotorRefusal("polygon needs 3+ points")
+    return _stroke(pts, label, closed=True, **kw)
 
 
 def star_stroke(center: Point, r_outer: float, r_inner: float,
@@ -94,9 +114,9 @@ def star_stroke(center: Point, r_outer: float, r_inner: float,
     if isinstance(points, bool) or not isinstance(points, int) \
             or not 3 <= points <= 64:
         raise MotorRefusal("star needs 3..64 points")
-    if not all(_fin(v) for v in (
-            center[0], center[1], r_outer, r_inner)) or \
-            r_outer <= 0 or r_inner < 0:
+    center = _point(center, "star center")
+    if not all(_fin(v) for v in (r_outer, r_inner)) or \
+            r_outer <= 0 or r_inner <= 0 or r_inner > r_outer:
         raise MotorRefusal("star radii must be finite/positive")
     pts = []
     for i in range(points * 2):
@@ -109,10 +129,8 @@ def star_stroke(center: Point, r_outer: float, r_inner: float,
 
 def heart_stroke(center: Point, extent: float, label="heart",
                  **kw) -> Stroke:
-    if any(isinstance(v, bool) or not isinstance(v, (int, float))
-           or not _fin(v)
-           for v in (center[0], center[1], extent)) or extent <= 0:
-        raise MotorRefusal("heart extent must be finite/positive")
+    center = _point(center, "heart center")
+    extent = _positive(extent, "heart extent")
     pts = []
     for i in range(49):
         t = 2 * math.pi * i / 48
@@ -129,6 +147,11 @@ def freehand_stroke(points: Sequence[Point], label="freehand",
                     **kw) -> Stroke:
     """User/model freehand points (canvas_norm) -> one smooth
     stroke. Simplify first (fewer waypoints), then Chaikin."""
+    if isinstance(smooth, bool) or not isinstance(smooth, int) \
+            or not 0 <= smooth <= 8:
+        raise MotorRefusal("freehand smooth must be 0..8")
+    if not _fin(simplify_px) or simplify_px < 0:
+        raise MotorRefusal("freehand simplify must be finite/>=0")
     pts = simplify_polyline(points, tolerance_px=simplify_px)
     pts = chaikin_smooth(pts, iterations=smooth)
     if len(pts) < 2:
@@ -236,10 +259,8 @@ def text_strokes(text: str, *, origin: Point = (0.08, 0.86),
                     for ch in raw_text.upper()).strip()
     if not clean:
         raise MotorRefusal("no drawable text")
-    if any(isinstance(v, bool) or not isinstance(v, (int, float))
-           for v in (origin[0], origin[1], height)) or \
-            not all(_fin(v) for v in (
-                origin[0], origin[1], height)) or height <= 0 or \
+    origin = _point(origin, "text origin")
+    if not _fin(height) or height <= 0 or \
             not 0 <= origin[0] < 1 or not 0 <= origin[1] < 1 or \
             origin[1] + height > 1.0 or origin[0] > 0.96:
         raise MotorRefusal(
@@ -249,6 +270,8 @@ def text_strokes(text: str, *, origin: Point = (0.08, 0.86),
     advance = cell_w * 1.35
     total = advance * len(clean) - (advance - cell_w)
     max_w = 1.0 - origin[0] - 0.04
+    if max_w <= 1e-9:
+        raise MotorRefusal("text origin leaves no canvas width")
     if total > max_w:
         scale = max_w / total
         cell_w *= scale
@@ -273,7 +296,11 @@ def house_strokes(*, box=(0.06, 0.10, 0.52, 0.72),
                   size: float = 4.0) -> List[Stroke]:
     """House in ``box`` (x, y, w, h canvas_norm): walls, roof,
     chimney, door+knob, window+cross, sun+rays, ground, path."""
-    x, y, w, h = box
+    if not isinstance(box, (list, tuple)) or len(box) != 4 \
+            or not all(_fin(v) for v in box) \
+            or box[2] <= 0 or box[3] <= 0:
+        raise MotorRefusal("house box must be finite (x, y, w, h)")
+    x, y, w, h = (float(v) for v in box)
 
     def P(fx, fy):
         return (x + fx * w, y + fy * h)
@@ -326,8 +353,9 @@ def house_strokes(*, box=(0.06, 0.10, 0.52, 0.72),
 
 def smiley_strokes(*, center=(0.79, 0.42), radius: float = 0.16,
                    size: float = 4.0) -> List[Stroke]:
+    center = _point(center, "smiley center")
     cx, cy = center
-    r = radius
+    r = _positive(radius, "smiley radius")
     s = [ellipse_stroke(center, r, r * 1.15, label="smiley face",
                         color="black", size=size)]
     for side, ex in (("left", cx - 0.38 * r), ("right",
@@ -351,6 +379,8 @@ def smiley_strokes(*, center=(0.79, 0.42), radius: float = 0.16,
 
 def sun_strokes(*, center=(0.5, 0.42), radius: float = 0.20,
                 size: float = 4.0) -> List[Stroke]:
+    center = _point(center, "sun center")
+    radius = _positive(radius, "sun radius")
     cx, cy = center
     s = [ellipse_stroke(center, radius, radius * 1.12,
                         label="sun", color="orange", size=size)]
@@ -367,6 +397,8 @@ def sun_strokes(*, center=(0.5, 0.42), radius: float = 0.20,
 
 def cloud_strokes(*, center=(0.5, 0.42), scale: float = 1.0,
                   size: float = 4.0) -> List[Stroke]:
+    center = _point(center, "cloud center")
+    scale = _positive(scale, "cloud scale")
     cx, cy = center
     # Overlapping arcs: three bumps over a flat base.
     pts = []
@@ -388,6 +420,8 @@ def cloud_strokes(*, center=(0.5, 0.42), scale: float = 1.0,
 
 def tree_strokes(*, center=(0.5, 0.42), scale: float = 1.0,
                  size: float = 4.0) -> List[Stroke]:
+    center = _point(center, "tree center")
+    scale = _positive(scale, "tree scale")
     cx, cy = center
     s = [_stroke([(cx - 0.035 * scale, cy + 0.38 * scale),
                   (cx - 0.02 * scale, cy + 0.05 * scale),
@@ -408,6 +442,8 @@ def tree_strokes(*, center=(0.5, 0.42), scale: float = 1.0,
 
 def flower_strokes(*, center=(0.5, 0.42), scale: float = 1.0,
                    size: float = 4.0) -> List[Stroke]:
+    center = _point(center, "flower center")
+    scale = _positive(scale, "flower scale")
     cx, cy = center
     head = (cx, cy - 0.16 * scale)
     s = [_stroke([(cx, cy + 0.38 * scale),
@@ -435,6 +471,8 @@ def flower_strokes(*, center=(0.5, 0.42), scale: float = 1.0,
 
 def butterfly_strokes(*, center=(0.5, 0.45), scale=1.0,
                       size: float = 4.0) -> List[Stroke]:
+    center = _point(center, "butterfly center")
+    scale = _positive(scale, "butterfly scale")
     cx, cy = center
     s = []
     for side in (-1, 1):
@@ -463,6 +501,8 @@ def butterfly_strokes(*, center=(0.5, 0.45), scale=1.0,
 
 def boat_strokes(*, center=(0.5, 0.45), scale=1.0,
                  size: float = 4.0) -> List[Stroke]:
+    center = _point(center, "boat center")
+    scale = _positive(scale, "boat scale")
     cx, cy = center
     def P(fx, fy):
         return (cx + fx * scale, cy + fy * scale)
@@ -478,9 +518,11 @@ def boat_strokes(*, center=(0.5, 0.45), scale=1.0,
                   P(-0.24, 0.12)], "boat sail small",
                  color="red", size=size, closed=True)]
     for k in range(3):
-        y = cy + (0.46 + 0.07 * k) * scale
+        # Waves must stay on canvas at the default centre:
+        # 0.45 + 0.60 + amplitude ran to y=1.05 before.
+        y = cy + (0.42 + 0.05 * k) * scale
         pts = [(cx + (-0.42 + 0.14 * i) * scale,
-                y + (0.025 if i % 2 else -0.025) * scale)
+                y + (0.02 if i % 2 else -0.02) * scale)
                for i in range(7)]
         s.append(_stroke(pts, "boat wave", color="blue",
                          size=size))
@@ -489,6 +531,8 @@ def boat_strokes(*, center=(0.5, 0.45), scale=1.0,
 
 def fish_strokes(*, center=(0.5, 0.45), scale=1.0,
                  size: float = 4.0) -> List[Stroke]:
+    center = _point(center, "fish center")
+    scale = _positive(scale, "fish scale")
     cx, cy = center
     body = []
     for k in range(33):

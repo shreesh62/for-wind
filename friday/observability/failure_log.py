@@ -56,17 +56,17 @@ class FailureLogSubscriber:
         self._logger = logger or logging.getLogger(_LOGGER_NAME)
         self.records_emitted = 0
         self.last_error = ""
-        self._attached = set()
+        self._attached = []  # (kernel, event_type), identity-held
 
     def attach(self, kernel: Any) -> None:
         """Subscribe to the failure-bearing kernel event types."""
         for event_type in ("verification.completed",
                            "recovery.proposed"):
-            key = (id(kernel), event_type)
-            if key in self._attached:
+            if any(kernel is seen and event_type == seen_type
+                   for seen, seen_type in self._attached):
                 continue  # duplicate attach = duplicate records
             kernel.subscribe(event_type, self._on_event)
-            self._attached.add(key)
+            self._attached.append((kernel, event_type))
 
     def _on_event(self, event: Any) -> None:
         """Emit one structured record for a failure/recovery event. Never raises."""

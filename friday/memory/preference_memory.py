@@ -41,16 +41,40 @@ from friday.memory.stores import JSONFileStore
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
+def _safe_str(value) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bool, int, float)):
+        return str(value)
+    return ""
+
+
+def _redact_text(value: str) -> str:
+    try:
+        from friday.memory.interfaces import redact_bounded
+        return redact_bounded(value, 20000)
+    except Exception:
+        return "[withheld]"
+
+
 def _encode_key(key: Any) -> str:
-    raw = str(key).encode("utf-8", "surrogatepass")
-    return "pref_" + base64.urlsafe_b64encode(
+    raw = _safe_str(key).encode("utf-8", "surrogatepass")
+    body = base64.urlsafe_b64encode(
         raw).decode("ascii").rstrip("=")
+    # Chunk the body: a long unbroken base64 run reads as
+    # secret material to the store screen, which masked it
+    # to pref_[redacted] and lost the key (suite68 numeric
+    # decision id).  Dots every 4 chars keep it an obvious
+    # identifier; decode strips them and still reads the
+    # legacy unchunked form.
+    return "pref_" + ".".join(
+        body[i:i + 4] for i in range(0, len(body), 4))
 
 
 def _decode_key(stored: Any) -> str:
     text = str(stored or "")
     if text.startswith("pref_"):
-        body = text[5:]
+        body = text[5:].replace(".", "")
         try:
             return base64.urlsafe_b64decode(
                 body + "=" * (-len(body) % 4)).decode(
@@ -129,14 +153,20 @@ class PreferenceRecord:
     provenance: str = ""                # how this preference was learned (explicit/repeated/inferred)
 
     def __post_init__(self):
-        self.key = "" if self.key is None else str(self.key)
-        self.description = str(self.description or "")[:4000]
+        self.key = _safe_str(self.key)
+        # Description lands in screened content: a labelled
+        # secret in it must never persist raw.
+        self.description = _redact_text(
+            _safe_str(self.description))[:4000]
+        if isinstance(self.value, str):
+            self.value = _redact_text(self.value)
         self.timestamp = finite_float(self.timestamp, 0.0)
         if not self.timestamp:
             self.timestamp = time.time()
-        self.context_scope = str(self.context_scope or "")[:500]
-        self.preference_class = str(
-            self.preference_class or "contextual")[:100]
+        self.context_scope = _safe_str(self.context_scope)[:500]
+        self.preference_class = (
+            _safe_str(self.preference_class)
+            or "contextual")[:100]
         # Corrupt confidence is unknown (0), not a fabricated
         # medium 0.5; the field default applies when omitted.
         self.confidence = finite_float(self.confidence, 0.0,
@@ -150,8 +180,8 @@ class PreferenceRecord:
             self.last_verified = time.time()
         self.corrections = safe_int(self.corrections, 0, lo=0,
                                     hi=10 ** 9)
-        self.superseded_by = str(self.superseded_by or "")[:500]
-        self.provenance = str(self.provenance or "")[:1000]
+        self.superseded_by = _safe_str(self.superseded_by)[:500]
+        self.provenance = _redact_text(_safe_str(self.provenance))[:1000]
 
     def to_memory_entry(self) -> MemoryEntry:
         # The key is an identifier, not a value: a numeric
@@ -227,9 +257,9 @@ class PreferenceMemory:
             if not key or "value" not in payload:
                 return  # a complete preference requires both a key and a value
             self.record_preference(
-                key=str(key),
+                key=_safe_str(key),
                 value=payload["value"],
-                description=str(payload.get("description", "") or ""),
+                description=_safe_str(payload.get("description", "")),
             )
         except Exception as exc:  # noqa: BLE001 - never break bus
             self.last_error = error_note(
@@ -252,12 +282,12 @@ class PreferenceMemory:
         wins. Keys and descriptions are normalized to strings; JSON-projectable
         values are preserved exactly (including ``False``, ``0``, and ``None``).
         """
-        if key is None or not str(key).strip():
+        if key is None or not _safe_str(key).strip():
             raise ValueError("preference key must not be empty")
-        key = str(key)
+        key = _safe_str(key)
         if len(key) > 500:
             raise ValueError("preference key too long")
-        description = "" if description is None else str(description)
+        description = _safe_str(description)
         record = PreferenceRecord(
             key=key, value=value, description=description,
             context_scope=context_scope,

@@ -245,8 +245,10 @@ def chaikin_smooth(points: Sequence[Point], *,
 # --------------------------------------------------------------- curves
 def quadratic_bezier(p0: Point, p1: Point, p2: Point,
                      t: float) -> Point:
-    p0, p1, p2 = dedupe([p0, p1, p2], eps=0.0) \
-        if len({p0, p1, p2}) == 3 else (p0, p1, p2)
+    # Points may be lists (unhashable): validate, never set().
+    for point in (p0, p1, p2):
+        _finite(point[0], "point x")
+        _finite(point[1], "point y")
     for point in (p0, p1, p2):
         _finite(point[0], "point x")
         _finite(point[1], "point y")
@@ -320,9 +322,13 @@ def arc_points(center: Point, rx: float, ry: float, *,
     spacing_px = _finite(spacing_px, "spacing_px")
     if spacing_px <= 0:
         raise ValueError("spacing_px must be positive")
-    sweep = math.radians(
-        _finite(end_deg, "end_deg")
-        - _finite(start_deg, "start_deg"))
+    if rx > 10_000_000 or ry > 10_000_000:
+        raise ValueError("arc radii too large")
+    _start = _finite(start_deg, "start_deg")
+    _end = _finite(end_deg, "end_deg")
+    if abs(_start) > 36000 or abs(_end) > 36000:
+        raise ValueError("arc angles too large")
+    sweep = math.radians(_end - _start)
     approx = max(rx, ry) * abs(sweep)
     steps = max(2, int(math.ceil(approx / spacing_px)))
     if steps > 20000:
@@ -426,6 +432,10 @@ def plan_samples(points: Sequence[Point], *,
         duration_ms = stroke_duration_ms(length,
                                          speed_px_s=speed_px_s)
     duration_ms = _finite(duration_ms, "duration_ms")
+    if duration_ms == 0 and length > 0.5:
+        # A real path in zero time is a teleport with
+        # fabricated zero speed, never a plan.
+        raise ValueError("duration_ms must be positive for a path")
     if duration_ms < 0 or duration_ms > 600_000:
         raise ValueError("duration_ms outside 0..600000")
     fps = max(10.0, min(480.0, _finite(
@@ -490,6 +500,11 @@ def telemetry(samples: Sequence[PathSample],
         # remaining path's length/duration.
         return PathTelemetry(0, 0, 0, 0, 0, 0, profile)
     if not samples:
+        return PathTelemetry(0, 0, 0, 0, 0, 0, profile)
+    if any(b.t_ms < a.t_ms for a, b in zip(samples, samples[1:])) \
+            or any(s.speed_px_s < 0 for s in samples):
+        # Non-monotonic time / negative speed is corrupt
+        # telemetry, not a zero-duration path.
         return PathTelemetry(0, 0, 0, 0, 0, 0, profile)
     steps = [math.hypot(b.x - a.x, b.y - a.y)
              for a, b in zip(samples, samples[1:])]

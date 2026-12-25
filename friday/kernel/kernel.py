@@ -67,12 +67,10 @@ def _explicit_failure(record):
     for name in ("ok", "success", "is_success", "completed",
                  "sent", "achieved", "handled"):
         value, present = _get(name)
-        if present and value is not None and value is not True and (
-                value is False
-                or (isinstance(value, str)
-                    and value.strip().lower() in ("false", "no", "0"))
-                or (isinstance(value, int)
-                    and not isinstance(value, bool) and value == 0)):
+        # A present success field must say True exactly:
+        # "banana"/2/"yes" beside a completion claim is a
+        # corrupt verdict, not a yes.
+        if present and value is not None and value is not True:
             return True
     for name in ("status", "state", "result_status"):
         value, present = _get(name)
@@ -81,11 +79,25 @@ def _explicit_failure(record):
                     "failed", "failure", "error", "unknown",
                     "partial", "timeout", "timed_out", "blocked",
                     "denied", "refused", "cancelled", "canceled",
-                    "incomplete", "unverified", "needs_repair"):
+                    "incomplete", "unverified", "needs_repair",
+                    "missing", "offline", "not_found", "stale",
+                    "expired", "invalid", "crashed", "gone",
+                    "absent", "unreachable", "disconnected",
+                    "forbidden", "unauthorized", "corrupt",
+                    "broken", "dead", "lost", "halted",
+                    "malformed", "not_available",
+                    "needs_approval", "queued", "pending",
+                    "running", "skipped", "landed_unknown"):
             return True
     for name in ("blocked", "needs_repair", "truncated", "timed_out"):
         value, present = _get(name)
         if present and value is not False:
+            return True
+    for name in ("error_code", "exit_code", "returncode",
+                 "failed_count", "failure_count",
+                 "error_count"):
+        value, present = _get(name)
+        if present and value is not None and value != 0:
             return True
     value, present = _get("error")
     return present and value is not None and (
@@ -682,8 +694,15 @@ class CognitiveKernel:
         had_work = False
         for runtime in list(self._runtimes.values()):
             try:
-                runtime.tick(logical)
-                had_work = True
+                # Only an explicit True is work.  The old code
+                # counted "a runtime exists" as work, pinning
+                # the scheduler at its 5ms floor forever --
+                # 200 wakeups/s idle beside the user, for a
+                # production runtime whose tick is a no-op
+                # (event-driven).  Idle now backs off to the
+                # scheduler's max interval.
+                if runtime.tick(logical) is True:
+                    had_work = True
             except Exception:  # noqa: BLE001
                 try:
                     rname = runtime.name

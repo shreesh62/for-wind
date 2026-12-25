@@ -416,6 +416,14 @@ class BrowserPerception:
                 self._dropped_elements += 1
                 self._note_partial(f"inputs entry dropped: {_typed(exc)}")
 
+        if len(elements) > 2000:
+            # Per-section caps alone allowed 4x2000 elements:
+            # the combined list is the bounded surface, and
+            # truncation is partial, never silently complete.
+            self._dropped_elements += len(elements) - 2000
+            self._note_partial(
+                f"elements truncated at 2000 of {len(elements)}")
+            elements = elements[:2000]
         return elements
 
     def _safe_href(self, href: str) -> str:

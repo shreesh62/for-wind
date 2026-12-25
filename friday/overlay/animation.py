@@ -266,7 +266,7 @@ def glide_path(start: Point, end: Point, *, fps: float = 60.0,
             if (vx or vy) else -35.0
         frames.append(CursorFrame(
             t_ms=duration * t, x=x, y=y, angle_deg=angle,
-            progress=t))
+            progress=e))
         prev = (x, y)
     return frames
 

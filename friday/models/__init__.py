@@ -15,6 +15,28 @@ Features:
 - Usage analytics
 """
 
-from friday.models.router import ModelRouter, ModelCapability
+# Lazy re-exports (speed28, PEP 562 as in friday.planner):
+# importing a models submodule must not drag in the router.
+import importlib as _importlib
+
+_LAZY = {
+    "ModelRouter": "friday.models.router",
+    "ModelCapability": "friday.models.router",
+}
 
 __all__ = ["ModelRouter", "ModelCapability"]
+
+
+def __getattr__(name):
+    module_name = _LAZY.get(name)
+    if module_name is not None:
+        value = getattr(
+            _importlib.import_module(module_name), name)
+        globals()[name] = value
+        return value
+    raise AttributeError(
+        f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

@@ -220,6 +220,10 @@ class PointerReturn:
                                else ""))
                         self.last_pointer_error = \
                             self.restore_error
+        self._restore_focus()
+        return False
+
+    def _restore_focus(self) -> None:
         if (self.restore_focus and not self.user_moved
                 and self.focus_origin is not None
                 and self._focus_get is not None
@@ -239,7 +243,6 @@ class PointerReturn:
                 self.focus_error = (
                     "foreground restore failed: "
                     + _exc_note(err))
-        return False
 
 
 class PointerCommandGuard(PointerReturn):
@@ -423,6 +426,31 @@ class PointerCommandGuard(PointerReturn):
             prev = point
         return gradual >= 2
 
+    def _progressive_away(self) -> bool:
+        """Two or more away samples progressing in one
+        direction from the origin.  A fast human flick (high
+        DPI, 20ms polling) can be sampled only twice with
+        >400px steps, which the gradual-glide test misses;
+        that is not a proven single OS teleport, so it must
+        never be yanked back as an os-warp.  Two same-direction
+        warps look identical, hence ambiguous, not user proof.
+        """
+        away = [pt for pt in self.samples
+                if not self._near(pt, self.origin)
+                and not self._on_jarvis_path(pt)]
+        if len(away) < 2 or self.origin is None:
+            return False
+        points = [self.origin] + away
+        for a, b, c in zip(points, points[1:], points[2:]):
+            dot = ((b[0] - a[0]) * (c[0] - b[0])
+                   + (b[1] - a[1]) * (c[1] - b[1]))
+            if dot <= 0:
+                return False
+        def dist(pt):
+            return ((pt[0] - self.origin[0]) ** 2
+                    + (pt[1] - self.origin[1]) ** 2)
+        return dist(away[-1]) > dist(away[0])
+
     def user_moved_now(self) -> bool:
         """Live yield signal: the pointer is currently away
         from the origin and every JARVIS landing, reached by
@@ -457,9 +485,17 @@ class PointerCommandGuard(PointerReturn):
                 or self._on_jarvis_path(current):
             return False
         self.observe(current)
-        return self._user_trajectory(current)
+        return (self._user_trajectory(current)
+                or self._progressive_away())
 
     def __exit__(self, *exc) -> bool:
+        result = self._exit_pointer(*exc)
+        # Focus restore applies on every attribution path,
+        # not only the origin-unknown path through super().
+        self._restore_focus()
+        return result
+
+    def _exit_pointer(self, *exc) -> bool:
         if self._stop is not None:
             self._stop.set()
         if self._thread is not None:
@@ -513,6 +549,19 @@ class PointerCommandGuard(PointerReturn):
         elif self._user_trajectory(current):
             self.attribution = "user-moved"
             self.user_moved = True
+            self.post = current
+            return False
+        elif self._progressive_away():
+            # Multi-step progression (fast flick sampled
+            # twice, or repeated warp): attribution is
+            # genuinely ambiguous and restoring could fight
+            # the user's hand.  Leave it, honestly unknown.
+            self.attribution = "unknown"
+            self.user_moved = True
+            self.restore_error = (
+                "ambiguous multi-step pointer movement; "
+                "not a proven os warp, left alone")
+            self.last_pointer_error = self.restore_error
             self.post = current
             return False
         elif self.poll_errors:

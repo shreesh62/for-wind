@@ -113,7 +113,8 @@ class StrokeStyle:
             raise MotorRefusal("rgb must be three 0..255 ints")
 
     def key(self) -> tuple:
-        return (self.tool, self.color.lower(), float(self.size_px))
+        return (self.tool, self.color.lower(), float(self.size_px),
+                tuple(self.rgb))
 
 
 @dataclass

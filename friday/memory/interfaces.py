@@ -34,6 +34,13 @@ def finite_float(value: Any, default: float = 0.0,
     expiry, or JSON output (where it is not even valid JSON).
     Numeric strings from legacy rows are accepted.
     """
+    try:
+        if isinstance(default, bool) or not isinstance(
+                default, (int, float)) or not math.isfinite(
+                float(default)):
+            default = 0.0
+    except OverflowError:
+        default = 0.0
     if isinstance(value, bool) or value is None:
         out = default
     elif isinstance(value, int) and abs(value) > 10 ** 308:
@@ -130,6 +137,11 @@ def event_dedupe_key(event_id: Any) -> str:
             event_id.encode("utf-8", "surrogatepass")).hexdigest()
     if isinstance(event_id, int):
         return f"int:{event_id}"
+    if isinstance(event_id, float) and math.isfinite(event_id):
+        return f"float:{event_id!r}"
+    if isinstance(event_id, (bytes, bytearray)) and event_id:
+        return "sha256:" + hashlib.sha256(
+            bytes(event_id)).hexdigest()
     return ""
 
 
@@ -141,12 +153,16 @@ _FAILURE_STATUSES = frozenset({
     "unavailable", "invalid", "expired", "skipped", "dropped",
     "unsuccessful", "undelivered", "not_sent", "not_delivered",
     "not_done", "not_completed", "not_verified", "captcha",
-    "needs_approval", "down", "stop_failed",
+    "needs_approval", "down", "stop_failed", "awaiting_human",
+    "needs_human", "human_lane", "awaiting_approval",
+    "awaiting", "escalated",
 })
 _FAILURE_FLAGS = frozenset({
     "failed", "failure", "blocked", "partial", "truncated",
     "timed_out", "timeout", "cancelled", "canceled", "denied",
     "refused", "incomplete", "captcha", "needs_approval",
+    "needs_human", "human_lane", "awaiting_approval",
+    "needs_choice", "escalated", "has_error", "is_error",
 })
 # Pure verdict keys: a present corrupt value ("banana", [], 2)
 # is not a success verdict. Count-like pushed/sent keep only
@@ -161,7 +177,8 @@ _VERDICT_KEYS = frozenset({
 _COUNT_VERDICT_KEYS = frozenset({"pushed", "sent"})
 _ERROR_KEYS = frozenset({
     "error", "errors", "exception", "error_message",
-    "error_detail", "last_error",
+    "error_detail", "last_error", "has_error", "is_error",
+    "failure_reason",
 })
 _COUNT_KEYS = frozenset({
     "failed_count", "failure_count", "error_count",
@@ -179,7 +196,8 @@ _NESTED_KEYS = frozenset({
 })
 _CLEAN_VERDICT_STRINGS = frozenset({
     "true", "yes", "1", "ok", "success", "done", "completed",
-    "verified",
+    "verified", "on", "succeeded", "successful", "passed",
+    "finished", "complete",
 })
 
 
@@ -201,8 +219,12 @@ def _flag_is_failure(value: Any) -> bool:
             and not isinstance(value, bool):
         return value != 0
     if isinstance(value, str):
-        return value.strip().lower() not in (
-            "", "false", "no", "0", "none")
+        norm = re.sub(r"[^a-z0-9]+", "_",
+                      value.strip().lower()).strip("_")
+        return norm not in (
+            "", "false", "no", "0", "none", "no_error",
+            "no_errors", "error_free", "not_failed",
+            "no_failure", "no_failures", "failure_free")
     if isinstance(value, (list, tuple, dict, set, frozenset)):
         return bool(value)
     return True
@@ -229,6 +251,11 @@ def explicit_failure_payload(payload: Any, _depth: int = 0) -> bool:
     if isinstance(payload, (int, float)) \
             and not isinstance(payload, bool):
         return payload == 0
+    if isinstance(payload, (list, tuple)):
+        if _depth > 3 or len(payload) > 256:
+            return True
+        return any(explicit_failure_payload(v, _depth + 1)
+                   for v in payload)
     if not isinstance(payload, dict):
         return False
     for raw_key, value in payload.items():
@@ -305,8 +332,10 @@ def explicit_failure_payload(payload: Any, _depth: int = 0) -> bool:
                     tok in _FAILURE_STATUSES
                     for tok in norm.split("_")):
                 return True
-        elif key in _NESTED_KEYS and _depth < 3 \
-                and isinstance(value, dict):
+        elif key in _NESTED_KEYS and _depth < 3 and isinstance(
+                value, (dict, list, tuple, str, bool)):
+            # result=False / result=[{ok: False}] /
+            # detail="failed" are the same refusal nested.
             if explicit_failure_payload(value, _depth + 1):
                 return True
     return False
@@ -342,6 +371,7 @@ _SECRET_KEY_TOKENS = frozenset({
     "token", "authorization", "auth", "bearer", "cookie",
     "session", "credential", "credentials", "otp", "totp",
     "cvv", "cvc", "pin", "jwt", "csrf", "mnemonic",
+    "passcode", "ssn", "passport", "aadhaar", "aadhar",
 })
 _SECRET_KEY_COMPACT = (
     "apikey", "accesskey", "privatekey", "signingkey",
@@ -350,7 +380,7 @@ _SECRET_KEY_COMPACT = (
     "clientsecret", "cardnumber", "securityanswer",
     "recoveryphrase", "seedphrase", "twofactor", "2fa",
     "passphrase", "password", "passwd", "secret",
-    "credential",
+    "credential", "passcode",
 )
 
 
@@ -393,7 +423,12 @@ def redact_bounded(text: Any, cap: int = 200000) -> str:
     escalation redactor misses); the strong pass then runs
     in bounded chunks with overlap so a secret split across
     a chunk boundary is still seen whole by one chunk."""
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode("utf-8", "replace")
     out = text if isinstance(text, str) else str(text or "")
+    if isinstance(cap, bool) or not isinstance(cap, int) \
+            or cap < 0:
+        cap = 0
     out = out[:cap]
     out = _LABEL_SECRET_RE.sub(r"\1=[redacted]", out)
     try:
@@ -455,7 +490,11 @@ def clean_metadata(value: Any, depth: int = 0,
     if isinstance(value, int):
         return value if abs(value) <= 10 ** 15 else None
     if isinstance(value, float):
-        number = finite_float(value, float("nan"))
+        # NaN/inf/huge is unknown (None), never a
+        # fabricated 0.0 measurement. finite_float's
+        # default is sanitised to 0.0, so it cannot
+        # carry a NaN sentinel here.
+        number = float(value)
         return number if math.isfinite(number) \
             and abs(number) <= 1e15 else None
     if isinstance(value, str):
@@ -520,11 +559,15 @@ class MemoryEntry:
         # Rows/payloads are untrusted shapes; normalize once so
         # no tier ever sorts/compares/serializes a NaN, a bool
         # timestamp, a string metadata, or a char-iterated tag.
+        if isinstance(self.content, (bytes, bytearray)):
+            self.content = bytes(self.content).decode(
+                "utf-8", "replace")
         self.content = ("" if self.content is None
                         else str(self.content))[:100000]
         if isinstance(self.tier, str):
             try:
-                self.tier = MemoryTier(self.tier)
+                self.tier = MemoryTier(
+                    self.tier.strip().lower())
             except ValueError:
                 self.tier = MemoryTier.WORKING
         elif not isinstance(self.tier, MemoryTier):

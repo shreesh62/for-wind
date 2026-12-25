@@ -21,6 +21,18 @@ from typing import Any, Dict, List, Optional
 # The nine broad toggles (friday.profile.model.TOGGLES). A corrupt
 # or unknown toggle must never default to a governing toggle the
 # user may have left on while the real one is off.
+def _password_target(target) -> bool:
+    """Password-field identity in any spelling (fullwidth /
+    zero-width / case): the typed text must never persist."""
+    if not isinstance(target, str):
+        return False
+    import unicodedata
+    norm = unicodedata.normalize("NFKC", target)
+    norm = "".join(c for c in norm
+                   if unicodedata.category(c) != "Cf")
+    return "password" in norm.lower()
+
+
 _KNOWN_TOGGLES = frozenset({
     "browser", "email", "files", "messaging", "coding",
     "shopping_payments", "voice_listening",
@@ -62,6 +74,12 @@ class RoutineStep:
             value = getattr(self, name)
             # Overlong action/hash truncated is a different
             # action/layout proof: invalid, never a prefix.
+            # Action identity is canonical: " Type " is the
+            # type action (a respelled action must not slip
+            # past the DM/password persistence fences, which
+            # compare the canonical spelling).
+            if name == "action" and isinstance(value, str):
+                value = value.strip().lower()
             setattr(self, name,
                     value if isinstance(value, str)
                     and len(value) <= cap else "")
@@ -105,7 +123,7 @@ class RoutineStep:
                 "aria_label", "layout_hash") else value
         if contains_secret(out["text"]) or \
                 contains_secret_shape(out["text"]) or \
-                "password" in out["target"].lower():
+                _password_target(out["target"]):
             out["text"] = ""
             out["selector"] = ""
         for name in ("exact", "preserve_draft",
@@ -384,11 +402,10 @@ class RoutineStore:
             text = redact(step.text)
             if contains_secret(step.text) or \
                     contains_secret_shape(step.text) or \
-                    "password" in \
-                    (step.target or "").lower():
+                    _password_target(step.target):
                 text = ""  # secrets never persist in routines
             if goal_key(goal).startswith("dm:") \
-                    and step.action == "type":
+                    and str(step.action).strip().lower() == "type":
                 # A DM message is a slot, not muscle memory: the
                 # draft/send trajectory may be learned, the private
                 # message text never persists in routines.json.
@@ -398,10 +415,9 @@ class RoutineStore:
                 selector = ""
             if contains_secret(selector) or \
                     contains_secret_shape(selector) or \
-                    "password" in \
-                    (step.target or "").lower() or (
+                    _password_target(step.target) or (
                     goal_key(goal).startswith("dm:")
-                    and step.action == "type"):
+                    and str(step.action).strip().lower() == "type"):
                 selector = ""  # selector must never encode a secret
             else:
                 selector = redact(selector)
@@ -419,9 +435,9 @@ class RoutineStore:
                 # never persist a truncated identity.
                 raise ValueError("routine step field too long")
             clean.append(RoutineStep(
-                action=step.action, target=redact(step.target),
+                action=str(step.action).strip().lower(), target=redact(step.target),
                 text=text, expect="" if goal_key(goal).startswith(
-                    "dm:") and step.action == "type"
+                    "dm:") and str(step.action).strip().lower() == "type"
                 else redact(step.expect),
                 layout_hash=(step.layout_hash
                              if isinstance(step.layout_hash, str)

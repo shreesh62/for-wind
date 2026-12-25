@@ -40,17 +40,6 @@ class SourcePriority(IntEnum):
     UNKNOWN = 0
 
 
-# Map perception sources to priority
-_SOURCE_PRIORITY = {
-    PerceptionSource.BROWSER: SourcePriority.BROWSER_DOM,
-    PerceptionSource.UIA: SourcePriority.UIA,
-    PerceptionSource.OCR: SourcePriority.OCR,
-    PerceptionSource.VISION: SourcePriority.VISION,
-    PerceptionSource.SCREEN: SourcePriority.PIXEL,
-    PerceptionSource.PROCESS: SourcePriority.UIA,  # window info is semantic
-}
-
-
 @dataclass
 class ResolvedElement:
     """An element resolved from the highest-priority available source."""

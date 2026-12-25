@@ -28,7 +28,22 @@ def _normalised_key(key: str) -> str:
     cleaned = "".join(
         c for c in unicodedata.normalize("NFKC", key)
         if unicodedata.category(c) != "Cf")
-    return re.sub(r"[^a-z0-9]", "", cleaned.lower())
+    # Homoglyphs (Cyrillic/Greek look-alikes) cannot disguise
+    # a secret name either: "p\u0430ssword" is "password".
+    _conf = str.maketrans({
+        "\u0430": "a", "\u0435": "e", "\u043e": "o",
+        "\u0440": "p", "\u0441": "c", "\u0445": "x",
+        "\u0443": "y", "\u0456": "i", "\u0458": "j",
+        "\u0455": "s", "\u04bb": "h", "\u0410": "a",
+        "\u0412": "b", "\u0415": "e", "\u041a": "k",
+        "\u041c": "m", "\u041d": "h", "\u041e": "o",
+        "\u0420": "p", "\u0421": "c", "\u0422": "t",
+        "\u0425": "x", "\u03b1": "a", "\u03b5": "e",
+        "\u03b9": "i", "\u03bf": "o", "\u03c1": "p",
+        "\u03c4": "t", "\u03c7": "x", "\u03bd": "v",
+        "\u03ba": "k"})
+    return re.sub(r"[^a-z0-9]", "",
+                  cleaned.lower().translate(_conf))
 
 
 def _strict_bool(value) -> bool:
@@ -80,22 +95,60 @@ def _redact_text(value, limit=1000) -> str:
         return "[withheld]"
 
 
+# Bounded cache of labels redaction left unchanged (crazy72):
+# control types, class names and the same screen's labels are
+# re-redacted for every element of every snapshot (~70us per
+# element, 140ms for a 2,000-element state).  Only unchanged
+# results are cached, so a cached key carries no secret shape
+# by construction; a changed label is always re-scanned.
+_LABEL_CACHE: dict = {}
+_LABEL_CACHE_MAX = 2048
+
+
 def _redact_label(value, limit=_MAX_TEXT) -> str:
     """Bounded element/window label with credential shapes
     withheld but benign identity (incl. plain email labels and
     internal whitespace) preserved: a label routinely echoes a
     typed secret or a userinfo/query URL, and labels travel
     into logs/prompts exactly like diagnostics do."""
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not value:
         return ""
+    cacheable = len(value) <= 1000 and isinstance(limit, int) \
+        and not isinstance(limit, bool)
+    if cacheable:
+        hit = _LABEL_CACHE.get((value, limit))
+        if hit is not None:
+            return hit
     try:
         from friday.browser_unknown import _strip_url_secrets
         from friday.secrets_text import redact
         out = _strip_url_secrets(value[:max(20000, limit)])
         out = _strip_url_secrets(redact(out))
-        return out[:limit]
+        result = out[:limit]
     except Exception:
         return "[withheld]"
+    if cacheable and result == value[:limit]:
+        try:
+            if len(_LABEL_CACHE) >= _LABEL_CACHE_MAX:
+                _LABEL_CACHE.pop(
+                    next(iter(_LABEL_CACHE)), None)
+            _LABEL_CACHE[(value, limit)] = result
+        except Exception:  # noqa: BLE001 - cache is optional
+            pass
+    return result
+
+
+def _coerce_source(value, default):
+    """A valid source spelling keeps its identity ("vision" is
+    not UIA); only corrupt/unknown values fall back."""
+    if isinstance(value, PerceptionSource):
+        return value
+    if isinstance(value, str):
+        try:
+            return PerceptionSource(value.strip().lower())
+        except ValueError:
+            return default
+    return default
 
 
 def _canonical_kind(value) -> str:
@@ -253,8 +306,8 @@ class UIElement:
         self.confidence = _finite_confidence(self.confidence)
         if not isinstance(self.bbox, BoundingBox):
             self.bbox = BoundingBox(0, 0, 0, 0)
-        if not isinstance(self.source, PerceptionSource):
-            self.source = PerceptionSource.UIA
+        self.source = _coerce_source(
+            self.source, PerceptionSource.UIA)
 
 
 @dataclass
@@ -278,8 +331,8 @@ class OCRRegion:
             self.language.strip()) <= 32 else "en"
         if not isinstance(self.bbox, BoundingBox):
             self.bbox = BoundingBox(0, 0, 0, 0)
-        if not isinstance(self.source, PerceptionSource):
-            self.source = PerceptionSource.OCR
+        self.source = _coerce_source(
+            self.source, PerceptionSource.OCR)
 
 
 @dataclass
@@ -319,8 +372,8 @@ class BrowserElement:
         if self.bbox is not None and not isinstance(
                 self.bbox, BoundingBox):
             self.bbox = None
-        if not isinstance(self.source, PerceptionSource):
-            self.source = PerceptionSource.BROWSER
+        self.source = _coerce_source(
+            self.source, PerceptionSource.BROWSER)
 
 
 @dataclass
@@ -338,8 +391,8 @@ class ScreenRegion:
             if isinstance(self.description, str) else ""
         if not isinstance(self.bbox, BoundingBox):
             self.bbox = BoundingBox(0, 0, 0, 0)
-        if not isinstance(self.source, PerceptionSource):
-            self.source = PerceptionSource.SCREEN
+        self.source = _coerce_source(
+            self.source, PerceptionSource.SCREEN)
 
 
 @dataclass
@@ -361,8 +414,8 @@ class WindowInfo:
         self.class_name = _redact_label(self.class_name, 512)
         self.handle = _safe_int(self.handle, minimum=0)
         self.is_foreground = _strict_bool(self.is_foreground)
-        if not isinstance(self.source, PerceptionSource):
-            self.source = PerceptionSource.PROCESS
+        self.source = _coerce_source(
+            self.source, PerceptionSource.PROCESS)
 
 
 def _element_hidden_disabled(attrs, *, include_disabled=True) -> bool:
@@ -375,11 +428,17 @@ def _element_hidden_disabled(attrs, *, include_disabled=True) -> bool:
     visibility/display/opacity shapes count too."""
     if not isinstance(attrs, dict):
         return False
+    # Duplicate spellings of one flag (aria-hidden /
+    # aria_hidden) are one flag with possibly contradictory
+    # values: collect every value, the unsafe reading wins.
+    # First-wins let a "false" spelling hide a True twin.
     canon = {}
     for key, value in attrs.items():
         if isinstance(key, str):
-            canon.setdefault(
-                re.sub(r"[^a-z0-9]", "", key.lower()), value)
+            # Homoglyph/fullwidth spellings are the same flag:
+            # "aria-hidden" with a Cyrillic a must not read
+            # as a different, visible attribute.
+            canon.setdefault(_normalised_key(key), []).append(value)
 
     def _false_spelling(value):
         return value is False or (
@@ -387,38 +446,35 @@ def _element_hidden_disabled(attrs, *, include_disabled=True) -> bool:
             and value.strip().lower() == "false")
 
     if include_disabled:
-        if "enabled" in canon and canon["enabled"] is not True:
+        if any(v is not True for v in canon.get("enabled", ())):
             return True
-        if "disabled" in canon and not _false_spelling(
-                canon["disabled"]):
-            return True
-        if "ariadisabled" in canon and not _false_spelling(
-                canon["ariadisabled"]):
-            return True
-        if "pointerevents" in canon and isinstance(
-                canon["pointerevents"], str) and \
-                canon["pointerevents"].strip().lower() == "none":
+        for _k in ("disabled", "ariadisabled"):
+            if any(not _false_spelling(v)
+                   for v in canon.get(_k, ())):
+                return True
+        if any(isinstance(v, str)
+               and v.strip().lower() == "none"
+               for v in canon.get("pointerevents", ())):
             return True
     for key in ("hidden", "ariahidden", "ishidden", "inert",
                 "occluded", "isoccluded", "offscreen",
                 "isoffscreen"):
-        if key in canon and not _false_spelling(canon[key]):
+        if any(not _false_spelling(v) for v in canon.get(key, ())):
             return True
     for key in ("visible", "isvisible"):
-        if key in canon and canon[key] is not True:
+        if any(v is not True for v in canon.get(key, ())):
             return True
-    if "visibility" in canon:
-        value = canon["visibility"]
+    for value in canon.get("visibility", ()):
         if not (isinstance(value, str) and value.strip().lower()
                 in ("visible", "inherit", "initial", "")):
             return True
-    if "display" in canon:
-        value = canon["display"]
-        if isinstance(value, str) and \
+    for value in canon.get("display", ()):
+        # Corrupt display shape is unknown visibility, never
+        # visible-by-default (same rule as visibility above).
+        if not isinstance(value, str) or \
                 value.strip().lower() == "none":
             return True
-    if "opacity" in canon:
-        value = canon["opacity"]
+    for value in canon.get("opacity", ()):
         try:
             if isinstance(value, bool):
                 raise ValueError

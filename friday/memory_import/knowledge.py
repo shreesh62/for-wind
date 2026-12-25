@@ -39,10 +39,20 @@ def _safe_ts(value) -> float:
     return min(out, time.time() + 300.0)
 
 
+def _tombstone_key(kind: str, value: str) -> str:
+    # A tombstone must not itself retain the forgotten name
+    # in plaintext: store only its digest. Legacy plaintext
+    # keys are still honoured on read (checked alongside).
+    return kind + ":sha256:" + hashlib.sha256(
+        value.lower().encode("utf-8", "replace")).hexdigest()
+
+
 def _safe_field(value, cap: int = 500) -> str:
     # Redact before truncating identity/title fields: a
     # secret-shaped sender/title is stored nowhere raw.
-    text = value if isinstance(value, str) else str(value or "")
+    text = value if isinstance(value, str) else (
+        str(value) if isinstance(value, (bool, int, float))
+        else "")
     return redact(text[:200000])[:cap]
 
 
@@ -141,7 +151,12 @@ class PeopleKnowledge:
             if self._conn.execute(
                     "SELECT 1 FROM people_tombstones WHERE key IN (?,?)",
                     (f"chat:{platform}:{conv.title.lower()}",
-                     f"chat::{conv.title.lower()}")).fetchone():
+                     f"chat::{conv.title.lower()}")).fetchone() or self._conn.execute(
+                    "SELECT 1 FROM people_tombstones WHERE key IN (?,?)",
+                    (_tombstone_key(
+                        "chat", f"{platform}:{conv.title}"),
+                     _tombstone_key(
+                         "chat", f":{conv.title}"))).fetchone():
                 return {"status": "tombstoned", **counts,
                         "tombstoned": len(conv.messages)}
             chat_id = chat_row[0] if chat_row else uuid.uuid4().hex[:12]
@@ -157,7 +172,9 @@ class PeopleKnowledge:
                 # their messages are tombstoned from.
                 if self._conn.execute(
                         "SELECT 1 FROM people_tombstones WHERE key=?",
-                        (f"person:{name.lower()}",)).fetchone():
+                        (f"person:{name.lower()}",)).fetchone() or self._conn.execute(
+                        "SELECT 1 FROM people_tombstones WHERE key=?",
+                        (_tombstone_key("person", name),)).fetchone():
                     continue
                 self._person(name, platform)
             for msg in conv.messages:
@@ -165,7 +182,9 @@ class PeopleKnowledge:
                     continue
                 if self._conn.execute(
                         "SELECT 1 FROM people_tombstones WHERE key=?",
-                        (f"person:{msg.sender.lower()}",)).fetchone():
+                        (f"person:{msg.sender.lower()}",)).fetchone() or self._conn.execute(
+                        "SELECT 1 FROM people_tombstones WHERE key=?",
+                        (_tombstone_key("person", msg.sender),)).fetchone():
                     counts["tombstoned"] += 1
                     continue
                 # An empty provider id is not an identity: hashing
@@ -174,8 +193,12 @@ class PeopleKnowledge:
                 msg_key = msg.provider_msg_id or hashlib.sha256(
                     f"{msg.sender}|{msg.ts}|{msg.text}".encode(
                         "utf-8", "replace")).hexdigest()
+                # Conversation identity is part of evidence:
+                # two same-title chats reusing a provider
+                # message id are different evidence.
                 evidence = hashlib.sha256(
-                    f"{platform}|{safe_title}|{msg_key}"
+                    f"{platform}|{conv.provider_conv_id}|"
+                    f"{safe_title}|{msg_key}"
                     .encode()).hexdigest()
                 if conv.kind == "group":
                     audience = f"group:{safe_title}"
@@ -183,12 +206,27 @@ class PeopleKnowledge:
                 else:
                     others = [p for p in participants
                               if p != msg.sender]
-                    audience = _safe_field(
-                        others[0], cap=200) if others else safe_title
+                    if others:
+                        audience = _safe_field(others[0], cap=200)
+                    elif self.self_name and \
+                            msg.sender.lower() != \
+                            self.self_name.lower() and \
+                            safe_title.lower() == \
+                            msg.sender.lower():
+                        # DM titled with the other person and
+                        # only they spoke: the silent audience
+                        # is self, not the speaker themselves.
+                        audience = self.self_name
+                    else:
+                        audience = safe_title
                     if self._conn.execute(
                             "SELECT 1 FROM people_tombstones "
                             "WHERE key=?",
                             (f"person:{audience.lower()}",)
+                    ).fetchone() or self._conn.execute(
+                            "SELECT 1 FROM people_tombstones "
+                            "WHERE key=?",
+                            (_tombstone_key("person", audience),)
                     ).fetchone():
                         # A forgotten person must not be
                         # resurrected as the stored audience.
@@ -260,7 +298,9 @@ class PeopleKnowledge:
                "direction FROM told_whom "
                + (("WHERE " + " AND ".join(clauses) + " ")
                   if clauses else "")
-               + "ORDER BY ts LIMIT ?")
+               # Most recent first: a limit must keep the
+               # relevant recent evidence, not the oldest.
+               + "ORDER BY ts DESC LIMIT ?")
         with self._lock:
             rows = self._conn.execute(sql, (*params, limit)).fetchall()
         return [{"ts": ts, "speaker": speaker,
@@ -371,9 +411,12 @@ class PeopleKnowledge:
                     (person, safe_person, person, safe_person))
                 deleted += cur.rowcount
                 self._conn.execute(
+                    "DELETE FROM people_tombstones WHERE key=?",
+                    (f"person:{person.lower()}",))
+                self._conn.execute(
                     "INSERT OR IGNORE INTO people_tombstones VALUES "
-                    "(?,?,?)", (f"person:{person.lower()}", time.time(),
-                                "forget"))
+                    "(?,?,?)", (_tombstone_key("person", person),
+                                time.time(), "forget"))
                 self._conn.execute(
                     "DELETE FROM identities WHERE "
                     "lower(handle) IN (lower(?),lower(?))",
@@ -411,8 +454,9 @@ class PeopleKnowledge:
                 self._conn.execute(
                     "INSERT OR IGNORE INTO people_tombstones VALUES "
                     "(?,?,?)",
-                    (f"chat:{platform}:{chat_title.lower()}", time.time(),
-                     "forget"))
+                    (_tombstone_key(
+                        "chat", f"{platform}:{chat_title}"),
+                     time.time(), "forget"))
                 if platform:
                     self._conn.execute(
                         "DELETE FROM chats WHERE platform IN (?,?) "
@@ -442,7 +486,8 @@ class PeopleKnowledge:
                     self._conn.execute(
                         "INSERT OR IGNORE INTO people_tombstones "
                         "VALUES (?,?,?)",
-                        (f"chat:{platform}:{(title or '').lower()}",
+                        (_tombstone_key(
+                            "chat", f"{platform}:{title or ''}"),
                          time.time(), "forget"))
                 self._conn.execute(
                     "DELETE FROM chats WHERE platform IN (?,?)",

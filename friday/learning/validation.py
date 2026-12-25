@@ -23,27 +23,11 @@ data models in :mod:`friday.learning.models`. It MUST NOT import ``friday.memory
 
 from __future__ import annotations
 
-import math
 
-def _is_finite(value) -> bool:
-    """math.isfinite without OverflowError on huge ints."""
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import strict_number as _strict
 
 
 from friday.learning.models import Principle, ValidationResult, ValidationStatus
-
-
-def _strict(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        number = float(value)
-    except OverflowError:  # huge int is corrupt, not a crash
-        return None
-    return number if _is_finite(number) else None
 
 
 class LearningValidator:

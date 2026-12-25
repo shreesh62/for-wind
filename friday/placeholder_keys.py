@@ -121,7 +121,10 @@ def is_placeholder_key(value) -> bool:
             for seg in segments[1:]):
         return True
     for prefix in _PREFIXES:
-        if text.startswith(prefix):
+        # Provider prefixes pasted in another case ("SK-XXXX",
+        # "NVAPI-XXXX") are the same template; a case-sensitive
+        # check counted them as real configured keys.
+        if low.startswith(prefix.lower()):
             tail = text[len(prefix):]
             if _TEMPLATE_TAIL.match(tail):
                 return True
@@ -151,7 +154,24 @@ def is_placeholder_key(value) -> bool:
 
 
 def real_key_or_empty(value) -> str:
-    """The value if it is a real key, else "" (fail closed)."""
+    """The value if it is a real key, else "" (fail closed).
+
+    A pasted wrapper ("Bearer <key>", "api_key=<key>") is
+    presentation, judged by its inner value above; returning
+    the wrapper whole would ship "Bearer Bearer ..." as the
+    credential, so the inner value is what returns.
+    """
     if is_placeholder_key(value):
         return ""
-    return str(value).strip()
+    text = str(value).strip().strip("\"'`").strip()
+    for _ in range(3):
+        wrapper = re.match(
+            r"(?i)(?:bearer\s+|[a-z][a-z0-9_-]*\s*[:=]\s*)(.+)$",
+            text)
+        if not wrapper:
+            break
+        inner = wrapper.group(1).strip().strip("\"'`").strip()
+        if not inner or any(ch.isspace() for ch in inner):
+            break
+        text = inner
+    return text

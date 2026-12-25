@@ -34,15 +34,9 @@ application/site/window identity ever appears here (Axiom 15).
 
 from __future__ import annotations
 
-import math
 
 
-def _is_finite(value) -> bool:
-    """math.isfinite without OverflowError on huge ints."""
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import is_finite as _is_finite
 
 import hashlib
 import logging
@@ -132,13 +126,17 @@ class SkillEvolutionPipeline:
         """Subscribe to the maturation signals (no-op without a kernel)."""
         if kernel is None:
             return
+        if getattr(self, "_attached_kernel", None) is kernel:
+            return  # re-attach must not double-consume
+        self._attached_kernel = kernel
         self._kernel = kernel
         for topic, handler in (
                 ("learning.validated", self._on_validated),
                 ("reflection.skill", self._on_skill),
                 ("learning.rejected", self._on_rejected)):
             try:
-                kernel.subscribe(topic, handler)
+                if kernel.subscribe(topic, handler) is False:
+                    raise RuntimeError("subscribe refused")
             except Exception as exc:  # noqa: BLE001
                 self.last_error = (f"subscribe {topic} failed: "
                                    f"{exc_note(exc)}")
@@ -199,7 +197,7 @@ class SkillEvolutionPipeline:
                         or improvement in (float("inf"), float("-inf")) \
                         or not 0 < improvement <= 2.0:
                     return  # validated label with no improvement: skip
-            if self._is_duplicate_event(event):
+            if self._is_duplicate_event(event, "validated"):
                 return
             record = self._get_or_create(key)
             record.generalized = True
@@ -248,7 +246,7 @@ class SkillEvolutionPipeline:
                 self.last_error = evidence_error
                 logger.warning("skill_pipeline %s", evidence_error)
                 return
-            if self._is_duplicate_event(event):
+            if self._is_duplicate_event(event, "skill"):
                 return
             record = self._get_or_create(key)
             record.candidate_flag = True
@@ -269,7 +267,7 @@ class SkillEvolutionPipeline:
         try:
             payload = self._payload_of(event)
             key = self._key(payload)
-            if self._is_duplicate_event(event):
+            if self._is_duplicate_event(event, "rejected"):
                 return
             record = self._skills.get(key)
             if record is not None:
@@ -321,7 +319,10 @@ class SkillEvolutionPipeline:
                 logical_time=self._next_tick(),
                 payload=payload,
             )
-            self._kernel.publish_event(event)
+            delivered = self._kernel.publish_event(event)
+            if delivered is False:
+                self.last_error = f"emit {event_type} refused"
+                return False
             return True
         except Exception as exc:  # noqa: BLE001
             self.last_error = (f"emit {event_type} failed: "
@@ -369,13 +370,13 @@ class SkillEvolutionPipeline:
     # ------------------------------------------------------------------ #
     # Small pure helpers
     # ------------------------------------------------------------------ #
-    def _is_duplicate_event(self, event: Any) -> bool:
+    def _is_duplicate_event(self, event: Any, topic: str = "") -> bool:
         """Keyed duplicate delivery counted once (unkeyed legacy
         replay preserved)."""
         event_id = getattr(event, "id", None)
         if not isinstance(event_id, str) or not event_id:
             return False
-        key = hashlib.sha256(event_id.encode("utf-8")).hexdigest()
+        key = hashlib.sha256((topic + "\x00" + event_id).encode("utf-8")).hexdigest()
         seen = getattr(self, "_seen_events", None)
         if not isinstance(seen, OrderedDict):
             seen = OrderedDict()

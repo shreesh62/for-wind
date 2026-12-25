@@ -22,18 +22,49 @@ import sys
 from pathlib import Path
 from typing import List, Mapping, Optional, Sequence, Tuple
 
+import hashlib
 import math
 import re
+import threading
 import unicodedata
 
 from friday.overlay.geometry import Rect
 from friday.secrets_text import contains_secret, redact as _redact
 
 
+# draw_commands re-sanitises the same label every frame
+# (pill sizing + pill text); cache the redacted result by
+# input digest, never raw text, bounded.  A changed label
+# is a different digest and is always re-redacted.
+_DISPLAY_TEXT_CACHE: dict = {}
+_DISPLAY_TEXT_CACHE_LOCK = threading.Lock()
+
+
 def _display_text(value, limit=110):
     """Card text: secret-bearing wholesale-redacted, other
     secrets redacted, but ordinary long words keep wrapping
     (safe_text's opaque-token mask would eat them)."""
+    if isinstance(value, str) and len(value) <= 2000 and \
+            isinstance(limit, int) and \
+            not isinstance(limit, bool):
+        key = (hashlib.sha256(
+            value.encode("utf-8", "surrogatepass")).digest(),
+            limit)
+        with _DISPLAY_TEXT_CACHE_LOCK:
+            hit = _DISPLAY_TEXT_CACHE.get(key)
+        if hit is not None:
+            return hit
+        result = _display_text_compute(value, limit)
+        with _DISPLAY_TEXT_CACHE_LOCK:
+            if len(_DISPLAY_TEXT_CACHE) >= 128:
+                _DISPLAY_TEXT_CACHE.pop(
+                    next(iter(_DISPLAY_TEXT_CACHE)), None)
+            _DISPLAY_TEXT_CACHE[key] = result
+        return result
+    return _display_text_compute(value, limit)
+
+
+def _display_text_compute(value, limit=110):
     text = unicodedata.normalize("NFKC", value[:2000]) \
         if isinstance(value, str) else ""
     text = "".join(ch for ch in text
@@ -91,6 +122,21 @@ def _display_text(value, limit=110):
                   "[id]", text)
     text = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
                   "[address]", text)
+    text = re.sub(
+        r"\b(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\b",
+        "[address]", text)
+    # Labelled address/DOB without a colon is still PII.
+    text = re.sub(
+        r"\b(?P<label>(?:home|residential|postal|permanent|"
+        r"current|mailing|billing|shipping)?\s*address)\b"
+        r"\s+(?=\d)[^\n;]+",
+        lambda m: m.group("label") + ": [address]", text,
+        flags=re.IGNORECASE)
+    text = re.sub(
+        r"\bborn\s+(?:on\s+)?(?:\d{1,2}[/\-.]\d{1,2}"
+        r"[/\-.]\d{2,4}|\d{1,2}\s+(?:jan|feb|mar|apr|may|"
+        r"jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{4})",
+        "born [date]", text, flags=re.IGNORECASE)
     text = re.sub(r"\b(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b",
                   "[id]", text)
     text = re.sub(r"\$\{[^}]+\}(?:/\S*)?", "[path]", text)
@@ -193,11 +239,15 @@ def draw_commands(frame: dict, *, progress_card: Optional[dict] = None,
             box = Rect(bx, by,
                        min(box.right, bounds.right) - bx,
                        min(box.bottom, bounds.bottom) - by)
-        commands.append({
-            "op": "round_rect", "rect": box.to_dict(), "radius": 10,
-            "stroke": color, "stroke_width": 2.5,
-            "fill": color, "fill_opacity": 0.10 * opacity,
-            "opacity": 0.95 * opacity})
+            if box.w <= 0 or box.h <= 0:
+                box = None
+        if box is not None:
+            commands.append({
+                "op": "round_rect", "rect": box.to_dict(),
+                "radius": 10, "stroke": color,
+                "stroke_width": 2.5, "fill": color,
+                "fill_opacity": 0.10 * opacity,
+                "opacity": 0.95 * opacity})
     _trail = frame.get("trail")
     for point in list(_trail)[:32] \
             if isinstance(_trail, (list, tuple)) else []:
@@ -235,7 +285,8 @@ def draw_commands(frame: dict, *, progress_card: Optional[dict] = None,
         "glyph": frame.get("glyph")
         if frame.get("glyph") in ("arrow", "check", "cross",
                                   "hand", "scroll", "pencil",
-                                  "ibeam") else "arrow",
+                                  "ibeam", "hourglass", "key")
+        else "arrow",
         "opacity": opacity})
     # Numbered candidate badges (disambiguation choices).
     _badges = frame.get("badges")
@@ -290,7 +341,8 @@ def draw_commands(frame: dict, *, progress_card: Optional[dict] = None,
             "glyph": frame.get("glyph")
             if frame.get("glyph") in ("arrow", "check", "cross",
                                       "hand", "scroll", "pencil",
-                                      "ibeam") else "arrow",
+                                      "ibeam", "hourglass", "key")
+            else "arrow",
             "color": color, "opacity": opacity})
     return commands
 
@@ -391,6 +443,8 @@ def progress_card_commands(card: dict,
     font metrics instead of trusting the estimate here."""
     margin = 18.0
     width = 360.0
+    if bounds is not None and (bounds.w <= 0 or bounds.h <= 0):
+        bounds = None
     if bounds is not None:
         width = min(width, max(120.0, bounds.w - 2 * margin))
         width = min(width, bounds.w) if bounds.w > 0 else width
@@ -570,10 +624,10 @@ def _state_words(state: str) -> str:
 
 
 def _elapsed_words(seconds: float) -> str:
-    seconds = max(0.0, min(7 * 86400.0, seconds)) \
-        if _finite(seconds) is not None else 0.0
+    seconds = int(max(0.0, min(7 * 86400.0, seconds))) \
+        if _finite(seconds) is not None else 0
     if seconds < 60:
-        return f"{seconds:.0f}s"
+        return f"{seconds}s"
     if seconds < 3600:
         return f"{int(seconds // 60)}m {int(seconds % 60):02d}s"
     return f"{int(seconds // 3600)}h {int(seconds % 3600 // 60):02d}m"
@@ -614,6 +668,12 @@ def _truncate_to_width(text: str, max_width: float, size: float,
     length stays within ``max_chars``; ellipsis marks the cut
     and is itself budgeted."""
     text = str(text or "")
+    if isinstance(max_chars, bool) or not isinstance(
+            max_chars, int) or max_chars <= 0:
+        return ""
+    if not isinstance(max_width, (int, float)) or \
+            isinstance(max_width, bool) or max_width <= 0:
+        return ""
     if len(text) <= max_chars and \
             estimate_text_width(text, size) <= max_width:
         return text
@@ -819,5 +879,20 @@ def _draw_glyph(draw, x, y, glyph, color):
         draw.line([(x, y - 7), (x, y + 7)], fill=color, width=3)
         draw.line([(x - 4, y - 7), (x + 4, y - 7)], fill=color, width=2)
         draw.line([(x - 4, y + 7), (x + 4, y + 7)], fill=color, width=2)
+    elif glyph == "hourglass":
+        draw.line([(x - 5, y - 7), (x + 5, y - 7)], fill=color, width=2)
+        draw.line([(x - 5, y + 7), (x + 5, y + 7)], fill=color, width=2)
+        draw.line([(x - 5, y - 7), (x + 5, y + 7)], fill=color, width=2)
+        draw.line([(x + 5, y - 7), (x - 5, y + 7)], fill=color, width=2)
+    elif glyph == "key":
+        draw.ellipse([x - 7, y - 4, x - 1, y + 2], outline=color,
+                     width=2)
+        draw.line([(x - 1, y - 1), (x + 7, y - 1)], fill=color, width=3)
+        draw.line([(x + 4, y - 1), (x + 4, y + 3)], fill=color, width=2)
+        draw.line([(x + 7, y - 1), (x + 7, y + 3)], fill=color, width=2)
+    elif glyph == "arrow":
+        draw.polygon([(x - 4, y - 7), (x + 6, y + 2), (x + 1, y + 2),
+                      (x + 3, y + 7), (x, y + 7), (x - 2, y + 2),
+                      (x - 4, y + 5)], fill=color)
     else:
         draw.ellipse([x - 4, y - 4, x + 4, y + 4], fill=color)

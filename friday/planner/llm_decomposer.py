@@ -9,6 +9,13 @@ Just: Goal → LLM reasoning → Capability requirements → Tool selection.
 
 The same decomposition handles ANY goal because the LLM reasons about
 requirements, not templates.
+
+Wiring truth (fix98 audit): this serves the legacy Level 2-3
+Operator lane only (friday.operator.Operator via bridge/kernel
+execution, through OperatorPlanner). The main panel lane is
+friday.brain.planner.GoalPlanner + the human operator; nothing
+there imports this module. It is live code on that legacy lane,
+not dead code, and not the primary planner.
 """
 
 from __future__ import annotations
@@ -59,10 +66,14 @@ class DecomposedStep:
     depends_on_previous: bool = True
 
     def __post_init__(self):
+        from friday.planner._constraints import redacted_bounded
         for attr, cap in (("capability", 60), ("target", 2000),
                           ("description", 2000)):
             value = getattr(self, attr)
-            setattr(self, attr, value[:cap]
+            # Redact before bounding: a directly-built step
+            # must not carry a labelled secret into logs/plan
+            # evidence (parsed steps already drop secrets).
+            setattr(self, attr, redacted_bounded(value, cap)
                     if isinstance(value, str) else "")
         # Only exact False drops the dependency; corrupt values
         # keep the safe ordering instead of running ahead.
@@ -294,7 +305,16 @@ class LLMDecomposer:
             end = text.rfind("]") + 1
             if start < 0 or end <= start:
                 return []
-            data = json.loads(text[start:end])
+            def _no_dupes(pairs):
+                obj = {}
+                for k, v in pairs:
+                    if k in obj:
+                        raise ValueError(
+                            "duplicate key in model output")
+                    obj[k] = v
+                return obj
+            data = json.loads(text[start:end],
+                              object_pairs_hook=_no_dupes)
             if not isinstance(data, list):
                 return []
             steps = []
@@ -363,6 +383,10 @@ class LLMDecomposer:
                     description=description.strip()))
             return steps
         except (json.JSONDecodeError, ValueError):
+            # Bracketed but unparseable (trailing junk,
+            # duplicate keys): the plan is unknown, not
+            # an honestly-empty decomposition.
+            self._parse_truncated = True
             return []
 
     def _fallback_decompose(self, goal: str) -> DecompositionResult:
@@ -390,7 +414,7 @@ class LLMDecomposer:
                     description="Verify goal progress")],
                 reasoning="Fallback decomposition (LLM unavailable); "
                           "goal needs model decomposition, not search",
-                from_llm=False)
+                from_llm=False, incomplete=True)
         query = extract_search_query(positive) or "goal"
         return DecompositionResult(
             goal=goal,
@@ -407,5 +431,5 @@ class LLMDecomposer:
                     description="Verify goal progress"),
             ],
             reasoning="Fallback decomposition (LLM unavailable)",
-            from_llm=False,
+            from_llm=False, incomplete=True,
         )

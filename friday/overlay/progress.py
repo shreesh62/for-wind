@@ -146,7 +146,13 @@ class TaskView:
                 s.status in ("done", "skipped")
                 for s in self.steps):
             return 1.0
-        return round(self.steps_done() / len(self.steps), 4)
+        # All steps landed is not a finished task until the
+        # task itself is verified done: never 1.0 (100%)
+        # while running/verifying/unverified/error/killed.
+        done = self.steps_done()
+        if done == len(self.steps):
+            return 0.99
+        return round(done / len(self.steps), 4)
 
     def to_dict(self, now: Optional[float] = None) -> dict:
         now = time.time() if now is None else now
@@ -158,6 +164,7 @@ class TaskView:
         step_dicts = []
         completed = []
         done_count = 0
+        verified_count = 0
         current = None
         nxt = None
         cur = self.current_step if isinstance(
@@ -169,19 +176,30 @@ class TaskView:
             step_dicts.append(d)
             if step.status in ("done", "skipped"):
                 done_count += 1
+                if step.status == "done":
+                    verified_count += 1
                 completed.append(d)
             elif step.status == "failed":
                 completed.append(d)
-            if cur is not None:
-                if i == cur:
-                    current = d
-                elif i > cur and nxt is None \
-                        and step.status == "pending":
-                    nxt = d
+            if cur is not None and i == cur:
+                # The pointed-at step is current even after it
+                # fails: the card must name what just failed.
+                current = d
+            elif nxt is None and step.status == "pending" \
+                    and (cur is None or i > cur):
+                # Before any step starts (or after a re-plan
+                # replaced the current step) the first pending
+                # step IS the next step; showing none hid the
+                # declared plan's head.
+                nxt = d
         if not self.steps_total_known or not self.steps:
             fraction = None
         elif self.state == "done" and done_count == len(self.steps):
             fraction = 1.0
+        elif done_count == len(self.steps):
+            # Steps complete != task verified done (see
+            # fraction()): cap below 100%.
+            fraction = 0.99
         else:
             fraction = round(done_count / len(self.steps), 4)
         return {
@@ -190,6 +208,8 @@ class TaskView:
             "state": self.state, "detail": self.detail,
             "steps": step_dicts,
             "steps_done": done_count,
+            # Skipped steps are complete, not verified.
+            "steps_verified": verified_count,
             "steps_total": len(self.steps)
             if self.steps_total_known else None,
             "fraction": fraction,
@@ -210,11 +230,19 @@ class TaskView:
             "cursor": self.cursor,
             "can_cancel": not self.terminal
             and not self.cancel_requested,
+            # Affordances mirror the request_* guards exactly:
+            # a card must never offer pause/resume that the
+            # tracker will refuse (cancelled, terminal, or
+            # already pause-requested work).
             "can_pause": self.state in (
                 "running", "verifying", "retrying", "repairing",
-                "planning", "queued"),
-            "can_resume": self.state == "paused"
-            or self.pause_requested,
+                "planning", "queued")
+            and not self.cancel_requested
+            and not self.pause_requested,
+            "can_resume": not self.terminal
+            and not self.cancel_requested
+            and (self.state == "paused"
+                 or self.pause_requested),
             "last_seq": self.last_seq,
         }
 
@@ -302,6 +330,17 @@ class ProgressTracker:
             self._listeners.append(fn)
             return True
 
+    def remove_listener(self, fn) -> bool:
+        """Unregister a listener (SSE stream teardown). False
+        when it was not registered; never raises on corrupt
+        input, so a finally-block can call it blindly."""
+        with self._lock:
+            before = len(self._listeners)
+            self._listeners = [
+                existing for existing in self._listeners
+                if existing is not fn]
+            return len(self._listeners) != before
+
     @contextlib.contextmanager
     def _guard(self):
         """State lock + ordered listener dispatch after release.
@@ -388,6 +427,18 @@ class ProgressTracker:
             task.finished_at = self._now()
         return True
 
+    @staticmethod
+    def _parked(task: TaskView) -> bool:
+        """Parked on a human/pause/cancel: stale executor
+        events (a late step_started, note, mark_paused from
+        a previous pause cycle) must not un-park the card.
+        Only the resolving action does: approval_decided,
+        request_resume, request_cancel, task_error/done
+        confirmation, or a terminal transition."""
+        return task.state in (
+            "paused", "waiting_approval", "blocked",
+            "cancelling") or task.cancel_requested is True
+
     def _prune_finished_locked(self) -> None:
         finished = [tid for tid in self._order
                     if self._tasks[tid].terminal]
@@ -448,8 +499,11 @@ class ProgressTracker:
                 lane=lane if lane in LANES else "foreground",
                 agent=safe_text(agent, limit=32) or "JARVIS",
                 kind=safe_text(kind, limit=24) or "operator",
-                # Creation cannot fabricate a terminal outcome.
-                state=state if state in ACTIVE_STATES else "queued",
+                # Creation cannot fabricate a terminal outcome,
+                # nor a cancelling state nobody requested and
+                # no executor will ever confirm (wedged active).
+                state=state if state in ACTIVE_STATES
+                and state != "cancelling" else "queued",
                 created_at=self._now())
             if task.state not in ("queued", "waiting_approval"):
                 task.started_at = task.created_at
@@ -469,7 +523,7 @@ class ProgressTracker:
     def task_started(self, task_id: str, *, detail: str = "") -> None:
         with self._guard():
             task = self._task(task_id)
-            if not task or task.terminal:
+            if not task or task.terminal or self._parked(task):
                 return
             clean_detail = safe_text(detail) if detail else ""
             if task.started_at is not None and \
@@ -479,7 +533,8 @@ class ProgressTracker:
                 return  # idempotent re-start: no event churn
             if task.started_at is None:
                 task.started_at = self._now()
-            self._set_state(task, "running")
+            if task.pause_requested is not True:
+                self._set_state(task, "running")
             if clean_detail:
                 task.detail = clean_detail
             self._refresh_queue_positions_locked()
@@ -530,11 +585,27 @@ class ProgressTracker:
                 old.status in ("done", "failed", "skipped")
                 and old.index >= len(views)
                 for old in task.steps)
+            if task.cancel_requested is True:
+                return
+            # A re-plan replacing the in-flight step: that
+            # step is pending new work, not current, and the
+            # detail naming the old step is stale evidence.
+            if isinstance(task.current_step, int) and \
+                    not isinstance(task.current_step, bool) and \
+                    0 <= task.current_step < len(views) and \
+                    views[task.current_step].status != "current":
+                _old_label = task.steps[task.current_step].label \
+                    if task.current_step < len(task.steps) \
+                    else ""
+                if task.detail == _old_label:
+                    task.detail = ""
+                task.current_step = None
             task.steps = views
             task.steps_total_known = (
                 total_known is True and bool(views)
                 and not truncated and not _dropped)
-            if task.state in ("queued", "planning"):
+            if task.state in ("queued", "planning") and \
+                    task.pause_requested is not True:
                 self._set_state(task, "running")
                 if task.started_at is None:
                     task.started_at = self._now()
@@ -550,7 +621,7 @@ class ProgressTracker:
                      attempt: int = 1) -> None:
         with self._guard():
             task = self._task(task_id)
-            if not task or task.terminal:
+            if not task or task.terminal or self._parked(task):
                 return
             # MAX_STEPS is the memory bound plan_ready already
             # enforces; a sparse index must not materialise
@@ -579,10 +650,17 @@ class ProgressTracker:
                 return  # landed/skipped work is not restarted
             if action:
                 step.action = safe_text(action, limit=32)
-            step.label = safe_text(
-                label or step_label(action or step.action, target,
-                                    typed_chars=typed_chars),
-                limit=90)
+            # No new label/target/action: the planned label
+            # ("Clicking x") is the evidence; recomputing
+            # from empty args degraded it to bare
+            # "Clicking", losing WHAT the step acts on.
+            if label or target or action or \
+                    step.label in ("", "Working"):
+                step.label = safe_text(
+                    label or step_label(
+                        action or step.action, target,
+                        typed_chars=typed_chars),
+                    limit=90)
             step.status = "current"
             step.attempts = max(step.attempts, attempt)
             if step.started_at is None or attempt > 1:
@@ -678,6 +756,8 @@ class ProgressTracker:
                     task.detail == "Checking it worked" and \
                     task.current_step == index:
                 return
+            if self._parked(task):
+                return
             self._set_state(task, "verifying")
             task.detail = "Checking it worked"
             self._emit_locked("step_verifying", task,
@@ -707,7 +787,8 @@ class ProgressTracker:
                 step.finished_at = self._now()
             if task.evidence == "" and evidence:
                 task.evidence = label
-            self._set_state(task, "running")
+            if not self._parked(task):
+                self._set_state(task, "running")
             self._emit_locked("step_done", task, {
                 "index": index,
                 "evidence": label,
@@ -742,7 +823,8 @@ class ProgressTracker:
                     step.finished_at = self._now()
             state = "repairing" if repairing else \
                 "retrying" if will_retry else "running"
-            self._set_state(task, state)
+            if not self._parked(task):
+                self._set_state(task, state)
             task.detail = ("Fixing that and trying another way"
                            if repairing else
                            "Trying again" if will_retry else label)
@@ -770,7 +852,8 @@ class ProgressTracker:
                 step.status = "skipped"
                 step.evidence = label
                 step.finished_at = self._now()
-            self._set_state(task, "running")
+            if not self._parked(task):
+                self._set_state(task, "running")
             self._emit_locked("step_failed", task, {
                 "index": index, "skipped": True,
                 "evidence": label})
@@ -780,7 +863,9 @@ class ProgressTracker:
                          detail: str = "") -> None:
         with self._guard():
             task = self._task(task_id)
-            if not task or task.terminal:
+            if not task or task.terminal or (
+                    self._parked(task)
+                    and task.state != "waiting_approval"):
                 return
             clean_detail = safe_text(detail) or \
                 "Waiting for your approval"
@@ -807,7 +892,16 @@ class ProgressTracker:
                 return
             approved = approved is True
             task.approval_id = ""
-            self._set_state(task, "running" if approved else "denied")
+            # The waiting detail must not survive the decision:
+            # a denied card still saying "Waiting for your
+            # approval" contradicts its terminal state.
+            task.detail = "" if approved else "Approval denied"
+            # Approved into a pending pause parks paused, not
+            # running-with-a-pause-flag.
+            self._set_state(
+                task, "paused" if approved and
+                task.pause_requested is True else
+                "running" if approved else "denied")
             if approved and task.started_at is None:
                 task.started_at = self._now()
             self._emit_locked("approval_decided", task,
@@ -818,7 +912,9 @@ class ProgressTracker:
     def blocked(self, task_id: str, *, detail: str) -> None:
         with self._guard():
             task = self._task(task_id)
-            if not task or task.terminal:
+            if not task or task.terminal or (
+                    self._parked(task)
+                    and task.state != "blocked"):
                 return
             clean_detail = safe_text(detail)
             if task.state == "blocked" and \
@@ -833,7 +929,7 @@ class ProgressTracker:
              state: str = "") -> None:
         with self._guard():
             task = self._task(task_id)
-            if not task or task.terminal:
+            if not task or task.terminal or self._parked(task):
                 return
             clean_detail = safe_text(detail)
             # "queued" is a real parked state (behind another
@@ -887,7 +983,13 @@ class ProgressTracker:
                         step.status = "failed"
                         step.finished_at = self._now()
                 task.current_step = None
-                task.error = "cancelled before it ran"
+                # A paused/blocked task DID run: claiming
+                # "cancelled before it ran" rewrites its
+                # history.  Only a never-started task gets
+                # that detail.
+                task.error = ("cancelled before it ran"
+                              if task.started_at is None
+                              else "cancelled")
                 task.detail = task.error
                 self._set_state(task, "killed")
                 self._emit_locked("task_killed", task,
@@ -903,7 +1005,13 @@ class ProgressTracker:
         with self._guard():
             task = self._task(task_id)
             if not task or task.terminal \
-                    or task.cancel_requested is True:
+                    or task.cancel_requested is True \
+                    or task.state not in (
+                        "running", "verifying", "retrying",
+                        "repairing", "planning", "queued"):
+                # Mirror can_pause exactly: waiting/blocked/
+                # paused/cancelling cards offer no pause, and
+                # the API must not accept one either.
                 return False
             if task.pause_requested is True:
                 return True
@@ -922,7 +1030,12 @@ class ProgressTracker:
                 return False
             task.pause_requested = False
             if task.state == "paused":
-                self._set_state(task, "running")
+                # A queued task held by pause never started:
+                # resume re-queues it, never fabricates
+                # running.
+                self._set_state(
+                    task, "queued" if task.started_at is None
+                    else "running")
             task.detail = "Resuming"
             self._emit_locked("resumed", task, {})
             return True
@@ -932,6 +1045,20 @@ class ProgressTracker:
         with self._guard():
             task = self._task(task_id)
             if not task or task.terminal:
+                return
+            if task.cancel_requested is True:
+                # A stale pause confirmation racing a cancel
+                # must not overwrite "cancelling" with
+                # "paused": resume refuses cancelled work and
+                # a second cancel is a no-op, so the card
+                # would wedge non-terminal forever.
+                return
+            if task.pause_requested is not True or \
+                    task.state in ("waiting_approval",
+                                   "blocked", "cancelling"):
+                # Stale confirmation (after resume, or racing
+                # an approval/block park): pausing here would
+                # steal the park and let resume bypass it.
                 return
             # Pause loops poll every ~50ms and confirm each
             # pass; only the transition is an event, otherwise
@@ -960,10 +1087,15 @@ class ProgressTracker:
             if not task or task.terminal:
                 return
             if task.state in ("waiting_approval", "blocked",
-                              "paused", "cancelling") or \
+                              "paused") or \
                     task.pause_requested is True:
-                # Parked on a human / pause / cancel: a done
-                # claim cannot bypass that gate.
+                # Parked on a human / pause: a done claim
+                # cannot bypass that gate.  "cancelling" is
+                # NOT parked: the executor finishing its
+                # current step and reporting done is exactly
+                # how a cancel-while-running terminalises
+                # (as killed, below) -- returning here wedged
+                # the card non-terminal forever.
                 return
             if task.cancel_requested is True or any(
                     step.status == "failed" for step in task.steps):
@@ -1017,7 +1149,15 @@ class ProgressTracker:
                 return
             if state not in ("error", "denied", "killed"):
                 state = "error"
-            task.error = safe_text(error)
+            if task.cancel_requested is True:
+                # Same race as cancel-then-done: the user
+                # cancelled, so the terminal state is
+                # killed whatever the executor reports
+                # last -- never a plain error that reads
+                # as if nobody cancelled it.
+                state = "killed"
+            task.error = safe_text(error) or (
+                "cancelled" if state == "killed" else "")
             task.detail = task.error
             if isinstance(task.current_step, int) and \
                     not isinstance(task.current_step, bool) and \
@@ -1050,13 +1190,33 @@ class ProgressTracker:
             events = [e.to_dict()
                       for e in self._events[start:start + limit]]
             oldest = self._events[0].seq if self._events else 0
+            latest = self._events[-1].seq if self._events else 0
             return {"schema": SCHEMA, "events": events,
-                    "latest_seq": self._events[-1].seq
-                    if self._events else 0,
+                    "latest_seq": latest,
+                    # Partial page truth: more events are
+                    # pending past this page, and next_since
+                    # is the exact resume cursor (never jump
+                    # straight to latest_seq past unseen seqs).
+                    "has_more": start + len(events)
+                    < len(self._events),
+                    "next_since": events[-1]["seq"]
+                    if events else since_seq,
                     # True when the caller fell behind the ring
                     # buffer and must take a fresh snapshot.
-                    "gap": bool(since_seq and oldest
-                                and since_seq < oldest - 1)}
+                    # Also true when since is AHEAD of latest:
+                    # a daemon restart resets seq, and a client
+                    # holding a pre-restart cursor would
+                    # otherwise be starved of every live event
+                    # until the new seq caught up to it.
+                    "gap": bool(
+                        (since_seq and (
+                            (oldest and since_seq < oldest - 1)
+                            or since_seq > latest))
+                        # A zero-limit page delivers nothing
+                        # while events are pending: gap, or a
+                        # client could jump its cursor to
+                        # latest_seq past unseen events.
+                        or (not events and latest > since_seq))}
 
     def snapshot(self, *, include_finished: int = 8) -> dict:
         with self._guard():
@@ -1092,13 +1252,25 @@ class ProgressTracker:
                 "waiting_approval": sum(
                     1 for t in active
                     if t.state == "waiting_approval"),
+                # Exact totals beside the capped page, so a
+                # "showing X of Y" note never understates
+                # finished history the snapshot trimmed.
+                "total": len(tasks),
+                "finished_total": len(finished),
+                "returned": len(shown),
+                "truncated": len(shown) < len(tasks),
                 "latest_seq": self._events[-1].seq
                 if self._events else 0,
                 "orb_state": self.orb_state_locked(),
             }
 
     def orb_state_locked(self) -> str:
-        waiting = acting = blocked = False
+        """Orb truth from task states. Queued work is not idle
+        and a confirmed-paused task is not idle either: priority
+        waiting/blocked > acting > paused > queued > idle.
+        A pause that is only requested still reads acting until
+        the executor confirms it (mark_paused)."""
+        waiting = acting = blocked = paused = queued = False
         all_background = True
         any_active = False
         for tid in self._order:
@@ -1116,13 +1288,20 @@ class ProgressTracker:
                 acting = True
             elif task.state == "blocked":
                 blocked = True
-        if waiting:
+            elif task.state == "paused":
+                paused = True
+            elif task.state == "queued":
+                queued = True
+        if waiting or blocked:
             return "waiting"
         if acting:
             return "background_busy" if any_active \
                 and all_background else "acting"
-        if blocked:
-            return "waiting"
+        if paused:
+            return "paused"
+        if queued:
+            return "background_busy" if any_active \
+                and all_background else "thinking"
         return "idle"
 
     # ------------------------------------------------- restart / restore
@@ -1267,6 +1446,37 @@ class ProgressTracker:
                     task.detail = ("Interrupted by a restart; "
                                    "not completed")
                     task.finished_at = self._now()
+                elif task.state == "waiting_approval" \
+                        and not task.approval_id \
+                        and not task.cancel_requested:
+                    # Waiting on an approval that does not
+                    # exist can never be decided: interrupted,
+                    # not a waiting card (and orb) forever.
+                    task.state = "interrupted"
+                    task.detail = (
+                        "Approval record missing after "
+                        "restart; not completed and not run "
+                        "automatically")
+                    task.finished_at = self._now()
+                elif task.cancel_requested and task.state in (
+                        "queued", "waiting_approval"):
+                    # Cancel was already requested before the
+                    # restart and no executor survives to
+                    # confirm it: request_cancel would no-op
+                    # (already requested) and every affordance
+                    # reads False, wedging the card active
+                    # forever. The user's cancel is the
+                    # terminal truth.
+                    task.state = "killed"
+                    task.error = "cancelled"
+                    task.detail = "cancelled"
+                    task.finished_at = self._now()
+                if task.terminal:
+                    # A terminal card carrying live pause/
+                    # cancel requests contradicts itself in
+                    # every export and affordance read.
+                    task.pause_requested = False
+                    task.cancel_requested = False
                 self._tasks[tid] = task
                 self._order.append(tid)
                 restored += 1

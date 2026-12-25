@@ -12,8 +12,6 @@ from __future__ import annotations
 
 from enum import Enum
 
-from friday.planner.goal_parser import Goal
-
 
 class TaskStatus(str, Enum):
     """Execution status of a task step."""

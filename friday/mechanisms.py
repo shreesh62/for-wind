@@ -16,6 +16,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -42,10 +43,22 @@ class ObserveCache:
 
     MAX_ENTRIES = 128
     MAX_STEPS = 1000
+    # Count alone is not a bound: 1000 steps each carrying a
+    # megabyte of text is a gigabyte cache. Total step payload
+    # (bounded walk, no serialisation of untrusted objects)
+    # and nesting are capped too.
+    MAX_STEP_BYTES = 262144
+    MAX_STEP_NODES = 10000
+    MAX_STEP_DEPTH = 32
 
     def __init__(self) -> None:
         self._cache: Dict[str, ObservedRoutine] = {}
         self._lock = threading.Lock()
+        # Goals with a replay in flight: a second concurrent
+        # replay of the same routine must not execute the same
+        # steps twice (duplicate side effects) or spend the
+        # self-heal budget twice.
+        self._inflight: set = set()
 
     @staticmethod
     def fingerprint(snapshot_text: str) -> str:
@@ -71,6 +84,42 @@ class ObserveCache:
                 key.encode()).hexdigest()[:31]
         return key
 
+    @classmethod
+    def _steps_within_bounds(cls, steps) -> bool:
+        """Bounded payload walk: total string/bytes/key size,
+        node count and depth. Cycles and absurd nesting are
+        refused, never recursed into."""
+        total = 0
+        nodes = 0
+        stack = [(step, 0) for step in steps]
+        seen = set()
+        while stack:
+            value, depth = stack.pop()
+            nodes += 1
+            if nodes > cls.MAX_STEP_NODES \
+                    or depth > cls.MAX_STEP_DEPTH:
+                return False
+            if isinstance(value, (str, bytes, bytearray)):
+                total += len(value)
+                if total > cls.MAX_STEP_BYTES:
+                    return False
+            elif isinstance(value, dict):
+                if id(value) in seen:
+                    return False
+                seen.add(id(value))
+                for key, item in value.items():
+                    if isinstance(key, (str, bytes)):
+                        total += len(key)
+                        if total > cls.MAX_STEP_BYTES:
+                            return False
+                    stack.append((item, depth + 1))
+            elif isinstance(value, (list, tuple, set, frozenset)):
+                if id(value) in seen:
+                    return False
+                seen.add(id(value))
+                stack.extend((item, depth + 1) for item in value)
+        return True
+
     def observe(self, goal: str, snapshot_text: str,
                 steps: List[dict]) -> ObservedRoutine:
         goal_key = self._goal_key(goal)
@@ -82,6 +131,7 @@ class ObserveCache:
                        if isinstance(step, dict)] \
             if len(raw_steps) <= self.MAX_STEPS and all(
                 isinstance(step, dict) for step in raw_steps) \
+            and self._steps_within_bounds(raw_steps) \
             else []
         if not goal_key or not clean_steps or not isinstance(
                 snapshot_text, str) or not snapshot_text.strip():
@@ -93,6 +143,12 @@ class ObserveCache:
         routine = ObservedRoutine(
             goal_key, self.fingerprint(snapshot_text), clean_steps)
         with self._lock:
+            if goal_key in self._inflight:
+                # Replacing the routine mid-replay orphans the
+                # running execution (its heal/success writes
+                # land on a routine no longer cached). Refuse
+                # to cache; caller re-observes after replay.
+                return ObservedRoutine(goal_key, "", [])
             # LRU bound: one entry per distinct goal forever
             # is unbounded growth in a long-lived daemon.
             self._cache.pop(routine.goal_key, None)
@@ -124,7 +180,11 @@ class ObserveCache:
                 "-", "_").replace(" ", "_") in (
                 "failed", "failure", "error", "timeout", "timed_out",
                 "partial", "unknown", "incomplete", "blocked",
-                "denied", "cancelled", "canceled")
+                "denied", "cancelled", "canceled", "missing",
+                "offline", "not_found", "stale", "expired",
+                "invalid", "crashed", "gone", "absent",
+                "unreachable", "disconnected", "forbidden",
+                "unauthorized", "corrupt", "broken")
                for key in ("status", "state", "result", "outcome")):
             return False
         return not result.get("error") and \
@@ -166,57 +226,98 @@ class ObserveCache:
             routine = self._cache.pop(key, None)
             if routine is not None:
                 self._cache[key] = routine  # LRU touch
-        if routine is None or not key or not isinstance(
-                snapshot_text, str) or not snapshot_text.strip() \
-                or not routine.steps:
-            return {"status": "cache_miss", "ok": False,
-                    "detail": "observe first; nothing cached"}
-        if self.fingerprint(snapshot_text) == \
-                routine.snapshot_fingerprint:
-            result = self._execute(execute, routine.steps)
-            if self._result_ok(result):
+            if routine is None or not key or not isinstance(
+                    snapshot_text, str) \
+                    or not snapshot_text.strip() \
+                    or not routine.steps:
+                return {"status": "cache_miss", "ok": False,
+                        "detail": "observe first; nothing cached"}
+            if key in self._inflight:
+                # Same routine already executing: running it
+                # again duplicates side effects. Honest refusal,
+                # never a queued second execution.
+                return {"status": "replay_in_progress",
+                        "ok": False,
+                        "detail": "replay already in progress "
+                                  "for this goal; not executed "
+                                  "twice"}
+            self._inflight.add(key)
+            # Snapshot under the lock: heal/success bookkeeping
+            # below mutates only through the lock, and the
+            # executor never sees the cached objects.
+            fingerprint = routine.snapshot_fingerprint
+            steps_snapshot = copy.deepcopy(routine.steps)
+        try:
+            return self._replay_claimed(
+                key, routine, fingerprint, steps_snapshot,
+                snapshot_text, execute=execute,
+                reobserve=reobserve)
+        finally:
+            with self._lock:
+                self._inflight.discard(key)
+
+    def _note_success(self, routine) -> None:
+        with self._lock:
+            if self._cache.get(routine.goal_key) is routine:
                 routine.successes = routine.successes + 1 \
                     if isinstance(routine.successes, int) \
                     and not isinstance(routine.successes, bool) \
                     and routine.successes >= 0 else 1
+
+    def _replay_claimed(self, key, routine, fingerprint,
+                        steps_snapshot, snapshot_text, *,
+                        execute, reobserve) -> dict:
+        if self.fingerprint(snapshot_text) == fingerprint:
+            result = self._execute(execute, steps_snapshot)
+            if self._result_ok(result):
+                self._note_success(routine)
             # Executor cannot relabel a replay as done/verified,
             # and its payload text is redacted before returning.
-            return {**self._safe_result(result), "status": "replayed",
+            return {**self._safe_result(result),
+                    "status": "replayed",
                     "ok": self._result_ok(result)}
-        heals = routine.self_heals if isinstance(
-            routine.self_heals, int) \
-            and not isinstance(routine.self_heals, bool) \
-            and routine.self_heals >= 0 else 1
-        routine.self_heals = heals
-        if heals >= 1 or reobserve is None:
-            return {"status": "stale", "ok": False,
-                    "detail": "snapshot changed and self-heal "
-                              "budget (once) is spent; re-observe "
-                              "with approval"}
-        routine.self_heals += 1
+        # Claim the single self-heal atomically before any
+        # re-observe work, so concurrent stale replays cannot
+        # each spend it.
+        with self._lock:
+            heals = routine.self_heals if isinstance(
+                routine.self_heals, int) \
+                and not isinstance(routine.self_heals, bool) \
+                and routine.self_heals >= 0 else 1
+            if heals >= 1 or reobserve is None:
+                routine.self_heals = heals
+                return {"status": "stale", "ok": False,
+                        "detail": "snapshot changed and "
+                                  "self-heal budget (once) is "
+                                  "spent; re-observe with "
+                                  "approval"}
+            routine.self_heals = heals + 1
         try:
             fresh_snapshot, fresh_steps = reobserve()
         except Exception as exc:  # noqa: BLE001
             return {"status": "stale", "ok": False,
-                    "detail": f"re-observe failed: {type(exc).__name__}"}
-        routine.snapshot_fingerprint = self.fingerprint(
-            fresh_snapshot)
+                    "detail": f"re-observe failed: "
+                              f"{type(exc).__name__}"}
         _fresh = list(fresh_steps) if isinstance(
             fresh_steps, (list, tuple)) else []
-        routine.steps = [copy.deepcopy(step) for step in _fresh] \
+        clean = [copy.deepcopy(step) for step in _fresh] \
             if len(_fresh) <= self.MAX_STEPS and all(
                 isinstance(step, dict) for step in _fresh) \
-            else []
-        if not routine.steps or not isinstance(
-                fresh_snapshot, str) or not fresh_snapshot.strip():
+            and self._steps_within_bounds(_fresh) else []
+        if not clean or not isinstance(
+                fresh_snapshot, str) \
+                or not fresh_snapshot.strip():
             return {"status": "stale", "ok": False,
-                    "detail": "re-observe produced no usable routine"}
-        result = self._execute(execute, routine.steps)
+                    "detail": "re-observe produced no usable "
+                              "routine"}
+        with self._lock:
+            if self._cache.get(key) is routine:
+                routine.snapshot_fingerprint = \
+                    self.fingerprint(fresh_snapshot)
+                routine.steps = copy.deepcopy(clean)
+        result = self._execute(execute, clean)
         if self._result_ok(result):
-            routine.successes = routine.successes + 1 \
-                if isinstance(routine.successes, int) \
-                and not isinstance(routine.successes, bool) \
-                and routine.successes >= 0 else 1
+            self._note_success(routine)
         return {**self._safe_result(result),
                 "status": "self_healed_once",
                 "ok": self._result_ok(result)}
@@ -326,8 +427,7 @@ class Heartbeat:
         # Unknown kill state ("false"/1) fails closed, like repair.
         _tripped = getattr(self.kill, "tripped", False) \
             if self.kill is not None else False
-        if self.kill is not None and _tripped is not False \
-                and _tripped is not None:
+        if self.kill is not None and _tripped is not False:
             self.last = {"status": "killed"}
             return self.last
         self.beats += 1
@@ -358,7 +458,12 @@ class Heartbeat:
                 ).replace("-", "_").replace(" ", "_") \
             in ("error", "failed", "failure", "timeout",
                 "timed_out", "partial", "unknown", "incomplete",
-                "blocked", "denied", "cancelled", "canceled") or \
+                "blocked", "denied", "cancelled", "canceled",
+                "missing", "offline", "not_found", "stale",
+                "expired", "invalid", "crashed", "gone",
+                "absent", "unreachable", "disconnected",
+                "forbidden", "unauthorized", "corrupt",
+                "broken") or \
             bool(tick_result.get("error")) or \
             bool(tick_result.get("errors"))
         try:
@@ -492,6 +597,53 @@ class TaskLedger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
 
+    def _recover_torn_tail(self) -> str:
+        """Recover a crash-torn final line; return append prefix.
+
+        A final line with no terminating newline was never
+        committed: if it still parses as a complete entry the
+        newline alone was lost (prefix one, never concatenate
+        two entries into one corrupt line); if it does not
+        parse it is a torn write and is truncated back to the
+        last committed line, so one crash does not brick the
+        ledger forever. A newline-terminated corrupt line is
+        committed corruption and is left for record() to
+        refuse. Caller holds the lock."""
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            return ""
+        if size == 0:
+            return ""
+        with self.path.open("rb+") as fh:
+            fh.seek(size - 1)
+            if fh.read(1) in (b"\n", b"\r"):
+                return ""
+            # Bounded tail scan for the last terminator.
+            window = min(size, 1024 * 1024)
+            fh.seek(size - window)
+            raw = fh.read(window)
+            cut = max(raw.rfind(b"\n"), raw.rfind(b"\r"))
+            tail = raw[cut + 1:]
+            if cut < 0 and window < size:
+                # No terminator in the last megabyte: the tail
+                # is not a plausible single entry; refuse to
+                # guess where the torn write began.
+                raise ValueError(
+                    "task ledger tail is corrupt; refusing "
+                    "to append")
+            try:
+                parsed = _strict_ledger_loads(
+                    tail.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("hash"):
+                return "\n"
+            fh.truncate(size - len(tail))
+            fh.flush()
+            os.fsync(fh.fileno())
+            return ""
+
     def record(self, task_id: str, status: str,
                detail: str = "") -> dict:
         if self.path.is_symlink() or (
@@ -501,6 +653,8 @@ class TaskLedger:
                 "task ledger path is linked; refusing to "
                 "append through a link")
         with self._lock:
+            prefix = self._recover_torn_tail() \
+                if self.path.is_file() else ""
             prev = ""
             if self.path.is_file():
                 # Tail only: re-reading the whole ledger on every
@@ -509,8 +663,8 @@ class TaskLedger:
                 # Blank trailing lines must not reset the
                 # chain to genesis (repair audit fixed this;
                 # the ledger had the same hole).
-                lines = [l for l in tail_lines(self.path, 100)
-                         if l.strip()]
+                lines = [ln for ln in tail_lines(self.path, 100)
+                         if ln.strip()]
                 if lines:
                     try:
                         prev = _strict_ledger_loads(lines[-1]).get("hash", "")
@@ -542,7 +696,13 @@ class TaskLedger:
             entry["hash"] = hashlib.sha256(json.dumps(
                 entry, sort_keys=True).encode()).hexdigest()[:16]
             with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry) + "\n")
+                fh.write(prefix + json.dumps(entry) + "\n")
+                fh.flush()
+                # Durable before record() returns: a crash
+                # after a reported append must not lose it
+                # (or leave the torn tail recovery above to
+                # guess whether it committed).
+                os.fsync(fh.fileno())
             return entry
 
     def entries(self, limit: int = 50) -> List[dict]:
@@ -552,9 +712,9 @@ class TaskLedger:
         if isinstance(limit, bool) or not isinstance(limit, int):
             limit = 50
         limit = max(0, min(limit, 1000))
-        lines = [l for l in tail_lines(
+        lines = [ln for ln in tail_lines(
             self.path, limit,
-            max_bytes=max(65536, limit * 4096)) if l.strip()]
+            max_bytes=max(65536, limit * 4096)) if ln.strip()]
         entries = []
         for line in lines:
             try:
@@ -608,9 +768,22 @@ class TaskLedger:
 
 
 def exact_approval_binding(action: str, amount: Optional[float],
-                           target: str = "") -> str:
+                           target: str = "", *, toggle: str = "",
+                           task_id: str = "",
+                           approval_id: str = "",
+                           expires_at=None,
+                           created_at=None) -> str:
     """Approval binds to the exact action+amount+target; any
-    change invalidates it (Jan exact-approval pattern)."""
+    change invalidates it (Jan exact-approval pattern).
+
+    With the identity fields supplied (crazy129) the binding
+    also covers toggle, task, approval id and its lifetime:
+    mutating any of them after creation -- retargeting the
+    standing rule to another toggle, pointing the approval
+    at another task, extending its expiry, or transplanting
+    the binding onto a fresh approval id for a replay --
+    invalidates it.  The bare three-field form is unchanged
+    for legacy callers; the panel upgrades it at add time."""
     try:
         amount_value = float(amount) if amount is not None else None
     except (TypeError, ValueError, OverflowError):
@@ -648,11 +821,25 @@ def exact_approval_binding(action: str, amount: Optional[float],
             return "\x00non-str:" + type(value).__name__
     action_text = _bind_text(action)
     target_text = _bind_text(target)
-    payload = json.dumps(
-        [hashlib.sha256(action_text.encode(
-            "utf-8", "surrogatepass")).hexdigest(),
-         amount_repr,
-         hashlib.sha256(target_text.encode(
-             "utf-8", "surrogatepass")).hexdigest()],
-        separators=(",", ":"))
+    parts = [hashlib.sha256(action_text.encode(
+                 "utf-8", "surrogatepass")).hexdigest(),
+             amount_repr,
+             hashlib.sha256(target_text.encode(
+                 "utf-8", "surrogatepass")).hexdigest()]
+    if toggle or task_id or approval_id \
+            or expires_at is not None or created_at is not None:
+        def _stamp(value):
+            # Exact float repr: a nudged expiry is a
+            # different approval lifetime.
+            if isinstance(value, bool) or not isinstance(
+                    value, (int, float)):
+                return _bind_text(value)
+            return repr(float(value))
+        for value in (toggle, task_id, approval_id):
+            parts.append(hashlib.sha256(
+                _bind_text(value).encode(
+                    "utf-8", "surrogatepass")).hexdigest())
+        parts.append(_stamp(expires_at))
+        parts.append(_stamp(created_at))
+    payload = json.dumps(parts, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()[:16]

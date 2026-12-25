@@ -26,14 +26,8 @@ from __future__ import annotations
 import logging
 
 import hashlib
-import math
 
-def _is_finite(value) -> bool:
-    """math.isfinite without OverflowError on huge ints."""
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import strict_number as _strict_number
 
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional
@@ -74,32 +68,36 @@ def _explicit_failure(payload) -> bool:
         return True
     for key in ("status", "state", "result", "outcome"):
         value = payload.get(key)
-        if isinstance(value, str) and value.strip().lower().replace(
-                "-", "_").replace(" ", "_") in _FAILED_STATUSES:
-            return True
+        if isinstance(value, str):
+            norm = value.strip().lower().replace(
+                "-", "_").replace(" ", "_").strip("._:")
+            tokens = [t for t in norm.split("_") if t]
+            if norm in _FAILED_STATUSES or any(
+                    t in _FAILED_STATUSES or t in (
+                        "fail", "fails", "unverified",
+                        "undelivered", "unsuccessful")
+                    for t in tokens) or norm.startswith(
+                        ("error_", "failed_", "not_")):
+                return True
     for key in ("error", "errors"):
-        if payload.get(key) not in (None, "", False, [], {}):
+        _v = payload.get(key)
+        # Exact empties only: error=0 is a present error
+        # code, not False (0 == False hid it).
+        if _v is not None and _v is not False and _v != "" \
+                and _v != [] and _v != {}:
             return True
     # Boolean failure flags beside a success verdict are explicit
     # failure too (failed=True/truncated=True beside ok=True).
     for key in ("failed", "failure", "blocked", "partial",
                 "truncated", "timed_out", "timeout", "cancelled",
                 "canceled", "denied", "incomplete"):
-        if payload.get(key) not in (None, "", False, [], {}):
+        _v = payload.get(key)
+        if _v is not None and _v is not False and _v != "" \
+                and _v != [] and _v != {}:
             return True
     return any(key in payload and payload[key] is not True
                for key in ("verified", "satisfied", "ok", "success",
                            "completed", "succeeded", "done", "approved"))
-
-
-def _strict_number(value: Any) -> Optional[float]:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        number = float(value)
-    except OverflowError:  # huge int is corrupt, not a crash
-        return None
-    return number if _is_finite(number) else None
 
 
 def _bounded_put(store, key, value, cap=4096):
@@ -322,7 +320,11 @@ class LearningEngine:
         """Subscribe to reflection.completed / memory.integrated / competence.updated."""
         if kernel is None:
             return
+        if self._kernel is kernel and getattr(
+                self, "_attached_kernel", None) is kernel:
+            return  # re-attach must not double-subscribe
         self._kernel = kernel
+        self._attached_kernel = kernel
         for topic, handler in (
                 ("reflection.completed", self._on_reflection_completed),
                 ("memory.integrated", self._on_memory_integrated),
@@ -505,7 +507,10 @@ class LearningEngine:
             material = f"{experience.capability}\x00{experience.environment}"
             context_hash = hashlib.sha256(material.encode("utf-8")).hexdigest()
             principle = self._principles.get(validation.principle_id)
-            content = principle.statement if principle is not None else validation.principle_id
+            content = _clean_text(
+                principle.statement, 2000) \
+                if principle is not None else _clean_id(
+                    validation.principle_id)
             self._emit(
                 "memory.candidate",
                 {

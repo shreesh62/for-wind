@@ -927,8 +927,10 @@ def parse_whatsapp_txt(text: str, chat_title: str = "WhatsApp chat",
     # different chats into one conversation id.
     id_basis = chat_title
     if chat_title.strip().lower() in ("whatsapp chat", "_chat", ""):
-        first_ts = messages[0].ts if messages else 0
-        id_basis = (f"{chat_title}|{first_ts}|"
+        # No first-message time: an expanded re-export with
+        # older messages is the same conversation, not a new
+        # one duplicating every message.
+        id_basis = (f"{chat_title}|"
                     f"{','.join(sorted(senders))}")
     result.conversations.append(CanonicalConversation(
         provider_conv_id="wa-" + hashlib.sha256(
@@ -993,11 +995,10 @@ def parse_instagram_json(data,
             ).hexdigest()[:24],
             role="other", text=_clip(body), ts=ts, sender=sender))
     kind = "group" if len(participants) > 2 else "dm"
-    # Same title alone merges distinct threads; participants
-    # plus the earliest message time separate them while
-    # staying stable when the same export is re-imported.
-    first_ts = messages[0].ts if messages else 0
-    id_basis = f"{title}|{','.join(sorted(participants))}|{first_ts}"
+    # Title + participants identify the thread. Earliest
+    # message time must not: an expanded re-export including
+    # older messages would mint a duplicate conversation.
+    id_basis = f"{title}|{','.join(sorted(participants))}"
     result.conversations.append(CanonicalConversation(
         provider_conv_id="ig-" + hashlib.sha256(
             id_basis.encode()).hexdigest()[:16],

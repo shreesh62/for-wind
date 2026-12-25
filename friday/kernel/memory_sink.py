@@ -17,6 +17,7 @@ URLs (Axiom 15).
 
 from __future__ import annotations
 
+import threading
 from collections import OrderedDict
 
 
@@ -120,6 +121,7 @@ class MemorySink:
         self._backend = friday_memory
         self.last_error = ""
         self._seen_ids: "OrderedDict[str, None]" = OrderedDict()
+        self._seen_lock = threading.Lock()
 
     def record_episode(self, episode: Dict[str, Any]) -> bool:
         """Record ``episode`` via the backend. Returns success; never raises."""
@@ -144,12 +146,29 @@ class MemorySink:
         elif isinstance(_eid_raw, int) and not isinstance(
                 _eid_raw, bool):
             _eid = f"int:{_eid_raw}"
-        if _eid is not None and _eid in self._seen_ids:
-            self.last_error = ""
-            return True
+        # Reserve the id atomically BEFORE the backend call:
+        # two concurrent deliveries of one episode must not
+        # both pass the dedupe check and double-record. A
+        # failed record releases the reservation (retryable);
+        # a concurrent duplicate sees the reservation and is
+        # the same episode, not a second one.
+        if _eid is not None:
+            with self._seen_lock:
+                if _eid in self._seen_ids:
+                    self.last_error = ""
+                    return True
+                self._seen_ids[_eid] = None
+                while len(self._seen_ids) > 4096:
+                    self._seen_ids.popitem(last=False)
+
+        def _release():
+            if _eid is not None:
+                with self._seen_lock:
+                    self._seen_ids.pop(_eid, None)
         episode = _clean_episode(episode)
         backend = self._backend
         if backend is None:
+            _release()
             self.last_error = "no memory backend"
             return False
         for method_name in self._CANDIDATE_METHODS:
@@ -167,21 +186,20 @@ class MemorySink:
             try:
                 result = method(episode)
             except Exception as exc:  # noqa: BLE001 - never propagate
+                _release()
                 self.last_error = _error_note(
                     exc, f"memory record via {method_name} failed")
                 return False
             # Only True/None (void backends) count as recorded;
             # False/"false"/0/1/"ok" are failure or unknown.
             if result is not True and result is not None:
+                _release()
                 self.last_error = (
                     f"memory record via {method_name} "
                     "reported failure")
                 return False
             self.last_error = ""
-            if _eid is not None:
-                self._seen_ids[_eid] = None
-                while len(self._seen_ids) > 4096:
-                    self._seen_ids.popitem(last=False)
             return True
+        _release()
         self.last_error = "memory backend has no recording method"
         return False

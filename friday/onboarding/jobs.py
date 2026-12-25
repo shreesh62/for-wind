@@ -123,9 +123,37 @@ class DownloadManager:
             self._rate = 0.0
             self._rate_at = _clock_value(self._clock)
             self._rate_bytes = 0
-            downloader = self._factory()
-            entries = [self._entry(downloader, spec)
-                       for spec in specs]
+            try:
+                downloader = self._factory()
+                entries = [self._entry(downloader, spec)
+                           for spec in specs]
+            except Exception as exc:
+                # A downloader that cannot even be constructed
+                # is a recorded failed job the panel can show
+                # and retry, not an exception escaping start()
+                # (which the route does not translate).
+                detail = _detail(
+                    f"model downloader could not start "
+                    f"({exc_note(exc)}); nothing was fetched")
+                self._job = {
+                    "id": uuid.uuid4().hex[:12],
+                    "status": "error",
+                    "attempt": self._attempts,
+                    "started_at": _clock_value(self._clock),
+                    "finished_at": _clock_value(self._clock),
+                    "detail": detail,
+                    "models": [{
+                        "id": spec.id, "role": spec.role,
+                        "filename": spec.filename,
+                        "status": "error", "detail": detail,
+                        "path": "", "bytes_downloaded": 0,
+                        "total_bytes": _bytes(spec.exact_bytes)
+                        or _bytes(spec.approx_bytes),
+                        "percent": None, "resumable": False}
+                        for spec in specs],
+                    "_checksum_verified": False,
+                }
+                return self._snapshot_locked()
             # Rate baseline includes bytes already on disk:
             # counting pre-installed models as freshly
             # downloaded fabricated a huge rate/ETA.
@@ -301,7 +329,14 @@ class DownloadManager:
                 job = self._job
                 if job is not None:
                     statuses = [m["status"] for m in job["models"]]
-                    if all(s in _DONE for s in statuses):
+                    if cancel.is_set() and not all(
+                            s in _DONE for s in statuses):
+                        job["status"] = "cancelled"
+                        job["detail"] = (
+                            "download cancelled; partial files "
+                            "are kept, tap Resume to continue "
+                            "where it stopped")
+                    elif all(s in _DONE for s in statuses):
                         job["status"] = "done"
                         job["detail"] = (
                             "voice models downloaded and "
@@ -325,13 +360,15 @@ class DownloadManager:
                             f"{m['id']}: {m['detail'] or m['status']}"
                             for m in failed)[:600]
                     job["finished_at"] = _clock_value(self._clock)
+        _job_id = self._job.get("id") if self._job else None
         if self._on_complete is not None and any(
                 r["status"] in _DONE for r in results):
             try:
                 self._on_complete(results)
             except Exception as exc:
                 with self._lock:
-                    if self._job is not None:
+                    if self._job is not None and \
+                            self._job.get("id") == _job_id:
                         self._job["detail"] += (
                             f" (voice rewire failed: {exc_note(exc)})")
 

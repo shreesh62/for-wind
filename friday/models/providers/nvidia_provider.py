@@ -16,152 +16,49 @@ All accessed via OpenAI-compatible API at integrate.api.nvidia.com.
 
 from __future__ import annotations
 
-import math
 import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
-try:
-    import httpx
-except ImportError:
-    httpx = None  # type: ignore
-
 from friday.models.router import ModelCapability, ModelInfo, ModelResponse
 from friday.exc_note import exc_note
 
 
-
-def _canon(value) -> str:
-    """Canonical verdict/key spelling: fullwidth, zero-width,
-    camelCase and separator variants are one identity."""
-    if not isinstance(value, str):
-        return ""
-    import re as _re
-    import unicodedata as _ud
-    text = "".join(ch for ch in _ud.normalize("NFKC", value)
-                   if _ud.category(ch) != "Cf")
-    text = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
-    return _re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+from friday.verdict import FAILURE_STATUSES as _FAILURE_STATUSES  # noqa: F401  re-exported
+from friday.verdict import canon as _canon
+from friday.verdict import claim_ok as _claim_ok  # noqa: F401  re-exported
+from friday.verdict import flag_set as _flag_set  # noqa: F401  re-exported
+from friday.verdict import record_failure as _record_failure
+from friday.verdict import is_finite_number as _is_finite_number
 
 
-def _claim_ok(value) -> bool:
-    return value is True or (isinstance(value, int)
-                             and not isinstance(value, bool)
-                             and value == 1) or _canon(value) in (
-                                 "true", "yes", "on", "1", "ok",
-                                 "success", "done", "verified",
-                                 "completed", "passed", "finished",
-                                 "complete")
+async def _post_capped(url, *, payload, headers, cap, timeout):
+    """POST via pinned fetch (resolve+validate+pin per hop).
 
-
-def _flag_set(value) -> bool:
-    if value is None or value is False:
-        return False
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value != 0
-    if isinstance(value, str):
-        return _canon(value) not in (
-            "", "false", "no", "off", "0", "none", "error_free",
-            "no_error", "not_failed", "failure_free")
-    return True
-
-
-_FAILURE_STATUSES = frozenset({
-    "failed", "failure", "error", "denied", "killed",
-    "cancelled", "canceled", "partial", "incomplete", "unknown",
-    "timeout", "timed_out", "refused", "landed_unknown",
-    "needs_approval", "queued", "blocked", "paused",
-    "human_lane", "waiting", "not_completed", "not_done",
-    "pending", "running", "skipped", "unverified",
-    "not_started", "in_progress", "needs_choice", "incomplete",
-    "needs_choice", "awaiting_approval", "approval_needed"})
-
-
-def _record_failure(record) -> bool:
-    """Explicit failure evidence in a verdict record, under any
-    canonical key/status spelling. Benign error_free/error_code=0
-    and author/verification_status fields stay clean."""
-    if not isinstance(record, dict):
-        return True
-    for key, value in list(record.items())[:256]:
-        name = _canon(key)
-        if name in ("error", "errors", "failed", "is_failed", "has_failed",
-                    "truncated", "is_truncated", "landed_unknown",
-                    "needs_approval", "refusal", "refused",
-                    "blocked", "cancelled", "canceled"):
-            if _flag_set(value):
-                return True
-        elif name in ("error_code", "status_code", "http_status",
-                      "code"):
-            if isinstance(value, bool) or value is None:
-                if value is not None:
-                    return True
-            elif isinstance(value, (int, float)):
-                if value not in (0, 200, 201, 202, 204) and not (
-                        name == "code" and value == 0):
-                    # error_code=0 is benign; a bare code is only
-                    # failure evidence when it is an HTTP error.
-                    if name != "code" or value >= 400:
-                        return True
-            elif _canon(value) not in ("", "0", "ok", "success",
-                                       "none", "error_free"):
-                return True
-        elif name == "status":
-            if value is not None and not isinstance(value, str):
-                if isinstance(value, (int, float)) and not isinstance(
-                        value, bool):
-                    if value >= 400:
-                        return True
-                else:
-                    return True
-            elif _canon(value) in _FAILURE_STATUSES:
-                return True
-        elif name in ("ok", "success", "done", "verified",
-                      "completed", "passed", "finished",
-                      "complete", "is_done", "is_complete",
-                      "is_success", "succeeded"):
-            if not _claim_ok(value):
-                return True
-        elif name in ("finish_reason", "finishreason"):
-            if _canon(value) in ("length", "content_filter",
-                                 "error", "max_tokens", "refusal",
-                                 "incomplete", "failed"):
-                return True
-    return False
-
-def _is_finite_number(value) -> bool:
-    """math.isfinite that survives huge ints (10**400 raises
-    OverflowError in float conversion, crashing the caller)."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(float(value))
-    except OverflowError:
-        return False
-
-
-async def _post_capped(client, url, *, payload, headers, cap):
-    """POST with a streaming hard cap on the response body.
-
-    Returns (status, headers, body_prefix_bytes). Reading stops
-    at ``cap``; a truncated JSON body then fails parse honestly
-    instead of buffering an unbounded response.
-    """
+    The NVIDIA key + payload must never ride a DNS-rebinding
+    answer to a LAN/metadata address, and credential headers
+    are stripped on any cross-host redirect by the guard.
+    Returns (status, headers, body_prefix_bytes); reading stops
+    at ``cap`` and a truncated JSON body fails parse honestly."""
+    import asyncio
+    import json as _json
+    from urllib.parse import urlparse
+    from friday.safety.web_fetch import pinned_fetch
     if isinstance(cap, bool) or not isinstance(cap, int) \
             or cap <= 0:
         cap = 4_000_000
     cap = min(cap, 16_000_000)
-    headers = {**headers, "Accept-Encoding": "identity"}
-    async with client.stream(
-            "POST", url, json=payload, headers=headers) as resp:
-        out = bytearray()
-        async for chunk in resp.aiter_raw():
-            if len(out) >= cap:
-                break
-            if isinstance(chunk, (bytes, bytearray)):
-                out += chunk[:cap - len(out)]
-        return resp.status_code, resp.headers, bytes(out)
+    host = (urlparse(url).hostname or "").lower().rstrip(".")
+    loopback = host in ("localhost", "127.0.0.1", "::1")
+    clean_timeout = timeout if _is_finite_number(timeout) \
+        and timeout > 0 else 60.0
+    result = await asyncio.to_thread(
+        pinned_fetch, "POST", url, headers=dict(headers),
+        body=_json.dumps(payload).encode("utf-8"),
+        timeout=max(0.1, min(float(clean_timeout), 300.0)),
+        max_bytes=cap, allow_loopback=loopback)
+    return result.status, result.headers, result.body
 
 
 NVIDIA_API_BASE = "https://integrate.api.nvidia.com/v1"
@@ -475,6 +372,12 @@ class NvidiaProvider:
 
     @property
     def available(self) -> bool:
+        # Reactive, not cached at construction: a key saved
+        # (or removed/rotated) after startup must change
+        # availability without a process restart.
+        if getattr(self, "_config", None) is None:
+            return getattr(self, "_available", False) is True
+        self._check_availability()
         return self._available is True
 
     @property
@@ -483,6 +386,9 @@ class NvidiaProvider:
 
     def _check_availability(self) -> None:
         """Check if provider can be used."""
+        # Re-sanitise mutated config: a placeholder/whitespace
+        # key pasted after construction is not a key.
+        self._config.__post_init__()
         from friday.models.credentials import resolve_secret
 
         from friday.placeholder_keys import is_placeholder_key
@@ -492,12 +398,8 @@ class NvidiaProvider:
             self._last_error = "NVIDIA_API_KEY not set"
             return
 
-        if httpx is None:
-            self._available = False
-            self._last_error = "httpx package not installed"
-            return
-
         self._available = True
+        self._last_error = None
 
     def _get_api_key(self) -> str:
         """Get API key from config or the SecretVault (env fallback)."""
@@ -646,10 +548,9 @@ class NvidiaProvider:
                 break
             try:
                 start = time.perf_counter()
-                async with httpx.AsyncClient(timeout=self._config.timeout) as client:
-                    _status, _headers, _body = await _post_capped(
-                        client, url, payload=payload,
-                        headers=headers, cap=4_000_000)
+                _status, _headers, _body = await _post_capped(
+                    url, payload=payload, headers=headers,
+                    cap=4_000_000, timeout=self._config.timeout)
 
                 class _Resp:  # capped-body view of the response
                     status_code = _status
@@ -712,7 +613,16 @@ class NvidiaProvider:
                         f"NVIDIA API returned {response.status_code}: {error_body}"
                     )
 
-                data = response.json()
+                try:
+                    data = response.json()
+                except Exception as exc:
+                    # A landed 200 with a corrupt body already
+                    # burned quota; retrying it duplicates the
+                    # call for the same corrupt catalogue shape.
+                    raise RuntimeError(
+                        "NVIDIA API returned a malformed "
+                        "response body; not retrying a landed "
+                        "call") from exc
                 if not isinstance(data, dict):
                     raise RuntimeError(
                         "NVIDIA API returned a non-object response")
@@ -816,7 +726,14 @@ class NvidiaProvider:
                 raise
             except Exception as exc:
                 exc_str = str(exc)
-                if "timed out" in exc_str.lower() or "timeout" in exc_str.lower() \
+                # Transport timeout types often carry an empty
+                # message: classify by type name, not only by
+                # substring, or a landed-unknown read timeout
+                # is retried and duplicates the call.
+                _type_name = type(exc).__name__.lower()
+                if "timed out" in exc_str.lower() \
+                        or "timeout" in exc_str.lower() \
+                        or "timeout" in _type_name \
                         or isinstance(exc, TimeoutError):
                     # Landed-unknown: the request may already
                     # have been served/billed against quota.
@@ -907,10 +824,9 @@ class NvidiaProvider:
 
         url = f"{self._config.base_url}/embeddings"
 
-        async with httpx.AsyncClient(timeout=self._config.timeout) as client:
-            _status, _headers, _body = await _post_capped(
-                client, url, payload=payload, headers=headers,
-                cap=8_000_000)
+        _status, _headers, _body = await _post_capped(
+            url, payload=payload, headers=headers,
+            cap=8_000_000, timeout=self._config.timeout)
 
         class _Resp:  # capped-body view of the response
             status_code = _status
@@ -920,7 +836,16 @@ class NvidiaProvider:
             @staticmethod
             def json():
                 import json as _json
-                return _json.loads(_Resp.text)
+                def _no_dupes(pairs):
+                    obj = {}
+                    for k, v in pairs:
+                        if k in obj:
+                            raise ValueError(
+                                "duplicate response key")
+                        obj[k] = v
+                    return obj
+                return _json.loads(
+                    _Resp.text, object_pairs_hook=_no_dupes)
 
         response = _Resp
 
@@ -932,13 +857,26 @@ class NvidiaProvider:
                 f"{_redact(response.text[:20000])[:200]}"
             )
 
-        data = response.json()
+        try:
+            data = response.json()
+        except Exception as exc:
+            raise RuntimeError(
+                "NVIDIA embedding API returned a malformed "
+                "response body") from exc
         if not isinstance(data, dict):
             raise RuntimeError(
                 "NVIDIA embedding API returned non-object")
         if _record_failure(data):
             raise RuntimeError(
                 "NVIDIA embedding API returned an error response")
+        _resp_model = next(
+            (v for k, v in data.items()
+             if _canon(k) == "model"), None)
+        if isinstance(_resp_model, str) \
+                and _resp_model.strip() \
+                and _resp_model.strip() != model_id:
+            raise RuntimeError(
+                "NVIDIA embedding API returned a substituted model")
         embeddings = data.get("data", [])
         if not isinstance(embeddings, list) \
                 or len(embeddings) != 1 \

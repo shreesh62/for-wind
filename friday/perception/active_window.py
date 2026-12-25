@@ -267,14 +267,23 @@ def populate_active_window(
     if shot is not None:
         try:
             raw_hash = getattr(shot, "pixel_hash", "")
-            if isinstance(raw_hash, str) and raw_hash:
+            if isinstance(raw_hash, str) and raw_hash \
+                    and len(raw_hash) <= 512:
                 builder.set_screenshot_hash(raw_hash)
             elif raw_hash not in ("", None):
                 _add_error("screenshot hash unknown: corrupt shape")
         except Exception as exc:  # noqa: BLE001
             _note("screenshot hash read", exc)
-        image = getattr(shot, "image", None)
-        if ocr is not None and image is None:
+        try:
+            image = getattr(shot, "image", None)
+        except Exception as exc:  # noqa: BLE001
+            # A raising image property is unknown pixels,
+            # never a crash out of the never-raises snapshot.
+            image = None
+            _note("screenshot image read", exc)
+        if ocr is not None and image is None and not any(
+                e.startswith("screenshot image read failed")
+                for e in errors):
             _add_error("OCR text unknown: screenshot has no image")
         if ocr is not None and image is not None:
             try:

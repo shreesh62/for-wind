@@ -43,6 +43,7 @@ from friday.overlay.geometry import Monitor, Rect
 from friday.overlay.render import (
     CURSOR_POLYGON, draw_commands, estimate_text_width)
 from friday.exc_note import exc_note
+from friday.verdict import strict_number as _num
 
 # Win32 constants (documented values).
 WS_POPUP = 0x80000000
@@ -171,16 +172,6 @@ def commands_bbox(commands: Sequence[dict],
     Corrupt command sets are refused (None), never partially
     boxed: a non-dict/unknown/malformed command means the box
     would not cover what is drawn."""
-    def _num(value):
-        if isinstance(value, bool) or not isinstance(
-                value, (int, float)):
-            return None
-        try:
-            number = float(value)
-        except OverflowError:
-            return None
-        return number if math.isfinite(number) else None
-
     pad = _num(pad)
     if pad is None or pad < 0 or pad > 512:
         return None
@@ -713,13 +704,52 @@ class _LayeredWindow:
             elif glyph == "pencil":
                 self._line(dc, cx - 6, cy + 6, cx + 5, cy - 5)
                 self._line(dc, cx - 7, cy + 7, cx - 3, cy + 7)
+            elif glyph == "arrow":
+                self._line(dc, cx - 4, cy - 7, cx + 6, cy + 2)
+                self._line(dc, cx + 6, cy + 2, cx + 1, cy + 2)
+                self._line(dc, cx + 1, cy + 2, cx + 3, cy + 7)
+            elif glyph == "hand":
+                # Raised hand / stop: palm outline + fingers.
+                self._line(dc, cx - 5, cy + 7, cx - 5, cy - 2)
+                self._line(dc, cx - 5, cy - 2, cx - 2, cy - 7)
+                self._line(dc, cx - 2, cy - 7, cx + 1, cy - 2)
+                self._line(dc, cx + 1, cy - 2, cx + 4, cy - 6)
+                self._line(dc, cx + 4, cy - 6, cx + 5, cy + 7)
+            elif glyph == "scroll":
+                self._line(dc, cx, cy - 7, cx, cy + 7)
+                self._line(dc, cx - 4, cy - 3, cx, cy - 7)
+                self._line(dc, cx + 4, cy - 3, cx, cy - 7)
+                self._line(dc, cx - 4, cy + 3, cx, cy + 7)
+                self._line(dc, cx + 4, cy + 3, cx, cy + 7)
+                self._line(dc, cx - 5, cy, cx + 5, cy)
+            elif glyph == "ibeam":
+                self._line(dc, cx, cy - 7, cx, cy + 7)
+                self._line(dc, cx - 4, cy - 7, cx + 4, cy - 7)
+                self._line(dc, cx - 4, cy + 7, cx + 4, cy + 7)
+                self._line(dc, cx - 4, cy - 7, cx - 4, cy - 4)
+            elif glyph == "hourglass":
+                self._line(dc, cx - 5, cy - 7, cx + 5, cy - 7)
+                self._line(dc, cx - 5, cy + 7, cx + 5, cy + 7)
+                self._line(dc, cx - 5, cy - 7, cx + 5, cy + 7)
+                self._line(dc, cx + 5, cy - 7, cx - 5, cy + 7)
+                self._line(dc, cx - 5, cy - 7, cx - 5, cy - 4)
+                self._line(dc, cx + 5, cy + 7, cx + 5, cy + 4)
+                self._line(dc, cx - 2, cy + 4, cx + 2, cy + 4)
+            elif glyph == "key":
+                self._line(dc, cx - 7, cy - 1, cx - 4, cy - 4)
+                self._line(dc, cx - 4, cy - 4, cx - 1, cy - 1)
+                self._line(dc, cx - 1, cy - 1, cx - 4, cy + 2)
+                self._line(dc, cx - 4, cy + 2, cx - 7, cy - 1)
+                self._line(dc, cx - 1, cy - 1, cx + 7, cy - 1)
+                self._line(dc, cx + 4, cy - 1, cx + 4, cy + 3)
+                self._line(dc, cx + 7, cy - 1, cx + 7, cy + 3)
+                self._line(dc, cx + 4, cy + 3, cx + 7, cy + 3)
             else:
-                b = brush(cmd["color"])
-                old_b = use(b)
-                gdi32.Ellipse(dc, int(cx - 5), int(cy - 5),
-                              int(cx + 5), int(cy + 5))
-                gdi32.SelectObject(dc, old_b)
-                gdi32.DeleteObject(b)
+                # Unknown glyph: a question-mark-ish hook, never
+                # a plain dot that could read as a known phase.
+                self._line(dc, cx - 4, cy - 5, cx + 3, cy - 6)
+                self._line(dc, cx + 3, cy - 6, cx, cy)
+                self._line(dc, cx, cy + 5, cx + 1, cy + 6)
             gdi32.SelectObject(dc, old)
             gdi32.DeleteObject(p)
 
@@ -888,6 +918,9 @@ class Win32OverlayService:
         self._thread: Optional[threading.Thread] = None
         self._start_lock = threading.Lock()
         self._stop = threading.Event()
+        # Event, not poll: start() wakes when the window pair
+        # is up (or setup failed), not up to 10ms later.
+        self._ready = threading.Event()
         self.running = False
         self.status_detail = "not started"
         self.monitors: List[Monitor] = []
@@ -932,15 +965,13 @@ class Win32OverlayService:
                 "panel progress still works")
             return self.status()
         self._stop.clear()
+        self._ready.clear()
         self._thread = threading.Thread(
             target=self._run, name="jarvis-overlay", daemon=True)
         self._thread.start()
-        # Wait briefly for window creation so status is truthful.
-        for _attempt in range(50):
-            if self.running or "failed" in self.status_detail:
-                break
-            if _attempt + 1 < 50:
-                time.sleep(0.01)  # poll interval
+        # Wait briefly for window creation so status is
+        # truthful (same 0.5s bound as the old 50x10ms poll).
+        self._ready.wait(timeout=0.5)
         return self.status()
 
     def stop(self) -> bool:
@@ -1011,6 +1042,11 @@ class Win32OverlayService:
                     if self._card_window else ""),
                 "monitors": [m.to_dict() for m in self.monitors]}
 
+    def _signal_ready(self) -> None:
+        ready = getattr(self, "_ready", None)
+        if ready is not None:
+            ready.set()
+
     # ------------------------------------------------------------ thread
     def _load_dlls(self):
         user32, gdi32, kernel32 = self._dlls
@@ -1027,6 +1063,7 @@ class Win32OverlayService:
             self.status_detail = (
                 "failed to load Win32: " + _exc_note(exc))
             self.running = False
+            self._signal_ready()
             return
         # Per-thread DPI context: physical pixels everywhere in this
         # thread, without mutating the process-wide policy.
@@ -1058,6 +1095,7 @@ class Win32OverlayService:
             self.status_detail = (
                 "failed: overlay setup: " + _exc_note(exc))
             self.running = False
+            self._signal_ready()
             for window in (self._cursor_window,
                            self._card_window):
                 if window is not None:
@@ -1073,8 +1111,10 @@ class Win32OverlayService:
             # window behind with no service owning it.
             self._cursor_window.destroy()
             self._card_window.destroy()
+            self._signal_ready()
             return
         self.running = True
+        self._signal_ready()
         self.status_detail = "overlay running"
         # Settings normally clamp fps to <=120; clamp again
         # here so a corrupt/fake settings object cannot turn

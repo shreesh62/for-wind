@@ -17,6 +17,8 @@ layer. It contains no hardcoded application/site names or URLs (Axiom 15).
 
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -67,33 +69,55 @@ def _explicit_failure(record):
         return value, hasattr(record, name)
 
     for name in ("ok", "success", "is_success", "completed",
-                 "sent", "achieved", "handled"):
+                 "sent", "achieved", "handled", "done",
+                 "verified", "delivered", "published"):
         value, present = _get(name)
-        if present and value is not None and value is not True and (
-                value is False
-                or (isinstance(value, str)
-                    and value.strip().lower() in ("false", "no", "0"))
-                or (isinstance(value, int)
-                    and not isinstance(value, bool) and value == 0)):
-            return True
+        if not present or value is None or value is True:
+            continue
+        if isinstance(value, str) and value.strip().lower() in (
+                "true", "yes", "1", "ok", "success", "done"):
+            continue
+        if isinstance(value, (int, float)) and not isinstance(
+                value, bool) and value == 1:
+            continue
+        # Corrupt verdicts ("banana"/2/[]) beside a completed
+        # claim contradict it, not only explicit false.
+        return True
+    _failed = ("failed", "failure", "error", "unknown",
+               "partial", "timeout", "timed_out", "blocked",
+               "denied", "refused", "cancelled", "canceled",
+               "incomplete", "unverified", "needs_repair",
+               "unsuccessful", "undelivered", "not_done")
     for name in ("status", "state", "result_status"):
         value, present = _get(name)
-        if present and isinstance(value, str) and \
-                value.strip().lower() in (
-                    "failed", "failure", "error", "unknown",
-                    "partial", "timeout", "timed_out", "blocked",
-                    "denied", "refused", "cancelled", "canceled",
-                    "incomplete", "unverified", "needs_repair"):
+        if present and value is not None \
+                and not isinstance(value, str):
             return True
-    for name in ("blocked", "needs_repair", "truncated", "timed_out"):
+        if present and isinstance(value, str):
+            norm = value.strip().lower().replace(
+                "-", "_").replace(" ", "_").strip("._:")
+            tokens = [t for t in norm.split("_") if t]
+            if norm in _failed or any(
+                    t in _failed or t == "fail"
+                    for t in tokens):
+                return True
+    for name in ("blocked", "needs_repair", "truncated",
+                 "timed_out", "partial", "failed", "captcha"):
         value, present = _get(name)
         if present and value is not False:
             return True
-    value, present = _get("error")
-    return present and value is not None and (
-        (isinstance(value, str) and bool(value.strip()))
-        or (isinstance(value, (list, tuple)) and bool(value))
-        or value is True)
+    for name in ("error", "errors", "exception"):
+        value, present = _get(name)
+        if present and value is not None and value is not False:
+            if isinstance(value, str) and value.strip():
+                return True
+            if isinstance(value, (list, tuple, dict, set)) \
+                    and value:
+                return True
+            if not isinstance(value, (str, list, tuple, dict,
+                                      set)):
+                return True  # exception object / error code
+    return False
 
 
 @dataclass(frozen=True)
@@ -143,7 +167,12 @@ class GoalExecutionRuntime(RuntimeContract):
         self._degraded_reasons: List[str] = []
         # Goal ids already executed: a replayed/duplicated
         # goal.created must never re-run consequential work.
-        self._seen_goal_ids: set = set()
+        # Insertion-ordered: eviction drops the OLDEST ids,
+        # never the just-claimed one (sorted-set eviction
+        # dropped a new lexicographically-small id at once,
+        # resurrecting it for duplicate execution).
+        self._seen_goal_ids: "OrderedDict[str, None]" = OrderedDict()
+        self._seen_lock = threading.Lock()
         self._fallback_tick = 0
 
     def _degrade(self, reason: str) -> None:
@@ -180,20 +209,29 @@ class GoalExecutionRuntime(RuntimeContract):
                 goal_text=goal_text if isinstance(goal_text, str) else "",
                 completed=False,
                 error="malformed goal id/text; goal not executed")
-        if True:
+        # Atomic claim: check-and-add under one lock, or two
+        # concurrent deliveries of one goal id both pass the
+        # check and run consequential work twice.
+        with self._seen_lock:
             if goal_id in self._seen_goal_ids:
-                # Duplicate delivery/direct re-call: consequential
-                # work must never run twice for one goal id.
-                self._degrade(f"duplicate_goal_execute:{goal_id}")
-                return GoalExecutionRecord(
-                    goal_id=goal_id, goal_text=goal_text,
-                    completed=False,
-                    error="duplicate goal id; not re-executed")
-            self._seen_goal_ids.add(goal_id)
-            if len(self._seen_goal_ids) > 10000:
-                self._seen_goal_ids = set(
-                    sorted(self._seen_goal_ids)[-5000:])
-                self._degrade("seen_goal_ids_evicted")
+                duplicate = True
+            else:
+                duplicate = False
+                self._seen_goal_ids[goal_id] = None
+                if len(self._seen_goal_ids) > 10000:
+                    while len(self._seen_goal_ids) > 5000:
+                        self._seen_goal_ids.popitem(last=False)
+                    evicted = True
+                else:
+                    evicted = False
+        if duplicate:
+            self._degrade(f"duplicate_goal_execute:{goal_id}")
+            return GoalExecutionRecord(
+                goal_id=goal_id, goal_text=goal_text,
+                completed=False,
+                error="duplicate goal id; not re-executed")
+        if evicted:
+            self._degrade("seen_goal_ids_evicted")
         try:
             operator = self._operator_factory(goal_text)
             outcome = operator.run(goal_text)
@@ -287,6 +325,14 @@ class GoalExecutionRuntime(RuntimeContract):
             # Re-initializing would deliver every goal twice.
             self._stopped = False
             return
+        if getattr(self, "_subscribed", False) is True and \
+                getattr(self, "_kernel", None) is not None:
+            # Already subscribed to another kernel: that
+            # subscription stays live, so subscribing a second
+            # kernel double-delivers goals and emits lifecycle
+            # events to the wrong kernel. Keep the proven one.
+            self._degrade("initialize_refused_other_kernel")
+            return
         self._kernel = kernel
         self._stopped = False
         try:
@@ -327,13 +373,17 @@ class GoalExecutionRuntime(RuntimeContract):
         # truncating here would resurrect executed goals after
         # a restore.
         _count = self._executed_count
+        # Snapshot under the claim lock, insertion order kept
+        # so restore evicts oldest-first, not by spelling.
+        with self._seen_lock:
+            _seen = [g for g in self._seen_goal_ids
+                     if isinstance(g, str) and g
+                     and len(g) <= 200]
         return {"executed_count": _count
                 if isinstance(_count, int)
                 and not isinstance(_count, bool)
                 and 0 <= _count <= 10 ** 12 else 0,
-                "seen_goal_ids": sorted(
-                    g for g in self._seen_goal_ids
-                    if isinstance(g, str) and g and len(g) <= 200)}
+                "seen_goal_ids": _seen}
 
     def restore(self, state: Dict[str, Any]) -> None:
         if not isinstance(state, dict):
@@ -357,12 +407,16 @@ class GoalExecutionRuntime(RuntimeContract):
         if isinstance(seen, (list, tuple)):
             # Restored seen-ids keep completed/cancelled goals
             # from resurrecting after a checkpoint restore.
-            self._seen_goal_ids.update(
-                g for g in list(seen)[:10000]
-                if isinstance(g, str) and g and len(g) <= 200)
-            if len(self._seen_goal_ids) > 10000:
-                self._seen_goal_ids = set(
-                    sorted(self._seen_goal_ids)[-10000:])
+            with self._seen_lock:
+                for g in list(seen)[-10000:]:
+                    if isinstance(g, str) and g and len(g) <= 200:
+                        self._seen_goal_ids[g] = None
+                        self._seen_goal_ids.move_to_end(g)
+                _evicted = False
+                while len(self._seen_goal_ids) > 10000:
+                    self._seen_goal_ids.popitem(last=False)
+                    _evicted = True
+            if _evicted:
                 self._degrade("seen_goal_ids_evicted")
 
     def shutdown(self) -> None:

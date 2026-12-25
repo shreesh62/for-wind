@@ -19,19 +19,40 @@ import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
-try:
-    import psutil
-    PSUTIL_AVAILABLE = True
-except ImportError:
-    PSUTIL_AVAILABLE = False
+# Heavy optional stacks load on first observation, never at
+# import: pyautogui drags in pyscreeze/cv2/numpy (~0.4s and
+# ~40MB on the VM), and merely importing this module for the
+# EnvironmentState type (planner lane) paid it on first plan.
+# The *_AVAILABLE flags flip only after a load attempt; an
+# injected module global (tests) is honoured as-is.
+psutil = None  # type: ignore[assignment]
+PSUTIL_AVAILABLE = False
+pyautogui = None  # type: ignore[assignment]
+PYAUTOGUI_AVAILABLE = False
+_LOAD_TRIED = set()
 
-try:
-    import pyautogui
-    PYAUTOGUI_AVAILABLE = True
-except (ImportError, KeyError, OSError):
-    # Headless Linux: pyautogui raises KeyError('DISPLAY').
-    pyautogui = None  # type: ignore[assignment]
-    PYAUTOGUI_AVAILABLE = False
+
+def _load_optional(name):
+    """Import psutil/pyautogui once, on demand; module or None."""
+    global psutil, pyautogui, PSUTIL_AVAILABLE, PYAUTOGUI_AVAILABLE
+    current = globals().get(name)
+    if current is not None:
+        return current
+    if name in _LOAD_TRIED:
+        return None
+    _LOAD_TRIED.add(name)
+    try:
+        import importlib
+        module = importlib.import_module(name)
+    except (ImportError, KeyError, OSError):
+        # Headless Linux: pyautogui raises KeyError('DISPLAY').
+        return None
+    globals()[name] = module
+    if name == "psutil":
+        PSUTIL_AVAILABLE = True
+    else:
+        PYAUTOGUI_AVAILABLE = True
+    return module
 
 
 def _clean_text(value, cap=512):
@@ -142,7 +163,9 @@ class EnvironmentState:
             if isinstance(app_name, str) else ""
         if not target:
             return False
-        stem = target.removesuffix(".exe")
+        # A full path names its basename process identity.
+        stem = target.replace("\\", "/").rsplit("/", 1)[-1]
+        stem = stem.strip().strip('"').removesuffix(".exe")
         # Common process-name aliases for the same application
         # identity (substring matching used to cover these).
         aliases = {"edge": {"edge", "msedge"},
@@ -210,6 +233,12 @@ class EnvironmentState:
         if not match:
             return ""
         host = match.group(1).rsplit("@", 1)[-1].strip().lower()
+        if "%" in host:
+            # Percent-encoded host bytes are not a host
+            # identity: "instagram%2ecom.evil.com" unquoted
+            # into extra labels and matched instagram.
+            # Real hosts are punycode/IDNA, never %-encoded.
+            return ""
         if host.startswith("["):
             end = host.find("]")
             host = host[:end + 1] if end > 0 else ""
@@ -220,6 +249,23 @@ class EnvironmentState:
             host = unquote(host)
         except Exception:
             pass
+        return host.rstrip(".")
+
+    @staticmethod
+    def _target_host(target: str) -> str:
+        """Host identity from a scheme-less target spelling:
+        ``instagram.com/login``, ``instagram.com:8080``,
+        ``user@instagram.com``.  A spaced phrase is a title,
+        not a host."""
+        if not target or " " in target or "%" in target:
+            return ""
+        host = target.split("/")[0].split("?")[0] \
+            .split("#")[0].rsplit("@", 1)[-1]
+        if host.startswith("["):
+            end = host.find("]")
+            host = host[:end + 1] if end > 0 else ""
+        else:
+            host = host.split(":")[0]
         return host.rstrip(".")
 
     def _tab_matches(self, tab, target: str) -> bool:
@@ -239,9 +285,9 @@ class EnvironmentState:
         """Check if a tab for the named site/host is open."""
         target = url_substring.strip().lower() \
             if isinstance(url_substring, str) else ""
-        # A full URL target names its host, not a substring.
-        target = self._tab_host(target) or \
-            target.split("/")[0].split("?")[0].rstrip(".")
+        # A full URL target names its host, not a substring;
+        # a scheme-less host/path or host:port does too.
+        target = self._tab_host(target) or self._target_host(target)
         if not target:
             return False
         return any(self._tab_matches(tab, target)
@@ -256,7 +302,8 @@ class EnvironmentState:
         if not target:
             return None
         # A full URL names its host, like is_tab_open.
-        host_target = self._tab_host(target)
+        host_target = self._tab_host(target) or \
+            self._target_host(target)
         matches = [tab for tab in self.browser_tabs
                    if isinstance(tab, BrowserTab) and (
                        self._tab_matches(
@@ -305,6 +352,7 @@ class EnvironmentObserver:
         self._browser_session = browser_session
         self.last_apps_error = ""
         self.last_windows_error = ""
+        self.last_tabs_error = ""
 
     def snapshot(self) -> EnvironmentState:
         """Capture the current environment state."""
@@ -312,6 +360,7 @@ class EnvironmentObserver:
         # errors as if they described this one.
         self.last_apps_error = ""
         self.last_windows_error = ""
+        self.last_tabs_error = ""
         env = EnvironmentState(timestamp=time.time())
 
         # Get running apps
@@ -333,15 +382,96 @@ class EnvironmentObserver:
                 f"foreground window ambiguous: "
                 f"{len(foreground)} windows claim foreground")
 
-        # Browser tabs (if session connected)
-        # This would use DevTools CDP to list all tabs
-        # Deferred to when browser session is connected
-
+        env.browser_tabs = self._get_browser_tabs()
         return env
+
+    def _get_browser_tabs(self) -> List[BrowserTab]:
+        """Populate browser_tabs from the connected session.
+
+        Sources, in order: session.list_tabs() (CDP controller),
+        session.tabs, session._context.pages.  No session /
+        unavailable session is unknown (last_tabs_error set),
+        never a clean "no tabs open".  URLs are query/fragment
+        stripped by BrowserTab cleaning.
+        """
+        session = self._browser_session
+        if session is None:
+            self.last_tabs_error = (
+                "browser tabs unknown: no browser session")
+            return []
+        if getattr(session, "available", True) is not True:
+            self.last_tabs_error = (
+                "browser tabs unknown: session unavailable")
+            return []
+        rows = None
+        try:
+            list_tabs = getattr(session, "list_tabs", None)
+            if callable(list_tabs):
+                rows = list_tabs()
+                # Controller records partial/unknown on
+                # last_error: [] with an error is unknown.
+                err = getattr(session, "last_error", None)
+                if isinstance(err, str) and err:
+                    self.last_tabs_error = err[:500]
+            elif isinstance(getattr(session, "tabs", None),
+                            (list, tuple)):
+                rows = list(session.tabs)
+            else:
+                context = getattr(session, "_context", None)
+                pages = getattr(context, "pages", None)
+                if isinstance(pages, (list, tuple)):
+                    active = getattr(session, "_page", None)
+                    rows = [{"url": getattr(pg, "url", ""),
+                             "title": "",
+                             "active": pg is active}
+                            for pg in list(pages)[:100]]
+            if rows is None:
+                self.last_tabs_error = (
+                    "browser tabs unknown: session exposes "
+                    "no tab list")
+                return []
+            if not isinstance(rows, (list, tuple)):
+                self.last_tabs_error = (
+                    "browser tabs unknown: tab list is "
+                    f"{type(rows).__name__}, not list")
+                return []
+            if len(rows) > 100:
+                self.last_tabs_error = (
+                    "browser tabs truncated at 100")
+            tabs = []
+            for row in list(rows)[:100]:
+                if isinstance(row, dict):
+                    url, title = row.get("url"), row.get("title")
+                    active = row.get("active") is True
+                    if row.get("url_error") or row.get(
+                            "title_error"):
+                        self.last_tabs_error = (
+                            self.last_tabs_error or
+                            "browser tabs partial: a tab "
+                            "url/title was unreadable")
+                else:
+                    url = getattr(row, "url", None)
+                    title = getattr(row, "title", None)
+                    active = getattr(row, "active", None) is True
+                if not isinstance(url, str) or not url:
+                    self.last_tabs_error = (
+                        self.last_tabs_error or
+                        "browser tabs partial: a tab url "
+                        "was unreadable")
+                    continue
+                tabs.append(BrowserTab(
+                    url=url,
+                    title=title if isinstance(title, str) else "",
+                    active=active))
+            return tabs
+        except Exception as exc:
+            self.last_tabs_error = (
+                f"browser tabs unknown: {type(exc).__name__}")
+            return []
 
     def _get_running_apps(self) -> List[RunningApp]:
         """Get list of running user applications."""
-        if not PSUTIL_AVAILABLE:
+        if _load_optional("psutil") is None:
             self.last_apps_error = "psutil unavailable; apps unknown"
             return []
 
@@ -384,7 +514,7 @@ class EnvironmentObserver:
 
     def _get_open_windows(self) -> List[OpenWindow]:
         """Get all open windows with titles."""
-        if not PYAUTOGUI_AVAILABLE:
+        if _load_optional("pyautogui") is None:
             self.last_windows_error = "pyautogui unavailable; windows unknown"
             return []
 
@@ -423,6 +553,7 @@ class EnvironmentObserver:
         """Filter to user-facing applications."""
         user_apps = {
             "chrome.exe", "firefox.exe", "msedge.exe",
+            "brave.exe", "rustyfiles.exe",
             "notepad.exe", "code.exe", "explorer.exe",
             "spotify.exe", "discord.exe", "slack.exe",
             "winword.exe", "excel.exe", "powerpnt.exe",

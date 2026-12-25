@@ -19,9 +19,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import shutil
-import urllib.error
 import urllib.parse
-import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -211,44 +209,40 @@ class DownloadResult:
     bytes_downloaded: int = 0
 
 
-class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuse https -> http downgrade redirects."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        old = urllib.parse.urlparse(req.full_url)
-        new = urllib.parse.urlparse(newurl)
-        if old.scheme == "https" and new.scheme != "https":
-            raise DownloadError(
-                "refusing https downgrade redirect")
-        return super().redirect_request(req, fp, code, msg,
-                                        headers, newurl)
-
-
 def _default_opener(url: str, headers: Dict[str, str]):
-    req = urllib.request.Request(url, headers=headers)
-    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+    """Pinned streaming download opener.
+
+    Resolve+validate+pin on every hop (a manifest host that
+    rebinds to LAN/metadata is refused before connecting),
+    https only with downgrade redirects refused, credential
+    headers stripped cross-host. The body streams in chunks
+    under a hard cap; the caller's per-spec cap and sha256
+    remain the install gate. Returns (status, headers, chunks)
+    with the connection held open until chunks are exhausted
+    or abandoned."""
+    from friday.safety.web_fetch import FetchError, pinned_stream
+    if not isinstance(url, str) or not url.startswith("https://"):
+        raise DownloadError("model download url must be https")
+    stream = pinned_stream(
+        "GET", url, headers=dict(headers or {}), timeout=60,
+        max_bytes=4_000_000_000, chunk_bytes=_CHUNK)
     try:
-        resp = opener.open(req, timeout=60)
-    except urllib.error.HTTPError as exc:
-        # Surface status (404/416/...) to the caller instead of
-        # raising, so resume recovery can act on it.
-        return exc.code, dict(exc.headers or {}), []
-    if not resp.geturl().startswith("https://"):
-        resp.close()
+        resp = stream.__enter__()
+    except FetchError as exc:
+        raise DownloadError(exc_note(exc)) from exc
+    if not resp.final_url.startswith("https://"):
+        stream.__exit__()
         raise DownloadError("refusing https downgrade redirect")
 
     def _chunks():
-        # Fixed-size reads, never line iteration: progress and
-        # cancel are checked per chunk, and a binary model with
-        # no newline for megabytes must not arrive as one blob.
         try:
-            while True:
-                chunk = resp.read(_CHUNK)
-                if not chunk:
-                    break
-                yield chunk
+            yield from resp.chunks
+        except FetchError as exc:
+            # Mid-stream failure is an interrupted download
+            # (partial kept for resume), never a complete file.
+            raise OSError(exc_note(exc)) from exc
         finally:
-            resp.close()
+            stream.__exit__()
 
     return resp.status, dict(resp.headers), _chunks()
 
@@ -263,6 +257,15 @@ def _spec_error(spec) -> str:
             return f"model spec {field_name} malformed"
     if not spec.url.startswith("https://"):
         return "model spec url must be https"
+    _parsed = urllib.parse.urlparse(spec.url)
+    if not _parsed.hostname or _parsed.username \
+            or _parsed.password:
+        return "model spec url must name a host, no userinfo"
+    _query_keys = {k.lower() for k, _v in
+                   urllib.parse.parse_qsl(_parsed.query)}
+    if _query_keys & {"token", "key", "api_key", "signature",
+                      "sig", "password", "secret", "auth"}:
+        return "model spec url carries a credential query"
     extract_to = getattr(spec, "extract_to", "")
     required = getattr(spec, "required_member", "")
     for rel in (spec.filename, extract_to, required):
@@ -274,6 +277,15 @@ def _spec_error(spec) -> str:
                     "." in parts.parts or not parts.parts or \
                     ":" in parts.parts[0]:
                 return "unsafe model path in spec"
+            for _part in parts.parts:
+                # Windows reserved names / trailing dot-space
+                # alias to a different file than the spec names.
+                if _part != _part.strip() or _part.endswith(".") \
+                        or _part.split(".")[0].upper() in (
+                            "CON", "PRN", "AUX", "NUL",
+                            *(f"COM{i}" for i in range(1, 10)),
+                            *(f"LPT{i}" for i in range(1, 10))):
+                    return "unsafe model path in spec"
     if len(PurePosixPath(
             spec.filename.replace("\\", "/")).parts) != 1:
         return "model spec filename must be one component"
@@ -322,7 +334,11 @@ class ModelDownloader:
 
     # -- verification -------------------------------------------------
     def _file_ok(self, spec: ModelSpec, path: Path) -> bool:
-        if not path.is_file():
+        # A symlinked dest/part is not an install, however
+        # perfect the target bytes: state() already calls it
+        # corrupt, and installed() must agree or a link to a
+        # file outside the models folder reads as verified.
+        if path.is_symlink() or not path.is_file():
             return False
         size = path.stat().st_size
         if spec.exact_bytes is not None:
@@ -345,9 +361,13 @@ class ModelDownloader:
         if _spec_error(spec):
             return False
         dest = self.dir / spec.filename
+        if dest.is_symlink():
+            return False
         if spec.required_member:
             member = self.dir / spec.required_member
-            return (member.is_file() and member.stat().st_size > 0
+            return (not member.is_symlink()
+                    and member.is_file()
+                    and member.stat().st_size > 0
                     and self._file_ok(spec, dest))
         return self._file_ok(spec, dest)
 
@@ -358,7 +378,8 @@ class ModelDownloader:
         dest = self.dir / spec.filename
         part = dest.with_name(dest.name + ".part")
         try:
-            size = part.stat().st_size if part.is_file() else 0
+            size = part.stat().st_size if part.is_file() \
+                and not part.is_symlink() else 0
         except OSError:
             return 0
         if spec.exact_bytes is not None and size > spec.exact_bytes:
@@ -394,9 +415,10 @@ class ModelDownloader:
         _member = self.dir / spec.required_member \
             if spec.required_member else None
         member_missing = bool(
-            _member is not None and not (
-                _member.is_file()
-                and _member.stat().st_size > 0))
+            _member is not None and (
+                _member.is_symlink() or not (
+                    _member.is_file()
+                    and _member.stat().st_size > 0)))
         if dest.is_symlink() or dest.exists():
             # A zero-byte or symlinked dest is corrupt state,
             # not "missing" (which reads as never attempted).
@@ -471,8 +493,46 @@ class ModelDownloader:
                     return DownloadResult(
                         "error", "archive expands past size cap; "
                         "not extracted")
+                _seen_names = set()
                 for info in infos:
                     name = info.filename.replace("\\", "/")
+                    # Windows filesystems are case-insensitive:
+                    # Release/x.exe and RELEASE/X.EXE are the
+                    # same file there, and the second member
+                    # would silently overwrite the first.
+                    if name.casefold() in _seen_names:
+                        return DownloadResult(
+                            "error", "archive has duplicate "
+                            "members; not extracted")
+                    _seen_names.add(name.casefold())
+                    _member_parts = name.rstrip("/").split("/")
+                    for _part in _member_parts:
+                        # Reserved device names, ADS colons,
+                        # trailing dot/space aliasing and
+                        # empty/dot segments extract to a
+                        # different file than the member
+                        # names on Windows (CON.exe, x.exe:ads,
+                        # Release./evil).
+                        if not _part or _part in (".", "..") \
+                                or ":" in _part \
+                                or _part != _part.strip() \
+                                or _part.endswith(".") \
+                                or _part.split(".")[0].upper() in (
+                                    "CON", "PRN", "AUX", "NUL",
+                                    *(f"COM{i}"
+                                      for i in range(1, 10)),
+                                    *(f"LPT{i}"
+                                      for i in range(1, 10))):
+                            return DownloadResult(
+                                "error", "archive member "
+                                f"{info.filename!r} is not a "
+                                "safe Windows path; not "
+                                "extracted")
+                    _ftype = (info.external_attr >> 16) & 0o170000
+                    if _ftype not in (0, 0o100000, 0o040000):
+                        return DownloadResult(
+                            "error", "archive contains a "
+                            "non-regular member; not extracted")
                     parts = PurePosixPath(name).parts
                     if name.startswith("/") or ".." in parts \
                             or (parts and ":" in parts[0]):
@@ -530,17 +590,39 @@ class ModelDownloader:
 
     def _finish(self, spec: ModelSpec, part: Path, dest: Path,
                 downloaded: int) -> DownloadResult:
-        if not self._file_ok(spec, part):
-            bad = self._quarantine(part)
+        try:
+            file_ok = self._file_ok(spec, part)
+        except OSError as exc:
+            return DownloadResult(
+                "error",
+                f"downloaded file could not be verified: "
+                f"{exc_note(exc)}; not installed",
+                bytes_downloaded=downloaded)
+        if not file_ok:
+            try:
+                bad = self._quarantine(part)
+                where = f"quarantined at {bad.name}, "
+            except OSError:
+                where = ""
             return DownloadResult(
                 "checksum_failed",
                 "downloaded file does not match pinned size/"
-                f"checksum; quarantined at {bad.name}, not "
+                f"checksum; {where}not "
                 "installed. Retry the download.",
                 bytes_downloaded=downloaded)
         from friday.atomic_io import replace_atomic
-        replace_atomic(part, dest)
-        self._clean_leftovers(dest)
+        try:
+            replace_atomic(part, dest)
+        except OSError as exc:
+            return DownloadResult(
+                "error",
+                f"downloaded file could not be installed: "
+                f"{exc_note(exc)}; partial kept for retry",
+                bytes_downloaded=downloaded)
+        try:
+            self._clean_leftovers(dest)
+        except OSError:
+            pass  # installed; a leftover .part is not a failure
         if spec.extract_to:
             out = self._extract_archive(spec, dest)
             out.bytes_downloaded = downloaded
@@ -605,8 +687,28 @@ class ModelDownloader:
                 "unverified_hash",
                 f"{spec.id}: no verified checksum pinned yet; "
                 "onboarding must warn and ask before downloading")
+        if spec.exact_bytes is not None and \
+                spec.exact_bytes > self.max_bytes:
+            return DownloadResult(
+                "error",
+                "model is larger than the download size cap; "
+                "not installed")
         dest = self.dir / spec.filename
         _part = dest.with_name(dest.name + ".part")
+        for _path, _what in ((dest, "model file"),
+                             (_part, "partial download")):
+            if _path.exists() and not _path.is_file() \
+                    and not _path.is_symlink():
+                # A folder where the file belongs can never
+                # be repaired by downloading over it (the
+                # finish replace crashes / retries forever);
+                # say so before fetching a byte, and never
+                # delete the user's folder to make room.
+                return DownloadResult(
+                    "error",
+                    f"{_what} path {_path.name} is a folder, "
+                    "not a file; rename that folder, then "
+                    "retry the download")
         if dest.is_symlink() or _part.is_symlink():
             # Appending through a symlinked .part writes
             # downloaded bytes outside the models folder.
@@ -614,7 +716,10 @@ class ModelDownloader:
                 "error", "model path is a symlink; refusing "
                 "to download through it")
         if self.installed(spec):
-            self._clean_leftovers(dest)
+            try:
+                self._clean_leftovers(dest)
+            except OSError:
+                pass
             return DownloadResult("already_present", path=str(dest))
         # Valid archive on disk but member missing/corrupt: extract
         # locally, no network.
@@ -655,7 +760,14 @@ class ModelDownloader:
                 f"need ~{needed // 1_000_000}MB free, have "
                 f"{free // 1_000_000}MB; free space or pick the "
                 "smaller STT tier")
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return DownloadResult(
+                "error",
+                f"models folder could not be created: "
+                f"{exc_note(exc)}; not installed",
+                bytes_downloaded=existing)
         headers = {"Range": f"bytes={existing}-"} if existing else {}
         try:
             status, resp_headers, stream = self.opener(spec.url,
@@ -701,10 +813,23 @@ class ModelDownloader:
                                  progress=progress, cancel=cancel,
                                  _retried=True)
         if status not in (200, 206):
-            kind = "interrupted" if status >= 500 else "error"
+            # 429/408 are transient like 5xx: retryable
+            # interrupted (partial kept), never a hard error
+            # that reads as a broken manifest. Retry-After is
+            # surfaced, bounded, for the UI/backoff.
+            kind = "interrupted" if status >= 500 \
+                or status in (408, 429) else "error"
+            detail = f"download failed: HTTP {status}; " \
+                "nothing installed"
+            if status == 429:
+                retry = str(resp_headers.get(
+                    "retry-after", "")).strip()[:32]
+                detail = ("download rate limited: HTTP 429"
+                          + (f"; retry after {retry}" if retry
+                             else "")
+                          + "; partial file kept for resume")
             return DownloadResult(
-                kind, f"download failed: HTTP {status}; "
-                "nothing installed", bytes_downloaded=existing)
+                kind, detail, bytes_downloaded=existing)
         if existing and status == 200:
             existing = 0           # Range ignored: restart safely
         if status == 206 and not existing:
@@ -744,13 +869,42 @@ class ModelDownloader:
                     "not installed", bytes_downloaded=existing)
             expected_total = existing + parsed \
                 if status == 206 else parsed
+            if spec.exact_bytes is not None and \
+                    expected_total != spec.exact_bytes:
+                return DownloadResult(
+                    "interrupted",
+                    "truncated download (server declared "
+                    f"{expected_total} of {spec.exact_bytes} "
+                    "bytes); partial kept for resume",
+                    bytes_downloaded=existing)
         cap = self._cap(spec)
         downloaded = existing
+        empty_chunks = 0
         try:
             with part.open("ab" if existing else "wb") as fh:
                 for chunk in stream:
                     if not chunk:
+                        # An endless empty-chunk stream must
+                        # honour cancel and terminate: it made
+                        # no progress, checked no cancel, and
+                        # hung the download job forever.
+                        empty_chunks += 1
+                        if self._cancelled(cancel):
+                            return DownloadResult(
+                                "cancelled",
+                                "download cancelled; partial "
+                                "file kept, resume continues "
+                                "from here",
+                                bytes_downloaded=downloaded)
+                        if empty_chunks > 1000:
+                            return DownloadResult(
+                                "interrupted",
+                                "download stream made no "
+                                "progress (empty chunks); "
+                                "partial kept for resume",
+                                bytes_downloaded=downloaded)
                         continue
+                    empty_chunks = 0
                     if not isinstance(chunk, (bytes, bytearray)):
                         raise TypeError(
                             "download stream yielded non-bytes")
@@ -802,6 +956,13 @@ class ModelDownloader:
         if downloaded == 0:
             return DownloadResult(
                 "interrupted", "empty download; nothing installed")
+        if spec.exact_bytes is not None and \
+                downloaded < spec.exact_bytes:
+            return DownloadResult(
+                "interrupted",
+                f"truncated download ({downloaded}/"
+                f"{spec.exact_bytes} bytes); partial kept "
+                "for resume", bytes_downloaded=downloaded)
         return self._finish(spec, part, dest, downloaded)
 
     @staticmethod

@@ -11,21 +11,71 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import logging
 import math
 import re
 import time
 from dataclasses import dataclass, field
+from collections import Counter
 from difflib import SequenceMatcher
 from typing import Any, Dict, Optional, Sequence
 
 
 def _norm(text: str) -> str:
+    # ASCII fast path (crazy104): NFKC is the identity on
+    # ASCII and no ASCII character is category Cf, so the
+    # unicodedata pass cannot change an ASCII label.  This
+    # runs per element per find/candidates/diff pass.
+    raw = str(text or "")
+    if raw.isascii():
+        return " ".join(raw.lower().split())
     import unicodedata
     cleaned = "".join(
-        c for c in unicodedata.normalize(
-            "NFKC", str(text or ""))
+        c for c in unicodedata.normalize("NFKC", raw)
         if unicodedata.category(c) != "Cf")
     return " ".join(cleaned.lower().split())
+
+
+# Unicode letters (crazy117): an [a-z] tokeniser made Hindi/
+# Marathi scope and sponsored words invisible, so "सर्व हटवा"
+# substring-matched a bare "हटवा" exactly like "Delete all"
+# once matched "Delete".
+# Letters plus combining/Indic marks: a letters-only class
+# splits Devanagari words at vowel signs/virama ("सर्व" ->
+# "सर"+"व"), so the scope word never tokenises whole.
+def _fuzzy_ratio(matcher, q_counts, q_len, label, threshold):
+    """SequenceMatcher ratio of (q, label), or None when the
+    ratio is provably below ``threshold`` (crazy126).
+
+    ratio = 2*matches/(len(q)+len(label)) and matches is at
+    most min(len) and at most the character-multiset
+    intersection, so either bound below threshold proves
+    ratio < threshold (float division is monotone, so the
+    rounded bound still bounds the rounded ratio).  The
+    matcher is reused with set_seq2: identical ratio to a
+    fresh SequenceMatcher(None, q, label), without rebuilding
+    q's index per element on a 1000-element snapshot."""
+    total = q_len + len(label)
+    if 2 * min(q_len, len(label)) / total < threshold:
+        return None
+    label_counts = Counter(label)
+    inter = sum(min(n, label_counts.get(c, 0))
+                for c, n in q_counts.items())
+    if 2 * inter / total < threshold:
+        return None
+    matcher.set_seq2(label)
+    return matcher.ratio()
+
+
+_WORD_TOKEN_RE = re.compile(
+    r"(?:[^\W\d_]|[\u0300-\u036f\u0900-\u0d7f])+")
+_IDENTITY_TOKEN_RE = re.compile(r"[a-z]+|\d+(?:\.\d+)?")
+_SPONSORED_TOKENS = frozenset((
+    "sponsored", "advertisement", "promoted", "ad",
+    # Hindi/Marathi badges (crazy140): promoted /
+    # transliterated sponsored / Marathi advertisement.
+    "प्रायोजित", "विज्ञापन", "प्रचारित", "स्पॉन्सर्ड",
+    "जाहिरात"))
 
 
 # Cyrillic/Greek lookalikes rendering as Latin: a homoglyph
@@ -48,6 +98,229 @@ _CONFUSABLES = str.maketrans({
 
 def _fold(text: str) -> str:
     return _norm(text).translate(_CONFUSABLES)
+
+
+# Variant identity (crazy70): a colour/size/quantity query is
+# token-exact -- "Blue" is not Bluetooth/Blueberry, "UK 9" is
+# not UK 9.5, "Pack of 2" is not Pack of 20.  Ordinary labels
+# keep substring grounding ("Send" in "Send message"); only
+# identity-shaped queries demand token boundaries.
+_VARIANT_TOKENS = frozenset((
+    "red", "blue", "green", "black", "white", "pink", "purple",
+    "orange", "yellow", "grey", "gray", "brown", "gold",
+    "silver", "maroon", "navy", "teal", "beige", "cream",
+    "size", "uk", "us", "eu", "xs", "xl", "xxl", "xxxl",
+    "pack", "qty", "quantity"))
+
+
+def _identity_query(q: str) -> bool:
+    tokens = _IDENTITY_TOKEN_RE.findall(q)
+    return any(t in _VARIANT_TOKENS or t[0].isdigit()
+               for t in tokens)
+
+
+def _boundary_contains(hay: str, q: str) -> bool:
+    start = 0
+    while True:
+        i = hay.find(q, start)
+        if i < 0:
+            return False
+        before = hay[i - 1] if i else ""
+        after = hay[i + len(q)] if i + len(q) < len(hay) else ""
+        after2 = hay[i + len(q) + 1] \
+            if i + len(q) + 1 < len(hay) else ""
+        # Decimal neighbour: "9" inside "9.5" is a different
+        # size, and "9.5" inside "19.5" a different quantity.
+        decimal = (after == "." and after2.isdigit()) or \
+            (before == "." and q[:1].isdigit())
+        if not before.isalnum() and not after.isalnum() \
+                and not decimal:
+            return True
+        start = i + 1
+
+
+# A sponsored token is a maximal _WORD_TOKEN_RE run equal
+# to a sponsored word, i.e. a sponsored literal bounded by
+# non-token chars (crazy126: search instead of tokenising
+# every label/text of a 1000-element snapshot per pass).
+_SPONSORED_TOKEN_RE = re.compile(
+    r"(?<![^\W\d_])(?<![\u0300-\u036f\u0900-\u0d7f])"
+    r"(?:sponsored|advertisement|promoted|ad|"
+    r"प्रायोजित|विज्ञापन|प्रचारित|स्पॉन्सर्ड|जाहिरात)"
+    r"(?![^\W\d_])(?![\u0300-\u036f\u0900-\u0d7f])")
+
+
+def _sponsored_normed(normed: str) -> bool:
+    """Sponsored token in an already-_norm()ed label/text
+    (_norm is idempotent, so re-norming was pure waste)."""
+    return bool(_SPONSORED_TOKEN_RE.search(normed))
+
+
+def _sponsored_label(label: str) -> bool:
+    return _sponsored_normed(_norm(label))
+
+
+# Scope identity (crazy88): a qualified label whose extra
+# words widen who/what the action hits is a different action
+# from the bare query -- "Delete" is not "Delete all" or
+# "Delete account", "Send" is not "Send to everyone", "Sign
+# out" is not "Sign out everywhere".  Ordinary qualifiers
+# keep substring grounding ("Save changes", "Close tab",
+# "Delete photo" narrows, never widens).  One judgement for
+# find/candidates and the executor's vision-grounding check.
+_SCOPE_TOKENS = frozenset((
+    "all", "everyone", "everybody", "everything",
+    "everywhere", "anyone", "anybody", "account",
+    "permanently", "forever",
+    # Round 3 (crazy140): "Permanent delete" and
+    # "Factory reset" widen exactly like "Delete all".
+    "permanent", "factory",
+    # Hindi/Marathi equivalents (crazy117): all/everyone/
+    # account/permanently in Devanagari widen identically.
+    "सर्व", "सर्वांना", "सगळे", "सगळ्या", "सगळ्यांना",
+    "सभी", "सब", "सबको", "सारे", "खाते", "खाता",
+    "कायमचे", "कायम", "हमेशा",
+    "सर्वत्र", "कायमचा", "कायमची"))
+# Weak scope words (crazy140): other/every/entire/whole
+# widen only a label that actually carries the query
+# ("Close other tabs" for "Close") -- a bare generic
+# "Other" label is not a widened neighbour of every query.
+_WEAK_SCOPE_TOKENS = frozenset((
+    "every", "other", "others", "entire", "whole",
+    "संपूर्ण", "सारा", "सारी", "सगळं", "सगळी", "पूरा",
+    "पूरी", "पूरे", "इतर", "अन्य"))
+
+
+def _scope_widened_tokens(q_tokens, *token_sets) -> bool:
+    union = set()
+    for tokens in token_sets:
+        union |= tokens
+    extra = union - q_tokens
+    if extra & _SCOPE_TOKENS:
+        return True
+    return bool(q_tokens and q_tokens <= union
+                and extra & _WEAK_SCOPE_TOKENS)
+
+
+def scope_widened(query: str, label: str) -> bool:
+    """True when ``label`` adds scope words ``query`` lacks."""
+    if not isinstance(query, str) or not isinstance(label, str):
+        return False
+    return _scope_widened_tokens(
+        set(_WORD_TOKEN_RE.findall(_norm(query))),
+        set(_WORD_TOKEN_RE.findall(_norm(label))))
+
+
+# Engine/product spellings are readings too (crazy140):
+# a tesseract/easyocr/screenshot label is pixels read back,
+# never structural identity, however the lane named it.
+_READING_TOKENS = frozenset((
+    "ocr", "vision", "tesseract", "pytesseract",
+    "easyocr", "paddleocr", "rapidocr", "screenshot"))
+
+
+def reading_source(attrs=None, observation_source: str = "") -> str:
+    """Normalised pixel-reading source ("ocr"/"vision"/"").
+
+    Spelling must not decide identity (crazy117): "OCR",
+    " screenshot_ocr " and "vision-grounding" are readings
+    exactly like "ocr", and an observation whose source is
+    purely a reading ("ocr", not mixed "uia+ocr") makes every
+    element a reading even when its attrs lost the marker.
+    A mixed observation defers to the element's own attrs."""
+    def _tokens(value):
+        if not isinstance(value, str):
+            return set()
+        return set(re.split(r"[^a-z]+", value.strip().lower())) \
+            - {""}
+
+    own = _tokens(attrs.get("source")) \
+        if isinstance(attrs, dict) else set()
+    hit = own & _READING_TOKENS
+    if hit:
+        return "ocr" if "ocr" in hit else "vision"
+    obs = _tokens(observation_source)
+    if obs and obs <= (_READING_TOKENS | {"screenshot"}):
+        hit = obs & _READING_TOKENS
+        if hit:
+            return "ocr" if "ocr" in hit else "vision"
+    return ""
+
+
+def _reading_confidence_cap(attrs) -> float:
+    """Candidate-score cap for a reading: its confidence when
+    readable (fraction, numeric string, or percent), else
+    the unknown-reading cap.  Rotated text caps lower: the
+    reading order/orientation itself is uncertain."""
+    cap = 0.85
+    _present = isinstance(attrs, dict) \
+        and "confidence" in attrs
+    conf = attrs.get("confidence") \
+        if isinstance(attrs, dict) else None
+    if isinstance(conf, str):
+        text = conf.strip()
+        try:
+            conf = float(text[:-1].strip()) / 100.0 \
+                if text.endswith("%") else float(text)
+        except ValueError:
+            conf = None
+    if isinstance(conf, (int, float)) \
+            and not isinstance(conf, bool) \
+            and math.isfinite(float(conf)):
+        value = float(conf)
+        if 0.0 <= value <= 1.0:
+            cap = value
+        elif 1.0 < value <= 100.0:
+            cap = min(cap, value / 100.0)
+        elif _present:
+            # Corrupt confidence (150, -5) is worse evidence
+            # than absent confidence (crazy140).
+            cap = min(cap, 0.5)
+    elif _present:
+        cap = min(cap, 0.5)
+    if isinstance(attrs, dict) \
+            and attrs.get("rotated") is True:
+        cap = min(cap, 0.65)
+    return cap
+
+
+def _sponsored_evidence(element, label_norm: str,
+                        text_norm: str) -> bool:
+    """Sponsored/ad evidence wherever the badge rides
+    (crazy117): the label, the visible text beside it, or a
+    badge/ad attr -- a badge in text demotes exactly like a
+    badge in the label."""
+    if _sponsored_normed(label_norm) \
+            or _sponsored_normed(text_norm):
+        return True
+    attrs = getattr(element, "attrs", None)
+    if isinstance(attrs, dict):
+        # Key spelling never decides (crazy140): isAd,
+        # data-ad and sponsored_badge name the same badge,
+        # and a truthy string/1 value is the same fact.
+        for key, value in list(attrs.items())[:32]:
+            compact = _compact_key(key)
+            if compact in ("badge", "adlabel",
+                           "sponsoredbadge"):
+                if isinstance(value, str) \
+                        and _sponsored_label(value):
+                    return True
+            elif compact in ("sponsored", "promoted", "isad",
+                             "ad", "dataad", "advertisement",
+                             "isadvertisement"):
+                if value is True or value == 1 \
+                        and not isinstance(value, bool) \
+                        or (isinstance(value, str) and (
+                            value.strip().lower() in (
+                                "true", "yes", "1")
+                            or _sponsored_label(value))):
+                    return True
+    return False
+
+
+def sponsored_label(label: str) -> bool:
+    """Public sponsored-badge judgement for other lanes."""
+    return _sponsored_label(label)
 
 
 # Secret shapes with no word-boundary requirement: a label like
@@ -108,6 +381,39 @@ def redact_secret_shapes(value: str) -> str:
         return redact(_SECRET_SHAPE.sub("[redacted]", value))
 
 
+_COMPACT_RE = re.compile(r"[^a-z0-9]")
+_SECRET_KEY_MARKER_RE = re.compile(
+    r"password|passwd|pwd|secret|token|credential|apikey|"
+    r"auth|otp|cvv|private|session|cookie|bearer|"
+    r"passphrase|passcode")
+_COMPACT_KEY_CACHE: dict = {}
+
+
+def _compact_key(key) -> str:
+    """Key spelling normalised for hidden/secret checks.
+
+    Attr keys repeat on every element of every snapshot
+    ("selector", "type", ...); cache ordinary identifier
+    keys only, so a secret-shaped key is never retained."""
+    text = str(key)
+    if len(text) <= 64 and text.replace(
+            "-", "").replace("_", "").isalnum():
+        hit = _COMPACT_KEY_CACHE.get(text)
+        if hit is not None:
+            return hit
+        # Homoglyph keys (crazy140): a Cyrillic а in
+        # "aria-hidden"/"password" renders identically and
+        # must judge identically, not strip to a new key.
+        compact = _COMPACT_RE.sub(
+            "", text.lower().translate(_CONFUSABLES))
+        if len(_COMPACT_KEY_CACHE) >= 256:
+            _COMPACT_KEY_CACHE.clear()
+        _COMPACT_KEY_CACHE[text] = compact
+        return compact
+    return _COMPACT_RE.sub(
+        "", text.lower().translate(_CONFUSABLES))
+
+
 def _hidden_indicated(mapping) -> bool:
     """Hidden/disabled/occluded evidence in a row or attrs
     mapping, key-spelling normalised (ariaHidden,
@@ -117,34 +423,266 @@ def _hidden_indicated(mapping) -> bool:
     if not isinstance(mapping, dict):
         return False
     for key, value in list(mapping.items())[:64]:
-        compact = re.sub(r"[^a-z0-9]", "", str(key).lower())
+        compact = _compact_key(key)
+        # String spellings of a proven boolean are the same
+        # fact (crazy140, matching the fingerprint lane):
+        # aria-hidden="false" is visible, hidden="true" is
+        # hidden; anything else stays unknown = not visible.
+        _text = value.strip().lower() \
+            if isinstance(value, str) else None
         if compact in (
                 "hidden", "ishidden", "ariahidden", "offscreen",
                 "isoffscreen", "occluded", "isoccluded",
                 "covered", "iscovered", "disabled",
                 "isdisabled", "inert", "isinert"):
-            if value is not False:
+            if value is not False and _text not in (
+                    "false", "no", "0"):
                 return True
         elif compact in ("visible", "isvisible"):
-            if value is not True:
+            if value is not True and _text not in (
+                    "true", "yes", "1"):
+                return True
+        elif compact in ("ariadisabled", "isariadisabled"):
+            # Custom controls disable via aria-disabled alone
+            # (crazy88): the DOM lane read them as enabled
+            # targets while the controller lane refused them.
+            # Only an explicit false spelling enables; corrupt
+            # values are unknown, never enabled.  Same
+            # judgement as the controller/desktop lanes.
+            if value is not False and not (
+                    isinstance(value, str)
+                    and value.strip().lower() == "false"):
+                return True
+        elif compact in ("enabled", "isenabled",
+                         "clickable", "isclickable"):
+            # enabled=false riding in attrs (crazy117) is the
+            # same fact as the field; enabled="true" is the
+            # proven spelling other lanes emit (crazy140).
+            if value is not True and _text not in (
+                    "true", "yes", "1"):
                 return True
         elif compact == "display":
-            if str(value).strip().lower() == "none":
+            if not isinstance(value, str) \
+                    or value.strip().lower() == "none":
                 return True
         elif compact in ("visibility", "contentvisibility"):
-            if str(value).strip().lower() in (
-                    "hidden", "collapse"):
+            if not isinstance(value, str) \
+                    or value.strip().lower() not in (
+                        "visible", "inherit", "initial", "",
+                        "auto"):
                 return True
         elif compact == "opacity":
-            if isinstance(value, bool) or not isinstance(
-                    value, (int, float)) \
-                    or not math.isfinite(float(value)) \
-                    or float(value) <= 0.01:
+            _opacity = value
+            if isinstance(_opacity, str):
+                try:
+                    _opacity = float(_opacity.strip())
+                except ValueError:
+                    _opacity = None
+            if isinstance(_opacity, bool) or not isinstance(
+                    _opacity, (int, float)) \
+                    or not math.isfinite(float(_opacity)) \
+                    or float(_opacity) <= 0.01:
                 return True
         elif compact == "pointerevents":
             if str(value).strip().lower() == "none":
                 return True
+        elif compact in ("clip", "clippath"):
+            # sr-only clipping (crazy117): rect(0 0 0 0) /
+            # inset(100%) leaves bounds but no visible pixels.
+            # Any inset side at 100% or a zero circle clips
+            # the whole box too (crazy140).
+            text = str(value).strip().lower().replace(",", " ")
+            if re.fullmatch(
+                    r"rect\(\s*0(?:px)?(?:\s+0(?:px)?){3}\s*\)",
+                    text):
+                return True
+            _inset = re.fullmatch(
+                r"inset\(([^)]*)\)", text)
+            if _inset and any(
+                    part in ("100%", "100.0%")
+                    for part in _inset.group(1).split()):
+                return True
+            if re.fullmatch(
+                    r"(?:circle|ellipse)\(\s*0(?:%|px)?"
+                    r"(?:\s+[^)]*)?\)", text):
+                return True
+        elif compact == "transform":
+            text = str(value).strip().lower()
+            scales = re.findall(
+                r"scale[xy]?\(([^)]*)\)", text)
+            def _tiny(part):
+                part = part.strip()
+                try:
+                    value = float(part.rstrip("%"))
+                except ValueError:
+                    return False
+                if part.endswith("%"):
+                    value /= 100.0
+                return abs(value) <= 0.01
+            if scales and any(
+                    any(_tiny(part)
+                        for part in scale.split(","))
+                    for scale in scales):
+                return True
+            # matrix(0,0,0,0,..) collapses both axes and a
+            # -9999px translate parks the box off-screen
+            # (crazy140), like the sr-only text-indent.
+            _matrix = re.fullmatch(
+                r"matrix\(([^)]*)\)", text)
+            if _matrix:
+                _parts = [q.strip() for q in
+                          _matrix.group(1).split(",")]
+                if len(_parts) == 6 and _tiny(_parts[0]) \
+                        and _tiny(_parts[3]):
+                    return True
+            for _move in re.findall(
+                    r"translate[xy]?\(([^)]*)\)", text):
+                for _part in _move.split(","):
+                    _num = re.fullmatch(
+                        r"(-?\d+(?:\.\d+)?)(?:px)?",
+                        _part.strip())
+                    if _num and float(_num.group(1)) <= -999:
+                        return True
+        elif compact in ("width", "height"):
+            _size = value
+            if isinstance(_size, str):
+                _m = re.fullmatch(
+                    r"(-?\d+(?:\.\d+)?)(?:px)?",
+                    _size.strip().lower())
+                _size = float(_m.group(1)) if _m else None
+            if isinstance(_size, (int, float)) \
+                    and not isinstance(_size, bool) \
+                    and float(_size) <= 0:
+                return True
+        elif compact == "fontsize":
+            text = str(value).strip().lower()
+            if text in ("0", "0px", "0em", "0rem", "0%"):
+                return True
+        elif compact == "color":
+            text = str(value).strip().lower().replace(" ", "")
+            if text == "transparent" or re.fullmatch(
+                    r"(?:rgba|hsla)\([^)]*[,/]0(?:\.0+)?\)",
+                    text):
+                return True
+        elif compact == "textindent":
+            match = re.fullmatch(
+                r"(-?\d+(?:\.\d+)?)(?:px|em|rem)?",
+                str(value).strip().lower())
+            if match and float(match.group(1)) <= -999:
+                return True
     return False
+
+
+def element_blocked_evidence(mapping) -> bool:
+    """Shared hidden/disabled/occluded judgement for lanes
+    that carry raw rows (controller observe) instead of
+    Elements, so no lane invents its own spelling rules."""
+    return _hidden_indicated(mapping)
+
+
+# Element state that lives outside the label: a shuffle /
+# captions / filter toggle, the selected quality or sort
+# option, the current wizard step, an expanded autocomplete,
+# an invalid field, a virtual-list row's position.  Without
+# it a landed toggle is invisible -- verification reads
+# failure and a retry toggles it back off (crazy42).  One
+# vocabulary judgement for every lane (DOM, controller, UIA):
+# only whitelisted keys with in-vocabulary values survive, so
+# a corrupt spelling is unknown state, never evidence.
+_STATE_VOCAB = {
+    "aria-pressed": ("true", "false", "mixed"),
+    "aria-checked": ("true", "false", "mixed"),
+    "checked": ("true", "false"),
+    "aria-selected": ("true", "false"),
+    "aria-expanded": ("true", "false"),
+    "aria-invalid": ("true", "false", "grammar", "spelling"),
+    "aria-busy": ("true", "false"),
+    "aria-current": ("true", "false", "page", "step",
+                     "location", "date", "time"),
+    "aria-sort": ("ascending", "descending", "none", "other"),
+    # Form state (crazy58): a required-but-empty field, a
+    # readonly field and an indeterminate checkbox (mixed,
+    # via aria-checked) decide submit readiness / exact state.
+    "aria-required": ("true", "false"),
+    "required": ("true", "false"),
+    "aria-readonly": ("true", "false"),
+    "readonly": ("true", "false"),
+    # Popup state (crazy88): a haspopup button opens a menu/
+    # dialog instead of committing, so its click outcome and
+    # read-back differ from a plain button with the label.
+    "aria-haspopup": ("true", "false", "menu", "listbox",
+                      "tree", "grid", "dialog"),
+}
+# Virtual grid/tree position (crazy88) rides with the
+# virtual-list position keys: recycled rows are told apart
+# by index/level, never by label alone.
+_STATE_INDEX_KEYS = ("aria-posinset", "aria-setsize",
+                     "aria-rowindex", "aria-colindex",
+                     "aria-level")
+
+
+def clean_element_state(mapping) -> Dict[str, str]:
+    """Validated element-state dict from a row/attrs mapping."""
+    if not isinstance(mapping, dict):
+        return {}
+    out: Dict[str, str] = {}
+    for key, value in list(mapping.items())[:64]:
+        name = str(key).strip().lower().replace("_", "-")
+        if name in _STATE_VOCAB:
+            if isinstance(value, bool):
+                text = "true" if value else "false"
+            elif isinstance(value, str):
+                text = value.strip().lower()
+            else:
+                continue
+            if text in _STATE_VOCAB[name]:
+                out[name] = text
+            elif name == "checked" and text == "mixed":
+                # Indeterminate spelled on the native key is
+                # aria-checked=mixed (crazy140).
+                out["aria-checked"] = "mixed"
+        elif name in _STATE_INDEX_KEYS:
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, int):
+                number = value
+            elif isinstance(value, float) \
+                    and math.isfinite(value) \
+                    and value == int(value):
+                number = int(value)
+            elif isinstance(value, str) and \
+                    value.strip().isdigit():
+                number = int(value.strip())
+            else:
+                continue
+            if 1 <= number <= 10 ** 7:
+                out[name] = str(number)
+        elif name in ("aria-valuenow", "aria-valuemin",
+                      "aria-valuemax"):
+            # Bounds beside valuenow (crazy58): without min/max
+            # a clamped slider/stepper reads as the asked value.
+            if isinstance(value, bool):
+                continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(number) and abs(number) <= 10 ** 9:
+                out[name] = str(int(number)) \
+                    if number == int(number) else repr(number)
+        elif name == "aria-valuetext":
+            if isinstance(value, str) and value.strip() and \
+                    len(value) <= 80 and \
+                    not contains_secret_shape(value):
+                out[name] = value.strip()
+    # A position past the set size is corrupt virtual
+    # identity (crazy140): the row index is unknown, the
+    # set size alone may still be a fact.
+    if "aria-posinset" in out and "aria-setsize" in out \
+            and int(out["aria-posinset"]) > \
+            int(out["aria-setsize"]):
+        del out["aria-posinset"]
+    return out
 
 
 _REDACTED_CAP_CACHE: dict = {}
@@ -211,8 +749,15 @@ class Element:
         # "false"/1 never enables a control, and hidden/
         # occluded/disabled attrs evidence disables it
         # however the caller spelled the key.
+        _zero_size = isinstance(self.bounds, (list, tuple)) \
+            and len(self.bounds) == 4 and any(
+                isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(float(v)) and float(v) <= 0
+                for v in self.bounds[2:])
         object.__setattr__(
             self, "enabled", self.enabled is True
+            and not _zero_size
             and not _hidden_indicated(
                 self.attrs if isinstance(self.attrs, dict)
                 else {}))
@@ -246,16 +791,18 @@ class Element:
             and not contains_secret_shape(str(k))
             and not contains_secret_shape(
                 v if isinstance(v, str) else "")
-            and not any(m in re.sub(
-                r"[^a-z0-9]", "", str(k).lower()) for m in (
-                "password", "passwd", "pwd", "secret", "token",
-                "credential", "apikey", "auth", "otp", "cvv",
-                "private", "session", "cookie", "bearer",
-                "passphrase", "passcode"))})
+            and not _SECRET_KEY_MARKER_RE.search(
+                _compact_key(k))})
 
     @property
     def label(self) -> str:
         return self.name or self.text
+
+    @property
+    def state(self) -> Dict[str, str]:
+        """Validated toggle/selection/position state (crazy42)."""
+        return clean_element_state(
+            self.attrs if isinstance(self.attrs, dict) else {})
 
     def to_dict(self) -> dict:
         _secret = (self.attrs.get("type") == "password"
@@ -279,6 +826,7 @@ class Element:
                 else _t(self.value, 2000),
                 "enabled": self.enabled is True,
                 "bounds": tuple(_bounds) if _bounds else None,
+                "state": self.state,
                 "label_truncated": self.label_truncated is not False}
 
 
@@ -308,6 +856,13 @@ class Observation:
     # text past 20000 chars (or the DOM script's 8000) is dropped,
     # so absence of a phrase in .text may be truncation.
     text_truncated: bool = False
+    # Window/monitor enumeration snapshot (crazy99): judge
+    # rows from friday.human.window_state (identity hwnd+pid+
+    # process, rect, minimized/maximized/cloaked/topmost,
+    # z-order list) plus monitor rects/work areas/DPI and a
+    # completeness flag.  {} = surface cannot enumerate;
+    # window verification then stays honestly unverified.
+    window_state: dict = field(default_factory=dict)
     _hash_cache: dict = field(default_factory=dict, repr=False,
                               compare=False)
 
@@ -405,11 +960,26 @@ class Observation:
             and not contains_secret_shape(str(k))
             and not (isinstance(v, str)
                      and contains_secret_shape(v))
-            and not any(m in re.sub(
-                r"[^a-z0-9]", "", str(k).lower()) for m in (
-                "password", "passwd", "secret", "token",
-                "credential", "apikey", "auth", "otp", "cvv",
-                "private", "session", "cookie", "bearer"))})
+            and not _SECRET_KEY_MARKER_RE.search(
+                _compact_key(k))})
+        # Window enumeration is re-validated through the same
+        # strict normaliser the surface used; secret-shaped
+        # titles never ride along.
+        try:
+            from friday.human.window_state import (
+                sanitize_window_state)
+            _state = sanitize_window_state(self.window_state)
+        except Exception as exc:  # noqa: BLE001 - withhold raw
+            # Unsanitised window state may carry secret titles;
+            # drop it whole rather than ship it raw.
+            logging.getLogger(__name__).warning(
+                "window_state sanitise failed (%s); withheld",
+                type(exc).__name__)
+            _state = {}
+        for _row in _state.get("windows") or []:
+            if contains_secret_shape(_row.get("title") or ""):
+                _row["title"] = ""
+        object.__setattr__(self, "window_state", _state)
         # Snapshot-scoped refs (agent-desktop Apache-2.0 mechanism
         # shape, original code): every ref becomes @<snap>:e<n>, so
         # a ref from an older observation is grammatically stale
@@ -500,43 +1070,157 @@ class Observation:
         q = _norm(query)
         if not q:
             return []
-        role = role if isinstance(role, str) else ""
+        # Role spelling differs by lane (UIA "Button", DOM
+        # "button"): identity is case-insensitive (crazy88).
+        role = role.strip().lower() \
+            if isinstance(role, str) else ""
+
+        # crazy104: candidate dicts (redaction per label) are
+        # built only for the score buckets that can reach the
+        # returned slice.  A 1000-element snapshot with 1000
+        # prefix matches used to redact all 1000 labels to
+        # return 5.  Ordering is unchanged: buckets are taken
+        # by descending rounded score (the sort's first key)
+        # until the limit is covered, then the accumulated
+        # dicts get the full deterministic sort.
+        _identity = _identity_query(q)
+        _q_tokens = set(_WORD_TOKEN_RE.findall(q))
+
+        _q_sponsored = bool(_q_tokens & _SPONSORED_TOKENS)
+
+        def _adjusted(e, label, text, score):
+            # Scope-widened neighbour (crazy88): fuzzy at
+            # best, never a substring-identity score.  The
+            # visible text widens identically (crazy117): an
+            # aria name "Delete" over visible "Delete
+            # account" is the wider action wearing a narrow
+            # name.  Token form of scope_widened on each side.
+            if _scope_widened_tokens(
+                    _q_tokens,
+                    set(_WORD_TOKEN_RE.findall(label)),
+                    set(_WORD_TOKEN_RE.findall(text))):
+                score = min(score, 0.6)
+            attrs = e.attrs if isinstance(e.attrs, dict) \
+                else {}
+            if reading_source(attrs, self.source):
+                # OCR/vision read (crazy88): the label is a
+                # reading, not identity -- confidence caps
+                # the score, unknown confidence never claims
+                # exact (0/O, 1/l, rn/m confusion).
+                score = min(score,
+                            _reading_confidence_cap(attrs))
+            return score
+
+        def _candidate(e, label, score):
+            attrs = e.attrs if isinstance(e.attrs, dict) \
+                else {}
+            source = reading_source(attrs, self.source)
+            _b = e.bounds if isinstance(
+                getattr(e, "bounds", None), (list, tuple)) \
+                and len(e.bounds) == 4 else ()
+            cand = {"ref": e.ref,
+                    "label": redacted_cap(e.label, 1000),
+                    "role": e.role, "score": round(score, 3),
+                    "bounds": [round(float(v), 1) for v in _b],
+                    "state": e.state}
+            if source:
+                cand["source"] = source
+            # Distinguishing context (crazy88): duplicate
+            # labels whose visible text differs ("Delete" /
+            # "Delete photo" vs "Delete account") are only
+            # disambiguable if the text rides along.
+            if e.text and _norm(e.text) != label:
+                cand["text"] = redacted_cap(e.text, 1000)
+            return cand
+
         scored, rest = [], []
         for e in self.elements:
             if getattr(e, "enabled", False) is not True \
-                    or (role and e.role != role):
+                    or (role and str(e.role or "").strip()
+                        .lower() != role):
                 continue
             label = _norm(e.label)
             if not label:
                 continue
+            text = _norm(e.text)
             if label == q and getattr(
                     e, "label_truncated", False) is not False:
                 continue  # truncated prefix is not identity
             if label == q and getattr(
                     e, "label_truncated", False) is False:
                 score = 1.0
+            elif _identity and not (
+                    _boundary_contains(label, q)
+                    or _boundary_contains(text, q)):
+                # Variant neighbour (Blueberry for Blue, UK
+                # 9.5 for UK 9): fuzzy at best, never a
+                # substring-identity score.
+                rest.append((e, label, text))
+                continue
             elif label.startswith(q):
                 score = 0.9
-            elif q in label or q in _norm(e.text):
+            elif q in label or q in text:
                 score = 0.75
             else:
-                rest.append((e, label))  # fuzzy is the expensive pass
+                rest.append((e, label, text))
                 continue
-            scored.append({"ref": e.ref,
-                           "label": redacted_cap(e.label, 1000),
-                           "role": e.role, "score": round(score, 3)})
+            if _sponsored_evidence(e, label, text) \
+                    and not _q_sponsored:
+                # Sponsored demotion: an ad twin never beats
+                # the organic same product.
+                score = max(0.0, score - 0.2)
+            scored.append((round(
+                _adjusted(e, label, text, score), 3), e, label))
         # Only pay SequenceMatcher over the whole snapshot when
         # cheap signals did not already fill the candidate list.
-        if len(scored) < limit:
-            for e, label in rest:
-                score = SequenceMatcher(None, q, label).ratio()
+        if len(scored) < limit and rest:
+            _matcher = SequenceMatcher(None, q, "")
+            _q_counts = Counter(q)
+            for e, label, text in rest:
+                _demoted = _sponsored_evidence(e, label, text) \
+                    and not _q_sponsored
+                # Appending needs final score >= 0.4, and the
+                # caps/demotion below only lower the ratio,
+                # so ratio >= 0.4 (+0.2 when demoted) is
+                # necessary; _fuzzy_ratio prunes the rest.
+                score = _fuzzy_ratio(
+                    _matcher, _q_counts, len(q), label,
+                    0.6 if _demoted else 0.4)
+                if score is None:
+                    continue
+                if _identity and not \
+                        _boundary_contains(label, q):
+                    score = min(score, 0.6)
+                if _demoted:
+                    score = max(0.0, score - 0.2)
                 if score >= 0.4:
-                    scored.append({"ref": e.ref,
-                                   "label": redacted_cap(e.label, 1000),
-                                   "role": e.role,
-                                   "score": round(score, 3)})
-        scored.sort(key=lambda c: (-c["score"], c["label"]))
-        return scored[:limit]
+                    scored.append((round(_adjusted(
+                        e, label, text, score), 3), e, label))
+        if len(scored) > limit:
+            _buckets = {}
+            for _row in scored:
+                _buckets.setdefault(_row[0], []).append(_row)
+            _keep, _seen = [], 0
+            for _score in sorted(_buckets, reverse=True):
+                _keep.extend(_buckets[_score])
+                _seen += len(_buckets[_score])
+                if _seen >= limit:
+                    break
+            scored = _keep
+        # Bounds ride along (browser29): duplicate labels
+        # are indistinguishable candidates without them,
+        # and a later exact-identity re-verify needs the
+        # geometry the user was shown.
+        built = [_candidate(e, label, score)
+                 for score, e, label in scored]
+        # Deterministic duplicate order: top-to-bottom, then
+        # left-to-right, so "the second one" names the same
+        # candidate the list showed.
+        built.sort(key=lambda c: (
+            -c["score"], c["label"],
+            c["bounds"][1] if len(c["bounds"]) == 4 else 0,
+            c["bounds"][0] if len(c["bounds"]) == 4 else 0))
+        return built[:limit]
 
     @property
     def layout_hash(self) -> str:
@@ -546,16 +1230,28 @@ class Observation:
         cached = self._hash_cache.get("layout")
         if cached:
             return cached
-        parts = [self.surface, _norm(self.title), self.url]
+        parts = [self.surface, _norm(self.title), self.url,
+                 self.process, self.source,
+                 str(self.truncated is True)]
         for e in self.elements:
             val = hashlib.sha256(
                 (e.value or "").encode()).hexdigest()[:8] \
                 if e.value else ""
             bounds = ",".join(str(int(v)) for v in e.bounds) \
                 if e.bounds else ""
+            state = ",".join(
+                f"{k}={v}" for k, v in sorted(e.state.items()))
+            # Visible text, badge and label truncation are
+            # meaning (crazy140): "Delete" over "Delete
+            # account" must not fence as the same layout as
+            # "Delete" over "Delete photo".
+            _label, _text = _norm(e.label), _norm(e.text)
             parts.append(
-                f"{e.role}:{_norm(e.label)}:{val}:{bounds}:"
-                f"{int(e.enabled)}:"
+                f"{e.role}:{_label}:{_text}:"
+                f"{val}:{bounds}:"
+                f"{int(e.enabled)}:{state}:"
+                f"{int(_sponsored_evidence(e, _label, _text))}:"
+                f"{int(getattr(e, 'label_truncated', False) is not False)}:"
                 f"{str(e.attrs.get('selector', ''))[:1000]}")
         digest = hashlib.sha256(
             "|".join(parts).encode()).hexdigest()[:16]
@@ -583,47 +1279,176 @@ class Observation:
         match for 'jasleen'."""
         fuzzy = fuzzy is True
         exact_only = exact_only is True
-        role = role if isinstance(role, str) else ""
+        role = role.strip().lower() \
+            if isinstance(role, str) else ""
         if not isinstance(query, str) or len(query) > 1000:
             return None  # truncated identity never exact-matches
         q = _norm(query)
         if not q:
             return None
-        pool = [e for e in self.elements
+
+        def _role_ok(e):
+            return not role or str(
+                getattr(e, "role", "") or "").strip().lower() \
+                == role
+
+        # crazy104: norm each pool label/text once; the
+        # passes below used to re-norm every element up to
+        # six times (exact, homoglyph, substring, identity,
+        # widened, sponsored, fuzzy) on a 1000-element
+        # snapshot.  _fold(x) is _norm(x) translated, and
+        # scope/sponsored are token sets over the norm, so
+        # the row form is the same judgement.
+        _folded_q = q.translate(_CONFUSABLES)
+        _q_tokens = set(_WORD_TOKEN_RE.findall(q))
+        _identity = _identity_query(q)
+        rows = [(e, _norm(e.label), _norm(e.text))
+                for e in self.elements
                 if getattr(e, "enabled", False) is True
-                and (not role or e.role == role)]
-        exact = [e for e in pool if _norm(e.label) == q
-                 and getattr(e, "label_truncated", False)
-                 is False]
+                and _role_ok(e)]
+        pool = [e for e, _l, _t in rows]
+        exact_rows = [(e, label, text)
+                      for e, label, text in rows
+                      if label == q
+                      and getattr(e, "label_truncated", False)
+                      is False]
+        exact = [e for e, _l, _t in exact_rows]
         if exact and any(
-                _norm(e.label) != q
-                and _fold(e.label) == _fold(query)
-                for e in pool):
+                label != q
+                and label.translate(_CONFUSABLES) == _folded_q
+                for _e, label, _t in rows):
             raise LookupError(
                 f"ambiguous: homoglyph twin of {query!r} "
                 "present; refusing to guess")
+        if any(_scope_widened_tokens(
+                _q_tokens,
+                set(_WORD_TOKEN_RE.findall(text)))
+               for _e, _l, text in exact_rows):
+            # Visible text widens the exact name (crazy117):
+            # aria "Delete" over visible "Delete account" is
+            # the wider action, never the bare target.
+            raise LookupError(
+                f"ambiguous: {str(query)[:200]!r} exact name "
+                "has scope-widened visible text "
+                f"{[redacted_cap(e.text, 200) for e in exact[:10]]}; "
+                "refusing the wider action")
+        if len(exact) > 1:
+            # A structural exact twin beats a pixel-reading
+            # twin (crazy140): the reading may be a misread
+            # of the structural control or its neighbour.
+            _structural = [
+                row for row in exact_rows
+                if not reading_source(
+                    row[0].attrs
+                    if isinstance(row[0].attrs, dict) else {},
+                    self.source)]
+            if _structural:
+                exact_rows = _structural
+                exact = [e for e, _l, _t in exact_rows]
+        if len(exact) > 1 and not (
+                _q_tokens & _SPONSORED_TOKENS):
+            # A sponsored-badged exact twin never beats the
+            # organic exact twin (crazy117 badge in text/attrs).
+            _organic = [(e, label, text)
+                        for e, label, text in exact_rows
+                        if not _sponsored_evidence(
+                            e, label, text)]
+            if _organic:
+                exact_rows = _organic
+                exact = [e for e, _l, _t in exact_rows]
         if len(exact) > 1:
             raise LookupError(
                 f"ambiguous: {len(exact)} elements exactly named "
                 f"{query!r}; refusing to guess")
         if exact:
+            if exact_only and reading_source(
+                    exact[0].attrs
+                    if isinstance(exact[0].attrs, dict)
+                    else {}, self.source):
+                # A pixel reading is not exact identity
+                # (crazy117): OCR "jasleen" may be a misread
+                # of a near-twin; identity needs structure.
+                return None
             return exact[0]
+        # An exact-label control that is disabled / covered /
+        # hidden / offscreen is the target, unavailable -- a
+        # substring neighbour ("Save as" for a greyed "Save",
+        # "Play all" for a covered "Play") is a different
+        # action and must never be clicked in its place.
+        # With no neighbour to refuse, it is simply not a
+        # target: find() returns None (hidden-row contract),
+        # it does not raise about a neighbour that is absent.
+        _disabled_exact = any(
+            getattr(e, "enabled", False) is not True
+            and _role_ok(e)
+            and _norm(e.label) == q
+            and getattr(e, "label_truncated", False)
+            is False
+            for e in self.elements)
         if exact_only:
             return None
-        subs = [e for e in pool
-                if (q in _norm(e.label) or q in _norm(e.text))
-                and not (_norm(e.label) == q
-                         and getattr(e, "label_truncated",
-                                     False) is not False)]
-        if len(subs) > 1 and len({_norm(e.label) for e in subs}) == 1:
+        sub_rows = [(e, label, text) for e, label, text in rows
+                    if (q in label or q in text)
+                    and not (label == q
+                             and getattr(e, "label_truncated",
+                                         False) is not False)]
+        if _identity:
+            sub_rows = [(e, label, text)
+                        for e, label, text in sub_rows
+                        if _boundary_contains(label, q)
+                        or _boundary_contains(text, q)]
+        subs = [e for e, _l, _t in sub_rows]
+        # Scope-widened neighbour (crazy88): "Delete all" /
+        # "Delete account" / "Send to everyone" is a wider
+        # action than the bare query, never its substring
+        # match.  Refuse loudly when it is the only neighbour
+        # so repair asks instead of clicking the wider scope;
+        # an ordinary qualified neighbour still wins below.
+        _widened = [e for e, label, text in sub_rows
+                    if _scope_widened_tokens(
+                        _q_tokens,
+                        set(_WORD_TOKEN_RE.findall(label)),
+                        set(_WORD_TOKEN_RE.findall(text)))]
+        _had_subs = bool(subs)
+        if _widened:
+            # Identity removal: an equal twin shares the
+            # label, so it is widened itself and in the list.
+            _widened_ids = {id(e) for e in _widened}
+            sub_rows = [row for row in sub_rows
+                        if id(row[0]) not in _widened_ids]
+            subs = [e for e, _l, _t in sub_rows]
+            if not subs and not _disabled_exact:
+                raise LookupError(
+                    f"ambiguous: {str(query)[:200]!r} only "
+                    f"matches scope-widened "
+                    f"{[redacted_cap(e.label, 200) for e in _widened[:10]]}; "
+                    "refusing the wider action")
+        if len(subs) > 1 and not (
+                _q_tokens & _SPONSORED_TOKENS):
+            _organic = [row for row in sub_rows
+                        if not _sponsored_evidence(
+                            row[0], row[1], row[2])]
+            if _organic:
+                sub_rows = _organic
+                subs = [e for e, _l, _t in sub_rows]
+        if _disabled_exact:
+            if _had_subs or (fuzzy and pool):
+                raise LookupError(
+                    f"disabled: {query!r} is present but "
+                    "disabled/covered; refusing its neighbour")
+            return None
+        if len(subs) > 1 and len({label for _e, label, _t
+                                  in sub_rows}) == 1:
             raise LookupError(
                 f"ambiguous: {len(subs)} elements named "
                 f"{subs[0].label!r}; refusing to guess")
-        if len(subs) > 1 and len({_norm(e.label) for e in subs}) > 1:
+        if len(subs) > 1 and len({label for _e, label, _t
+                                  in sub_rows}) > 1:
             # Prefer shortest label only if it is a word-boundary
             # prefix and unique at that length; else ambiguous.
-            subs_sorted = sorted(subs, key=lambda e: len(e.label))
-            _shortest = _norm(subs_sorted[0].label)
+            subs_sorted = sorted(sub_rows,
+                                 key=lambda row: len(row[0].label))
+            _shortest = subs_sorted[0][1]
             if not (_shortest.startswith(q + " ")
                     or (" " + q + " ") in (" " + _shortest + " ")):
                 # Shortest substring neighbour is a different
@@ -633,26 +1458,46 @@ class Observation:
                     f"ambiguous: {str(query)[:200]!r} matches "
                     f"{[redacted_cap(e.label, 200) for e in subs[:10]]}; "
                     "refusing to guess")
-            if len(subs_sorted[0].label) == len(subs_sorted[1].label):
+            if len(subs_sorted[0][0].label) == \
+                    len(subs_sorted[1][0].label):
                 raise LookupError(
                     f"ambiguous: {str(query)[:200]!r} matches "
                     f"{[redacted_cap(e.label, 200) for e in subs[:10]]}; "
                     "refusing to guess")
-            return subs_sorted[0]
+            return subs_sorted[0][0]
         if subs:
             return subs[0]
         if fuzzy and pool:
             # A homoglyph twin or a truncated prefix is not
             # fuzzy identity evidence for the target.
-            _fuzzy_pool = [
-                e for e in pool
+            _fuzzy_rows = [
+                (e, label) for e, label, text in rows
                 if getattr(e, "label_truncated", False) is False
-                and not (_norm(e.label) != q
-                         and _fold(e.label) == _fold(query))]
+                and not (label != q
+                         and label.translate(_CONFUSABLES)
+                         == _folded_q)
+                # Fuzzy never resurrects a variant neighbour
+                # the boundary rule just refused.
+                and not (_identity and not
+                         _boundary_contains(label, q))
+                and not _scope_widened_tokens(
+                    _q_tokens,
+                    set(_WORD_TOKEN_RE.findall(label)),
+                    set(_WORD_TOKEN_RE.findall(text)))]
+            # Only the top ratio and a possible tie at
+            # >= 0.6 matter below; a ratio provably under
+            # 0.6 - 1e-9 can be neither (crazy126 prune).
+            _matcher = SequenceMatcher(None, q, "")
+            _q_counts = Counter(q)
+            _fuzzy_scored = []
+            for e, label in _fuzzy_rows:
+                _ratio = _fuzzy_ratio(
+                    _matcher, _q_counts, len(q), label,
+                    0.6 - 1e-9)
+                if _ratio is not None:
+                    _fuzzy_scored.append((_ratio, e))
             scored = sorted(
-                ((SequenceMatcher(
-                    None, q, _norm(e.label)).ratio(), e)
-                 for e in _fuzzy_pool),
+                _fuzzy_scored,
                 key=lambda item: item[0], reverse=True)
             if scored and scored[0][0] >= 0.6:
                 if len(scored) > 1 and scored[1][0] >= \
@@ -661,7 +1506,7 @@ class Observation:
                     # ambiguity, never a guessed first match.
                     raise LookupError(
                         "ambiguous: fuzzy target matches "
-                        f"{len(scored)} elements equally; "
+                        f"{len(_fuzzy_rows)} elements equally; "
                         "refusing to guess")
                 return scored[0][1]
         return None
@@ -670,11 +1515,21 @@ class Observation:
         if not isinstance(text, str):
             return False
         t = _norm(text)
-        return bool(t) and (t in _norm(self.text) or
-                            t in _norm(self.title) or
-                            any(t in _norm(e.label) or t in _norm(e.text)
-                                or t in _norm(e.value)
-                                for e in self.elements))
+        if not t:
+            return False
+        if t in _norm(self.text) or t in _norm(self.title):
+            return True
+        for e in self.elements:
+            if t in _norm(e.label) or t in _norm(e.text):
+                return True
+            # A password field's value is never a presence
+            # oracle (crazy140), however it was captured.
+            _secret = (isinstance(e.attrs, dict)
+                       and e.attrs.get("type") == "password") \
+                or "password" in e.label.lower()
+            if not _secret and t in _norm(e.value):
+                return True
+        return False
 
     def summary(self, limit: int = 60) -> str:
         """Compact text form for a planner prompt: structure, not pixels."""
@@ -684,16 +1539,71 @@ class Observation:
         safe_url = re.split(r"[?#]", self.url or "")[0][:512]
         safe_url = re.sub(r"^(\w[\w+.-]*://)[^/@]*@",
                           r"\1", safe_url)
-        lines = [f"[{redacted_cap(self.surface, 64)}] "
-                 f"{redacted_cap(self.title, 256)} "
-                 f"{redacted_cap(safe_url, 512)}".strip()]
+        # Completeness/visibility honesty (crazy117): a
+        # truncated inventory or hidden page must not read
+        # as a clean complete screen in the planner prompt.
+        _flags = []
+        if self.truncated is True:
+            _flags.append("[truncated]")
+        if self.text_truncated is True:
+            _flags.append("[text-truncated]")
+        _geo = self.geometry if isinstance(
+            self.geometry, dict) else {}
+        # Corrupt visibility is not visible (crazy140):
+        # page_visible="false"/window_minimized=1 must not
+        # read as a clean foreground screen.
+        if "page_visible" in _geo \
+                and _geo.get("page_visible") is not True:
+            _flags.append("[not-visible]")
+        if "window_minimized" in _geo \
+                and _geo.get("window_minimized") is not False:
+            _flags.append("[minimized]")
+        _partial = _geo.get("partial_reasons")
+        if isinstance(_partial, str) and _partial.strip():
+            _flags.append(
+                "[partial: "
+                + redacted_cap(_partial.strip(), 200) + "]")
+        lines = [(f"[{redacted_cap(self.surface, 64)}] "
+                  f"{redacted_cap(self.title, 256)} "
+                  f"{redacted_cap(safe_url, 512)}"
+                  + (" " + " ".join(_flags) if _flags else "")
+                  ).strip()]
         for e in self.elements[:cap]:
             _secret = (e.attrs.get("type") == "password"
                        or "password" in e.label.lower())
             _label = redacted_cap(e.label, 1000)
+            _state = ",".join(
+                f"{k}={v}" for k, v in sorted(e.state.items()))
+            # Visible text that differs from the accessible
+            # name is the context that tells duplicate labels
+            # apart (crazy88); identical text stays omitted.
+            _text = redacted_cap(e.text, 1000) \
+                if e.text and _norm(e.text) != _norm(e.label) \
+                else ""
             lines.append(f"- {redacted_cap(e.role, 128) or 'element'}: {_label!r}"
+                         + (f" text={_text!r}" if _text else "")
                          + (f" value={'[redacted]' if _secret else redacted_cap(e.value, 2000)!r}"
-                            if e.value else ""))
+                            if e.value else "")
+                         + (f" state={_state}" if _state else "")
+                         # A disabled control listed without a
+                         # marker reads as available (crazy117).
+                         + (" disabled"
+                            if e.enabled is not True else "")
+                         # A pixel reading / truncated label
+                         # listed bare reads as exact identity
+                         # (crazy140).
+                         + (f" [{_reading}]" if (
+                             _reading := reading_source(
+                                 e.attrs if isinstance(
+                                     e.attrs, dict) else {},
+                                 self.source)) else "")
+                         + (" [label-truncated]" if getattr(
+                             e, "label_truncated", False)
+                             is not False else ""))
+        if len(self.elements) > cap:
+            lines.append(
+                f"- [+{len(self.elements) - cap} more "
+                "elements not shown]")
         return "\n".join(lines)
 
 
@@ -710,13 +1620,22 @@ class ObservationDiff:
     moved: tuple = ()              # labels whose x/y moved > tol
     resized: tuple = ()            # labels whose w/h changed > tol
     enabled_changed: tuple = ()    # labels whose enabled flipped
+    state_changed: tuple = ()      # labels whose toggle/
+    # selection/current/position state flipped (crazy42)
+    text_changed: tuple = ()       # labels whose visible text
+    # changed in place ("Delete photo" -> "Delete account")
+    role_changed: tuple = ()       # labels whose role changed
+    content_changed: bool = False  # page/window text changed
+    # (a toast that rides in text, not as an element)
     truncated: bool = False        # either inventory was capped:
     # appeared/disappeared may be truncation, not real change;
     # consumers must not read this diff as complete evidence.
 
     def __post_init__(self):
         for name in ("appeared", "disappeared", "moved",
-                     "resized", "enabled_changed"):
+                     "resized", "enabled_changed",
+                     "state_changed", "text_changed",
+                     "role_changed"):
             value = getattr(self, name)
             object.__setattr__(
                 self, name,
@@ -724,7 +1643,8 @@ class ObservationDiff:
                       if isinstance(v, str))
                 if isinstance(value, (list, tuple)) else ())
         for name in ("title_changed", "url_changed",
-                     "value_changed", "truncated"):
+                     "value_changed", "content_changed",
+                     "truncated"):
             object.__setattr__(self, name,
                                getattr(self, name) is True)
 
@@ -744,7 +1664,14 @@ class ObservationDiff:
             or (self.resized if isinstance(
                 self.resized, (list, tuple)) else ())
             or (self.enabled_changed if isinstance(
-                self.enabled_changed, (list, tuple)) else ()))
+                self.enabled_changed, (list, tuple)) else ())
+            or (self.state_changed if isinstance(
+                self.state_changed, (list, tuple)) else ())
+            or (self.text_changed if isinstance(
+                self.text_changed, (list, tuple)) else ())
+            or (self.role_changed if isinstance(
+                self.role_changed, (list, tuple)) else ())
+            or self.content_changed is True)
 
 
 def diff(before: Observation, after: Observation) -> ObservationDiff:
@@ -773,41 +1700,110 @@ def diff(before: Observation, after: Observation) -> ObservationDiff:
         return sorted(hashlib.sha256(
             (e.value or "").encode()).hexdigest()[:8]
             for e in obs.elements if e.value)
-    # Match uniquely-labelled elements for geometry comparison;
-    # ambiguous duplicates are skipped (never guess which moved).
-    def unique(obs):
+    # Match same-(role,label) groups for geometry comparison.
+    # Duplicates pair by sorted bounds when counts are equal
+    # (crazy117: one of two "Delete" rows moving/flipping was
+    # invisible); unequal counts already read as appeared/
+    # disappeared, so pairing there would guess which moved.
+    def groups(obs):
+        grouped = {}
+        for e in obs.elements:
+            key = (str(e.role or "").strip().lower(),
+                   _norm(e.label))
+            if key[1]:
+                grouped.setdefault(key, []).append(e)
+        for rows in grouped.values():
+            rows.sort(key=lambda e: (
+                e.bounds[1], e.bounds[0])
+                if e.bounds and len(e.bounds) >= 4
+                else (float("inf"), float("inf")))
+        return grouped
+    gb, ga = groups(before), groups(after)
+    moved, resized, flipped, stateful, textful = \
+        [], [], [], [], []
+    for key in gb.keys() & ga.keys():
+        if len(gb[key]) != len(ga[key]):
+            continue
+        for eb, ea in zip(gb[key], ga[key]):
+            if eb.enabled != ea.enabled:
+                flipped.append(key[1])
+            if _norm(eb.text) != _norm(ea.text):
+                textful.append(key[1])
+            # A proven new state value (flip, or a state that
+            # appears: aria-current landing on the wizard
+            # step) is a change; a state merely vanishing may
+            # be a corrupt read dropped by
+            # clean_element_state, so disappearance alone is
+            # not evidence.
+            _sb, _sa = eb.state, ea.state
+            if any(_sb.get(k) != v for k, v in _sa.items()):
+                stateful.append(key[1])
+            # Geometry only for unique labels: which duplicate
+            # moved is ambiguous (pinned), while enabled/text/
+            # state multisets above are pairing-independent.
+            if len(gb[key]) == 1 and eb.bounds and ea.bounds \
+                    and len(eb.bounds) >= 4 \
+                    and len(ea.bounds) >= 4:
+                if abs(eb.bounds[0] - ea.bounds[0]) > 2 \
+                        or abs(eb.bounds[1] - ea.bounds[1]) > 2:
+                    moved.append(key[1])
+                if abs(eb.bounds[2] - ea.bounds[2]) > 2 \
+                        or abs(eb.bounds[3] - ea.bounds[3]) > 2:
+                    resized.append(key[1])
+    # Role change under a unique label (button -> link): the
+    # label set is identical, the control is not.
+    def unique_labels(obs):
         seen, dup = {}, set()
         for e in obs.elements:
-            key = (e.role, _norm(e.label))
-            if not key[1]:
+            label = _norm(e.label)
+            if not label:
                 continue
-            if key in seen:
-                dup.add(key)
-            seen[key] = e
+            if label in seen:
+                dup.add(label)
+            seen[label] = e
         return {k: v for k, v in seen.items() if k not in dup}
-    ub, ua = unique(before), unique(after)
-    moved, resized, flipped = [], [], []
-    for key in ub.keys() & ua.keys():
-        eb, ea = ub[key], ua[key]
-        if eb.enabled != ea.enabled:
-            flipped.append(key[1])
-        if eb.bounds and ea.bounds and len(eb.bounds) >= 4 \
-                and len(ea.bounds) >= 4:
-            if abs(eb.bounds[0] - ea.bounds[0]) > 2 \
-                    or abs(eb.bounds[1] - ea.bounds[1]) > 2:
-                moved.append(key[1])
-            if abs(eb.bounds[2] - ea.bounds[2]) > 2 \
-                    or abs(eb.bounds[3] - ea.bounds[3]) > 2:
-                resized.append(key[1])
+    lb, la = unique_labels(before), unique_labels(after)
+    roleful = [label for label in lb.keys() & la.keys()
+               if str(lb[label].role or "").strip().lower()
+               != str(la[label].role or "").strip().lower()]
+    # Diff labels are evidence text (crazy88): a secret-
+    # shaped label (OCR of a key on screen) must be masked
+    # here like every other surface, never carried verbatim
+    # into reports/logs.  Comparison above used raw labels.
+    def _safe(labels):
+        # Diff labels are report evidence (crazy140): a
+        # phone/email in a label is PII there even though
+        # the planner summary may need the identity.
+        def _mask(value):
+            text = redacted_cap(str(value), 1000)
+            text = re.sub(
+                r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+"
+                r"\.[A-Za-z]{2,}", "[redacted]", text)
+            text = re.sub(
+                r"\+?\d[\d -]{8,}\d",
+                lambda m: "[redacted]" if sum(
+                    c.isdigit() for c in m.group(0)) >= 10
+                else m.group(0), text)
+            return text
+        return tuple(sorted(_mask(v) for v in labels))
+
     return ObservationDiff(
-        appeared=tuple(sorted((a - b) | _dup_new)),
-        disappeared=tuple(sorted((b - a) | _dup_gone)),
+        appeared=_safe((a - b) | _dup_new),
+        disappeared=_safe((b - a) | _dup_gone),
         title_changed=before.title != after.title,
         url_changed=before.url != after.url,
         value_changed=values(before) != values(after),
-        moved=tuple(sorted(moved)),
-        resized=tuple(sorted(resized)),
-        enabled_changed=tuple(sorted(flipped)),
+        moved=_safe(set(moved)),
+        resized=_safe(set(resized)),
+        enabled_changed=_safe(set(flipped)),
+        state_changed=_safe(set(stateful)),
+        text_changed=_safe(set(textful)),
+        role_changed=_safe(set(roleful)),
+        content_changed=(
+            _norm(before.text) != _norm(after.text)
+            if isinstance(getattr(before, "text", None), str)
+            and isinstance(getattr(after, "text", None), str)
+            else False),
         truncated=(getattr(before, "truncated", False) is not False
                    or getattr(after, "truncated", False) is not False
                    or getattr(before, "text_truncated", False)
@@ -834,19 +1830,131 @@ DOM_SNAPSHOT_JS = r"""
     if (++scanned > 5000) { truncated = true; break; }
     const r = n.getBoundingClientRect();
     const style = getComputedStyle(n);
+    // Ancestor opacity/clip hides the subtree (crazy117):
+    // own opacity 1 inside an opacity-0 wrapper is invisible
+    // furniture, not a target.  Bounded parent walk.
+    let ancestorHidden = false;
+    try {
+      let opacityProduct = 1;
+      for (let p = n, depth = 0;
+           p && depth < 24;
+           p = p.parentElement, depth++) {
+        const ps = p === n ? style : getComputedStyle(p);
+        opacityProduct *= parseFloat(ps.opacity || '1');
+        if (opacityProduct <= 0.01
+            || (ps.clipPath
+                && /^inset\(\s*100%/.test(ps.clipPath))) {
+          ancestorHidden = true;
+          break;
+        }
+      }
+    } catch (e) { /* visibility walk never breaks snapshot */ }
     if (r.width === 0 || r.height === 0 || (style.visibility === 'hidden' || style.visibility === 'collapse')
-        || style.display === 'none' || parseFloat(style.opacity || '1') <= 0.01
+        || style.display === 'none' || ancestorHidden
         || n.getAttribute('aria-hidden') === 'true'
+        || (n.closest && n.closest('[aria-hidden="true"],[inert]'))
         || r.bottom < 0 || r.right < 0
         || r.top > innerHeight * 3 || r.left > innerWidth * 3) continue;
     total_seen++;
     if (i >= 300) { truncated = true; continue; }
-    const rawName = (n.getAttribute('aria-label') || n.placeholder
-      || n.innerText
+    // A <select>'s innerText is every option concatenated:
+    // as a label it matches any option substring and proves
+    // none selected (crazy58). Its identity is the aria-label/
+    // name; the selected option's text rides separately.
+    const isSelect = n.tagName === 'SELECT';
+    const selectedText = isSelect && n.selectedOptions
+      && n.selectedOptions.length
+      ? (n.selectedOptions[0].text || '').trim() : '';
+    // Accessible name (crazy88): aria-labelledby first, then
+    // aria-label; an icon-only button may be named only by
+    // its img alt / svg <title>.  No source = honestly
+    // unnamed, never a guessed label.  aria-describedby is
+    // context text, not identity, so it rides as text.
+    const byIdText = (attr) => {
+      const ids = (n.getAttribute(attr) || '').split(/\s+/);
+      const parts = [];
+      for (const id of ids) {
+        const ref = id && document.getElementById(id);
+        // A referenced hidden label still names the control
+        // (accname): innerText drops it, textContent keeps it.
+        if (ref) parts.push(
+          (ref.innerText || ref.textContent || '').trim());
+      }
+      return parts.filter(Boolean).join(' ');
+    };
+    const iconName = () => {
+      try {
+        const img = n.querySelector
+          && n.querySelector('img[alt]');
+        if (img && img.getAttribute('alt'))
+          return img.getAttribute('alt');
+        const svgTitle = n.querySelector
+          && n.querySelector('svg title');
+        if (svgTitle && svgTitle.textContent)
+          return svgTitle.textContent;
+        const svgLabel = n.querySelector
+          && n.querySelector(
+            'svg[aria-label], [role="img"][aria-label]');
+        if (svgLabel) return svgLabel.getAttribute('aria-label') || '';
+      } catch (e) { /* naming never breaks the snapshot */ }
+      return '';
+    };
+    const rawName = (byIdText('aria-labelledby')
+      || n.getAttribute('aria-label') || n.placeholder
+      || (isSelect ? (n.name || selectedText) : n.innerText)
+      || iconName()
       || (n.type === 'password' ? '' : n.value)
       || n.title || '').trim();
     const name = rawName.slice(0, 120);
-    const rawText = (n.innerText || '').trim();
+    const rawText = (isSelect ? selectedText
+      : ((n.innerText || '').trim()
+         || byIdText('aria-describedby'))).trim();
+    // Toggle/selection/current/position state (crazy42):
+    // shuffle, captions, quality, filter, sort, wizard step
+    // and virtual-row identity live here, not in the label.
+    const state = {};
+    for (const k of ['aria-pressed', 'aria-checked',
+        'aria-selected', 'aria-expanded', 'aria-current',
+        'aria-invalid', 'aria-busy', 'aria-sort',
+        'aria-posinset', 'aria-setsize', 'aria-valuenow',
+        'aria-valuemin', 'aria-valuemax', 'aria-valuetext',
+        'aria-required', 'aria-readonly', 'aria-haspopup',
+        'aria-rowindex', 'aria-colindex', 'aria-level']) {
+      const v = n.getAttribute(k);
+      if (v !== null) state[k] = v;
+    }
+    if ((n.type === 'checkbox' || n.type === 'radio')
+        && typeof n.checked === 'boolean')
+      state.checked = n.checked ? 'true' : 'false';
+    // Indeterminate is neither on nor off (crazy58).
+    if (n.indeterminate === true)
+      state['aria-checked'] = 'mixed';
+    // Native form bounds/flags (crazy58): clamp, required,
+    // readonly, accept and the selected option decide exact
+    // read-back; absent stays absent, never invented.
+    const formAttrs = {};
+    for (const k of ['min', 'max', 'step', 'accept']) {
+      const v = n.getAttribute && n.getAttribute(k);
+      if (v !== null && v !== undefined && v !== '')
+        formAttrs[k] = String(v).slice(0, 200);
+    }
+    if (n.required === true) formAttrs.required = 'true';
+    if (n.readOnly === true) formAttrs.readonly = 'true';
+    if (n.multiple === true) formAttrs.multiple = 'true';
+    if (selectedText)
+      formAttrs.selected_text = selectedText.slice(0, 200);
+    // Chat/overlay covering the control centre: reported
+    // occluded, never an enabled target (crazy42).
+    let occluded = style.pointerEvents === 'none';
+    const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+    if (!occluded && cx >= 0 && cx < innerWidth
+        && cy >= 0 && cy < innerHeight) {
+      try {
+        const hit = document.elementFromPoint(cx, cy);
+        occluded = !!hit && hit !== n && !n.contains(hit)
+          && !hit.contains(n);
+      } catch (e) { /* hit-test never breaks the snapshot */ }
+    }
     els.push({
       ref: 'e' + (i++),
       role: n.getAttribute('role') || n.tagName.toLowerCase(),
@@ -856,7 +1964,11 @@ DOM_SNAPSHOT_JS = r"""
       text: rawText.slice(0, 200),
       value: (n.type === 'password' ? '' : (n.value || '')).slice(0, 200),
       type: n.type || '',
-      enabled: !n.disabled,
+      enabled: !n.disabled && !occluded
+        && n.getAttribute('aria-disabled') !== 'true',
+      occluded,
+      ...state,
+      ...formAttrs,
       bounds: [r.x, r.y, r.width, r.height],
       selector: n.id ? '#' + CSS.escape(n.id)
         : (n.getAttribute('data-testid')
@@ -867,8 +1979,53 @@ DOM_SNAPSHOT_JS = r"""
     });
   }
   const fullText = document.body ? document.body.innerText : '';
+  // Partial-inventory detectors (browser29): a canvas-only,
+  // skeleton-loading, shadow/iframe-hosted or virtualised
+  // page must not read as a clean empty inventory -- the
+  // missing target may live where this walk cannot see.
+  const partial_reasons = [];
+  try {
+    if (document.readyState !== 'complete')
+      partial_reasons.push('page still loading (readyState '
+        + document.readyState + ')');
+    if (document.contentType === 'application/pdf')
+      partial_reasons.push('pdf viewer tab: content not in DOM');
+    if (document.querySelector('[aria-busy="true"]')
+        || document.querySelector(
+          '[role="progressbar"]:not([aria-valuenow])'))
+      partial_reasons.push(
+        'loading indicators present; DOM may be partial');
+    let bigCanvas = false;
+    for (const cv of document.querySelectorAll('canvas')) {
+      const cr = cv.getBoundingClientRect();
+      if (cr.width * cr.height
+          > innerWidth * innerHeight * 0.25) bigCanvas = true;
+    }
+    if (bigCanvas && els.length < 5)
+      partial_reasons.push('canvas-only content not in DOM');
+    if (document.querySelector('iframe'))
+      partial_reasons.push('iframe content not walked');
+    let shadowHosts = 0;
+    for (const h of document.querySelectorAll('*')) {
+      if (h.shadowRoot) shadowHosts++;
+      if (shadowHosts > 3) break;
+    }
+    if (shadowHosts)
+      partial_reasons.push('shadow DOM content not walked');
+    let virtualTotal = 0;
+    for (const v of document.querySelectorAll(
+        '[aria-setsize],[aria-rowcount]')) {
+      const n = parseInt(v.getAttribute('aria-setsize')
+        || v.getAttribute('aria-rowcount') || '0', 10);
+      if (n > virtualTotal) virtualTotal = n;
+    }
+    if (virtualTotal > els.length + 5)
+      partial_reasons.push('virtualised list: only rendered '
+        + 'rows observed of ' + virtualTotal);
+  } catch (e) { /* detectors never break the snapshot */ }
   return {title: document.title, url: location.href, elements: els,
-          truncated, total_seen,
+          truncated: truncated || partial_reasons.length > 0,
+          partial_reasons, total_seen,
           text_truncated: fullText.length > 8000,
           text: fullText.slice(0, 8000),
           geometry: {
@@ -908,7 +2065,11 @@ def _row_bounds(row):
 def _row_enabled(row) -> bool:
     """Enabled only when visible and enabled are proven: a
     hidden/offscreen/corrupt-visibility row is not a target."""
-    if row.get("enabled", True) is not True:
+    _enabled = row.get("enabled", True)
+    if _enabled is not True and not (
+            isinstance(_enabled, str)
+            and _enabled.strip().lower() in (
+                "true", "yes", "1")):
         return False
     if _hidden_indicated(row):
         return False
@@ -918,9 +2079,107 @@ def _row_enabled(row) -> bool:
     return True
 
 
+def _dom_offviewport(row) -> bool:
+    """DOM bounds are viewport CSS px (crazy88): a row wholly
+    above/left of the viewport is off-screen furniture (the
+    snapshot script drops it; a corrupt/legacy row must not
+    resurrect it as a target).  Below/right is scrollable
+    content and stays a target; desktop UIA coordinates are
+    never judged here (negative = second monitor)."""
+    bounds = _row_bounds(row)
+    if bounds is None:
+        return False
+    try:
+        x, y, w, h = (float(v) for v in bounds)
+    except (TypeError, ValueError, OverflowError):
+        return True  # corrupt geometry is not a click centre
+    if not all(math.isfinite(v) for v in (x, y, w, h)):
+        return True
+    return x + w <= 0 or y + h <= 0
+
+
 def _is_password_row(row):
     return str(row.get("type", "")).lower() == "password" \
         or "password" in _row_text(row, "name").lower()
+
+
+def _form_attrs(row) -> Dict[str, Any]:
+    """Validated native form attrs from a DOM/UIA row (crazy58):
+    bounds/step numeric, accept/selected_text bounded text,
+    indeterminate as mixed checked state.  Corrupt spellings
+    are dropped -- unknown bounds, never invented ones."""
+    out: Dict[str, Any] = {}
+    if not isinstance(row, dict):
+        return out
+    for key in ("min", "max", "step"):
+        value = row.get(key)
+        if isinstance(value, bool):
+            continue
+        # Date/time bounds are ISO strings, not numbers.
+        if key in ("min", "max") and isinstance(value, str) \
+                and re.fullmatch(
+                    r"\d{4}-\d{2}-\d{2}|\d{2}:\d{2}",
+                    value.strip()):
+            out[key] = value.strip()
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(number) and abs(number) <= 10 ** 9:
+            out[key] = str(int(number)) \
+                if number == int(number) else repr(number)
+    for key in ("accept", "selected_text"):
+        value = row.get(key)
+        if isinstance(value, str) and value.strip() and \
+                len(value) <= 500 and \
+                not contains_secret_shape(value):
+            out[key] = value.strip()
+    if row.get("multiple") is True or \
+            row.get("multiple") == "true":
+        out["multiple"] = "true"
+    if row.get("indeterminate") is True:
+        out["aria-checked"] = "mixed"
+    return out
+
+
+def _evidence_attrs(row) -> Dict[str, Any]:
+    """Badge/reading evidence from a raw row (crazy117):
+    dropping a sponsored badge or OCR source/confidence at
+    the lane boundary resurrects exact identity downstream.
+    Only bounded, non-secret shapes survive."""
+    out: Dict[str, Any] = {}
+    if not isinstance(row, dict):
+        return out
+    for key in ("badge", "ad_label", "source"):
+        value = row.get(key)
+        if isinstance(value, str) and value.strip() \
+                and len(value) <= 128 \
+                and not contains_secret_shape(value):
+            out[key] = value.strip()
+    # Sponsored spellings (crazy140): dropping isAd /
+    # sponsored=true at the lane boundary resurrects the
+    # ad twin as an organic exact match downstream.
+    for key, value in list(row.items())[:64]:
+        if _compact_key(key) in (
+                "sponsored", "promoted", "isad", "dataad",
+                "sponsoredbadge", "advertisement",
+                "isadvertisement") \
+                and isinstance(value, (str, int, float, bool)) \
+                and not (isinstance(value, str) and (
+                    len(value) > 128
+                    or contains_secret_shape(value))):
+            out[str(key)[:128]] = value
+    conf = row.get("confidence")
+    if isinstance(conf, (int, float)) \
+            and not isinstance(conf, bool) \
+            and math.isfinite(float(conf)):
+        out["confidence"] = float(conf)
+    elif isinstance(conf, str) and len(conf) <= 32:
+        out["confidence"] = conf.strip()
+    if row.get("rotated") is True:
+        out["rotated"] = True
+    return out
 
 
 def observation_from_dom(data: Dict[str, Any]) -> Observation:
@@ -940,10 +2199,16 @@ def observation_from_dom(data: Dict[str, Any]) -> Observation:
                 text=_row_text(e, "text"),
                 value=("" if _is_password_row(e)
                        else _row_text(e, "value")),
-                enabled=_row_enabled(e),
+                enabled=_row_enabled(e)
+                and not _dom_offviewport(e),
                 bounds=_row_bounds(e),
                 attrs={"selector": _row_text(e, "selector", 1000),
-                       "type": _row_text(e, "type", 128)},
+                       "type": _row_text(e, "type", 128),
+                       **clean_element_state(e),
+                       **_form_attrs(e),
+                       **_evidence_attrs(e),
+                       **({"occluded": True}
+                          if e.get("occluded") is True else {})},
                 label_truncated=_row_label_truncated(e))
         for i, e in enumerate(raw_elements[:1000])
         if isinstance(e, dict))
@@ -1023,6 +2288,16 @@ def observation_from_dom(data: Dict[str, Any]) -> Observation:
         except Exception as exc:
             geometry["geometry_error"] = type(exc).__name__
             geometry["window_minimized"] = True
+    # Partial-inventory reasons from the snapshot script
+    # (canvas/shadow/iframe/loading/virtualised, browser29):
+    # the inventory is incomplete even when no cap was hit.
+    _raw_partial = data.get("partial_reasons")
+    _partial_reasons = [r[:200] for r in _raw_partial[:10]
+                        if isinstance(r, str) and r] \
+        if isinstance(_raw_partial, (list, tuple)) else []
+    if _partial_reasons:
+        geometry = {**geometry, "partial_reasons":
+                    "; ".join(_partial_reasons)[:512]}
     _reported_trunc = data.get("truncated", False)
     _reported_total = data.get("total_seen", len(raw_elements))
     _reported_text_trunc = data.get("text_truncated", False)
@@ -1038,6 +2313,7 @@ def observation_from_dom(data: Dict[str, Any]) -> Observation:
         text=_row_text(data, "text", 20000), source="dom",
         geometry=geometry,
         truncated=(_inventory_unknown or _corrupt_rows
+                   or bool(_partial_reasons)
                    or len(raw_elements) > 1000
                    or _reported_trunc is True or _flags_corrupt
                    or any(isinstance(data.get(k), str)
@@ -1060,7 +2336,9 @@ def observation_from_uia(title: str, rows: Sequence[Dict[str, Any]],
                          geometry: Optional[Dict[str, Any]] = None,
                          *, truncated: bool = False,
                          total_seen: int = 0,
-                         process: str = "") -> Observation:
+                         process: str = "",
+                         window_state: Optional[Dict[str, Any]] = None
+                         ) -> Observation:
     _inventory_unknown = not isinstance(rows, (list, tuple))
     raw_rows = rows if isinstance(rows, (list, tuple)) else ()
     _corrupt_rows = any(
@@ -1074,8 +2352,12 @@ def observation_from_uia(title: str, rows: Sequence[Dict[str, Any]],
                        else _row_text(r, "value")),
                 enabled=_row_enabled(r),
                 bounds=_row_bounds(r),
-                attrs=r.get("attrs") if isinstance(
-                    r.get("attrs"), dict) else {},
+                attrs={**(r.get("attrs") if isinstance(
+                    r.get("attrs"), dict) else {}),
+                    **clean_element_state(r),
+                    **clean_element_state(r.get("attrs")),
+                    **_form_attrs(r),
+                    **_form_attrs(r.get("attrs"))},
                 label_truncated=_row_label_truncated(r))
         for i, r in enumerate(raw_rows[:1000])
         if isinstance(r, dict))
@@ -1094,4 +2376,6 @@ def observation_from_uia(title: str, rows: Sequence[Dict[str, Any]],
         total_seen=total_seen,
         text_truncated=len(
             " ".join(e.label for e in elements)) > 20000,
-        process=process[:256] if isinstance(process, str) else "")
+        process=process[:256] if isinstance(process, str) else "",
+        window_state=dict(window_state)
+        if isinstance(window_state, dict) else {})

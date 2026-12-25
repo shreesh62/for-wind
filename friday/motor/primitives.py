@@ -28,6 +28,7 @@ from typing import Sequence, Tuple
 from friday.motor.paths import Point, arc_points
 from friday.motor.plan import MotorPlan, MotorRefusal, Stroke, StrokeStyle, stroke_step
 from friday.overlay.geometry import Rect
+from friday.verdict import is_finite_number as _fin
 
 _DRAG_STYLE = StrokeStyle(tool="drag", color="black", size_px=1)
 
@@ -57,14 +58,6 @@ def _with_pickup(start: Point, end: Point,
             (start[0] + dx / dist * threshold_px,
              start[1] + dy / dist * threshold_px),
             end]
-
-
-def _fin(v) -> bool:
-    try:
-        return not isinstance(v, bool) and \
-            isinstance(v, (int, float)) and math.isfinite(float(v))
-    except OverflowError:
-        return False
 
 
 def _finite_point(p, name="point"):

@@ -23,7 +23,13 @@ class RuntimeContract(ABC):
     def initialize(self, kernel: Any) -> None: ...
 
     @abstractmethod
-    def tick(self, logical_time: int) -> None: ...
+    def tick(self, logical_time: int) -> bool:
+        """One scheduler tick. Return True only when work was
+        done (or more is immediately pending) so the scheduler
+        stays at its fast interval; None/False lets it back
+        off while idle instead of waking hundreds of times a
+        second beside the user."""
+        ...
 
     @abstractmethod
     def observe(self) -> List[Dict[str, Any]]: ...

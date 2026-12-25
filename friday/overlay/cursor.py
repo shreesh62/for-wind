@@ -168,6 +168,9 @@ class CursorIntent:
     phase: str                       # moving|click|type|scroll|...
     label: str = ""
     target_rect: Optional[Rect] = None   # physical screen px
+    # Drawn ring only: clamped to one monitor so it never spills
+    # across a bezel. The cursor target stays target_rect.center.
+    highlight_rect: Optional[Rect] = None
     delivery: str = "background"     # background|foreground|none
     visible: bool = True
     reason: str = ""                 # why not visible, when hidden
@@ -190,7 +193,10 @@ class CursorIntent:
                        for v in centre):
                     target = {"x": round(float(centre[0]), 1),
                               "y": round(float(centre[1]), 1)}
-                    highlight = self.target_rect.to_dict()
+                    ring = self.highlight_rect \
+                        if isinstance(self.highlight_rect, Rect) \
+                        else self.target_rect
+                    highlight = ring.to_dict()
             except Exception:
                 target = highlight = None
         return {
@@ -223,8 +229,10 @@ class VirtualCursor:
             self.settings = OverlaySettings()
         if isinstance(self.settings, OverlaySettings):
             self.settings.__post_init__()
-        self._clock = clock
-        self.monitors = list(monitors)[:64]
+        self._clock = clock if callable(clock) else time.monotonic
+        self.monitors = [m for m in monitors
+                         if isinstance(m, Monitor)][:64] \
+            if isinstance(monitors, (list, tuple)) else []
         self._on_intent = on_intent
         self._lock = threading.RLock()
         self.position: Optional[tuple] = None
@@ -249,9 +257,11 @@ class VirtualCursor:
             # DPI context refusal) must not wipe known geometry:
             # with no monitors every desktop-routine cursor
             # intent loses its anchor and is never shown.
-            if isinstance(monitors, (list, tuple)) and \
-                    (monitors or not self.monitors):
-                self.monitors = list(monitors)[:64]
+            if isinstance(monitors, (list, tuple)):
+                clean = [m for m in monitors
+                         if isinstance(m, Monitor)][:64]
+                if clean or not self.monitors:
+                    self.monitors = clean
 
     def intent_for_geometry(self, task_id: str, phase: str,
                             geometry: Optional[TargetGeometry],
@@ -298,15 +308,17 @@ class VirtualCursor:
             return self._record(CursorIntent(
                 task_id, phase, label, delivery=delivery,
                 visible=False, reason=exc.reason))
-        if self.monitors:
-            rect = clamp_rect_to_monitors(rect, self.monitors)
+        highlight = clamp_rect_to_monitors(rect, self.monitors) \
+            if self.monitors else rect
         return self.intent(task_id, phase, rect, label=label,
-                           delivery=delivery, fast=fast)
+                           delivery=delivery, fast=fast,
+                           highlight_rect=highlight)
 
     def intent(self, task_id: str, phase: str,
                target_rect: Optional[Rect], *, label: str = "",
                delivery: str = "background",
-               fast: bool = False) -> CursorIntent:
+               fast: bool = False,
+               highlight_rect: Optional[Rect] = None) -> CursorIntent:
         if phase not in PHASE_STYLES:
             phase = "moving"
         fast = fast is True
@@ -334,10 +346,29 @@ class VirtualCursor:
                     m.rect.contains(target_rect.center)
                     for m in self.monitors):
                 target_rect = None
+        if highlight_rect is not None:
+            # A corrupt ring falls back to the target rect; it
+            # must never crash tick()/summary() or hide a valid
+            # cursor target.
+            try:
+                import math as _math
+                _ring_ok = isinstance(highlight_rect, Rect) and all(
+                    isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and _math.isfinite(float(v))
+                    for v in (highlight_rect.x, highlight_rect.y,
+                              highlight_rect.w, highlight_rect.h)) \
+                    and 0 < highlight_rect.w <= 1_000_000 \
+                    and 0 < highlight_rect.h <= 1_000_000
+            except Exception:
+                _ring_ok = False
+            if not _ring_ok or target_rect is None:
+                highlight_rect = None
         intent = CursorIntent(
             task_id=task_id, phase=phase,
             label=safe_text(label, limit=90),
-            target_rect=target_rect, delivery=delivery,
+            target_rect=target_rect,
+            highlight_rect=highlight_rect, delivery=delivery,
             visible=self.settings.enabled is True
             and target_rect is not None,
             reason="" if target_rect else
@@ -433,7 +464,10 @@ class VirtualCursor:
         self.phase = "moving" if len(frames) > 1 else intent.phase
         self._pending_phase = intent.phase
         self.label = intent.label if (self.settings.show_labels is True) else ""
-        self.highlight = intent.target_rect \
+        ring = intent.highlight_rect \
+            if isinstance(intent.highlight_rect, Rect) \
+            else intent.target_rect
+        self.highlight = ring \
             if (self.settings.show_highlight is True) else None
         self.delivery = intent.delivery
         self._visible = True
@@ -527,7 +561,7 @@ class VirtualCursor:
                         if self.position else 0,
                         "y": round(self.position[1], 2)
                         if self.position else 0,
-                        "label": self.label, "trail": []}
+                        "label": safe_text(self.label, limit=90), "trail": []}
             if self._frames and self._started_at is not None:
                 elapsed_ms = (now - self._started_at) * 1000.0
                 idx = 0
@@ -567,7 +601,7 @@ class VirtualCursor:
                         if self.position else 0,
                         "y": round(self.position[1], 2)
                         if self.position else 0,
-                        "label": self.label, "trail": []}
+                        "label": safe_text(self.label, limit=90), "trail": []}
             style = PHASE_STYLES.get(self.phase, PHASE_STYLES["idle"])
             pulse = None
             if self._pulse:
@@ -604,11 +638,12 @@ class VirtualCursor:
                 "phase": self.phase,
                 "x": round(self.position[0], 2) if self.position else 0,
                 "y": round(self.position[1], 2) if self.position else 0,
-                "label": self.label,
+                "label": safe_text(self.label, limit=90),
                 "color": style["color"], "glyph": style["glyph"],
-                "delivery": self.delivery,
+                "delivery": self.delivery if self.delivery in
+                ("background", "foreground", "none") else "none",
                 "highlight": self.highlight.to_dict()
-                if self.highlight else None,
+                if isinstance(self.highlight, Rect) else None,
                 "pulse": pulse,
                 "trail": trail,
                 "opacity": self._frames[self._frame_index]["opacity"]
@@ -641,7 +676,8 @@ class VirtualCursor:
             except OverflowError:
                 self._visible = False
                 return
-            if not all(math.isfinite(v) for v in point):
+            if not all(math.isfinite(v) and abs(v) <= 1_000_000
+                       for v in point):
                 self._visible = False
                 return
             if delivery not in ("background", "foreground", "none"):

@@ -25,7 +25,9 @@ class CheckpointManager:
             if isinstance(auto_checkpoint_every, int) \
             and not isinstance(auto_checkpoint_every, bool) \
             and 0 < auto_checkpoint_every <= 10 ** 9 else 0
-        self._lock = threading.RLock()
+        self._lock = threading.Lock()
+        self._save_cond = threading.Condition(self._lock)
+        self._save_owner = None
         self._events_since_checkpoint = 0
         self._last_checkpoint_path: Optional[str] = None
 
@@ -41,7 +43,22 @@ class CheckpointManager:
             raise ValueError("invalid checkpoint logical time")
         if at_logical_time > 2 ** 62:
             raise ValueError("invalid checkpoint logical time")
-        with self._lock:
+        # Serialise saves WITHOUT holding the state lock over
+        # the provider/store callbacks: a callback that waits
+        # on another thread needing notify_event/save must not
+        # deadlock, and a re-entrant save from inside a
+        # callback is refused honestly instead of corrupting
+        # the counter/path ordering.
+        me = threading.get_ident()
+        with self._save_cond:
+            if self._save_owner == me:
+                raise RuntimeError(
+                    "re-entrant checkpoint save from inside a "
+                    "checkpoint callback refused")
+            while self._save_owner is not None:
+                self._save_cond.wait()
+            self._save_owner = me
+        try:
             state = self._state_provider()
             if not isinstance(state, dict):
                 raise TypeError("checkpoint state is not a dict")
@@ -49,9 +66,14 @@ class CheckpointManager:
             if not isinstance(path, str) or not path \
                     or len(path) > 4096:
                 raise TypeError("checkpoint store returned no path")
+        finally:
+            with self._save_cond:
+                self._save_owner = None
+                self._save_cond.notify_all()
+        with self._lock:
             self._last_checkpoint_path = path
             self._events_since_checkpoint = 0
-            return path
+        return path
 
     def load(self, path: str) -> Tuple[Dict[str, Any], int]:
         if not isinstance(path, str) or not path or len(path) > 4096:
@@ -85,12 +107,13 @@ class CheckpointManager:
                 and not isinstance(_count, bool) \
                 and 0 <= _count <= 10 ** 12 else 1
             _every = self._auto_every
-            if isinstance(_every, int) \
-                    and not isinstance(_every, bool) \
-                    and 0 < _every <= 10 ** 9 \
-                    and self._events_since_checkpoint >= _every:
+            _due = isinstance(_every, int) \
+                and not isinstance(_every, bool) \
+                and 0 < _every <= 10 ** 9 \
+                and self._events_since_checkpoint >= _every
+            if _due:
                 # Reset before save: a failing save must not
                 # retry on every subsequent event forever.
                 self._events_since_checkpoint = 0
-                return self.save(at_logical_time)
-        return None
+        # Save outside the state lock (callbacks, see save()).
+        return self.save(at_logical_time) if _due else None

@@ -47,13 +47,6 @@ __all__ = [
 # Policy constants
 # --------------------------------------------------------------------------------------
 
-# Confidence floor for a fully-diverged environment (version_confidence_factor).
-_CONFIDENCE_FLOOR: float = 0.5
-
-# Neutral penalty applied when a capability has no recorded validated fingerprint.
-# Documented policy: an un-validated capability is neither fully trusted (1.0) nor
-# treated as fully stale (floor); it sits in between so it is used cautiously.
-_NEUTRAL_PENALTY: float = 0.75
 
 # Generic, application-agnostic set of interactive/actionable control-type kinds.
 # Selection is by GENERIC role/kind only — never by application, site, or window title
@@ -113,14 +106,6 @@ def _coerce_str(value: Any) -> str:
 def _sha256_hex(text: str) -> str:
     """sha256 hex digest of a UTF-8 string."""
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
-
-
-def _safe_get(obj: Any, name: str) -> Any:
-    """getattr that stays total even for raising properties."""
-    try:
-        return getattr(obj, name, None)
-    except Exception:
-        return None
 
 
 def _get_state(obj: Any, name: str):
@@ -234,19 +219,6 @@ def _element_kind_state(element: Any):
         return "", type(exc).__name__
 
 
-def _element_kind(element: Any) -> str:
-    """Extract a generic role/kind from a UI element, defensively.
-
-    Uses ``control_type`` (the generic accessibility role/kind). Never uses element text,
-    values, or coordinates. Returns "" if unavailable.
-    """
-    kind = _safe_get(element, "control_type")
-    if kind is None and isinstance(element, dict):
-        kind = element.get("control_type")
-    from friday.perception.types import _canonical_kind
-    return _canonical_kind(_coerce_str(kind))
-
-
 def _element_enabled_state(element: Any):
     """(enabled, error_type); raising enabled is unknown,
     not proof the element is interactive."""
@@ -270,19 +242,6 @@ def _element_enabled_state(element: Any):
     return False, "TypeError"
 
 
-def _element_enabled(element: Any) -> bool:
-    """Whether an element is enabled, defaulting to True when unknown (total)."""
-    enabled = _safe_get(element, "enabled")
-    if enabled is None and isinstance(element, dict):
-        enabled = element.get("enabled")
-    if enabled is None:
-        return True
-    if enabled is True:
-        return True
-    return isinstance(enabled, str) and \
-        enabled.strip().lower() == "true"
-
-
 def _iter_ui_elements_state(world_state: Any):
     """(elements, error_type). A raising ui_elements property
     or a mid-iteration failure is UNKNOWN/partial, never the
@@ -294,7 +253,9 @@ def _iter_ui_elements_state(world_state: Any):
         elements = world_state.get("ui_elements")
     if not elements:
         return [], None
-    if isinstance(elements, (str, bytes)):
+    if isinstance(elements, (str, bytes, dict, set, frozenset)):
+        # A dict/set inventory is corrupt shape, not an
+        # element list (dict iteration yields keys).
         return [], "TypeError"
     out = []
     try:
@@ -334,17 +295,21 @@ def compute_ui_fingerprint(world_state: Any,
         elements, iter_err = _elements
     else:
         elements, iter_err = _elements, None
-    unknown = [iter_err] if iter_err else []
+    # Unknown identity is (which read failed, error type):
+    # the type alone made an unreadable-kind surface and
+    # an unreadable-enabled surface fingerprint-identical
+    # when both raised the same exception type.
+    unknown = [f"iterate:{iter_err}"] if iter_err else []
     for element in elements:
         kind, kind_err = _element_kind_state(element)
         if kind_err:
-            unknown.append(kind_err)
+            unknown.append(f"kind:{kind_err}")
             continue
         if not kind or kind not in _INTERACTIVE_KINDS:
             continue
         enabled, en_err = _element_enabled_state(element)
         if en_err:
-            unknown.append(en_err)
+            unknown.append(f"enabled:{en_err}")
             continue
         if not enabled:
             continue
@@ -353,8 +318,9 @@ def compute_ui_fingerprint(world_state: Any,
     if not counts and not unknown:
         # Stable empty fingerprint for a sparse/empty interactive surface.
         return ""
-    if unknown:
-        counts["__unknown__"] = len(unknown)
+    for unknown_kind in unknown:
+        key = f"__unknown__:{unknown_kind}"
+        counts[key] = counts.get(key, 0) + 1
 
     # Canonical, order-stable serialization: sorted "role:count" pairs.
     canonical = _canonical(
@@ -490,7 +456,14 @@ def compute_fingerprint(
         # A credential-shaped string component is withheld
         # and digest-bound so identity stays distinct.
         if not isinstance(value, str):
-            return f"unknown:{type(value).__name__}"
+            # Distinct corrupt values stay distinct
+            # (123 vs 456) without echoing the value.
+            try:
+                _repr = repr(value)[:1000]
+            except Exception:  # noqa: BLE001
+                _repr = "<unreadable>"
+            return (f"unknown:{type(value).__name__}:"
+                    f"sha256:{_sha256_hex(_repr)}")
         try:
             from friday.perception.types import _redact_label
             clean = _redact_label(value, 1024)
@@ -534,25 +507,6 @@ def compute_fingerprint(
 # --------------------------------------------------------------------------------------
 # C4 — version_confidence_factor
 # --------------------------------------------------------------------------------------
-
-
-def _fingerprint_components(fingerprint: Any) -> Dict[str, str]:
-    """Extract a components dict from a fingerprint defensively (never raises)."""
-    components, comp_err = _get_state(fingerprint, "components")
-    if comp_err:
-        return {"__components_unknown__": comp_err}
-    if components is None and isinstance(fingerprint, dict):
-        components = fingerprint.get("components")
-    if not components:
-        return {}
-    try:
-        return {
-            _coerce_str(k): _coerce_str(v) for k, v in dict(components).items()
-        }
-    except Exception as exc:
-        # Malformed components are unknown, not an empty
-        # component set that could compare as no divergence.
-        return {"__components_unknown__": type(exc).__name__}
 
 
 def _fingerprint_digest(fingerprint: Any) -> str:

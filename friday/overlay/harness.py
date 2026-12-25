@@ -107,10 +107,18 @@ class Check:
         self.rows = []
 
     def __call__(self, name: str, ok: bool, detail: str = ""):
-        self.rows.append({"name": name, "ok": ok is True,
-                          "detail": str(detail)[:300]})
+        # Evidence is written to disk: redact secret-shaped
+        # detail before it lands in evidence.json/stdout.
+        try:
+            from friday.secrets_text import redact as _redact
+            safe = _redact(str(detail))
+        except Exception:
+            safe = f"{type(detail).__name__} (unprintable)"
+        self.rows.append({"name": str(name)[:200],
+                          "ok": ok is True,
+                          "detail": safe[:300]})
         if not ok:
-            _safe_print(f"FAIL {name}: {detail}")
+            _safe_print(f"FAIL {name}: {safe[:300]}")
         return ok
 
     @property
@@ -455,7 +463,8 @@ def scenario_lanes(check):
           out["sent"] is False
           and "private message body"
           not in json.dumps(tracker.snapshot()))
-    instant_answer_tracked(tracker, "what time is it")
+    instant_answer_tracked(tracker, "what time is it",
+                           answer="It is noon.")
     snap = tracker.snapshot()
     check("concurrent lanes uncluttered snapshot",
           snap["active"] >= 1 and len(snap["tasks"]) <= 8,

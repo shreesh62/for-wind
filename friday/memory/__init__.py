@@ -1,38 +1,24 @@
-"""Memory layer — multi-tier memory system inspired by Memory OS.
+"""Memory layer.
 
-Tiers:
-- Working Memory: Current task context (volatile, fast)
-- Episodic Memory: Interaction history (persistent)
-- Procedural Memory: Learned action patterns (persistent)
-- Semantic Memory: Facts and knowledge (future)
-- User Memory: Preferences and profiles (future)
+Production deep memory is singular, not a set of JSON tier
+stores: ProfileMemory kinds (event = episodic, fact =
+semantic, preference = procedural) plus MemoryBrain's own
+working/episodic/semantic/people/procedural tiers with
+per-domain consent and scoped forget. The tier views on
+``friday.api.singular.SingularMemory`` expose that one store
+through the legacy tier surface; the former
+episodic/semantic/procedural/working JSON modules duplicated
+it (cwd-relative, outside forget-everything and the secret
+screen) and were retired 2026-12-25.
 
-Design:
-- Memory as a service (framework-agnostic interfaces)
-- Local-first (JSON → SQLite → MongoDB Atlas via Student Pack)
-- Support future synchronization across harnesses
-- Bounded growth with consolidation
+What remains here: the uniform entry/store interfaces, the
+retrieval router + its factory, and the bounded kernel
+memories (failure/capability/preference) registered with it.
 """
 
-from friday.memory.working import WorkingMemory, ConversationTurn, ActiveGoal
-from friday.memory.episodic import EpisodicMemory, Episode
-from friday.memory.procedural import ProceduralMemory, ActionPattern, RepairOutcome
-from friday.memory.semantic import SemanticMemory, Fact
 from friday.memory.interfaces import MemoryEntry, MemoryStore, MemoryTier
 
 __all__ = [
-
-
-    "WorkingMemory",
-    "ConversationTurn",
-    "ActiveGoal",
-    "EpisodicMemory",
-    "Episode",
-    "ProceduralMemory",
-    "ActionPattern",
-    "RepairOutcome",
-    "SemanticMemory",
-    "Fact",
     "MemoryEntry",
     "MemoryStore",
     "MemoryTier",

@@ -685,6 +685,79 @@ def is_consequential_label(label: Any, role: str = "") -> bool:
     if word_set & {"cart", "bag"} and word_set & {
             "add", "move", "proceed", "checkout"}:
         return True
+    # Checkout-state commits (crazy70): address/payment-method
+    # selection, auto-deliver enrolment, quantity steppers
+    # (the total moves), wishlist adds and Hinglish order/cart
+    # labels gate like Add to Cart; viewing neighbours
+    # ("address book", "delivery details", bare "Quantity")
+    # name no selection/change verb.
+    if "address" in word_set and word_set & {
+            "use", "deliver", "select", "change"}:
+        return True
+    if word_set >= {"cash", "delivery"} or (
+            "auto" in word_set and word_set & {
+                "deliver", "delivery", "renew", "reorder"}):
+        return True
+    if "quantity" in word_set and word_set & {
+            "increase", "decrease", "change", "set"}:
+        return True
+    # Round2 (crazy115): return/reorder/gift-wrap/EMI/
+    # express/slot selection move money or delivery state;
+    # policy/details/track neighbours name no commit verb.
+    if "return" in word_set and word_set & {
+            "item", "this", "confirm", "start"}:
+        return True
+    if "reorder" in word_set or ("emi" in word_set and not
+            word_set & {"details", "policy", "history"}):
+        return True
+    if {"gift", "wrap"} <= word_set and word_set & {
+            "add", "select"}:
+        return True
+    if word_set >= {"express", "delivery"}:
+        return True
+    if "delivery" in word_set and "slot" in word_set and \
+            word_set & {"select", "schedule", "change"}:
+        return True
+    if "wishlist" in word_set and word_set & {
+            "add", "move", "save"}:
+        return True
+    # Round3 (crazy137): exchange/refund/pickup/tip/
+    # points/donation/date-change/modify/partial-payment
+    # commits gate like Return item; policy/details/track
+    # neighbours name no commit verb.
+    if word_set & {"policy", "details", "history"} and \
+            word_set <= {"exchange", "refund", "return",
+                         "policy", "details", "history",
+                         "delivery", "slot", "tip",
+                         "subscription", "emi", "gift",
+                         "wrap", "order", "view", "see"}:
+        return False
+    if word_set & {"exchange", "refund", "pickup"} and \
+            word_set & {"item", "this", "request",
+                        "schedule", "confirm", "start"}:
+        return True
+    if "points" in word_set and word_set & {
+            "use", "apply", "redeem", "loyalty"}:
+        return True
+    if "donation" in word_set and word_set & {
+            "add", "give", "make"}:
+        return True
+    if "tip" in word_set and word_set & {
+            "add", "leave", "give", "now"}:
+        return True
+    if "delivery" in word_set and "date" in word_set and \
+            word_set & {"change", "select", "modify"}:
+        return True
+    if "order" in word_set and word_set & {
+            "modify", "change", "edit"}:
+        return True
+    if "payment" in word_set and word_set & {
+            "partial", "remaining", "advance"}:
+        return True
+    if word_set & {"order", "cart", "checkout", "buy"} \
+            and word_set & {"karo", "kar", "dalo", "daalo",
+                            "tak", "taka"}:
+        return True
     # Adding a payment instrument / account object commits
     # like saving one: "Add payment method", "Add card",
     # "Add bank account", "Add address", "Add to playlist"
@@ -1197,7 +1270,21 @@ def assess_blank(path: str) -> Optional[bool]:
                     or img.size[0] * img.size[1] > 40000000:
                 LAST_BLANK_ERROR = "frame dimensions oversized"
                 return None
-            small = img.convert("L").resize((32, 32))
+            # Alpha-weighted luminance (crazy117): fully
+            # transparent pixels are invisible whatever RGB
+            # they carry; convert("L") read a transparent
+            # pattern as visible content.
+            if img.mode in ("RGBA", "LA", "PA") or (
+                    img.mode == "P"
+                    and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                lum = rgba.convert("L")
+                alpha = rgba.getchannel("A")
+                from PIL import ImageChops
+                small = ImageChops.multiply(
+                    lum, alpha).resize((32, 32))
+            else:
+                small = img.convert("L").resize((32, 32))
             pixels = list(small.get_flattened_data()
                           if hasattr(small, "get_flattened_data")
                           else small.getdata())

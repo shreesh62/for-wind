@@ -34,16 +34,9 @@ import math
 import time
 from dataclasses import dataclass, field
 from typing import Optional, Sequence, Tuple
+from friday.verdict import is_finite_number as _fin
 
 Point = Tuple[float, float]
-
-
-def _fin(v) -> bool:
-    try:
-        return not isinstance(v, bool) and \
-            isinstance(v, (int, float)) and math.isfinite(float(v))
-    except OverflowError:
-        return False
 
 
 class GeometryRefusal(ValueError):
@@ -112,9 +105,14 @@ class Rect:
                     or other.bottom <= self.top)
 
     def moved_by(self, dx: float, dy: float) -> "Rect":
+        if not all(_fin(v) for v in (self.x, self.y, dx, dy)):
+            raise GeometryRefusal("rect move is not finite")
         return Rect(self.x + dx, self.y + dy, self.w, self.h)
 
     def scaled(self, factor: float) -> "Rect":
+        if not _fin(factor) or factor < 0 or not all(
+                _fin(v) for v in (self.x, self.y, self.w, self.h)):
+            raise GeometryRefusal("rect scale is not finite")
         return Rect(self.x * factor, self.y * factor,
                     self.w * factor, self.h * factor)
 
@@ -210,6 +208,12 @@ def sendinput_absolute(point: Point, monitors: Sequence[Monitor]
     vs = virtual_screen(monitors)
     if vs.w <= 1 or vs.h <= 1:
         raise GeometryRefusal("virtual screen too small")
+    if not (vs.left <= px <= vs.right - 1
+            and vs.top <= py <= vs.bottom - 1):
+        # Off-screen refuses here too: clamping onto an
+        # edge pixel clicks whatever lives at the edge,
+        # whoever forgot the require_on_monitor fence.
+        raise GeometryRefusal("point is off the virtual screen")
     ax = round((px - vs.left) * 65535.0 / (vs.w - 1))
     ay = round((py - vs.top) * 65535.0 / (vs.h - 1))
     return (max(0, min(65535, ax)), max(0, min(65535, ay)))

@@ -25,9 +25,31 @@ from typing import Any, Dict, List, Optional
 from friday.memory.interfaces import (
     MemoryEntry, MemoryStore, MemoryTier, error_note,
     event_dedupe_key, explicit_failure_payload, finite_float,
-    safe_count, safe_int)
+    redact_bounded, safe_count, safe_int)
 from friday.memory.stores import JSONFileStore
 from friday.verification.failure import StructuredFailure
+
+
+def _safe_text(value) -> str:
+    # Hostile __str__ must not crash recording / leak repr:
+    # only real text (and plain numbers) are fields.
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bool, int, float)):
+        return str(value)
+    return ""
+
+
+def _redact_field(text: str, cap: int) -> str:
+    """Redact with a lookahead window, then truncate.
+
+    redact_bounded truncates to its cap before redacting, so a
+    secret straddling the cap survived as a leaked prefix.
+    Feeding cap+lookahead lets the redactor see the whole
+    straddling secret; the stored field is still cap-bounded.
+    """
+    window = cap + 8192
+    return redact_bounded(text[:window], window)[:cap]
 
 
 @dataclass
@@ -48,24 +70,36 @@ class FailureRecord:
     timestamp: float = 0.0
 
     def __post_init__(self):
-        for name in ("requirement", "domain", "category",
-                     "capability", "environment", "goal_id",
-                     "message", "recovery_class"):
-            value = getattr(self, name)
-            setattr(self, name,
-                    "" if value is None else str(value))
-        self.requirement = self.requirement[:4000]
-        self.message = self.message[:4000]
+        # Hostile/non-text fields are unknown, never str()ed:
+        # a raising __str__ must not crash recording, and a
+        # secret-bearing requirement/message must not persist
+        # raw into content, metadata or tags.
+        def _field(value, cap):
+            if isinstance(value, str):
+                text = value
+            elif isinstance(value, (bool, int, float)):
+                text = str(value)
+            else:
+                return ""
+            redacted = _redact_field(text, cap)
+            # "password=[redacted]" is still secret-shaped to
+            # the store screen; wholesale-redact such fields.
+            from friday.secrets_text import contains_secret
+            if contains_secret(redacted):
+                return "[redacted]"
+            return redacted
+        self.requirement = _field(self.requirement, 4000)
+        self.message = _field(self.message, 4000)
         for _name in ("domain", "category", "capability",
                       "environment", "goal_id", "recovery_class"):
-            setattr(self, _name, getattr(self, _name)[:500])
+            setattr(self, _name, _field(getattr(self, _name), 500))
         # Corrupt severity is unknown (0), not a fabricated 1;
         # the field default only applies when omitted.
         self.severity = safe_int(self.severity, 0, lo=0, hi=100)
         self.recoverable = self.recoverable is True
         self.recovery_actionable = self.recovery_actionable is True
         self.timestamp = finite_float(self.timestamp, 0.0)
-        if not self.timestamp:
+        if self.timestamp <= 0:
             self.timestamp = time.time()
 
     def to_memory_entry(self) -> MemoryEntry:
@@ -131,8 +165,10 @@ class FailureMemory:
             def _guarded(event, _kernel=kernel, _handler=handler):
                 if self._kernel is _kernel:
                     _handler(event)
-            kernel.subscribe(topic, _guarded)
-            self._subscribed.add(topic)
+            # An explicit False means not subscribed: marking
+            # it wired would silently never record.
+            if kernel.subscribe(topic, _guarded) is not False:
+                self._subscribed.add(topic)
 
     def _on_verification(self, event: Any) -> None:
         """Record an unmet verdict as a failure. Never raises into the bus."""
@@ -151,23 +187,25 @@ class FailureMemory:
                     or payload.get("success") is True):
                 return  # only failures are remembered
             event_id = event_dedupe_key(getattr(event, "id", None))
-            if event_id:
-                if event_id in self._seen_events:
-                    return  # duplicate delivery, not new evidence
-                self._seen_events[event_id] = None
-                while len(self._seen_events) > 4096:
-                    self._seen_events.popitem(last=False)
+            if event_id and event_id in self._seen_events:
+                return  # duplicate delivery, not new evidence
             requirement = payload.get("requirement", "") or ""
             self.record_failure(
-                requirement=str(requirement),
+                requirement=_safe_text(requirement),
                 # A verification-stage detection: an unmet requirement.
                 domain="verification",
                 category="verification_failed",
-                capability=str(payload.get("capability", "") or ""),
-                environment=str(payload.get("environment", "") or ""),
-                goal_id=str(payload.get("goal_id", "") or ""),
-                message=str(requirement),
+                capability=_safe_text(payload.get("capability", "")),
+                environment=_safe_text(payload.get("environment", "")),
+                goal_id=_safe_text(payload.get("goal_id", "")),
+                message=_safe_text(requirement),
             )
+            # Mark seen only after a successful record: a
+            # failed record must stay retryable on redelivery.
+            if event_id:
+                self._seen_events[event_id] = None
+                while len(self._seen_events) > 4096:
+                    self._seen_events.popitem(last=False)
             self.last_error = ""
         except Exception as exc:  # noqa: BLE001 - never break bus
             self.last_error = error_note(
@@ -180,12 +218,12 @@ class FailureMemory:
             payload = getattr(event, "payload", {}) or {}
             if not isinstance(payload, dict):
                 return
-            goal_id = str(payload.get("goal_id", "") or "")
+            goal_id = _safe_text(payload.get("goal_id", ""))
             if not goal_id:
                 return
             self._annotate_recovery(
                 goal_id=goal_id,
-                recovery_class=str(payload.get("failure_class", "") or ""),
+                recovery_class=_safe_text(payload.get("failure_class", "")),
                 # chosen is a dict alternative or None; False/""
                 # /"false" is not an actionable recovery.
                 actionable=isinstance(
@@ -232,7 +270,7 @@ class FailureMemory:
         """
         if isinstance(failure, StructuredFailure):
             return self.record_failure(
-                requirement=str(failure.requirement or ""),
+                requirement=_safe_text(failure.requirement),
                 domain=getattr(failure.domain, "value",
                                str(failure.domain)),
                 category=failure.category or "",
@@ -240,11 +278,11 @@ class FailureMemory:
                 environment=failure.environment or "",
                 goal_id=failure.goal_id or "",
                 severity=safe_int(failure.severity, 1, lo=0, hi=100),
-                message=str(failure.message or ""),
+                message=_safe_text(failure.message),
                 recoverable=failure.recoverable is True,
             )
         return self.record_failure(
-            requirement=str(getattr(failure, "requirement", "") or ""),
+            requirement=_safe_text(getattr(failure, "requirement", "")),
             domain=getattr(getattr(failure, "domain", None), "value",
                            str(getattr(failure, "domain", "unknown"))),
             category=getattr(failure, "category", "") or "",
@@ -253,7 +291,7 @@ class FailureMemory:
             goal_id=getattr(failure, "goal_id", "") or "",
             severity=safe_int(getattr(failure, "severity", 1), 1,
                               lo=0, hi=100),
-            message=str(getattr(failure, "message", "") or ""),
+            message=_safe_text(getattr(failure, "message", "")),
             recoverable=getattr(failure, "recoverable", True) is True,
         )
 
@@ -266,8 +304,12 @@ class FailureMemory:
             meta = entry.metadata if isinstance(
                 entry.metadata, dict) else {}
             if meta.get("goal_id") == goal_id:
-                entry.metadata["recovery_class"] = str(
-                    recovery_class or "")
+                _rc = _redact_field(
+                    recovery_class if isinstance(
+                        recovery_class, str) else "", 500)
+                from friday.secrets_text import contains_secret
+                entry.metadata["recovery_class"] = (
+                    "[redacted]" if contains_secret(_rc) else _rc)
                 entry.metadata["recovery_actionable"] = (
                     actionable is True)
                 return self._store.update(entry) is True
@@ -311,7 +353,16 @@ class FailureMemory:
         environment: Optional[str] = None,
     ) -> bool:
         """True if a matching failure was previously recorded."""
-        req = str(requirement or "").strip().lower()
+        # Stored requirements are redacted; redact the query
+        # the same way or a secret-bearing requirement could
+        # never match its own record.
+        req = _redact_field(
+            requirement if isinstance(requirement, str) else "",
+            4000)
+        from friday.secrets_text import contains_secret
+        if contains_secret(req):
+            req = "[redacted]"
+        req = req.strip().lower()
         if not req:
             return False
         # A 500-row window answered "never failed" for older
@@ -397,3 +448,7 @@ class FailureMemory:
 
     def clear(self) -> None:
         self._store.clear()
+        # Clearing must forget dedupe state too, or redelivery
+        # of a pre-clear event is suppressed forever.
+        self._seen_events.clear()
+        self.last_error = ""
