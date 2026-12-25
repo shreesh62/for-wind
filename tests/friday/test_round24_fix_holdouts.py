@@ -100,16 +100,20 @@ def test_volume_negation_noop(text):
     assert _plan(text) is None, text
 
 
-@pytest.mark.parametrize("text,goal", [
-    ("gaana chalao, awaaz mat badhao", "gaana chalao"),
-    ("volume badhao, gaana mat chalao", "volume badhao"),
-    ("gaana chalao volume mat ghatao", "gaana chalao"),
+@pytest.mark.parametrize("text,goal,constraint", [
+    ("gaana chalao, awaaz mat badhao", "gaana chalao",
+     "awaaz mat badhao"),
+    ("volume badhao, gaana mat chalao", "volume badhao",
+     "gaana mat chalao"),
+    ("gaana chalao volume mat ghatao", "gaana chalao",
+     "volume mat ghatao"),
 ])
-def test_scoped_volume_negation_keeps_main(text, goal):
+def test_scoped_volume_negation_keeps_main(text, goal,
+                                           constraint):
     p = _parse(text)
     assert p.intent == "operator_task", text
     assert p.slots.get("goal") == goal, text
-    assert p.slots.get("constraints"), text
+    assert p.slots.get("constraints") == [constraint], text
 
 
 # -- gaps: create surfaces/objects, bell, members viewing ------
@@ -169,7 +173,6 @@ def test_members_viewing_compound_still_gates():
 ])
 def test_media_direction_neighbours_plan(text, action):
     plan = _plan(text)
-    assert plan is not None, text
     assert plan.args.get("action") == action, text
     p = _parse(text)
     assert p.intent == "operator_task", text
@@ -182,9 +185,8 @@ def test_media_direction_neighbours_plan(text, action):
     "agle pyaar ko sunao",
 ])
 def test_media_title_traps_no_transport_plan(text):
-    plan = _plan(text)
-    assert plan is None or plan.args.get("action") not in (
-        "next", "previous"), text
+    assert _plan(text) is None, text
+    assert _parse(text).intent == "answer", text
 
 
 # -- gaps: person-possessive volume ----------------------------
@@ -199,7 +201,6 @@ def test_media_title_traps_no_transport_plan(text):
 ])
 def test_person_possessive_volume(text, action, value):
     plan = _plan(text)
-    assert plan is not None, text
     assert plan.routine == "volume", text
     assert plan.args.get("action") == action, text
     assert plan.args.get("value") == value, text
@@ -208,11 +209,12 @@ def test_person_possessive_volume(text, action, value):
     assert p.consequential is False, text
 
 
-@pytest.mark.parametrize("text", [
-    "mera volume kitna hai",
-    "meri awaaz kaisi hai",
+@pytest.mark.parametrize("text,intent", [
+    ("mera volume kitna hai", "memory_ask"),
+    ("meri awaaz kaisi hai", "memory_remember"),
 ])
-def test_possessive_volume_statement_not_command(text):
+def test_possessive_volume_statement_not_command(text,
+                                                 intent):
     p = _parse(text)
-    assert p.intent != "operator_task", text
+    assert p.intent == intent, text
     assert _plan(text) is None, text

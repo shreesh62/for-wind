@@ -13,12 +13,11 @@ exercises the LLM-backed path when NVIDIA is available.
 from __future__ import annotations
 
 import os
-import tempfile
 from pathlib import Path
 
 import pytest
 
-from friday.operator import Operator, OperatorOutcome
+from friday.operator import Operator
 
 
 class _FakeMemory:
@@ -456,7 +455,7 @@ class TestNoNotepadSpam:
         launched = []
         import friday.actions.system as sys_mod
 
-        orig_launch = sys_mod.SystemActions.launch_app
+        sys_mod.SystemActions.launch_app  # must exist to patch
 
         def _track(self, app_name):
             launched.append(app_name.lower())

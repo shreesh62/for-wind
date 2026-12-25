@@ -152,7 +152,8 @@ def test_signout_and_bank_neighbours():
 def test_consequential_benign_neighbours(text):
     from friday.conversation.parser import parse
     p = parse(text, now=NOW)
-    assert p.intent != "operator_task" or not p.consequential, text
+    assert p.consequential is False, text
+    assert p.intent in ("answer", "toggle_status"), text
 
 
 # -- 6 + media gaps: transport paraphrases ---------------------------
@@ -292,7 +293,8 @@ def test_memory_synonym_neighbours(tmp_path):
     from friday.memory_brain.core import MemoryBrain
     memory = ProfileMemory(tmp_path / "a")
     memory.add_fact("favourite film sholay")
-    assert memory.search("favourite movie")
+    hits0 = memory.search("favourite movie")
+    assert [r["text"] for r in hits0] == ["favourite film sholay"]
     memory.add_fact("mera sabse pasandeeda khana misal hai")
     hits = [r["text"] for r in
             memory.search("mera pasandeeda khana")]

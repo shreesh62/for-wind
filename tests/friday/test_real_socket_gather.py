@@ -14,7 +14,6 @@ external dependency); everything downstream of it runs for real.
 
 from __future__ import annotations
 
-import os
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 

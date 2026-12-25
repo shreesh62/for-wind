@@ -60,7 +60,8 @@ def test_capcut_middle_direction_clarifies(text):
     from friday.motor.capcut import match_capcut_command
     cmd = match_capcut_command(text)
     assert cmd is not None, text
-    assert cmd.clarify, text
+    assert cmd.clarify == (
+        "Beech se kaatne ke liye split point batao -- kis second par split karke kaunsa part hataun? Shuru se ya aakhir se trim hai to woh bhi bata do, phir main edit kar dunga."), text
     assert cmd.trim_end_s == 0, text
 
 
@@ -75,7 +76,7 @@ def test_capcut_direction_neighbours_still_exact(
     from friday.motor.capcut import match_capcut_command
     cmd = match_capcut_command(text)
     assert cmd is not None, text
-    assert not cmd.clarify, text
+    assert cmd.clarify == "", text
     assert cmd.split_at_s == split, text
     assert cmd.trim_end_s == trim, text
 

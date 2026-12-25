@@ -7,16 +7,13 @@ execute_repair runs only those actions while reusing prior evidence.
 
 from __future__ import annotations
 
-import pytest
 
 from friday.planner.repair import (
     RepairDiagnoser,
     RepairCause,
-    RepairDiagnosis,
 )
 from friday.verification.evidence_law import (
     ExecutionEvidence,
-    RequirementKind,
 )
 from friday.tools.registry import ToolCapability
 

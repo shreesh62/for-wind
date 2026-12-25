@@ -64,7 +64,7 @@ def _panel(tmp_path, monkeypatch):
 def test_secret_separator_class_detected_redacted(text,
                                                   value):
     from friday.secrets_text import contains_secret, redact
-    assert contains_secret(text), text
+    assert contains_secret(text) is True, text
     assert value not in redact(text), text
 
 
@@ -85,7 +85,7 @@ def test_secret_separator_class_detected_redacted(text,
 ])
 def test_secret_separator_benign_neighbours(text):
     from friday.secrets_text import contains_secret, redact
-    assert not contains_secret(text), text
+    assert contains_secret(text) is False, text
     assert redact(text) == text, text
 
 
@@ -232,8 +232,11 @@ def test_daalo_commerce_stays_gated(text):
 def test_capcut_vague_neighbours_clarify(text):
     p = _parse(text)
     assert p.intent == "operator_task", text
-    assert p.needs, text
-    assert p.ambiguous, text
+    assert p.needs != [], text
+    assert p.ambiguous == (
+        "CapCut mein exactly kya karun? Kaunsi video/clip "
+        "aur kya edit (trim, text, transition, export) "
+        "batao."), text
 
 
 @pytest.mark.parametrize("text", [
@@ -244,7 +247,7 @@ def test_capcut_vague_neighbours_clarify(text):
 def test_capcut_concrete_no_vague_clarify(text):
     p = _parse(text)
     assert p.intent == "operator_task", text
-    assert not p.needs, text
+    assert p.needs == [], text
 
 
 @pytest.mark.parametrize("text", [
@@ -258,7 +261,7 @@ def test_capcut_concrete_no_vague_clarify(text):
 def test_exact_short_navach_variants(text):
     from friday.conversation.answers import (
         wants_exact_short)
-    assert wants_exact_short(text), text
+    assert wants_exact_short(text) is True, text
 
 
 @pytest.mark.parametrize("text", [
@@ -268,4 +271,4 @@ def test_exact_short_navach_variants(text):
 def test_exact_short_neighbours(text):
     from friday.conversation.answers import (
         wants_exact_short)
-    assert not wants_exact_short(text), text
+    assert wants_exact_short(text) is False, text

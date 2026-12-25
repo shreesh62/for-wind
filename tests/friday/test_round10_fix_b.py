@@ -26,24 +26,24 @@ import pytest
 def test_file_tool_refuses_unc_and_rooted(tmp_path, name):
     from friday.actions.file_tool import FileTool
     tool = FileTool(output_dir=str(tmp_path / "out"))
-    assert not tool.create_file(name, "x").is_success, name
-    assert not tool.read_file(name).is_success, name
-    assert not tool.append_file(name, "x").is_success, name
+    assert tool.create_file(name, "x").is_success is False, name
+    assert tool.read_file(name).is_success is False, name
+    assert tool.append_file(name, "x").is_success is False, name
 
 
 def test_file_tool_ordinary_names_still_work(tmp_path):
     from friday.actions.file_tool import FileTool
     tool = FileTool(output_dir=str(tmp_path / "out"))
-    assert tool.create_file("notes.txt", "hello").is_success
-    assert tool.create_file("sub/dir/report.md", "hi").is_success
-    assert tool.read_file("notes.txt").is_success
+    assert tool.create_file("notes.txt", "hello").is_success is True
+    assert tool.create_file("sub/dir/report.md", "hi").is_success is True
+    assert tool.read_file("notes.txt").is_success is True
     # Absolute destination outside every allowed root refused;
     # the same path works once the caller configures that root.
     outside = tmp_path / "elsewhere" / "draft.txt"
-    assert not tool.create_file(str(outside), "hi").is_success
+    assert tool.create_file(str(outside), "hi").is_success is False
     rooted = FileTool(output_dir=str(tmp_path / "out"),
                       allowed_roots=[tmp_path / "elsewhere"])
-    assert rooted.create_file(str(outside), "hi").is_success
+    assert rooted.create_file(str(outside), "hi").is_success is True
     assert outside.read_text(encoding="utf-8") == "hi"
 
 
@@ -135,9 +135,15 @@ def test_memory_unrelated_hinglish_recall_is_empty(tmp_path):
                   "train kitne baje hai"):
         assert brain.recall(query)["items"] == [], query
     # Related neighbours still land.
-    assert brain.recall("favourite khana kya hai")["items"]
-    assert brain.recall("sister ka naam")["items"]
-    assert brain.recall("biryani")["items"]
+    assert [i["text"] for i in
+            brain.recall("favourite khana kya hai")["items"]] == [
+        "mera favourite khana biryani hai"]
+    assert [i["text"] for i in
+            brain.recall("sister ka naam")["items"]] == [
+        "sister ka naam Priya hai",
+        "meri sister ka favourite khana pizza hai"]
+    assert [i["text"] for i in brain.recall("biryani")["items"]] == [
+        "mera favourite khana biryani hai"]
 
 
 # -- Bug 7: labelled token secret ------------------------------

@@ -63,7 +63,8 @@ def test_parser_percent_modulo_vs_percent_of():
 ])
 def test_ssrf_refusal(target):
     from friday.human.surfaces import ssrf_refusal
-    assert ssrf_refusal(target)
+    refusal = ssrf_refusal(target)
+    assert isinstance(refusal, str) and refusal != "", target
 
 
 @pytest.mark.parametrize("target", [
@@ -171,10 +172,10 @@ def test_memory_import_people_told_whom_wiring(tmp_path):
         assert r["people"]["imported"] == 2
         told = c.get("/api/panel/people/told-whom",
                      params={"topic": "internship"}).json()
-        assert told["told_whom"]
+        assert len(told["told_whom"]) == 1
         assert told["told_whom"][0]["speaker"] == "Test User"
         cands = c.get("/api/panel/memory-import/candidates").json()
-        assert "candidates" in cands
+        assert isinstance(cands["candidates"], list)
 
 
 # ---------------------------------------------------------- DM decline
@@ -306,6 +307,9 @@ def test_self_repair_gated_approve_path(tmp_path):
 
 
 def test_headless_pyautogui_imports():
-    import friday.actions.adapters.desktop  # noqa: F401
-    import friday.capabilities.desktop_agent  # noqa: F401
-    import friday.perception.environment  # noqa: F401
+    import friday.actions.adapters.desktop as desktop_adapter
+    import friday.capabilities.desktop_agent as desktop_agent
+    import friday.perception.environment as environment
+    assert hasattr(desktop_adapter, "DesktopAdapter")
+    assert hasattr(desktop_agent, "DesktopAgent")
+    assert hasattr(environment, "EnvironmentObserver")

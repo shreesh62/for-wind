@@ -62,26 +62,26 @@ def test_planner_spotify_play_is_search_routine_not_app_name():
     plan = GoalPlanner().plan_sync(
         "Open Spotify and play Yellow by Coldplay")
     assert plan.source == "heuristic"
-    assert ("open", "spotify") in steps_of(plan)
+    assert steps_of(plan) == [
+        ("open", "spotify"), ("media", "spotify_search_play")]
     # One verified media step, not raw Ctrl+K/type/Enter keys:
     # Enter blindly plays the top quick-search result, which
     # can be a slowed cover of the requested track.
-    assert ("media", "spotify_search_play") in steps_of(plan)
-    assert not any(s.action in ("key", "type")
-                   for s in plan.steps)
+    assert [s.action for s in plan.steps] == ["open", "media"]
     media = [s for s in plan.steps if s.action == "media"]
     assert [s.text for s in media] == ["Yellow by Coldplay"]
     # The compound goal is never one shell target.
-    assert all("and play" not in s.target for s in plan.steps)
+    assert [s.target for s in plan.steps] == [
+        "spotify", "spotify_search_play"]
 
 
 def test_fastpath_does_not_swallow_compound_commands():
     router = FastPathRouter()
-    assert not router.route(
-        "open spotify and play yellow by coldplay").handled
-    assert not router.route(
-        "open calculator and paint").handled
-    assert router.route("open calculator").handled
+    assert router.route(
+        "open spotify and play yellow by coldplay").handled is False
+    assert router.route(
+        "open calculator and paint").handled is False
+    assert router.route("open calculator").handled is True
 
 
 def test_planner_notepad_write_save_and_reopen():
@@ -96,32 +96,38 @@ def test_planner_notepad_write_save_and_reopen():
     # that stalled on the missing-folder dialog on the PC.
     assert steps_of(plan) == [("write_file", path)]
     assert plan.steps[0].text == "alpha beta\ngamma delta"
-    assert ("key", "ctrl+s") not in steps_of(plan)
 
     plan = GoalPlanner().plan_sync(
         f"close that file and open it again from {path}")
-    assert steps_of(plan)[0] == ("close_reopen_file", path)
+    assert steps_of(plan) == [("close_reopen_file", path)]
 
 
 def test_planner_search_contexts():
     plan = GoalPlanner().plan_sync(
         "Open Brave and search for ESP32 sensor tutorial")
-    assert ("open", "brave") in steps_of(plan)
+    # Vehicle navigation uses a NEW tab (ctrl+t), never
+    # ctrl+l over the user's current tab; the typed text
+    # is the search URL for the query.
+    assert steps_of(plan) == [
+        ("open", "brave"), ("wait", "0.8"), ("key", "ctrl+t"),
+        ("wait", "0.3"), ("type", ""), ("key", "enter"),
+        ("wait", "0.8")]
     assert [s.text for s in plan.steps if s.action == "type"] == [
-        "ESP32 sensor tutorial"]
+        "https://www.google.com/search?q=ESP32+sensor+tutorial"]
 
     plan = GoalPlanner().plan_sync(
         "open gmail and search for University of Cincinnati")
-    assert len(plan.steps) == 1
-    assert "mail.google.com" in plan.steps[0].target
-    assert "University" in plan.steps[0].target
+    assert steps_of(plan) == [(
+        "open",
+        "https://mail.google.com/mail/u/0/#search/"
+        "University+of+Cincinnati")]
 
 
 def test_planner_negated_clause_never_acts():
     plan = GoalPlanner().plan_sync(
         "open instagram reels, do not like or comment on anything")
-    assert plan.steps
-    assert all(s.action == "open" for s in plan.steps)
+    assert steps_of(plan) == [
+        ("open", "https://www.instagram.com/reels/")]
 
 
 def test_planner_partial_compound_is_not_executed_halfway():
@@ -315,10 +321,10 @@ def test_panel_smoke_sequence_single_card_each(tmp_path):
     opened = [canonical_app_name(t) for a, t in surface.actions
               if a == "open"]
     assert opened[:3] == ["calculator", "paint", "explorer"]
-    assert "spotify" in opened
-    assert ("media", "pause") in surface.actions
-    assert ("volume", "0.30") in surface.actions
-    assert "TOKEN123" in surface.text
+    assert opened.count("spotify") == 1
+    assert surface.actions.count(("media", "pause")) == 1
+    assert surface.actions.count(("volume", "0.30")) == 1
+    assert surface.text.count("TOKEN123") == 1
 
 
 def test_panel_empty_plan_one_card_honest_reason(tmp_path):
@@ -366,7 +372,7 @@ def test_operator_observe_failure_returns_failed_result():
     result = operator.run("open calculator", "system_control",
                           [RoutineStep("open", "calc",
                                        expect="Calculator")])
-    assert not result.ok
+    assert result.ok is False
     assert result.status == "failed"
     cards = tracker.snapshot()["tasks"]
     assert len(cards) == 1
@@ -383,7 +389,7 @@ def test_operator_reuses_supplied_progress_task_id():
     result = operator.run("pause the music", "system_control",
                           [RoutineStep("media", "pause")],
                           task_id="paneltask123")
-    assert result.ok
+    assert result.ok is True
     cards = tracker.snapshot()["tasks"]
     assert [c["id"] for c in cards] == ["paneltask123"]
     assert cards[0]["state"] == "done"

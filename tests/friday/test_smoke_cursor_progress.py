@@ -355,7 +355,6 @@ class _Ctrl:
         self._on_click = on_click
         self._children = children or []
         self.clicked = 0
-        outer = self
 
         class _Iface:
             CurrentValue = value
@@ -847,7 +846,7 @@ def test_executor_recovers_dialog_then_retries():
         "Open Paint", "system_control",
         [RoutineStep("open", "paint", expect="Paint")])
     assert result.ok, result.detail
-    assert surface.recover_calls >= 1
+    assert surface.recover_calls == 1  # one recovery, one retry
     assert surface.actions == [("open", "paint")]
 
 

@@ -6,9 +6,8 @@ handles blocked pages gracefully, and never fabricates gathered info.
 
 from __future__ import annotations
 
-import pytest
 
-from friday.capabilities.research import research, ResearchResult, _select_best_links
+from friday.capabilities.research import research, _select_best_links
 from friday.verification.evidence_law import ExecutionEvidence, EvidenceKind
 
 
@@ -57,8 +56,13 @@ class TestResearchCapability:
         result = research("best laptops", browser, evidence, max_sources=3)
 
         assert result.success is True
-        assert result.sources_read >= 1
-        assert len(result.source_urls) >= 1
+        # Both supplied pages are readable and within the cap:
+        # reading only one (or none) must fail here.
+        assert result.sources_read == 2
+        assert result.source_urls == [
+            "https://pcmag.com/laptops",
+            "https://techradar.com/best",
+        ]
         # Evidence must have real gathered info + source URLs
         assert evidence.has(EvidenceKind.GATHERED_INFO)
         assert evidence.has(EvidenceKind.SOURCE_URL)
@@ -91,15 +95,14 @@ class TestResearchCapability:
 
         # Should still succeed by reading the non-blocked page
         assert result.success is True
-        assert "https://good.com/article" in result.source_urls
-        assert "https://blocked.com/page" not in result.source_urls
+        assert result.source_urls == ["https://good.com/article"]
 
     def test_search_failure_returns_honest_error(self):
         browser = FakeBrowser(search_ok=False)
         evidence = ExecutionEvidence()
         result = research("anything", browser, evidence)
         assert result.success is False
-        assert "search failed" in result.error.lower()
+        assert result.error == "Search failed: search failed"
 
 
 class TestLinkSelection:
@@ -110,8 +113,8 @@ class TestLinkSelection:
             {"href": "https://random.com/article"},
         ]
         selected = _select_best_links(links, limit=2)
-        assert "https://gov.uk/policy" in selected
-        assert "https://facebook.com/post" not in selected
+        assert selected == ["https://gov.uk/policy",
+                            "https://random.com/article"]
 
     def test_skips_search_engine_domains(self):
         links = [
@@ -119,8 +122,7 @@ class TestLinkSelection:
             {"href": "https://real-site.com/article"},
         ]
         selected = _select_best_links(links, limit=5)
-        assert "https://duckduckgo.com/something" not in selected
-        assert "https://real-site.com/article" in selected
+        assert selected == ["https://real-site.com/article"]
 
     def test_decodes_duckduckgo_redirect(self):
         """DDG wraps real URLs in /l/?uddg= — must decode, not drop."""
@@ -137,5 +139,5 @@ class TestLinkSelection:
             {"href": "https://other.com/c"},
         ]
         selected = _select_best_links(links, limit=5)
-        domains = [u.split("/")[2] for u in selected]
-        assert len(domains) == len(set(domains))  # no dup domains
+        assert selected == ["https://site.com/a",
+                            "https://other.com/c"]

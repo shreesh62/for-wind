@@ -110,7 +110,8 @@ def _statuses(report):
 def test_doctor_safe_posture_no_fail_and_json_serialisable():
     report = doctor_report(auth_enabled=True, toggles={"email": True},
                            installer_signed=True)
-    assert report["status"] in ("ok", "warn")
+    assert report["status"] == "warn"
+    assert report["counts"] == {"ok": 8, "warn": 1, "fail": 0}
     assert report["counts"]["fail"] == 0
     json.dumps(report)
 
@@ -172,7 +173,8 @@ def test_candidates_scored_and_sorted():
                 ("button", "Settings", ""), ("link", "Sent", "")])
     cands = page.candidates("Send")
     assert cands[0] == {"ref": page.elements[0].ref, "label": "Send",
-                        "role": "button", "score": 1.0}
+                        "role": "button", "score": 1.0,
+                        "bounds": [], "state": {}}
     assert [c["score"] for c in cands] == sorted(
         (c["score"] for c in cands), reverse=True)
     assert all(c["ref"].startswith("@") for c in cands)
@@ -188,14 +190,18 @@ def test_ambiguous_asks_with_candidates_without_retry_tax(tmp_path):
         RoutineStep("open", "https://example.test/", expect="Inbox"),
         RoutineStep("click", "Send")],
         preapproved=True)  # ambiguity is under test
-    assert not result.ok and result.status == "needs_choice"
+    assert result.ok is False and result.status == "needs_choice"
     step = result.steps[-1]
     assert step.attempts == 1  # no blind retries on ambiguity
     assert step.escalation == "ask" and step.effect == "none"
     assert len(step.candidates) == 2
     assert all(c["score"] == 1.0 for c in step.candidates)
     assert ("click", "Send") not in site.actions  # never guessed
-    assert step.to_dict()["candidates"]
+    assert step.to_dict()["candidates"] == \
+        list(step.candidates)
+    assert [(c["label"], c["role"], c["score"])
+            for c in step.candidates] == [
+        ("Send", "button", 1.0), ("Send", "button", 1.0)]
 
 
 def test_step_result_delivery_effect_fields(tmp_path):
@@ -203,7 +209,7 @@ def test_step_result_delivery_effect_fields(tmp_path):
     op = operator(site, tmp_path)
     result = op.run("open inbox", "browser", [
         RoutineStep("open", "https://example.test/", expect="Inbox")])
-    assert result.ok
+    assert result.ok is True
     step = result.steps[0]
     assert (step.delivery, step.effect, step.escalation) == \
         ("foreground", "confirmed", "")
@@ -215,20 +221,20 @@ def test_selector_first_replay_and_learned_selector(tmp_path):
     result = op.run("compose mail", "email", [
         RoutineStep("open", "https://example.test/", expect="Inbox"),
         RoutineStep("click", "Compose", expect="New Message")])
-    assert result.ok, result.detail
+    assert result.ok is True, result.detail
     learned = op.routines.get("compose mail")
     assert learned.steps[1].selector == "#compose"
     # Replay under the same layout hash: selector-first hit.
     site.url = "about:blank"
     replay = op.run("compose mail", "email")
-    assert replay.ok and replay.via_routine, replay.detail
+    assert replay.ok is True and replay.via_routine is True, replay.detail
     # Selector never bypasses the layout fence: renamed label =
     # changed layout = refuse blind replay, re-plan instead.
     site.pages["https://example.test/"] = ("Inbox", [
         ("button", "Write", "#compose")], "Inbox")
     site.url = "about:blank"
     fenced = op.run("compose mail", "email")
-    assert not fenced.ok
+    assert fenced.ok is False
     assert "layout changed" in fenced.detail
 
 
@@ -240,7 +246,7 @@ def test_selector_miss_self_heals_once_then_refuses(tmp_path):
     result = op.run("heal", "email", [
         RoutineStep("open", "https://example.test/", expect="Inbox"),
         step])
-    assert result.ok, result.detail
+    assert result.ok is True, result.detail
     assert step.selector == "#compose" and step.selector_healed
     # Second stale selector after heal: refuse, do not label-guess.
     site2 = gmail()
@@ -250,7 +256,7 @@ def test_selector_miss_self_heals_once_then_refuses(tmp_path):
     result2 = op2.run("heal2", "email", [
         RoutineStep("open", "https://example.test/", expect="Inbox"),
         healed])
-    assert not result2.ok
+    assert result2.ok is False
     assert ("click", "Compose") not in site2.actions
 
 
@@ -262,7 +268,7 @@ def test_exact_step_selector_cannot_click_different_person(tmp_path):
                        selector="#person")
     result = op.run("dm", "messaging", [
         RoutineStep("open", "https://example.test/"), step])
-    assert not result.ok
+    assert result.ok is False
     assert ("click", "jasleen.k") not in site.actions
 
 
@@ -286,14 +292,20 @@ def test_verify_poll_removes_pacing_tax_on_fast_surface(tmp_path):
         RoutineStep("open", "https://example.test/", expect="Inbox"),
         RoutineStep("click", "Compose", expect="New Message")])
     elapsed = _time.perf_counter() - t0
-    assert result.ok, result.detail
+    assert result.ok is True, result.detail
     assert elapsed < 0.15  # old blind pace: >=0.30s for two steps
 
 
 def test_layout_hash_cached_and_stable():
     page = obs([("button", "Compose", "#c")])
-    assert page.layout_hash == page.layout_hash
-    assert page._hash_cache["layout"] == page.layout_hash
+    first = page.layout_hash
+    assert isinstance(first, str) and len(first) >= 8
+    assert page.layout_hash == first  # cached, stable
+    assert page._hash_cache["layout"] == first
+    same = obs([("button", "Compose", "#c")])
+    assert same.layout_hash == first
+    different = obs([("button", "Send", "#s")])
+    assert different.layout_hash != first
 
 
 # ------------------------------------------------------------ bench
@@ -315,4 +327,4 @@ def test_benchmark_harness_smoke_and_targets():
         assert stages[name]["p95_ms"] >= stages[name]["p50_ms"] >= 0
     assert stages["vad_endpoint_hangover"]["p50_ms"] == 640.0
     assert report["stt_tiers"]["tiers"]["laptop_7520u"]
-    assert report["all_targets_ok"], report["targets"]
+    assert report["all_targets_ok"] is True, report["targets"]

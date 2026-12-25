@@ -4,15 +4,16 @@ Every adapter is fake-backed off-Windows; routing logic, ladder,
 human lane, toggles, evidence and buddy budgets are the real code.
 """
 
-import time
-from pathlib import Path
-
 import pytest
 
 from friday.human.executor import KillSwitch
 from friday.profile.autonomy import ProfileGate
 from friday.profile.model import AutonomyLevel, Profile
-from friday.windows import MATRIX, AudioAdapter, BuddyBudget, Capability, CapabilityRegistry, ChromeBridge, FileOperator, Frame, HumanLane, HumanLaneReason, Rung, SurfaceUnavailable, TaskClass, UiaElement, Win32Adapter, WindowInfo, WindowsOperator, WindowsPlanner, classify_goal, known_folder, settings_uri, walk_ladder
+from friday.windows import (
+    MATRIX, BuddyBudget, Capability, CapabilityRegistry,
+    ChromeBridge, FileOperator, HumanLaneReason, Rung,
+    TaskClass, WindowsOperator, WindowsPlanner,
+    classify_goal, known_folder, settings_uri, walk_ladder)
 
 
 def all_available_registry():
@@ -33,23 +34,37 @@ def limitless_gate():
 
 def test_matrix_has_24_tasks_with_evidence():
     assert len(MATRIX) == 24
+    assert [e.task for e in MATRIX] == [
+        "mail", "maps", "message", "open_app_file_folder",
+        "arrange_windows", "switch_desktop", "file_ops",
+        "find_files", "change_setting", "wifi_bluetooth",
+        "volume", "media_control", "install_app", "print",
+        "schedule", "notify_approve", "power",
+        "screenshot_read", "type_indic", "edit_document",
+        "code_change", "diagnose", "backup_profile",
+        "credentials"]
     for entry in MATRIX:
-        assert entry.official_route and entry.gui_route
-        assert entry.evidence and entry.toggle
-    service = [e for e in MATRIX if e.task_class is TaskClass.SERVICE]
+        assert entry.official_route != ""
+        assert entry.gui_route != ""
+        assert entry.evidence != ""
+        assert entry.toggle != ""
+    service = [e for e in MATRIX
+               if e.task_class is TaskClass.SERVICE]
+    assert [e.task for e in service] == [
+        "mail", "maps", "message", "code_change"]
     # Service tasks stay human: no connector anywhere in routes.
     for entry in service:
-        assert "connector" not in entry.official_route.lower() or \
-            "no connector" in entry.official_route.lower()
+        assert "connector" not in entry.official_route.lower()
 
 
 def test_gmail_is_chrome_never_connector():
     entry = classify_goal("check my gmail inbox")
     assert entry.task == "mail"
-    assert "Chrome" in entry.official_route
-    assert ChromeBridge.gmail_url().startswith(
-        "https://mail.google.com")
-    assert "search" in ChromeBridge.gmail_url("invoice")
+    assert entry.official_route == (
+        "Gmail in real Chrome (DOM tree + shortcuts + routine)")
+    assert ChromeBridge.gmail_url() == "https://mail.google.com"
+    assert ChromeBridge.gmail_url("invoice") == (
+        "https://mail.google.com/mail/u/0/#search/invoice")
 
 
 def test_every_matrix_task_routes_with_fakes():
@@ -78,16 +93,30 @@ def test_every_matrix_task_routes_with_fakes():
         "credentials": "credentials",
     }
     # notify/credentials classify via matrix directly if no hint hits
+    # Exact route per matrix task with all fakes available
+    # (a route-in-tuple check let any task flip lane).
+    expected_routes = {
+        "mail": "gui", "maps": "gui", "message": "gui",
+        "open_app_file_folder": "official",
+        "arrange_windows": "gui", "switch_desktop": "gui",
+        "file_ops": "gui", "find_files": "gui",
+        "change_setting": "gui", "wifi_bluetooth": "gui",
+        "volume": "official", "media_control": "gui",
+        "install_app": "ask", "print": "gui",
+        "schedule": "gui", "notify_approve": "gui",
+        "power": "ask", "screenshot_read": "official",
+        "type_indic": "gui", "edit_document": "gui",
+        "code_change": "gui", "diagnose": "gui",
+        "backup_profile": "gui", "credentials": "gui"}
     for entry in MATRIX:
-        decision = planner.route(goals.get(entry.task, entry.task))
-        if decision is None:
-            continue
-        assert decision.evidence_required
-        assert decision.route in ("official", "gui", "ask",
-                                  "human_lane", "denied")
+        decision = planner.route(goals[entry.task])
+        assert decision is not None, entry.task
+        assert decision.route == expected_routes[entry.task], \
+            entry.task
+        assert decision.evidence_required == entry.evidence
     routed = {classify_goal(g).task for g in goals.values()
               if classify_goal(g)}
-    assert len(routed) >= 20
+    assert routed == set(goals)
 
 
 def test_toggle_off_denies_and_ask_asks():
@@ -119,8 +148,10 @@ def test_gui_fallback_is_route_not_refusal():
     gate, _ = limitless_gate()
     planner = WindowsPlanner(gate=gate)  # real probes: off-Windows
     decision = planner.route("mute volume")
-    assert decision.route in ("official", "gui")
-    assert decision.evidence_required
+    assert decision.route == "gui"
+    assert decision.rung is Rung.UI_TREE
+    assert decision.evidence_required == \
+        "Endpoint volume read-back"
 
 
 # -- ladder / operator ------------------------------------------------------
@@ -182,9 +213,9 @@ def test_probes_report_and_invalidate():
 
 def test_buddy_budget():
     budget = BuddyBudget()
-    assert budget.check_idle(2.0, 140)
-    assert not budget.check_idle(50.0, 140)
-    assert not budget.check_idle(2.0, 900)
+    assert budget.check_idle(2.0, 140) is True
+    assert budget.check_idle(50.0, 140) is False
+    assert budget.check_idle(2.0, 900) is False
 
 
 # -- adapters ----------------------------------------------------------------

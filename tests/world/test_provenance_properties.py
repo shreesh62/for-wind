@@ -24,7 +24,6 @@ from friday.world.belief import Belief
 from friday.world.provenance import (
     MAX_DERIVATION_CHAIN,
     BeliefProvenance,
-    RefreshPolicy,
     VerificationStatus,
     build_derivation_chain,
     derive_verification_status,
@@ -143,7 +142,8 @@ def test_property_12_derivation_chain_ordered_dag_bounded(
     # (Req 3.2) No cycles/duplicates: every id appears at most once.
     assert len(result) == len(set(result))
 
-    # (Req 3.1, 3.8) Bounded to MAX_DERIVATION_CHAIN.
+    # (Req 3.1, 3.8) Bounded to MAX_DERIVATION_CHAIN, keeping
+    # the most recent ancestry exactly.
     assert len(result) <= MAX_DERIVATION_CHAIN
 
     # Flatten the raw input the same way the chain is built (each parent's chain
@@ -165,6 +165,8 @@ def test_property_12_derivation_chain_ordered_dag_bounded(
     # first-seen ordering from the flattened input.
     for earlier, later in zip(result, result[1:]):
         assert first_index[earlier] < first_index[later]
+    _deduped_raw = list(dict.fromkeys(raw))
+    assert result == _deduped_raw[-MAX_DERIVATION_CHAIN:]
 
 
 # --------------------------------------------------------------------------- #

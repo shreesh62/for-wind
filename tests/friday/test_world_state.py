@@ -1,9 +1,7 @@
 """Tests for friday.perception.world_state — WorldState and WorldStateBuilder."""
 
-import time
-import pytest
 
-from friday.perception.world_state import WorldState, WorldStateBuilder, DerivedFacts
+from friday.perception.world_state import WorldState, WorldStateBuilder
 from friday.perception.types import (
     BoundingBox,
     BrowserElement,
@@ -49,7 +47,7 @@ class TestWorldStateBuilder:
         assert state.active_window.title == "Google Chrome"
         assert state.active_window.process_name == "chrome.exe"
         assert state.active_window.pid == 1234
-        assert PerceptionSource.PROCESS in state.sources_used
+        assert state.sources_used == [PerceptionSource.PROCESS]
 
     def test_with_ui_elements(self):
         """Builder correctly stores UI elements."""
@@ -181,13 +179,14 @@ class TestWorldState:
         state = self._build_state()
         elem = state.find_ui_element("login")
         assert elem is not None
-        assert "Login" in elem.text
+        assert elem.text == "Login Button"
 
     def test_find_ui_element_with_type(self):
         """Find UI element by text and control type."""
         state = self._build_state()
         elem = state.find_ui_element("password", control_type="Edit")
         assert elem is not None
+        assert elem.text == "Password Field"
         assert elem.control_type == "Edit"
 
     def test_find_ui_element_not_found(self):
@@ -214,6 +213,8 @@ class TestWorldState:
         state = self._build_state()
         elem = state.find_browser_element("submit", clickable_only=True)
         assert elem is not None
+        assert (elem.tag, elem.text, elem.clickable) == \
+            ("button", "Submit", True)
 
     def test_contains_text(self):
         """Check if state contains given text."""
@@ -225,16 +226,13 @@ class TestWorldState:
         """All text combines UI, OCR, and browser elements."""
         state = self._build_state()
         text = state.all_text
-        assert "Login Button" in text
-        assert "Sign In" in text
-        assert "Submit" in text
+        assert text == "Login Button Password Field Sign In Submit"
 
     def test_state_hash_deterministic(self):
         """Same inputs produce same hash."""
         state1 = self._build_state()
         state2 = self._build_state()
-        # Hashes may differ due to timestamp, so just check it's non-empty
-        assert state1.state_hash != ""
+        assert state1.state_hash == state2.state_hash
         assert len(state1.state_hash) == 16
 
     def test_diff_from(self):
@@ -259,12 +257,19 @@ class TestWorldState:
         state = self._build_state()
         summary = state.to_summary()
 
-        assert "timestamp" in summary
+        assert set(summary) == {
+            "timestamp", "window", "app", "cursor", "focused",
+            "ui_elements", "ocr_regions", "browser_url",
+            "browser_title", "browser_elements", "derived",
+            "state_hash", "sources"}
+        assert summary["sources"] == [
+            "process", "uia", "ocr", "browser"]
+        assert summary["derived"] == {
+            "login": True, "error": False,
+            "loading": False, "modal": False}
         assert summary["window"] == "Test App"
         assert summary["app"] == "test.exe"
         assert summary["browser_url"] == "https://login.example.com"
-        assert "state_hash" in summary
-        assert "derived" in summary
 
 
 class TestDerivedFacts:

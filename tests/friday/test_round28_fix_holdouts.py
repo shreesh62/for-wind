@@ -122,7 +122,7 @@ def test_alerts_off_compound_gated(text):
     p = _parse(text)
     assert p.intent == "operator_task", text
     assert p.consequential is True, text
-    assert p.slots.get("read_only") is not True, text
+    assert p.slots.get("read_only") is None, text
 
 
 @pytest.mark.parametrize("text", [
@@ -147,7 +147,6 @@ def test_bell_physical_and_alerts_viewing_not_gated(text):
 ])
 def test_device_possessive_volume(text, action, value):
     plan = _plan(text)
-    assert plan is not None, text
     assert plan.routine == "volume", text
     assert plan.args.get("action") == action, text
     assert plan.args.get("value") == value, text
@@ -162,7 +161,7 @@ def test_device_possessive_volume(text, action, value):
 ])
 def test_device_volume_statement_not_command(text):
     p = _parse(text)
-    assert p.intent != "operator_task", text
+    assert p.intent == "answer", text
     assert _plan(text) is None, text
 
 
@@ -184,7 +183,6 @@ def test_sabka_volume_negation_noop():
 ])
 def test_track_par_jao_transport(text, action):
     plan = _plan(text)
-    assert plan is not None, text
     assert plan.routine == "media_control", text
     assert plan.args.get("action") == action, text
     p = _parse(text)

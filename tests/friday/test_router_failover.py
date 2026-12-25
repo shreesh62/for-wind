@@ -105,13 +105,15 @@ def test_an_explicitly_requested_model_is_not_substituted():
         behavior={"asked": "404 Not Found"},
         models=[_model("asked", 5), _model("other", 9)],
     )
-    with pytest.raises(RuntimeError):
+    with pytest.raises(
+            RuntimeError,
+            match="All providers failed for capability=reasoning"):
         _complete(_router(provider), capability=ModelCapability.REASONING,
                   model="asked")
     assert provider.calls == ["asked"]
 
 
-def test_capability_priority_overrides_the_global_priority():
+def test_capability_priority_ordering_per_capability():
     """A fast small model must be able to lead one capability without leading all."""
     fast = ModelInfo(
         provider="fake", model_id="fast", max_tokens=1024, priority=1,
@@ -125,8 +127,8 @@ def test_capability_priority_overrides_the_global_priority():
     router = _router(_FakeProvider(models=[fast, big]))
     provider = router._providers["fake"]
 
-    assert router._models_for(provider, ModelCapability.CLASSIFICATION)[0] == "fast"
-    assert router._models_for(provider, ModelCapability.REASONING)[0] == "big"
+    assert router._models_for(provider, ModelCapability.CLASSIFICATION) == ["fast", "big"]
+    assert router._models_for(provider, ModelCapability.REASONING) == ["big", "fast"]
 
 
 def test_capability_priority_can_demote_to_last_resort():
@@ -163,7 +165,7 @@ def test_capability_filters_the_candidates():
     )
     response = _complete(_router(provider), capability=ModelCapability.REASONING)
     assert response.text == "answer from reasoner"
-    assert "embedder" not in provider.calls
+    assert provider.calls == ["reasoner"]
 
 
 # --------------------------------------------------------------------------- #
@@ -209,12 +211,12 @@ def test_one_failure_is_forgiven_but_a_repeatedly_broken_model_is_skipped(error)
     router = _router(provider)
 
     _complete(router, capability=ModelCapability.REASONING)
-    assert "fake/slow" not in router.unavailable_models, "one failure must be forgiven"
+    assert router.unavailable_models == {}, "one failure must be forgiven"
 
     provider.calls.clear()
     _complete(router, capability=ModelCapability.REASONING)
     assert provider.calls == ["slow", "alive"]
-    assert "fake/slow" in router.unavailable_models
+    assert list(router.unavailable_models) == ["fake/slow"]
 
     provider.calls.clear()
     _complete(router, capability=ModelCapability.REASONING)
@@ -243,8 +245,8 @@ def test_unavailable_models_are_observable():
     )
     router = _router(provider)
     _complete(router, capability=ModelCapability.REASONING)
-    assert "fake/dead" in router.unavailable_models
-    assert "410" in router.unavailable_models["fake/dead"]
+    assert router.unavailable_models == {
+        "fake/dead": "RuntimeError: NVIDIA API returned 410: Gone"}
 
 
 def test_all_candidates_dead_still_attempts_rather_than_going_silent():
@@ -260,7 +262,7 @@ def test_all_candidates_dead_still_attempts_rather_than_going_silent():
     provider.calls.clear()
     with pytest.raises(RuntimeError, match="All providers failed"):
         _complete(router, capability=ModelCapability.REASONING)
-    assert provider.calls, "a request must still attempt something, not silently no-op"
+    assert provider.calls == ["a", "b"]
 
 
 # --------------------------------------------------------------------------- #
@@ -277,7 +279,9 @@ def test_failed_model_is_recorded_by_its_own_id():
 
     stats = router.get_usage_stats()
     assert stats["total_requests"] == 2
-    assert stats["failure_rate"] == pytest.approx(0.5)
+    assert stats["failure_rate"] == 0.5
+    assert stats["total_tokens"] == 7
+    assert stats["by_provider"] == {"fake": 2}
 
 
 def test_a_successful_call_is_not_recorded_as_a_failure():
@@ -286,7 +290,9 @@ def test_a_successful_call_is_not_recorded_as_a_failure():
     _complete(router, capability=ModelCapability.REASONING)
     stats = router.get_usage_stats()
     assert stats["failure_rate"] == 0.0
+    assert stats["total_requests"] == 1
     assert stats["total_tokens"] == 7
+    assert stats["by_provider"] == {"fake": 1}
 
 
 # --------------------------------------------------------------------------- #
@@ -354,4 +360,4 @@ def test_reporting_surface_matches_actual_selection_order():
     router = _router(_FakeProvider(models=[big, fast]))
     reported = [m.model_id for m in
                 router.get_models_for_capability(ModelCapability.CLASSIFICATION)]
-    assert reported[0] == "fast"
+    assert reported == ["fast", "big"]

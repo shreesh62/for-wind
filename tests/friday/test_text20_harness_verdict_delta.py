@@ -71,7 +71,8 @@ def test_no_structurally_unverifiable_core_check():
                 "reopened_window_check", "scalar_delta_check",
                 "file_delta_check", "media_playing_delta_check",
                 "media_transition_check", "new_job_check",
-                "job_fired_check", "ocr_hi_delta_check"):
+                "job_fired_check", "ocr_hi_delta_check",
+                "memory_fact_delta_check"):
             if node.args and isinstance(node.args[0], ast.Constant):
                 core_true_names.add(node.args[0].value)
             continue

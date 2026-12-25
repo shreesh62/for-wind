@@ -134,7 +134,8 @@ def test_cloud_client_public_url_and_no_redirect_transport(
     panel = _cloud_panel("https://queue.example.com")
     panel.cloud_queue = LocalQueue(tmp_path)
     client = make_cloud_client(panel)
-    assert client is not None  # no DNS needed at construction
+    assert type(client).__name__ == "CloudQueueClient"
+    assert client.enabled is True
 
     seen = {}
 

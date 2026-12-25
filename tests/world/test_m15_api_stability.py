@@ -12,11 +12,7 @@ Covers the acceptance criteria that are NOT expressed as correctness properties:
 
 from __future__ import annotations
 
-import inspect
-import threading
-from typing import List
 
-from friday.events.event import FrozenDict
 from friday.world.belief import Belief
 
 

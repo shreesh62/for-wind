@@ -92,7 +92,8 @@ def test_panel_secret_dash_refused_no_echo(tmp_path,
     panel = _panel(tmp_path, monkeypatch)
     out = panel.conversation.handle(
         "meri vpn key - Qw12er34 yaad rakho")
-    assert out["status"] in ("refused", "clarify"), out
+    assert out["status"] == "refused", out
+    assert out["intent"] == "secret_refused", out
     assert "Qw12er34" not in str(out), out
 
 
@@ -101,7 +102,8 @@ def test_panel_secret_hai_refused_no_echo(tmp_path,
     panel = _panel(tmp_path, monkeypatch)
     out = panel.conversation.handle(
         "wifi ki key hai Zx98cv76 yaad rakho")
-    assert out["status"] in ("refused", "clarify"), out
+    assert out["status"] == "refused", out
+    assert out["intent"] == "secret_refused", out
     assert "Zx98cv76" not in str(out), out
 
 

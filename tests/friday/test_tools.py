@@ -1,6 +1,5 @@
 """Tests for friday.tools — capability-based tool registry."""
 
-import pytest
 
 from friday.tools.registry import (
     Tool,
@@ -104,40 +103,38 @@ class TestDefaultRegistry:
 
     def test_has_browser_tools(self):
         tools = self.registry.find_tools(ToolCapability.NAVIGATE_URL)
-        assert len(tools) >= 1
-        assert any("browser" in t.name for t in tools)
+        assert [t.name for t in tools] == ["browser.navigate"]
 
     def test_has_desktop_tools(self):
         tools = self.registry.find_tools(ToolCapability.OPEN_APPLICATION)
-        assert len(tools) >= 1
-        assert any("desktop" in t.name for t in tools)
+        assert [t.name for t in tools] == [
+            "browser.navigate", "desktop.open_app"]
 
     def test_has_file_tools(self):
         tools = self.registry.find_tools(ToolCapability.CREATE_FILE)
-        assert len(tools) >= 1
+        assert [t.name for t in tools] == ["file.create"]
 
     def test_has_memory_tools(self):
         tools = self.registry.find_tools(ToolCapability.STORE_MEMORY)
-        assert len(tools) >= 1
+        assert [t.name for t in tools] == ["memory.store"]
 
     def test_has_communication_tools(self):
         tools = self.registry.find_tools(ToolCapability.SEND_MESSAGE)
-        assert len(tools) >= 1
+        assert [t.name for t in tools] == ["communication.send_message"]
 
     def test_has_verification_tools(self):
         tools = self.registry.find_tools(ToolCapability.VERIFY_GOAL)
-        assert len(tools) >= 1
+        assert [t.name for t in tools] == ["verification.check_goal"]
 
     def test_multiple_environments_for_click(self):
         """Clicking should be available in both browser and desktop."""
         tools = self.registry.find_tools(ToolCapability.CLICK_ELEMENT)
-        environments = {t.environment for t in tools}
-        assert "browser" in environments
-        assert "desktop" in environments
+        assert [(t.name, t.environment) for t in tools] == [
+            ("browser.click", "browser"),
+            ("desktop.click", "desktop")]
 
     def test_tool_count_reasonable(self):
-        """Default registry should have 15+ tools."""
-        assert self.registry.tool_count >= 15
+        assert self.registry.tool_count == 26
 
     def test_planner_query_for_research_goal(self):
         """Planner can find tools for a research workflow."""
@@ -147,10 +144,12 @@ class TestDefaultRegistry:
         summarize_tools = self.registry.find_tools(ToolCapability.SUMMARIZE)
         file_tools = self.registry.find_tools(ToolCapability.CREATE_FILE)
 
-        assert len(search_tools) >= 1
-        assert len(read_tools) >= 1
-        assert len(summarize_tools) >= 1
-        assert len(file_tools) >= 1
+        assert [t.name for t in search_tools] == [
+            "browser.search", "research.web_search"]
+        assert [t.name for t in read_tools] == [
+            "browser.read_page", "research.web_search"]
+        assert [t.name for t in summarize_tools] == ["research.summarize"]
+        assert [t.name for t in file_tools] == ["file.create"]
 
     def test_planner_query_for_messaging_goal(self):
         """Planner can find tools for messaging."""
@@ -159,6 +158,8 @@ class TestDefaultRegistry:
         type_tools = self.registry.find_tools(ToolCapability.TYPE_TEXT)
         msg_tools = self.registry.find_tools(ToolCapability.SEND_MESSAGE)
 
-        assert len(nav_tools) >= 1
-        assert len(type_tools) >= 1
-        assert len(msg_tools) >= 1
+        assert [t.name for t in nav_tools] == ["browser.navigate"]
+        assert [t.name for t in type_tools] == [
+            "browser.type", "desktop.type"]
+        assert [t.name for t in msg_tools] == [
+            "communication.send_message"]

@@ -267,9 +267,10 @@ def test_editor_window_rect_privacy():
     surface = _surface(editor)
     assert surface.editor_window_rect("new-note.txt") is None
     assert surface.editor_window_rect(
-        "private-diary.md") is not None
+        "private-diary.md") == (100.0, 100.0, 900.0, 700.0)
     editor.active = "Untitled"
-    assert surface.editor_window_rect("new-note.txt") is not None
+    assert surface.editor_window_rect("new-note.txt") == \
+        (100.0, 100.0, 900.0, 700.0)
 
 
 def test_sensitive_window_reason_varied():

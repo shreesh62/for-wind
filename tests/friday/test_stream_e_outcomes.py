@@ -107,7 +107,7 @@ def test_memory_outcome_persists_restart_then_forgotten(tmp_path):
     assert "Friday" in out["answer"], out
     engine2.handle("forget everything", session="o")
     out = engine2.handle("yes", session="o")
-    assert out["deleted"] >= 1
+    assert out["deleted"] == 6
     out = engine2.handle("what do you remember about exam",
                          session="o")
     assert "Friday" not in out["answer"], out
@@ -128,9 +128,9 @@ def test_schedule_outcome_job_fires_and_notifies(tmp_path):
     panel.scheduler._conn.commit()
     panel.daemon._scheduler_tick()
     notes = panel.scheduler.notifications()
-    assert notes, "fired job must notify"
-    assert panel.scheduler.list(include_done=True)[0].last_status in (
-        "done", "queued", "needs_approval", "denied")
+    assert len(notes) == 1, "fired job must notify"
+    assert panel.scheduler.list(
+        include_done=True)[0].last_status == "done"
 
 
 def test_operator_task_outcome_page_opened_verified(tmp_path):
@@ -212,7 +212,7 @@ def test_cloud_sync_outcome_claims_ready_task(tmp_path):
     panel.daemon._maintenance_tick()
     cloud = panel.daemon.maintenance_state["last"]["done"]["cloud"]
     assert cloud["sync"] == {"status": "ok", "pulled": 1}
-    assert cloud["claimed"], cloud
+    assert len(cloud["claimed"]) == 1, cloud
     # Governed claim path completes the queue row; it is not left
     # ready/executing for a duplicate wake-sync replay.
     assert panel.cloud_queue.list()[0].status == "done"

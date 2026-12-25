@@ -98,7 +98,7 @@ def test_keyring_missing_is_503_not_500(tmp_path, monkeypatch):
         r = c.post("/api/panel/router/providers/nvidia/key",
                    json={"api_key": "nvapi-fake"})
         assert r.status_code == 503
-        assert "keyring" in r.json()["detail"]
+        assert r.json()["detail"] == "install keyring"
         assert c.delete(
             "/api/panel/router/providers/nope/key").status_code == 404
 
@@ -133,7 +133,11 @@ def test_speak_vs_act(client):
                     json={"text": "open gmail"}).json()
     assert r["path"] == "fast"
     caps = client.get("/api/panel/capabilities").json()["capabilities"]
-    assert caps["capabilities"] and caps["limits"]
+    assert [c["id"] for c in caps["capabilities"]] == [
+        "browser", "signin", "desktop", "memory",
+        "schedule", "voice", "models", "escalation",
+        "self_repair", "background", "cloud_queue"]
+    assert len(caps["limits"]) == 6
 
 
 # onboarding completes only at end / empty name refused
@@ -185,12 +189,12 @@ def test_uncapped_payment_rule_refused():
         gate.approve_once("shopping_payments", "pay", always=True)
     gate.approve_once("shopping_payments", "pay *", always=True, cap=100)
     # glob in action text does not widen: literal match only
-    assert not gate.check("shopping_payments", "pay rent",
-                          amount=50).allowed
+    assert gate.check("shopping_payments", "pay rent",
+                      amount=50).allowed is False
     assert gate.check("shopping_payments", "pay *",
-                      amount=50).allowed
-    assert not gate.check("shopping_payments", "pay *",
-                          amount=999999).allowed
+                      amount=50).allowed is True
+    assert gate.check("shopping_payments", "pay *",
+                      amount=999999).allowed is False
 
 
 # ActionGate capability omitted
@@ -205,7 +209,7 @@ def test_action_gate_consulted_without_capability():
             return D()
     profile = Profile(user_name="T", autonomy_preset="limitless")
     gate = ProfileGate(profile, action_gate=DenyGate())
-    assert not gate.check("browser", "open site").allowed
+    assert gate.check("browser", "open site").allowed is False
 
 
 # escalation secret sensitivity + video
@@ -252,8 +256,8 @@ def test_repair_windows_path_escape():
     from friday.repair.core import PatchProposal
     for bad in ("C:/evil.py", "C:\\evil.py", "\\\\server\\share\\x.py",
                 "../evil.py", "/etc/passwd"):
-        problems = PatchProposal({bad: "x=1"}).validate()
-        assert problems, bad
+        assert PatchProposal({bad: "x=1"}).validate() == [
+            f"unsafe path: {bad}"], bad
     assert PatchProposal({"friday/x.py": "x=1"}).validate() == []
 
 
@@ -296,7 +300,8 @@ def test_unknown_routine_not_bypass(tmp_path):
                          HealthStore())
     decision = router.route(RouteRequest(routine="rm_rf_everything"))
     assert decision.bypass is False
-    assert router.route(RouteRequest(routine="open_gmail")).bypass
+    assert router.route(
+        RouteRequest(routine="open_gmail")).bypass is True
 
 
 def test_saved_provider_key_survives_restart():
@@ -311,14 +316,14 @@ def test_saved_provider_key_survives_restart():
     vault = KeyVault(registry, broker,
                      transport=lambda *a, **k: None)
     vault.store_key("nvidia", "nvapi-test-only")
-    assert vault.status("nvidia").saved
+    assert vault.status("nvidia").saved is True
     # Restart: fresh broker+vault over same keychain/index handles.
     broker2 = CredentialBroker(profile, backend)
     broker2._handles = dict(broker._handles)
     vault2 = KeyVault(registry, broker2,
                       transport=lambda *a, **k: None)
-    assert vault2.has_key("nvidia")
-    assert vault2.status("nvidia").saved
+    assert vault2.has_key("nvidia") is True
+    assert vault2.status("nvidia").saved is True
     assert vault2.status("openrouter").saved is False
 
 
@@ -353,7 +358,7 @@ def test_memory_brain_domain_filter(tmp_path):
     brain.remember("common token needle", domain="knowledge")
     out = brain.recall("common token needle", limit=5)
     texts = [i["text"] for i in out["items"]]
-    assert any("needle" in t for t in texts)
+    assert texts[0] == "common token needle"
 
 
 # operator layout_hash / verify false pass
@@ -363,12 +368,16 @@ def test_operator_verify_no_false_pass():
     from friday.human.routines import RoutineStep
     before = Observation("fake", title="Mail", text="hello world")
     after = Observation("fake", title="Mail", text="hello world")
-    ok, _ = HumanOperator._verify(
-        RoutineStep("type", "box", text="hello"), before, after, None)
-    assert not ok  # pre-existing text is not evidence
-    ok, _ = HumanOperator._verify(
-        RoutineStep("read", ""), before, after, "")
-    assert not ok  # empty read does not pass
+    # Pre-existing text is not evidence typing landed.
+    assert HumanOperator._verify(
+        RoutineStep("type", "box", text="hello"),
+        before, after, None) == (
+        False, "typed text was already present and nothing "
+               "changed; no evidence typing landed")
+    # Empty read does not pass.
+    assert HumanOperator._verify(
+        RoutineStep("read", ""), before, after, "") == (
+        False, "read returned empty text")
 
 
 # Windows disturbance vacuous + FocusGuard no snapshot
@@ -382,9 +391,13 @@ def test_windows_disturbance_unverified_without_snapshot():
     op = WindowsOperator(planner=WindowsPlanner(
         gate=ProfileGate(profile)))
     result = op.run("mute volume", {Rung.OFFICIAL_API: lambda: "ok"})
-    # Either no matrix route on this platform, or unverified: never
-    # a vacuous background-safe success.
-    assert not result.ok or "unverified" in result.evidence
+    # Never a vacuous background-safe success.
+    assert result.ok is False
+    assert result.evidence == (
+        "background disturbance unverified: no foreground "
+        "snapshot source attached; result not trusted as "
+        "background-safe")
+    assert result.attempts == ["OFFICIAL_API: ok"]
 
 
 # Groq removed everywhere in router
@@ -395,7 +408,9 @@ def test_groq_removed():
                                      "base_url": "https://x"}],
         "router.pin_executor": "groq/llama",
         "router.allow_personal_groq": True})
-    assert "groq" not in registry.ids()
+    assert registry.ids() == [
+        "nvidia", "gemini", "cloudflare", "openrouter",
+        "sambanova", "local-llamacpp", "local-ollama"]
 
 
 # singular JARVIS aliases

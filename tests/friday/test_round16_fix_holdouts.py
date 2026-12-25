@@ -39,28 +39,36 @@ def test_card_code_benign_neighbours(text):
 
 # -- 2: scoped negation without conjunction, either order ----
 
-@pytest.mark.parametrize("text,goal_part,constraint_part", [
-    ("purani files delete karo nayi mat delete karo",
-     "purani", "nayi"),
-    ("paint kholo notepad mat kholo", "paint", "notepad"),
-    ("notepad mat kholo paint kholo", "paint", "notepad"),
-    ("sab documents copy karo photos mat copy karo",
-     "documents", "photos"),
-    ("photos mat copy karo sab documents copy karo",
-     "documents", "photos"),
-    ("gaana chalao zor se mat chalao", "gaana", "zor"),
-    ("youtube kholo spotify mat kholo", "youtube", "spotify"),
-    ("email likho bhejo mat", "email", "bhejo"),
-])
-def test_negation_no_conjunction(text, goal_part,
-                                 constraint_part):
+@pytest.mark.parametrize(
+    "text,goal,draft,answer_intent,constraints", [
+        ("purani files delete karo nayi mat delete karo",
+         "purani files delete karo", None, None,
+         ["nayi mat delete karo"]),
+        ("paint kholo notepad mat kholo",
+         "paint kholo", None, None, ["notepad mat kholo"]),
+        ("notepad mat kholo paint kholo",
+         "paint kholo", None, None, ["notepad mat kholo"]),
+        ("sab documents copy karo photos mat copy karo",
+         "sab documents copy karo", None, None,
+         ["photos mat copy karo"]),
+        ("photos mat copy karo sab documents copy karo",
+         "sab documents copy karo", None, None,
+         ["photos mat copy karo"]),
+        ("gaana chalao zor se mat chalao",
+         "gaana chalao", None, None, ["zor se mat chalao"]),
+        ("youtube kholo spotify mat kholo",
+         "youtube kholo", None, None, ["spotify mat kholo"]),
+        ("email likho bhejo mat",
+         None, True, "draft", ["bhejo mat"]),
+    ])
+def test_negation_no_conjunction(text, goal, draft,
+                                 answer_intent, constraints):
     from friday.conversation.parser import parse
     p = parse(text)
-    assert p.slots.get("answer_intent") != "negated_noop", text
-    assert goal_part in str(p.slots.get("goal", "")) or \
-        p.slots.get("draft") is True, text
-    joined = " ".join(p.slots.get("constraints", []))
-    assert constraint_part in joined, text
+    assert p.slots.get("answer_intent") == answer_intent, text
+    assert p.slots.get("goal") == goal, text
+    assert p.slots.get("draft") is draft, text
+    assert p.slots.get("constraints") == constraints, text
 
 
 def test_negation_delete_keeps_consequential():
@@ -196,7 +204,14 @@ def test_signin_mail_goal_human():
     r = _dialog("Sign in to continue", ["Cancel", "Sign in"],
                 "open mail")
     assert r.action == "human"
+    # crazy57: "sign in to continue" is a gate wall; Cancel
+    # abandons the gated content, so even an unrelated goal
+    # goes to the human lane, never a blind cancel.
     r = _dialog("Sign in to continue", ["Cancel", "Sign in"],
+                "draw a house")
+    assert r.action == "human"
+    # A bare sign-in promo remains dismissible.
+    r = _dialog("Sign in", ["Cancel", "Sign in"],
                 "draw a house")
     assert (r.action, r.button) == ("click", "cancel")
 
@@ -211,8 +226,8 @@ def test_replace_existing_human():
 # -- gaps: media / scheduler / vision / paint / filetool -----
 
 @pytest.mark.parametrize("text,routine,action,value", [
-    ("yeh wala skip kar do", "media_control", "next", None),
-    ("is wala skip karo", "media_control", "next", None),
+    ("yeh wala skip kar do", "media_control", "next", "ABSENT"),
+    ("is wala skip karo", "media_control", "next", "ABSENT"),
     ("volume minimum kar do", "volume", "set", "0"),
     ("awaaz pura band karo", "volume", "mute", ""),
     ("volume poora band karo", "volume", "mute", ""),
@@ -224,7 +239,9 @@ def test_media_gaps(text, routine, action, value):
     assert plan is not None, text
     assert plan.routine == routine, text
     assert plan.args["action"] == action, text
-    if value is not None:
+    if value == "ABSENT":
+        assert "value" not in plan.args, text
+    else:
         assert plan.args["value"] == value, text
 
 
@@ -283,7 +300,7 @@ def test_paint_ped_phool():
     cmd = match_paint_command("paint mein ped aur phool banao")
     assert cmd is not None
     assert cmd.subject == "tree and flower"
-    assert len(drawing_plan(cmd.subject).steps) >= 10
+    assert len(drawing_plan(cmd.subject).steps) == 15
     cmd = match_paint_command("draw a tree and flower in paint")
     assert cmd is not None
     assert cmd.subject == "tree and flower"

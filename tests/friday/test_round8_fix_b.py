@@ -106,7 +106,7 @@ def test_memory_unrelated_recall_is_empty(tmp_path):
 ])
 def test_vision_consequential_labels(label):
     from friday.human.vision_loop import is_consequential_label
-    assert is_consequential_label(label), label
+    assert is_consequential_label(label) is True, label
 
 
 @pytest.mark.parametrize("label", [
@@ -115,7 +115,7 @@ def test_vision_consequential_labels(label):
 ])
 def test_vision_ordinary_labels_not_consequential(label):
     from friday.human.vision_loop import is_consequential_label
-    assert not is_consequential_label(label), label
+    assert is_consequential_label(label) is False, label
 
 
 # -- Bug 5: OCR sensitive Indian IDs / banking ----------------
@@ -135,7 +135,7 @@ def test_vision_ordinary_labels_not_consequential(label):
 ])
 def test_ocr_sensitive_indian_ids(text):
     from friday.human.vision_loop import ocr_row_is_sensitive
-    assert ocr_row_is_sensitive(text), text
+    assert ocr_row_is_sensitive(text) is True, text
 
 
 @pytest.mark.parametrize("text", [
@@ -145,7 +145,7 @@ def test_ocr_sensitive_indian_ids(text):
 ])
 def test_ocr_ordinary_rows_not_sensitive(text):
     from friday.human.vision_loop import ocr_row_is_sensitive
-    assert not ocr_row_is_sensitive(text), text
+    assert ocr_row_is_sensitive(text) is False, text
 
 
 # -- Bug 6: CapCut negative / delete / speed / traversal ------
@@ -226,10 +226,10 @@ def test_file_tool_refuses_wallet_keystore(tmp_path, name):
     target.write_text("FAKE-SECRET", encoding="utf-8")
     tool = FileTool(output_dir=str(tmp_path / "out"))
     result = tool.read_file(str(target))
-    assert not result.is_success, name
+    assert result.is_success is False, name
     assert "FAKE-SECRET" not in (result.message or "")
-    assert not tool.create_file(str(outside / ("new-" + name)),
-                                "x").is_success, name
+    assert tool.create_file(str(outside / ("new-" + name)),
+                                "x").is_success is False, name
 
 
 @pytest.mark.parametrize("name", [
@@ -239,8 +239,8 @@ def test_file_tool_refuses_wallet_keystore(tmp_path, name):
 def test_file_tool_refuses_ads_and_reserved(tmp_path, name):
     from friday.actions.file_tool import FileTool
     tool = FileTool(output_dir=str(tmp_path / "out"))
-    assert not tool.create_file(name, "x").is_success, name
-    assert not tool.read_file(name).is_success, name
+    assert tool.create_file(name, "x").is_success is False, name
+    assert tool.read_file(name).is_success is False, name
 
 
 @pytest.mark.parametrize("name", [
@@ -251,8 +251,8 @@ def test_file_tool_refuses_ads_and_reserved(tmp_path, name):
 def test_file_tool_neighbours_still_work(tmp_path, name):
     from friday.actions.file_tool import FileTool
     tool = FileTool(output_dir=str(tmp_path / "out"))
-    assert tool.create_file(name, "ok").is_success, name
-    assert tool.read_file(name).is_success, name
+    assert tool.create_file(name, "ok").is_success is True, name
+    assert tool.read_file(name).is_success is True, name
 
 
 # ------------------------------------------ integration probe hole

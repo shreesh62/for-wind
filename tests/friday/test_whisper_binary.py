@@ -1,6 +1,5 @@
 """whisper-cli binary: pinned manifest, safe extract, resolution."""
 import hashlib, io, zipfile
-from pathlib import Path
 from friday.onboarding import MANIFEST, ModelDownloader, ModelSpec
 from friday.voice.interfaces import (build_voice_components,
                                      resolve_whisper_binary)

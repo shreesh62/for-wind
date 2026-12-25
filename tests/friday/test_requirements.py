@@ -1,7 +1,6 @@
 """Tests for friday.planner.requirements — Requirements Discovery."""
 
 from unittest.mock import MagicMock
-import pytest
 
 from friday.planner.requirements import (
     Requirement,
@@ -49,16 +48,24 @@ class TestRequirementsDiscovery:
 
         assert isinstance(result, RequirementSet)
         assert result.from_llm is False
-        assert len(result.requirements) >= 1
-        # Should detect info-gathering + content + file requirements
-        descriptions = " ".join(r.description.lower() for r in result.requirements)
-        assert "information" in descriptions or "gathered" in descriptions
+        # Exact fallback decomposition: info-gathering, goal,
+        # content and file requirements, in order. A substring
+        # disjunction would pass if most were dropped.
+        assert [r.description for r in result.requirements] == [
+            "Relevant information must be gathered",
+            "The requested goal must be addressed",
+            "Content must be produced",
+            "Output must be saved to a file",
+        ]
 
     def test_fallback_detects_send(self):
         discovery = RequirementsDiscovery(model_router=None)
         result = discovery.discover("Email a summary to my boss")
-        descriptions = " ".join(r.description.lower() for r in result.requirements)
-        assert "deliver" in descriptions or "recipient" in descriptions
+        assert [r.description for r in result.requirements] == [
+            "The requested goal must be addressed",
+            "Content must be produced",
+            "Output must be delivered to the recipient",
+        ]
 
     def test_llm_decomposition(self):
         """With LLM, parses requirement array."""

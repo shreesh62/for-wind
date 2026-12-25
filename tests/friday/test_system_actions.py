@@ -10,7 +10,6 @@ launch path opt out locally via monkeypatch.setenv("FRIDAY_DRY_RUN", "0").
 """
 
 from unittest.mock import MagicMock, patch
-import pytest
 
 from friday.actions.system import SystemActions
 from friday.actions.result import ActionStatus
@@ -123,7 +122,12 @@ class TestSystemActionsFiles:
 
     @patch("friday.actions.system.os.startfile", create=True)
     @patch("friday.actions.system.os.path.exists")
-    def test_open_file_success(self, mock_exists, mock_startfile):
+    def test_open_file_success(self, mock_exists, mock_startfile,
+                               monkeypatch):
+        # Real-open lane: dry-run (forced by conftest)
+        # returns simulated success before any opener.
+        monkeypatch.setenv("FRIDAY_DRY_RUN", "0")
+        monkeypatch.setenv("JARVIS_DRY_RUN", "0")
         mock_exists.return_value = True
         result = self.actions.open_file("C:\\test.txt")
         assert result.is_success is True
@@ -148,7 +152,8 @@ class TestSystemActionsFiles:
             result = self.actions.focus_window("Notepad")
             assert result.is_success is True
             assert result.evidence.window_changed is False
-            assert result.metadata.get("unknown_notes")
+            assert result.metadata["unknown_notes"] == [
+                "foreground not measured"]
 
 
     def test_focus_window_activation_failure_not_success(self):

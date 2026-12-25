@@ -8,12 +8,9 @@ Covers the two issues the owner reported:
 from __future__ import annotations
 
 import os
-import tempfile
 
-import pytest
 
 from friday.verification.screenshot_evidence import (
-    ScreenshotResult,
     blocked_reason,
     capture_screenshot,
     is_blocked_page,
@@ -61,7 +58,7 @@ class TestScreenshotCapture:
         class _FakeShot:
             def save(self, path):
                 with open(path, "wb") as f:
-                    f.write(b"\x89PNG\r\n" + b"0" * 200)
+                    f.write(b"\x89PNG\r\n\x1a\n" + b"0" * 200)
 
         class _FakeCapture:
             def grab(self):

@@ -64,7 +64,7 @@ def test_bell_on_gated(text):
     p = _parse(text)
     assert p.intent == "operator_task", text
     assert p.consequential is True, text
-    assert p.slots.get("read_only") is not True, text
+    assert p.slots.get("read_only") is None, text
 
 
 @pytest.mark.parametrize("text", [
@@ -171,7 +171,6 @@ def test_vision_qualified_labels_still_gated(label):
 ])
 def test_possessive_ring_volume(text, action, value):
     plan = _plan(text)
-    assert plan is not None, text
     assert plan.routine == "volume", text
     assert plan.args.get("action") == action, text
     assert plan.args.get("value") == value, text
@@ -186,7 +185,7 @@ def test_possessive_ring_volume(text, action, value):
 ])
 def test_possessive_ring_statement_not_command(text):
     p = _parse(text)
-    assert p.intent != "operator_task", text
+    assert p.intent == "answer", text
     assert _plan(text) is None, text
 
 

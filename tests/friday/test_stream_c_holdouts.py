@@ -37,8 +37,9 @@ def test_trailing_negation_is_noop(text):
 
 def test_constraint_clause_still_allows_positive_task():
     p = parse("draft karo, bhejo mat")
-    assert p.slots.get("answer_intent") != "negated_noop"
-    assert p.slots.get("constraints")
+    assert p.intent == "answer"
+    assert p.slots.get("answer_intent") == "question"
+    assert p.slots.get("constraints") == ["bhejo mat"]
 
 
 # --- Marathi scheduling -------------------------------------------
@@ -139,7 +140,8 @@ def test_atomic_write_concurrent(tmp_path):
     for t in threads:
         t.join()
     assert errors == []
-    assert target.read_text(encoding="utf-8").startswith("writer ")
+    assert target.read_text(encoding="utf-8") in {
+        f"writer {n} round 49" for n in range(8)}
 
 
 def test_profile_save_concurrent(tmp_path):
@@ -235,9 +237,10 @@ def test_panel_job_create_sends_run_at():
 
 def test_quality_gate_non_answer():
     from friday.conversation.answers import check_answer_quality
-    assert "non_answer" in check_answer_quality(
+    assert check_answer_quality(
         "पाऊस पडतो. (Rain falls.)", "mr-devanagari",
-        question="पाऊस का पडतो?")
+        question="पाऊस का पडतो?") == [
+        "wrong_script", "non_answer"]
     assert check_answer_quality(
         "Paris.", "en",
         question="What is the capital of France?") == []

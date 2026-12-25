@@ -1,11 +1,9 @@
 """Tests for packaging/first_run.py setup wizard."""
 
 import importlib.util
-import sys
 import tempfile
 from pathlib import Path
 
-import pytest
 
 # Load the first_run module
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -19,8 +17,10 @@ spec.loader.exec_module(first_run)
 class TestDependencyCheck:
     def test_check_dependencies_returns_tuple(self):
         ok, missing = first_run.check_dependencies()
-        assert isinstance(ok, bool)
-        assert isinstance(missing, list)
+        # Exact contract in the test environment, not just
+        # types: a broken check reporting missing deps fails.
+        assert ok is True
+        assert missing == []
 
     def test_required_deps_present(self):
         # In the test environment, all required deps should be installed
@@ -30,9 +30,10 @@ class TestDependencyCheck:
 
     def test_check_optional_returns_dict(self):
         status = first_run.check_optional()
-        assert isinstance(status, dict)
+        assert set(status) == {"mss", "pytesseract",
+                               "pyautogui", "uiautomation"}
+        assert all(isinstance(v, bool) for v in status.values())
         assert "groq" not in status
-        assert "mss" in status
 
 
 class TestEnvHandling:
@@ -61,13 +62,20 @@ class TestEnvHandling:
 class TestConnectivity:
     def test_test_connectivity_returns_dict(self):
         result = first_run.test_connectivity()
-        assert "nvidia_configured" in result
-        assert "groq_configured" not in result
-        assert "any_provider" in result
+        assert set(result) == {"nvidia_configured",
+                               "openrouter_configured",
+                               "any_provider"}
+        assert all(isinstance(v, bool) for v in result.values())
+        assert result["any_provider"] is (
+            result["nvidia_configured"]
+            or result["openrouter_configured"])
 
 
 class TestWizard:
     def test_wizard_runs_non_interactive(self):
-        # Should complete without prompting
+        # conftest forces FRIDAY_DRY_RUN=1, under which the
+        # wizard must refuse (it writes .env and probes ports)
+        # and return False. isinstance(bool) would pass on
+        # either outcome, including a wizard that ran anyway.
         result = first_run.run_wizard(interactive=False)
-        assert isinstance(result, bool)
+        assert result is False

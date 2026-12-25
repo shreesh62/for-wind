@@ -13,22 +13,24 @@ from friday.secrets_text import contains_secret, payload_has_secret, redact
 
 # ---------------------------------------------------------------- secrets
 def test_secret_benign_first_mention_does_not_mask_real_value():
-    assert contains_secret("password manager, password is hunter2x")
-    assert "hunter2x" not in redact(
-        "password manager, password is hunter2x")
-    assert not contains_secret("password field is empty")
+    assert contains_secret(
+        "password manager, password is hunter2x") is True
+    assert redact("password manager, password is hunter2x") == \
+        "password manager, password is [redacted]"
+    assert contains_secret("password field is empty") is False
 
 
 def test_secret_devanagari_label():
-    assert contains_secret("पासवर्ड है hunter2x")
-    assert "hunter2x" not in redact("पासवर्ड है hunter2x")
+    text = "पासवर्ड है hunter2x"
+    assert contains_secret(text) is True
+    assert redact(text) == "पासवर्ड है [redacted]"
 
 
 def test_secret_metadata_keys_are_not_secrets():
-    assert not payload_has_secret({"token_count": 5})
-    assert not payload_has_secret({"otp_verified": True})
-    assert payload_has_secret({"api_key": "abc123"})
-    assert payload_has_secret({"access_token": "abc123"})
+    assert payload_has_secret({"token_count": 5}) is False
+    assert payload_has_secret({"otp_verified": True}) is False
+    assert payload_has_secret({"api_key": "abc123"}) is True
+    assert payload_has_secret({"access_token": "abc123"}) is True
 
 
 # ---------------------------------------------------------------- terminal
@@ -84,7 +86,8 @@ def test_terminal_external_same_named_program_needs_approval(tmp_path):
     os.chmod(evil, 0o755)
     assert tr.classify([str(evil), "status"]).level == "approval"
     result = tr.run([str(evil), "status"])
-    assert not result.ok and "pwned" not in result.stdout
+    assert result.ok is False
+    assert result.stdout == ""
 
 
 # ---------------------------------------------------------------- memory
@@ -98,7 +101,8 @@ def test_profile_memory_preference_update_no_deadlock(tmp_path):
             pm.update("preference", "theme", "light")), daemon=True)
     th.start()
     th.join(5)
-    assert not th.is_alive() and done == [True]
+    assert th.is_alive() is False
+    assert done == [True]
     assert pm.get_preference("theme") == "light"
 
 
@@ -108,7 +112,7 @@ def test_profile_memory_event_meta_secret_redacted(tmp_path):
     ref = pm.add_event("did thing", meta={"password": "hunter2x"})
     row = pm._conn.execute(
         "SELECT meta FROM events WHERE id=?", (ref,)).fetchone()
-    assert "hunter2x" not in row[0]
+    assert row[0] == '{"password": "[redacted]"}'
 
 
 def test_profile_memory_consolidate_secret_line_skipped(tmp_path):
@@ -118,8 +122,13 @@ def test_profile_memory_consolidate_secret_line_skipped(tmp_path):
     out = pm.consolidate(
         llm=lambda p: "FACT: password is hunter2x\n"
                       "FACT: user likes chai")
-    assert out["facts"] == 1
-    assert pm.search("chai")
+    assert out == {"events": 1, "facts": 1, "preferences": 0,
+                   "skipped": 1}
+    hits = pm.search("chai")
+    assert len(hits) == 1
+    assert hits[0]["kind"] == "fact"
+    assert hits[0]["text"] == "user likes chai"
+    assert hits[0]["source"] == "consolidation"
 
 
 def test_profile_memory_corrupt_db_quarantined(tmp_path):
@@ -127,7 +136,9 @@ def test_profile_memory_corrupt_db_quarantined(tmp_path):
     (tmp_path / "memory").mkdir()
     (tmp_path / "memory" / "memory.db").write_bytes(b"junk" * 200)
     pm = ProfileMemory(tmp_path)
-    assert pm.quarantined and pm.counts()["fact"] == 0
+    assert pm.quarantined.endswith(".db")
+    assert "memory.corrupt-" in pm.quarantined
+    assert pm.counts() == {"event": 0, "fact": 0, "preference": 0}
 
 
 def test_memory_brain_hypothetical_never_supersedes_fact(tmp_path):
@@ -136,8 +147,10 @@ def test_memory_brain_hypothetical_never_supersedes_fact(tmp_path):
     mb.remember("user lives in Thane", subject="user", predicate="city")
     mb.remember("user might live in Pune", subject="user",
                 predicate="city", modality="hypothetical")
-    texts = [i["text"] for i in mb.recall("user city Thane")["items"]]
-    assert any("Thane" in t for t in texts)
+    recall = mb.recall("user city Thane")
+    assert [i["text"] for i in recall["items"]] == [
+        "user lives in Thane"]
+    assert recall["candidates_considered"] == 2
 
 
 def test_memory_brain_forget_purges_graph_and_episodes(tmp_path):
@@ -149,7 +162,7 @@ def test_memory_brain_forget_purges_graph_and_episodes(tmp_path):
     assert mb.graph_as_of("asha1") == []
     summaries = [r[0] for r in mb._conn.execute(
         "SELECT summary FROM graph_episodes")]
-    assert not any("chai" in (s or "") for s in summaries)
+    assert summaries == []
 
 
 def test_memory_brain_forget_criteria_intersect(tmp_path):
@@ -175,8 +188,9 @@ def test_memory_brain_failed_write_does_not_supersede(tmp_path):
         mb.remember("city is Pune", subject="user", predicate="city",
                     ttl_class="bogus")
     mb.remember("unrelated gamma")
-    texts = [i["text"] for i in mb.recall("city Thane")["items"]]
-    assert any("Thane" in t for t in texts)
+    recall = mb.recall("city Thane")
+    assert [i["text"] for i in recall["items"]] == ["city is Thane"]
+    assert recall["candidates_considered"] == 2
 
 
 def test_memory_brain_source_prefix_and_capacity(tmp_path):
@@ -209,14 +223,20 @@ def test_people_knowledge_secret_redacted(tmp_path):
     people = PeopleKnowledge(tmp_path, self_name="Alex Example")
     people.import_conversation(parsed.conversations[0], "whatsapp",
                                consent=True)
-    claims = " ".join(r["claim"] for r in people.told_whom())
-    assert "chai" in claims
-    assert "hunter2x" not in claims
+    rows = people.told_whom()
+    assert [(r["speaker"], r["claim"]) for r in rows] == [
+        ("Alex Example", "ok"),
+        ("Bob", "password=[redacted]"),
+        ("Asha Rao", "likes chai")]
+    assert all(r["platform"] == "whatsapp" for r in rows)
 
 
+# ---------------------------------------------------------------- scheduler
 def test_legacy_store_bounds_corrupt_and_secret(tmp_path):
+    # SemanticMemory half retired 2026-12-25 (memtiers);
+    # JSONFileStore remains live under the bounded kernel
+    # memories, so its bounds/corrupt/secret pins stay.
     from friday.memory.interfaces import MemoryEntry, MemoryTier
-    from friday.memory.semantic import Fact, SemanticMemory
     from friday.memory.stores import JSONFileStore
     store = JSONFileStore(str(tmp_path / "s0.json"), max_entries=0)
     store.store(MemoryEntry(content="x", tier=MemoryTier.WORKING))
@@ -224,17 +244,13 @@ def test_legacy_store_bounds_corrupt_and_secret(tmp_path):
     bad = tmp_path / "bad.json"
     bad.write_text("{corrupt", encoding="utf-8")
     store = JSONFileStore(str(bad))
-    assert store.quarantined
+    assert "bad.json.corrupt-" in store.quarantined
+    assert store.count() == 0
     with pytest.raises(ValueError):
         store.store(MemoryEntry(content="password is hunter2x",
                                 tier=MemoryTier.SEMANTIC))
-    sem = SemanticMemory(store_path=str(tmp_path / "sem.json"))
-    sem.add_fact(Fact(content="user likes chai"))
-    assert sem.invalidate("") is False
-    assert sem.search("chai")
 
 
-# ---------------------------------------------------------------- scheduler
 def _gate():
     from friday.profile.autonomy import ProfileGate
     from friday.profile.model import Profile
@@ -277,7 +293,8 @@ def test_scheduler_update_validation_and_corrupt(tmp_path):
     corrupt_dir.mkdir()
     (corrupt_dir / "brain.db").write_bytes(b"junk" * 200)
     sch2 = Scheduler(corrupt_dir, _gate())
-    assert sch2.quarantined and sch2.list() == []
+    assert sch2.quarantined
+    assert sch2.list() == []
 
 
 def test_scheduler_watch_backoff_honoured(tmp_path):
@@ -322,12 +339,13 @@ def test_agents_corrupt_checkpoint_and_resume_error(tmp_path):
     assert first["status"] == "error"
     assert asyncio.run(rt.resume_incomplete()) == []
     resumed = asyncio.run(rt.retry_failed())
-    assert resumed and resumed[0]["status"] == "done"
+    assert len(resumed) == 1
+    assert resumed[0]["status"] == "done"
 
 
 def test_planner_toggle_word_boundaries_and_dangerous_steps():
     from friday.brain.planner import GoalPlanner, infer_toggle
-    assert infer_toggle("open chrome profile") != "files"
+    assert infer_toggle("open chrome profile") == "system_control"
     assert infer_toggle("border collie photos") == "browser"
     assert infer_toggle("check gmail") == "email"
     steps, _ = GoalPlanner._parse(json.dumps({"steps": [
@@ -356,7 +374,8 @@ def test_repair_consequential_gate_surfaces_and_rollback_guard(tmp_path):
     from friday.repair.core import PatchProposal, RepairPipeline
     for rel in (".env", "tests/friday/test_x.py",
                 "friday/repair/core.py", "friday/secrets_text.py"):
-        assert PatchProposal({rel: "x=1"}).is_consequential(), rel
+        assert PatchProposal(
+            {rel: "x=1"}).is_consequential() is True, rel
     src = tmp_path / "src"
     src.mkdir()
     pipe = RepairPipeline(src, tmp_path / "work",

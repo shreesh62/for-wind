@@ -64,10 +64,11 @@ def test_forget_everything_propagates_all_stores(tmp_path):
     imported = panel.memory_import.import_bytes(
         b"User: my sister lives in Pune\nAssistant: noted\n",
         "chat.txt", consent=True)
-    assert imported["imported"] >= 1
+    assert imported["imported"] == 2
     engine = ConversationEngine(panel)
     out = engine.handle("forget everything", session="e")
-    assert out["status"] == "clarify" or "forget" in out["answer"]
+    assert out["status"] == "confirm"
+    assert "forget" in out["answer"].lower()
     out = engine.handle("yes", session="e")
     assert out["intent"] == "memory_forget"
     assert panel.memory.list_items("fact") == []
@@ -90,7 +91,7 @@ def test_conversation_terminal_respects_coding_toggle(tmp_path):
     panel.profile.set_enabled("coding", False)
     engine = ConversationEngine(panel)
     out = engine.handle("terminal: echo stream-e", session="e")
-    assert out["status"] in ("denied", "clarify")
+    assert out["status"] == "denied"
     assert "stream-e" not in out["answer"]
 
 
@@ -135,8 +136,8 @@ def test_panel_operator_shares_lanes_background_focus(tmp_path):
     assert panel.operator.lane_router is panel.lanes
     assert panel.operator.background_session is panel.background
     assert panel.operator.focus_guard is panel.focus_guard
-    assert panel.chrome_bridge is not None
-    assert panel.task_view is not None
+    assert type(panel.chrome_bridge).__name__ == "ChromeBridge"
+    assert type(panel.task_view).__name__ == "VirtualDesktopManager"
     assert panel.wiring_status()["chrome_bridge"] is True
 
 

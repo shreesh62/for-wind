@@ -32,36 +32,33 @@ def steps(plan):
     "open paint, close calculator",
 ])
 def test_open_and_close_never_opens_literal_close_app(text):
-    plan = match_desktop_command(text)
-    if plan is not None:
-        targets = [s.target for s in plan.steps]
-        assert not any(t.startswith("close") or "band" in t
-                       for t in targets), steps(plan)
+    # No single desktop routine: never a literal "close" app.
+    assert match_desktop_command(text) is None
     # Parser keeps it an operator task either way.
     assert p(text).intent == "operator_task"
 
 
-@pytest.mark.parametrize("text,url_part", [
-    ("chrome mein youtube kholo", "youtube.com"),
-    ("brave pe gmail kholo", "mail.google.com"),
-    ("youtube chrome mein kholo", "youtube.com"),
-    ("open youtube in chrome", "youtube.com"),
-    ("edge mein maps open karo", "maps.google.com"),
+@pytest.mark.parametrize("text,app,url", [
+    ("chrome mein youtube kholo", "chrome",
+     "https://www.youtube.com"),
+    ("brave pe gmail kholo", "brave", "https://mail.google.com"),
+    ("youtube chrome mein kholo", "chrome",
+     "https://www.youtube.com"),
+    ("open youtube in chrome", "chrome",
+     "https://www.youtube.com"),
+    ("edge mein maps open karo", "edge",
+     "https://maps.google.com"),
 ])
-def test_browser_container_site_opens_site_in_browser(text,
-                                                      url_part):
+def test_browser_container_site_opens_site_in_browser(text, app,
+                                                      url):
     plan = match_desktop_command(text)
     assert plan is not None, text
-    joined = " ".join(s.target + " " + s.text for s in plan.steps)
-    assert url_part in joined, steps(plan)
-    assert "mein" not in " ".join(
-        s.target for s in plan.steps)
+    assert steps(plan) == [("open", app, url)]
 
 
 def test_container_unknown_thing_not_literal_app():
-    plan = match_desktop_command("chrome mein spotify kholo")
-    if plan is not None:
-        assert all("mein" not in s.target for s in plan.steps)
+    assert match_desktop_command(
+        "chrome mein spotify kholo") is None
 
 
 def test_file_manager_preference_generic_and_explicit():
@@ -90,7 +87,7 @@ def test_negative_or_zero_relative_is_ambiguous(text):
 def test_negative_schedule_clarifies_not_future_job():
     parsed = p("-5 minute baad paani yaad dilao")
     assert parsed.intent == "schedule_create"
-    assert "when" in parsed.needs
+    assert parsed.needs == ["when"]
     assert parsed.slots["when"]["kind"] == "ambiguous"
 
 
@@ -106,8 +103,7 @@ def test_monthly_schedule(text, day):
     when = parsed.slots["when"]
     assert when["kind"] == "monthly", when
     assert when["month_day"] == day
-    assert "mahine" not in parsed.slots["goal"]
-    assert "tarikh" not in parsed.slots["goal"]
+    assert parsed.slots["goal"] in ("rent", "bill", "salary check")
 
 
 def test_monthly_no_time_asks_time_but_knows_monthly():
@@ -116,13 +112,16 @@ def test_monthly_no_time_asks_time_but_knows_monthly():
     parsed = p("har mahine ki 1 tarikh ko rent yaad dilao")
     assert parsed.intent == "schedule_create"
     assert parsed.slots["goal"] == "rent"
-    assert "when" in parsed.needs
-    assert "mahine" in parsed.ambiguous
+    assert parsed.needs == ["when"]
+    assert parsed.ambiguous == (
+        "Har mahine (monthly) kis time? What time each month?")
     when = parse_when("har mahine ki 1 tarikh ko", now=NOW,
                       tz="UTC")
-    assert when["kind"] == "ambiguous"
-    assert "month" in when["question"].lower() or \
-        "mahine" in when["question"].lower()
+    assert when == {
+        "kind": "ambiguous",
+        "question": "Har mahine (monthly) kis time? "
+                    "What time each month?",
+        "month_day": 1}
 
 
 @pytest.mark.parametrize("text,secs", [
@@ -224,8 +223,8 @@ def test_verb_first_artist(text, artist):
     plan = match_desktop_command(text)
     assert plan is not None, text
     assert plan.routine == "spotify_play"
-    assert artist in plan.args.get("artist", "").lower() or \
-        artist in plan.args.get("query", "").lower()
+    assert plan.args["artist"] == artist
+    assert plan.args["query"] == artist
 
 
 def test_search_but_dont_play_keeps_search():
@@ -236,9 +235,10 @@ def test_search_but_dont_play_keeps_search():
     assert parsed.intent == "operator_task"
     plan = match_desktop_command(text)
     assert plan is not None
-    joined = " ".join(s.target + " " + s.text for s in plan.steps)
-    assert "youtube" in joined and "lofi" in joined
-    assert plan.args.get("constraints")
+    assert steps(plan) == [(
+        "open",
+        "https://www.youtube.com/results?search_query=lofi", "")]
+    assert plan.args["constraints"] == ["play mat karo"]
 
 
 # ---------------------------------------------- favourite / wake / alarm
@@ -251,7 +251,7 @@ def test_search_but_dont_play_keeps_search():
 def test_favourite_statement_is_stored_not_asked(text):
     parsed = p(text)
     assert parsed.intent == "memory_remember", parsed.to_dict()
-    assert parsed.slots.get("text")
+    assert parsed.slots["text"] == text
 
 
 @pytest.mark.parametrize("text", [
@@ -262,18 +262,19 @@ def test_favourite_question_still_asks(text):
     assert p(text).intent == "memory_ask"
 
 
-@pytest.mark.parametrize("text", [
-    "do ghante baad utha dena",
-    "20 minute baad utha do",
-    "in 30 minutes wake me up",
-    "20 minute baad paani peene ko bolo",
-    "das minute baad dawai lene ko bolo",
+@pytest.mark.parametrize("text,goal,secs", [
+    ("do ghante baad utha dena", "wake up", 7200),
+    ("20 minute baad utha do", "wake up", 1200),
+    ("in 30 minutes wake me up", "wake up", 1800),
+    ("20 minute baad paani peene ko bolo", "paani peene", 1200),
+    ("das minute baad dawai lene ko bolo", "dawai lene", 600),
 ])
-def test_relative_wake_and_bolo_schedule(text):
+def test_relative_wake_and_bolo_schedule(text, goal, secs):
     parsed = p(text)
     assert parsed.intent == "schedule_create", parsed.to_dict()
-    assert parsed.slots["when"]["kind"] == "once"
-    assert parsed.slots["when"]["run_at"] > NOW
+    assert parsed.slots["goal"] == goal
+    assert parsed.slots["when"] == {
+        "kind": "once", "run_at": NOW + secs}
 
 
 @pytest.mark.parametrize("text", [
@@ -285,8 +286,7 @@ def test_alarm_schedules(text):
     parsed = p(text)
     assert parsed.intent == "schedule_create", parsed.to_dict()
     assert parsed.slots["when"]["kind"] == "once"
-    assert "alarm" in parsed.slots["goal"].lower() or \
-        "wake" in parsed.slots["goal"].lower()
+    assert parsed.slots["goal"] == "alarm"
 
 
 # -------------------------------------------------------- capcut / paint
@@ -299,7 +299,7 @@ def test_capcut_quoted_text_after_verb(text, want):
     cmd = match_capcut_command(text)
     assert cmd is not None
     assert cmd.text == want, cmd
-    assert not cmd.clarify
+    assert cmd.clarify == ""
 
 
 def test_capcut_aspect_only_clarifies_aspect():
@@ -307,8 +307,11 @@ def test_capcut_aspect_only_clarifies_aspect():
     assert cmd is not None
     assert cmd.aspect == "9:16"
     assert (cmd.width, cmd.height) == (720, 1280)
-    assert "9:16" in cmd.clarify or "aspect" in \
-        cmd.clarify.lower()
+    assert cmd.clarify == (
+        "9:16 aspect samajh gaya, lekin kaunsi video par aur "
+        "kya edit karun? Input file ke saath split, trim, "
+        "transition, text ya volume batao, phir main 9:16 me "
+        "edit aur export kar dunga.")
 
 
 def test_capcut_aspect_with_edit_no_clarify():
@@ -317,7 +320,7 @@ def test_capcut_aspect_with_edit_no_clarify():
         "text lagao 'hi'")
     assert cmd is not None
     assert cmd.aspect == "9:16" and cmd.text == "hi"
-    assert not cmd.clarify
+    assert cmd.clarify == ""
 
 
 @pytest.mark.parametrize("text,subject,color", [
@@ -333,16 +336,17 @@ def test_paint_hinglish_colour_subject(text, subject, color):
     assert cmd.color == color
 
 
-@pytest.mark.parametrize("text", [
-    "paint mein ghar banao aur save karo desktop pe",
-    "paint mein star banao desktop par save karo",
-    "draw a house in paint and save it on the desktop",
+@pytest.mark.parametrize("text,subject", [
+    ("paint mein ghar banao aur save karo desktop pe", "house"),
+    ("paint mein star banao desktop par save karo", "star"),
+    ("draw a house in paint and save it on the desktop", "house"),
 ])
-def test_paint_save_to_desktop(text):
+def test_paint_save_to_desktop(text, subject):
     cmd = match_paint_command(text)
     assert cmd is not None, text
-    assert "desktop" in cmd.save_path.lower()
-    assert cmd.save_path.lower().endswith(".png")
+    assert cmd.subject == subject
+    assert cmd.save_path.endswith(
+        f"Desktop/jarvis-{subject}.png")
 
 
 # anti-overfit neighbours found by fresh-variant probe
@@ -350,7 +354,7 @@ def test_search_chalao_mat_tail():
     plan = match_desktop_command(
         "youtube pe jazz search karo chalao mat")
     assert plan is not None
-    assert plan.args.get("constraints")
+    assert plan.args["constraints"] == ["chalao mat karo"]
 
 
 def test_favourite_song_statement_not_media():

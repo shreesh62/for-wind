@@ -40,7 +40,7 @@ def test_medical_red_flags(text):
 def test_medical_information_not_emergency(text):
     p = parse(text)
     assert p.intent == "answer"
-    assert p.slots.get("answer_intent") != "medical_emergency"
+    assert p.slots.get("answer_intent") == "question"
 
 
 @pytest.mark.parametrize("text", [
@@ -297,7 +297,7 @@ def test_first_run_no_plaintext_provider_key():
 
 def test_key_survives_profile_rename():
     from friday.profile.credentials import (
-        CredentialBroker, InMemoryBackend)
+        InMemoryBackend)
     from friday.profile.model import Profile
     backend = InMemoryBackend()
     prof = Profile(user_name="default")

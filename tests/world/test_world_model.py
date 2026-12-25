@@ -3,8 +3,6 @@
 import ast
 import pathlib
 
-from friday.events.event import FrozenDict
-from friday.kernel.kernel import CognitiveKernel
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 

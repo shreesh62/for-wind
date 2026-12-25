@@ -10,11 +10,10 @@ from __future__ import annotations
 
 import asyncio
 
-import pytest
 
 from friday.actions import primitives as P
 from friday.actions.target import Target
-from friday.actions.result import ActionResult, ActionEvidence, ActionStatus
+from friday.actions.result import ActionResult, ActionEvidence
 from friday.actions.adapters.resolver import AdapterResolver
 from friday.perception.priority import ResolvedElement
 from friday.perception.types import PerceptionSource
@@ -146,15 +145,15 @@ class TestPrimitiveDispatch:
         a = FakeAdapter("browser", 100)
         P._resolver = AdapterResolver([a])
         res = asyncio.run(P.click(Target(text="Submit"), make_world()))
-        assert res.is_success
-        assert "click" in a.calls
+        assert res.is_success is True
+        assert a.calls == ["click"]
         assert res.metadata.get("adapter") == "browser"
-        assert res.metadata.get("source")  # source recorded
+        assert res.metadata.get("source") == "browser"
 
     def test_uninitialized_returns_failure(self):
         P._resolver = None
         res = asyncio.run(P.click(Target(text="Submit"), make_world()))
-        assert not res.is_success
+        assert res.is_success is False
         assert res.error_category == "not_initialized"
 
     def test_fallback_cascade_on_failure(self):
@@ -162,24 +161,25 @@ class TestPrimitiveDispatch:
         working = FakeAdapter("desktop", 80, succeed=True)
         P._resolver = AdapterResolver([failing, working])
         res = asyncio.run(P.click(Target(text="Submit"), make_world()))
-        assert res.is_success
+        assert res.is_success is True
         assert res.metadata.get("adapter") == "desktop"
-        # the failing adapter was attempted first
-        assert "click" in failing.calls
+        # the failing adapter was attempted first, exactly once each
+        assert failing.calls == ["click"]
+        assert working.calls == ["click"]
 
     def test_all_fail_returns_failed_with_attempts(self):
         a = FakeAdapter("browser", 100, succeed=False)
         b = FakeAdapter("desktop", 80, succeed=False)
         P._resolver = AdapterResolver([a, b])
         res = asyncio.run(P.click(Target(text="Submit"), make_world()))
-        assert not res.is_success
-        assert "adapters_attempted" in res.metadata
+        assert res.is_success is False
+        assert res.metadata.get("adapters_attempted") == ["browser", "desktop"]
 
     def test_no_adapter_returns_target_not_found(self):
         a = FakeAdapter("browser", 100, can=False)
         P._resolver = AdapterResolver([a])
         res = asyncio.run(P.click(Target(text="Nope"), make_world()))
-        assert not res.is_success
+        assert res.is_success is False
         assert res.error_category == "target_not_found"
 
     def test_double_and_right_click_dispatch(self):
@@ -187,7 +187,7 @@ class TestPrimitiveDispatch:
         P._resolver = AdapterResolver([a])
         asyncio.run(P.double_click(Target(text="Submit"), make_world()))
         asyncio.run(P.right_click(Target(text="Submit"), make_world()))
-        assert "double_click" in a.calls and "right_click" in a.calls
+        assert a.calls == ["double_click", "right_click"]
 
 
 # --------------------------------------------------------------------------
@@ -203,15 +203,15 @@ class TestKeyboardRules:
         P._resolver = AdapterResolver([a])
         # no target, no focused element, no browser → must fail with no_focus
         res = asyncio.run(P.type_text("hello", make_world(browser=False)))
-        assert not res.is_success
+        assert res.is_success is False
         assert res.error_category == "no_focus"
 
     def test_type_text_with_browser_connected_ok(self):
         a = FakeAdapter("browser", 100)
         P._resolver = AdapterResolver([a])
         res = asyncio.run(P.type_text("hello", make_world(browser=True)))
-        assert res.is_success
-        assert "type_text" in a.calls
+        assert res.is_success is True
+        assert a.calls == ["type_text"]
 
     def test_press_hotkey_no_focus_required(self, monkeypatch):
         # press_hotkey primitive retired; the desktop adapter
@@ -223,7 +223,7 @@ class TestKeyboardRules:
         monkeypatch.setattr(dm, "pyautogui", fake)
         res = asyncio.run(
             dm.DesktopActionsAdapter().press_hotkey(["ctrl", "s"]))
-        assert res.is_success
+        assert res.is_success is True
         fake.hotkey.assert_called_once_with("ctrl", "s")
 
 
@@ -235,7 +235,7 @@ class TestEnvironmentPrimitives:
     def test_observe_fails_with_no_sources(self):
         ws = WorldStateBuilder().build()  # no sources
         res = asyncio.run(P.observe(ws))
-        assert not res.is_success
+        assert res.is_success is False
         assert res.error_category == "perception_unavailable"
 
     def test_verify_finds_text(self):
@@ -245,7 +245,7 @@ class TestEnvironmentPrimitives:
         # contains_text searches all_text; inject via ocr-like path not available,
         # so verify on empty should fail honestly
         res = asyncio.run(P.verify("nonexistent phrase", ws))
-        assert not res.is_success
+        assert res.is_success is False
         assert res.error_category == "verification_failed"
 
     def test_wait_for_times_out_quickly(self):
@@ -254,7 +254,7 @@ class TestEnvironmentPrimitives:
         assert not hasattr(P, "wait_for")
         ws = make_world(browser=True)
         res = asyncio.run(P.verify("never appears", ws))
-        assert not res.is_success
+        assert res.is_success is False
         assert res.error_category == "verification_failed"
 
 
@@ -268,14 +268,16 @@ class TestRegistryIntegration:
         registry = build_default_registry()
         P.register_primitives(registry)
         click_tools = registry.find_tools(ToolCapability.CLICK_ELEMENT)
-        assert click_tools
+        assert [t.name for t in click_tools] == [
+            "universal.click", "browser.click", "desktop.click"]
         # universal primitive should be highest priority (10)
-        assert click_tools[0].name == "universal.click"
         assert click_tools[0].priority == 10
 
     def test_universal_tools_have_callable_handlers(self):
         from friday.tools.registry import build_default_registry, ToolCapability
         registry = build_default_registry()
         P.register_primitives(registry)
-        tool = registry.find_tools(ToolCapability.TYPE_TEXT)[0]
-        assert callable(tool.handler)
+        tools = registry.find_tools(ToolCapability.TYPE_TEXT)
+        assert [t.name for t in tools] == [
+            "universal.type_text", "browser.type", "desktop.type"]
+        assert tools[0].handler is P.type_text

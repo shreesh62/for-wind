@@ -68,19 +68,24 @@ def test_windows_lock_resolves_capture_and_opencv():
 def test_shell_package_lock_committed_and_permissive():
     lock = json.loads(_read("shell/package-lock.json"))
     pkgs = {k: v for k, v in lock["packages"].items() if k}
+    assert pkgs
     assert pkgs["node_modules/@tauri-apps/cli"]["version"] \
         .startswith("2.")
     assert pkgs["node_modules/@tauri-apps/api"]["version"] \
         .startswith("2.")
     for name, meta in pkgs.items():
         lic = meta.get("license", "")
-        assert "MIT" in lic or "Apache" in lic, (name, lic)
+        # Exact permissive set, not a substring that a licence
+        # like "MIT-0 OR GPL-3.0" would also satisfy.
+        assert lic in ("MIT", "Apache-2.0", "MIT OR Apache-2.0",
+                       "Apache-2.0 OR MIT"), (name, lic)
     # shell/package.json pins must match the committed lock (the
     # desktop_tauri duplicate that had a nonexistent api pin was
     # deleted in stream B; shell/ is the only Tauri frontend).
     shell_pkg = json.loads(_read("shell/package.json"))
     deps = {**shell_pkg.get("dependencies", {}),
             **shell_pkg.get("devDependencies", {})}
+    assert deps
     for name, pin in deps.items():
         locked = pkgs[f"node_modules/{name}"]["version"]
         # Caret pins: locked version must satisfy the range major.

@@ -45,13 +45,21 @@ def test_capped_nonpayment_rule_bad_amount_not_allowed(amount):
 
 
 def test_legit_capped_rules_still_allow_at_and_under_cap():
+    # Fresh gate per amount: the cap is a cumulative window
+    # cap, so one allowed 40 spend exhausts it.
+    for amount in (40, 0.01):
+        _, gate = _gate("shopping_payments", "buy book", 40)
+        assert gate.check("shopping_payments", "buy book",
+                          amount=amount).allowed
+    _, gate = _gate("shopping_payments", "buy book", 40)
+    assert not gate.check("shopping_payments", "buy book",
+                          amount=40.01).allowed
+    # Cumulative: at-cap then anything more needs approval.
     _, gate = _gate("shopping_payments", "buy book", 40)
     assert gate.check("shopping_payments", "buy book",
                       amount=40).allowed
-    assert gate.check("shopping_payments", "buy book",
-                      amount=0.01).allowed
     assert not gate.check("shopping_payments", "buy book",
-                          amount=40.01).allowed
+                          amount=0.01).allowed
 
 
 @pytest.mark.parametrize("cap", [math.nan, math.inf, True, "9", 0])

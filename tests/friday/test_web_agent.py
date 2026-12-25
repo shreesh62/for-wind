@@ -8,9 +8,8 @@ from __future__ import annotations
 
 import json
 
-import pytest
 
-from friday.capabilities.web_agent import WebAgent, WebAgentResult
+from friday.capabilities.web_agent import WebAgent
 
 
 class FakeBrowser:
@@ -96,8 +95,8 @@ class TestWebAgentLoop:
         agent = WebAgent(browser, router, max_steps=6)
         result = agent.run("send a message")
         assert result.achieved is True
-        assert ("click", 0) in browser.actions
-        assert ("click", 1) in browser.actions
+        assert browser.actions == [("click", 0), ("click", 1)]
+        assert result.steps_taken == 2
 
     def test_type_action_dispatched(self):
         browser = FakeBrowser(pages=[_els("search input", "Go"), _els("Result")])
@@ -108,7 +107,8 @@ class TestWebAgentLoop:
         agent = WebAgent(browser, router, max_steps=4)
         result = agent.run("search laptops")
         assert result.achieved is True
-        assert ("type", 0, "laptops") in browser.actions
+        assert browser.actions == [("type", 0, "laptops")]
+        assert result.steps_taken == 1
 
     def test_stuck_is_honest(self):
         browser = FakeBrowser(pages=[_els("Nothing useful")])
@@ -116,7 +116,10 @@ class TestWebAgentLoop:
         agent = WebAgent(browser, router, max_steps=4)
         result = agent.run("do impossible thing")
         assert result.achieved is False
-        assert "no path" in result.stuck_reason
+        assert result.stuck_reason == "no path"
+        assert result.steps_taken == 0  # stuck before any browser action
+        assert browser.actions == []
+        assert result.history == ["stuck: no path"]
 
     def test_blocked_page_stops_loop(self):
         browser = FakeBrowser(pages=[_els("Login")], blocked_text="verify you are human captcha")
@@ -138,8 +141,9 @@ class TestWebAgentLoop:
         router = FakeRouter([{"action": "click", "index": 0, "why": "loop"}])
         agent = WebAgent(browser, router, max_steps=3)
         result = agent.run("never ends")
-        assert result.steps_taken <= 3
+        assert result.steps_taken == 3
         assert result.achieved is False
+        assert browser.actions == [("click", 0)] * 3
 
     def test_scroll_action_dispatched(self):
         browser = FakeBrowser(pages=[_els("top item"), _els("revealed item"), _els("done marker")])
@@ -150,14 +154,14 @@ class TestWebAgentLoop:
         agent = WebAgent(browser, router, max_steps=4)
         result = agent.run("scroll to find content")
         assert result.achieved is True
-        assert ("scroll", "down") in browser.actions
+        assert browser.actions == [("scroll", "down")]
+        assert result.steps_taken == 1
 
 
 class TestVisionFallback:
     def test_click_vision_locates_and_clicks(self, monkeypatch):
         """When DOM lacks the target, click_vision uses vision coords + clicks."""
         from PIL import Image
-        from friday.perception.screen import Screenshot
 
         class _Shot:
             image = Image.new("RGB", (1280, 800))
@@ -284,5 +288,7 @@ class TestSilentNoOpEscalation:
         agent = WebAgent(browser, router, max_steps=3, vision=_Vision())
         result = agent.run("submit form")
         # The no-op click must have triggered a vision click fallback.
-        assert vision_clicks, "expected vision escalation after silent no-op click"
-        assert (640, 400) in vision_clicks
+        assert vision_clicks == [(640, 400)], \
+            "expected exactly one vision escalation after silent no-op click"
+        assert result.achieved is True
+        assert browser.actions == [("click", 0)]

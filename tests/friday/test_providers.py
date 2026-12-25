@@ -6,7 +6,7 @@ real API keys are marked with @pytest.mark.integration.
 
 import asyncio
 import os
-from unittest.mock import MagicMock, patch, AsyncMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -14,43 +14,25 @@ from friday.models.router import ModelCapability, ModelResponse, ModelRouter
 from friday.models.providers.nvidia_provider import NvidiaProvider, NvidiaConfig
 
 
-def _stream_client(responses):
-    """AsyncClient mock for the provider's streaming capped POST:
-    client.stream(...) yields a response with aiter_raw()."""
+def _fake_post(responses):
+    """Fake pinned-fetch seam (observer41): _post_capped returns
+    (status, headers, body) per queued mock response."""
     import json as _json
     queue = list(responses) if isinstance(responses, list) \
         else [responses]
 
-    class _StreamResp:
-        def __init__(self, mock):
-            self.status_code = mock.status_code
-            self.headers = getattr(mock, "headers", {}) or {}
-            if isinstance(self.headers, MagicMock):
-                self.headers = {}
-            try:
-                body = _json.dumps(mock.json()).encode()
-            except Exception:
-                body = str(getattr(mock, "text", "") or "").encode()
-            self._body = body
+    async def fake_post(url, *, payload, headers, cap, timeout):
+        mock = queue.pop(0)
+        resp_headers = getattr(mock, "headers", {}) or {}
+        if isinstance(resp_headers, MagicMock):
+            resp_headers = {}
+        try:
+            body = _json.dumps(mock.json()).encode()
+        except Exception:
+            body = str(getattr(mock, "text", "") or "").encode()
+        return mock.status_code, resp_headers, body
 
-        async def aiter_raw(self):
-            yield self._body
-
-    class _StreamCtx:
-        def __init__(self, mock):
-            self._resp = _StreamResp(mock)
-
-        async def __aenter__(self):
-            return self._resp
-
-        async def __aexit__(self, *a):
-            return False
-
-    client = AsyncMock()
-    client.stream = lambda *a, **kw: _StreamCtx(queue.pop(0))
-    client.__aenter__ = AsyncMock(return_value=client)
-    client.__aexit__ = AsyncMock(return_value=False)
-    return client
+    return fake_post
 
 
 def _run(coro):
@@ -91,28 +73,30 @@ class TestNvidiaProvider:
         """Provider exposes vision-capable models."""
         models = NvidiaProvider.AVAILABLE_MODELS
         vision_models = [m for m in models if ModelCapability.VISION in m.capabilities]
-        assert len(vision_models) >= 2
-        assert any("vision" in m.model_id for m in vision_models)
+        assert [m.model_id for m in vision_models] == [
+            "meta/llama-3.2-90b-vision-instruct",
+            "microsoft/phi-4-multimodal-instruct"]
 
     def test_models_include_coding(self):
         """Provider exposes coding-capable models."""
         models = NvidiaProvider.AVAILABLE_MODELS
         coding_models = [m for m in models if ModelCapability.CODING in m.capabilities]
-        assert len(coding_models) >= 1
+        assert [m.model_id for m in coding_models] == [
+            "qwen/qwen3.5-397b-a17b", "openai/gpt-oss-120b"]
 
     def test_models_include_embedding(self):
         """Provider exposes embedding model."""
         models = NvidiaProvider.AVAILABLE_MODELS
         embed_models = [m for m in models if ModelCapability.EMBEDDING in m.capabilities]
-        assert len(embed_models) >= 1
+        assert [m.model_id for m in embed_models] == ["nvidia/nv-embed-v1"]
 
-    @patch("friday.models.providers.nvidia_provider.httpx")
-    def test_complete_success(self, mock_httpx):
+    @patch("friday.models.providers.nvidia_provider._post_capped")
+    def test_complete_success(self, mock_post):
         """Provider returns ModelResponse on successful API call."""
         config = NvidiaConfig(api_key="nvapi-test")
         provider = NvidiaProvider(config=config)
 
-        # Mock httpx response
+        # Mock pinned-fetch response
         mock_response = MagicMock()
         mock_response.status_code = 200
         mock_response.json.return_value = {
@@ -125,8 +109,7 @@ class TestNvidiaProvider:
             "usage": {"total_tokens": 30, "prompt_tokens": 10, "completion_tokens": 20},
         }
 
-        mock_httpx.AsyncClient.return_value = _stream_client(
-            mock_response)
+        mock_post.side_effect = _fake_post(mock_response)
 
         result = _run(provider.complete("What is the meaning of life?"))
 
@@ -136,8 +119,8 @@ class TestNvidiaProvider:
         assert result.tokens_used == 30
         assert result.latency_ms > 0
 
-    @patch("friday.models.providers.nvidia_provider.httpx")
-    def test_complete_rate_limited(self, mock_httpx):
+    @patch("friday.models.providers.nvidia_provider._post_capped")
+    def test_complete_rate_limited(self, mock_post):
         """Provider handles 429 rate limit responses."""
         config = NvidiaConfig(api_key="nvapi-test", max_retries=2)
         provider = NvidiaProvider(config=config)
@@ -154,14 +137,14 @@ class TestNvidiaProvider:
             "usage": {"total_tokens": 5},
         }
 
-        mock_httpx.AsyncClient.return_value = _stream_client(
+        mock_post.side_effect = _fake_post(
             [mock_rate_limited, mock_success])
 
         result = _run(provider.complete("Test"))
         assert result.text == "OK"
 
-    @patch("friday.models.providers.nvidia_provider.httpx")
-    def test_complete_api_error(self, mock_httpx):
+    @patch("friday.models.providers.nvidia_provider._post_capped")
+    def test_complete_api_error(self, mock_post):
         """Provider raises on non-200 responses after retries."""
         config = NvidiaConfig(api_key="nvapi-test", max_retries=1)
         provider = NvidiaProvider(config=config)
@@ -170,8 +153,7 @@ class TestNvidiaProvider:
         mock_response.status_code = 500
         mock_response.text = "Internal Server Error"
 
-        mock_httpx.AsyncClient.return_value = _stream_client(
-            mock_response)
+        mock_post.side_effect = _fake_post(mock_response)
 
         with pytest.raises(RuntimeError, match="500"):
             _run(provider.complete("Test"))
@@ -193,5 +175,6 @@ class TestRouterWithProviders:
 
         # Check which models are available for vision
         vision_models = router.get_models_for_capability(ModelCapability.VISION)
-        assert len(vision_models) >= 1
-        assert all(m.provider == "nvidia" for m in vision_models)
+        assert [(m.model_id, m.provider) for m in vision_models] == [
+            ("meta/llama-3.2-90b-vision-instruct", "nvidia"),
+            ("microsoft/phi-4-multimodal-instruct", "nvidia")]

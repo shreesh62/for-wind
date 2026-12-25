@@ -8,6 +8,8 @@ gaps, CapCut cut synonyms + reverse, Paint gol/compound,
 volume-set/pause/notepad/gmail/downloads/profile confirm.
 VM matcher/parser evidence only; no PC claim.
 """
+import pytest
+
 from friday.conversation.parser import parse
 from friday.human.desktop_routines import match_desktop_command
 from friday.motor.capcut import match_capcut_command, validate_command
@@ -69,19 +71,22 @@ def test_scoped_negation_positive_half_survives():
     parsed = parse("boss ko email likho par bhejo mat abhi")
     assert parsed.intent == "answer"
     assert parsed.slots.get("draft") is True
-    assert parsed.slots.get("constraints")
+    assert parsed.slots.get("constraints") == [
+        "bhejo mat abhi"]
     parsed = parse("photos delete mat karo, sirf purani wali hatao")
     assert parsed.intent == "operator_task"
     assert parsed.consequential is True
-    assert "purani" in parsed.slots["goal"]
-    assert parsed.slots.get("constraints")
+    assert parsed.slots["goal"] == "sirf purani wali hatao"
+    assert parsed.slots.get("constraints") == [
+        "photos delete mat karo"]
 
 
 def test_scoped_negation_neighbours():
     # Exception carved out of an all-scope command.
     parsed = parse("sab apps band karo, spotify mat band karo")
     assert parsed.intent == "operator_task"
-    assert parsed.slots.get("constraints")
+    assert parsed.slots.get("constraints") == [
+        "spotify mat band karo"]
     # Same-verb retraction and standalone negation still cancel.
     for text in ("chrome kholo, chrome mat kholo",
                  "gmail mat kholo", "chrome kholo mat"):
@@ -200,7 +205,6 @@ def test_notepad_gmail_profile():
     assert plan.args["confirm_required"] is True
     assert parse("chrome profile 1 kholo").consequential is True
     plan = _plan("open my chrome profile 1")
-    assert plan is not None
     assert plan.args["chrome_profile"] == "Profile 1"
     assert plan.args["confirm_required"] is True
     plan = _plan("mera chrome profile 2 kholo")
@@ -212,29 +216,26 @@ def test_notepad_gmail_profile():
 # -------------------------------------------------------------- capcut
 def test_capcut_cut_synonym_asks_amount():
     cmd = match_capcut_command("capcut me holiday-raw.mp4 cut karo")
-    assert cmd is not None
-    assert cmd.clarify and "second" in cmd.clarify.lower()
-    try:
+    assert cmd.clarify.startswith("Cut/trim kitna karun")
+    from friday.motor.plan import MotorRefusal
+    with pytest.raises(MotorRefusal, match="kitne second"):
         validate_command(cmd)
-        raise AssertionError("cut with no amount must refuse")
-    except Exception as exc:
-        assert "second" in str(exc).lower()
 
 
 def test_capcut_start_end_trim_and_reverse():
     cmd = match_capcut_command("capcut me clip.mp4 pehle 3 second kaato")
-    assert cmd is not None and not cmd.clarify
+    assert cmd.clarify == ""
     assert cmd.split_at_s == 3.0
     assert cmd.delete_segment == "first"
     assert cmd.trim_end_s == 0.0
     cmd = match_capcut_command("capcut me clip.mp4 aakhri 3 second kaato")
-    assert cmd is not None and not cmd.clarify
+    assert cmd.clarify == ""
     assert cmd.trim_end_s == 3.0
     for text in ("capcut me clip.mp4 ulta chalao reverse",
                  "capcut me clip.mp4 reverse karo"):
         cmd = match_capcut_command(text)
-        assert cmd is not None, text
-        assert "reverse" in cmd.clarify.lower(), text
+        assert cmd.clarify.startswith(
+            "Reverse (ulta) edit"), text
 
 
 # --------------------------------------------------------------- paint
@@ -242,7 +243,10 @@ def test_paint_gol_and_compound():
     assert match_paint_command("paint me gol banao").subject == "circle"
     cmd = match_paint_command("paint me suraj aur baadal banao")
     assert cmd.subject == "sun and cloud"
-    assert len(drawing_plan(cmd.subject).steps) >= 8
+    assert [s.label for s in
+            drawing_plan(cmd.subject).steps] == [
+        "sun"] + [f"sun ray {i}" for i in range(1, 9)] + [
+        "cloud"]
     cmd = match_paint_command("paint me ghar aur taara banao")
     assert cmd.subject == "house and star"
     assert match_paint_command(

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import pytest
@@ -66,12 +65,14 @@ def test_approvals_once_always_deny(client):
         "toggle": "shopping_payments", "action": "pay",
         "detail": "Book", "amount": 499})
     approval = r.json()["approval"]
-    assert approval and approval["status"] == "pending"
+    assert approval["status"] == "pending"
     assert client.get("/api/panel/orb").json()["state"] == "waiting"
     r = client.post(f"/api/panel/approvals/{approval['id']}/decide",
                     json={"decision": "always", "cap": 1000})
     assert r.json()["approval"]["status"] == "always"
-    assert len(r.json()["standing_rules"]) == 1
+    rules = r.json()["standing_rules"]
+    assert len(rules) == 1
+    assert rules[0]["toggle"] == "shopping_payments"
     # capped standing rule now auto-allows within cap, no inbox entry
     r = client.post("/api/panel/approvals", json={
         "toggle": "shopping_payments", "action": "pay", "amount": 500})
@@ -188,7 +189,8 @@ def test_voice_wake_listen_transcribe_speak():
         out = pipe.feed_frame(quiet) or out
     assert out == "open gmail"
     assert seen == ["open gmail"]
-    assert played and pipe.state == OrbState.IDLE
+    assert played == [b"audio:Opening Gmail."]
+    assert pipe.state == OrbState.IDLE
 
 
 def test_voice_toggle_off_is_inert():

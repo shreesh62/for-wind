@@ -1,6 +1,5 @@
 """Tests for friday.perception.priority — semantic-first resolution."""
 
-import pytest
 
 from friday.perception.types import (
     BoundingBox,
@@ -8,12 +7,10 @@ from friday.perception.types import (
     OCRRegion,
     PerceptionSource,
     UIElement,
-    WindowInfo,
 )
 from friday.perception.world_state import WorldStateBuilder
 from friday.perception.priority import (
     PerceptionResolver,
-    ResolvedElement,
     SourcePriority,
 )
 
@@ -45,7 +42,6 @@ class TestPerceptionResolver:
 
         element = self.resolver.find_element(state, "Submit")
 
-        assert element is not None
         assert element.source == PerceptionSource.BROWSER
         assert element.priority == int(SourcePriority.BROWSER_DOM)
         assert element.is_semantic is True
@@ -63,7 +59,6 @@ class TestPerceptionResolver:
 
         element = self.resolver.find_element(state, "OK")
 
-        assert element is not None
         assert element.source == PerceptionSource.UIA
         assert element.is_semantic is True
 
@@ -91,7 +86,6 @@ class TestPerceptionResolver:
         state = builder.build()
 
         element = self.resolver.find_element(state, "Status")
-        assert element is not None
         assert element.source == PerceptionSource.OCR
         assert element.is_semantic is False
 
@@ -214,7 +208,6 @@ class TestPerceptionResolver:
         state = builder.build()
 
         element = self.resolver.find_element(state, "Menu Item", clickable_only=True)
-        assert element is not None
         assert element.clickable is True
 
     def test_uia_non_clickable_excluded(self):

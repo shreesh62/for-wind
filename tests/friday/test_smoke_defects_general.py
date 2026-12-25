@@ -227,7 +227,6 @@ class _Ctrl:
         self._on_click = on_click
         self._children = children or []
         self.clicked = 0
-        outer = self
 
         class _Iface:
             CurrentValue = value

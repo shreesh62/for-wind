@@ -1,10 +1,9 @@
 """Tests for friday.perception.vision — VLM scene understanding."""
 
 import asyncio
-from unittest.mock import MagicMock, AsyncMock
-import pytest
+from unittest.mock import MagicMock
 
-from friday.perception.vision import VisionPerception, VisionAnalysis
+from friday.perception.vision import VisionPerception
 from friday.perception.screen import Screenshot
 from friday.models.router import ModelCapability, ModelInfo, ModelResponse
 
@@ -85,7 +84,7 @@ class TestVisionPerception:
 
         assert result.app_type == "browser"
         assert result.screen_type == "login"
-        assert "sign-in" in result.description.lower() or "sign in" in result.description.lower()
+        assert result.description == "Google sign-in page"
         assert result.is_login is True
 
     def test_analyze_detects_error(self):
@@ -97,6 +96,7 @@ class TestVisionPerception:
 
         result = _run(vision.analyze(_make_screenshot()))
         assert result.is_error is True
+        assert result.description == "404 page not found error"
 
     def test_analyze_unavailable_returns_gracefully(self):
         router = _make_router(has_vision=False)
@@ -104,7 +104,7 @@ class TestVisionPerception:
 
         result = _run(vision.analyze(_make_screenshot()))
         assert result.app_type == "unknown"
-        assert "unavailable" in result.description.lower()
+        assert result.description == "Vision unavailable"
 
     def test_is_login_screen(self):
         router = _make_router(has_vision=True, response_text="YES, this is a login screen")
@@ -125,7 +125,7 @@ class TestVisionPerception:
         vision = VisionPerception(model_router=router)
 
         result = _run(vision.identify_app(_make_screenshot()))
-        assert "Visual Studio Code" in result
+        assert result == "Visual Studio Code"
 
     def test_screenshot_encoding(self):
         """Screenshot converts to data URL."""
@@ -133,8 +133,8 @@ class TestVisionPerception:
         vision = VisionPerception(model_router=router)
 
         url = vision._screenshot_to_data_url(_make_screenshot())
-        assert url is not None
         assert url.startswith("data:image/jpeg;base64,")
+        assert len(url) > len("data:image/jpeg;base64,")
 
     def test_parse_unstructured_response(self):
         """Parser handles non-structured responses gracefully."""
@@ -142,5 +142,5 @@ class TestVisionPerception:
         vision = VisionPerception(model_router=router)
 
         result = _run(vision.analyze(_make_screenshot()))
-        assert result.description != ""
+        assert result.description == "This appears to be a settings page."
         assert result.raw_response == "This appears to be a settings page."

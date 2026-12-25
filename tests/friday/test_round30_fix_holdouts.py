@@ -155,7 +155,8 @@ def test_chrome_profile_compound_selection(text, selection):
     p = _parse(text)
     assert p.intent == "chrome_profile_set", text
     assert p.slots.get("selection") == selection, text
-    assert p.slots.get("trailing_goal"), text
+    assert p.slots.get("trailing_goal") == {
+        "Personal": "open youtube", "College": "check gmail"}[selection], text
 
 
 @pytest.mark.parametrize("text", [
@@ -276,7 +277,7 @@ def test_dheere_and_two_word_device_volume(text, action):
 def test_two_word_device_volume_statement(text):
     assert _plan(text) is None, text
     p = _parse(text)
-    assert p.intent != "operator_task", text
+    assert p.intent == "answer", text
     assert p.consequential is False, text
 
 

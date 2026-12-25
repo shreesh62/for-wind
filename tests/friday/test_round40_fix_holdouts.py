@@ -105,7 +105,7 @@ def test_panel_secret_tilde_refused_no_echo_no_store(
     panel = _panel(tmp_path, monkeypatch)
     out = panel.conversation.handle(
         "wifi key ~ Zq58mx31 yaad rakho")
-    assert out["status"] in ("refused", "clarify"), out
+    assert out["status"] == "refused", out
     assert "Zq58mx31" not in str(out), out
     assert "Zq58mx31" not in str(
         getattr(panel, "memory", "") or "")
@@ -116,7 +116,7 @@ def test_panel_secret_reverse_refused_no_echo(
     panel = _panel(tmp_path, monkeypatch)
     out = panel.conversation.handle(
         "Kd84zx29 hai meri wifi key yaad rakho")
-    assert out["status"] in ("refused", "clarify"), out
+    assert out["status"] == "refused", out
     assert "Kd84zx29" not in str(out), out
 
 
@@ -181,9 +181,8 @@ def test_panel_bandh_question_no_toggle(tmp_path,
     out = panel.conversation.handle(
         "notifications band karna sahi hoga kya "
         "whatsapp ki")
-    assert out["status"] != "confirm", out
-    assert "toggle" not in str(out).lower() or \
-        out["status"] in ("done", "answer"), out
+    assert out["status"] in ("answer", "no_model", "done"), out
+    assert "toggle" not in str(out).lower(), out
 
 
 # -- 4: FileTool credential filenames --------------------------
@@ -268,8 +267,8 @@ def test_daalo_commerce_stays_gated(text):
 def test_capcut_vague_next_ring_clarify(text):
     p = _parse(text)
     assert p.intent == "operator_task", text
-    assert p.needs, text
-    assert p.ambiguous, text
+    assert p.needs == ["referent"], text
+    assert p.ambiguous.startswith("CapCut mein exactly kya karun?"), text
 
 
 @pytest.mark.parametrize("text", [
@@ -280,7 +279,8 @@ def test_capcut_vague_next_ring_clarify(text):
 def test_capcut_concrete_no_vague_clarify(text):
     p = _parse(text)
     assert p.intent == "operator_task", text
-    assert not p.needs, text
+    assert p.needs == [], text
+    assert p.ambiguous == "", text
 
 
 @pytest.mark.parametrize("text", [

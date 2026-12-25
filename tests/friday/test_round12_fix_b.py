@@ -27,8 +27,9 @@ import pytest
 ])
 def test_code_labels_are_secrets(text, value):
     from friday.secrets_text import contains_secret, redact
-    assert contains_secret(text), text
+    assert contains_secret(text) is True, text
     assert value not in redact(text), text
+    assert "[redacted]" in redact(text), text
 
 
 @pytest.mark.parametrize("text,words", [
@@ -43,8 +44,9 @@ def test_code_labels_are_secrets(text, value):
 ])
 def test_phrase_secret_redacts_every_word(text, words):
     from friday.secrets_text import contains_secret, redact
-    assert contains_secret(text), text
+    assert contains_secret(text) is True, text
     out = redact(text)
+    assert out.endswith("[redacted]"), text
     for word in words:
         assert word not in out, text
 
@@ -62,7 +64,7 @@ def test_phrase_secret_redacts_every_word(text, words):
 ])
 def test_secret_neighbours_stay_ordinary(text):
     from friday.secrets_text import contains_secret, redact
-    assert not contains_secret(text), text
+    assert contains_secret(text) is False, text
     assert redact(text) == text, text
 
 
@@ -70,10 +72,10 @@ def test_code_secret_never_queued_or_shown(tmp_path):
     from friday.cloudqueue import LocalQueue, QueueError
     from friday.overlay.privacy import safe_goal, safe_text
     queue = LocalQueue(tmp_path)
-    with pytest.raises(QueueError):
+    with pytest.raises(QueueError, match="secret"):
         queue.enqueue("verification code 208451 bhejo")
-    assert "208451" not in safe_text(
-        "verification code 208451 bhejo")
+    assert safe_text("verification code 208451 bhejo") == \
+        "verification code [redacted] bhejo"
     assert safe_goal("auth code 731904 bank ko batao") == \
         "[redacted secret-bearing task]"
 
@@ -114,7 +116,7 @@ def test_panel_command_never_echoes_stated_secret(
             "/api/panel/command",
             json={"text": "password field kahan hai"})
         assert resp.status_code == 200, resp.text
-        assert not resp.json().get("secret_refused")
+        assert resp.json().get("secret_refused") is not True
 
 
 # -- Bug 5: vision consequential misses + over-gate -------------
@@ -131,7 +133,7 @@ def test_panel_command_never_echoes_stated_secret(
 ])
 def test_vision_consequential_labels(label):
     from friday.human.vision_loop import is_consequential_label
-    assert is_consequential_label(label), label
+    assert is_consequential_label(label) is True, label
 
 
 @pytest.mark.parametrize("label", [
@@ -144,7 +146,7 @@ def test_vision_consequential_labels(label):
 ])
 def test_vision_ordinary_labels_not_consequential(label):
     from friday.human.vision_loop import is_consequential_label
-    assert not is_consequential_label(label), label
+    assert is_consequential_label(label) is False, label
 
 
 # -- Bug 6: OCR + overlay DOB/address ---------------------------
@@ -160,7 +162,7 @@ def test_vision_ordinary_labels_not_consequential(label):
 ])
 def test_ocr_sensitive_dob_and_address(text):
     from friday.human.vision_loop import ocr_row_is_sensitive
-    assert ocr_row_is_sensitive(text), text
+    assert ocr_row_is_sensitive(text) is True, text
 
 
 @pytest.mark.parametrize("text", [
@@ -170,20 +172,21 @@ def test_ocr_sensitive_dob_and_address(text):
 ])
 def test_ocr_ordinary_rows_not_sensitive(text):
     from friday.human.vision_loop import ocr_row_is_sensitive
-    assert not ocr_row_is_sensitive(text), text
+    assert ocr_row_is_sensitive(text) is False, text
 
 
 def test_overlay_masks_dob_and_address_values():
     from friday.overlay.privacy import safe_goal, safe_text
-    assert "14/03/2008" not in safe_text(
-        "date of birth 14/03/2008")
-    assert "2007" not in safe_text("DOB: 2 Feb 2007")
-    out = safe_text("address: 7 Rose Lane Pune")
-    assert "Rose" not in out and "Pune" not in out
-    assert "Rose" not in safe_goal("address 7 Rose Lane, Pune")
+    assert safe_text("date of birth 14/03/2008") == \
+        "date of birth [date]"
+    assert safe_text("DOB: 2 Feb 2007") == "DOB [date]"
+    assert safe_text("address: 7 Rose Lane Pune") == \
+        "address: [address]"
+    assert safe_goal("address 7 Rose Lane, Pune") == \
+        "address [address]"
     # Ordinary place/date labels stay visible.
     assert safe_text("MG Road station") == "MG Road station"
-    assert "14/03/2008" in safe_text("meeting 14/03/2008")
+    assert safe_text("meeting 14/03/2008") == "meeting 14/03/2008"
 
 
 # -- Bug 7: memory favourite supersede + relevance --------------
@@ -331,17 +334,20 @@ def test_scaledown_seed_is_tool_only_everywhere():
     from friday.router.vault import _probe_models
     registry = ProviderRegistry()
     # Registry invariants: no Groq, OpenRouter :free only.
-    assert all(spec.id != "groq" for spec in registry.all())
+    assert [spec.id for spec in registry.all()] == [
+        "nvidia", "gemini", "cloudflare", "openrouter",
+        "sambanova", "local-llamacpp", "local-ollama"]
     spec = registry.get("openrouter")
     assert all(m.id.endswith(":free") for m in spec.models)
     model = spec.model("scaledown/toolcall:free")
     assert model is not None
-    assert model.tools and model.tools_required
+    assert model.tools is True and model.tools_required is True
     assert model.roles == (Role.EXECUTOR,)
     # Plain-chat routes reject it; tool routes accept it.
     assert ModelRouter._capability_reject(
         spec, model, RouteRequest(
-            role=Role.EXECUTOR, needs_tools=False))
+            role=Role.EXECUTOR, needs_tools=False)) == \
+        "tools required: tool-only model, plain chat refused"
     assert ModelRouter._capability_reject(
         spec, model, RouteRequest(
             role=Role.EXECUTOR, needs_tools=True)) == ""
@@ -352,7 +358,7 @@ def test_scaledown_seed_is_tool_only_everywhere():
     # deny filter still rides every OpenRouter request.
     adapter = OpenAIAdapter(
         spec, spec.base_url, transport=lambda *a: None)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="tool"):
         adapter.build_chat_payload(
             model.id, [{"role": "user", "content": "hi"}])
     payload = adapter.build_chat_payload(
@@ -361,5 +367,9 @@ def test_scaledown_seed_is_tool_only_everywhere():
                 "function": {"name": "ping",
                              "parameters": {"type": "object",
                                             "properties": {}}}}])
-    assert payload["tools"]
+    assert payload["tools"] == [{
+        "type": "function",
+        "function": {"name": "ping",
+                     "parameters": {"type": "object",
+                                    "properties": {}}}}]
     assert payload["provider"] == {"data_collection": "deny"}

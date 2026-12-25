@@ -19,13 +19,9 @@ from friday.human.surfaces import DesktopSurface
 from friday.human.vision_loop import (
     Candidate, Expectation, FrameCapture, VisionClosedLoop,
     _rect, crop_region, kind_of, ocr_row_is_sensitive)
-from friday.motor.capcut import CapCutCommand, validate_command
-from friday.motor.drawing import star_stroke, text_strokes
 from friday.motor.executor import MotorExecutor, RecordingBackend
-from friday.motor.paths import arc_points, chaikin_smooth, dedupe, plan_samples, profile_value, simplify_polyline
 from friday.motor.plan import (
     MotorPlan, MotorRefusal, MotorStep, Stroke)
-from friday.motor.primitives import slider_plan
 from friday.overlay.cursor import OverlaySettings, VirtualCursor
 from friday.overlay.geometry import Rect
 from friday.overlay.progress import ProgressTracker
@@ -197,7 +193,7 @@ def test_vision_rect_kind_and_secret_shapes():
     assert _rect("1234") is None
     assert _rect((0, 0, 0.5, 10)) is None
     assert crop_region((0, 0, 800, 600), (10, 10, 20, 20),
-                       pad=float("nan")) is not None
+                       pad=float("nan")) == (0, 0, 180, 110)
     assert kind_of("Song (Episode)") == "episode"
     assert kind_of("Episode: The Talk") == "episode"
     assert ocr_row_is_sensitive("483-920")
@@ -281,9 +277,10 @@ def test_progress_bounds_restore_and_approval():
     tracker.step_started("t", -1)
     assert tracker.get("t")["current_step"] is None
     tracker.approval_decided("t", approved=False)
-    assert tracker.get("t")["state"] != "denied"
+    assert tracker.get("t")["state"] == "running"
     tracker.note("t", "done?", state="done")
-    assert tracker.get("t")["state"] != "done"
+    assert tracker.get("t")["state"] == "running"
+    assert tracker.get("t")["detail"] == "done?"
     restored = ProgressTracker(clock=lambda: 200.0)
     assert restored.restore_state({"tasks": [
         {"id": "z", "state": "paused", "created_at": "bad",

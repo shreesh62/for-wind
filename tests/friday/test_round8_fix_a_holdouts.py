@@ -96,9 +96,10 @@ def test_draft_no_send_is_draft_lane():
     parsed = p("draft email likho boss ko, bhejo mat")
     assert parsed.intent == "answer"
     assert parsed.slots.get("answer_intent") == "draft"
-    assert parsed.slots.get("constraints")
+    assert parsed.slots["constraints"] == ["bhejo mat"]
     assert not parsed.consequential
     parsed2 = p("boss ko email draft karo, send mat karna")
+    assert parsed2.slots["constraints"] == ["send mat karna"]
     assert parsed2.slots.get("answer_intent") == "draft"
     assert not parsed2.consequential
 
@@ -124,27 +125,27 @@ def test_weekly_hinglish_recurrence(text, weekday):
 def test_parso_goal_is_not_a_postposition():
     parsed = p("parso shaam ko yaad dilana")
     assert parsed.intent == "schedule_create"
-    assert parsed.slots["goal"] not in ("ko", "shaam", "shaam ko")
-    assert "goal" in parsed.needs
-    assert parsed.slots.get("toggle") != "browser"
+    assert parsed.slots["goal"] == ""
+    assert parsed.needs == ["when", "goal"]
+    assert parsed.slots["toggle"] == "proactive_scheduled"
     parsed2 = p("parso shaam 5 baje dentist yaad dilana")
     assert parsed2.slots["goal"] == "dentist"
     assert parsed2.slots["when"]["kind"] == "once"
     assert not parsed2.needs
 
 
-@pytest.mark.parametrize("text", [
-    "kal subah chhe baje utha dena",
-    "mala udya sakali sahaa vajta uthav",
-    "मला उद्या सकाळी सहा वाजता उठव",
-    "roz subah saat baje uthana",
-    "tomorrow at six in the morning wake me up",
+@pytest.mark.parametrize("text,kind", [
+    ("kal subah chhe baje utha dena", "once"),
+    ("mala udya sakali sahaa vajta uthav", "once"),
+    ("मला उद्या सकाळी सहा वाजता उठव", "once"),
+    ("roz subah saat baje uthana", "daily"),
+    ("tomorrow at six in the morning wake me up", "once"),
 ])
-def test_word_number_wake_schedules(text):
+def test_word_number_wake_schedules(text, kind):
     parsed = p(text)
     assert parsed.intent == "schedule_create", parsed.to_dict()
-    assert parsed.slots["when"]["kind"] in ("once", "daily")
-    assert parsed.slots["goal"]
+    assert parsed.slots["when"]["kind"] == kind
+    assert parsed.slots["goal"] == "wake up"
     assert not parsed.needs, parsed.to_dict()
 
 
@@ -164,7 +165,7 @@ def test_ek_hafte_baad_is_a_week_later():
     assert dt.day == 5 and dt.hour == 9  # 22 Dec + 14d = 5 Jan
     parsed = p("ek hafte baad passport renew yaad dilana")
     assert parsed.slots["when"]["kind"] == "once"
-    assert "passport" in parsed.slots["goal"]
+    assert parsed.slots["goal"] == "passport renew"
 
 
 def test_29_february_rolls_to_leap_year_and_asks_time():
@@ -196,7 +197,7 @@ def test_duplicate_jobs_normalised_and_run_once(tmp_path):
     b = sched.create(Job(goal="remind  me.", kind="once",
                          run_at=NOW - 10, toggle="browser"))
     assert b.id == a.id
-    assert getattr(b, "duplicate", False)
+    assert b.duplicate is True
     assert len(sched.list()) == 1
     # Legacy duplicates already in the DB still fire only once.
     sched._conn.execute(
@@ -210,8 +211,8 @@ def test_duplicate_jobs_normalised_and_run_once(tmp_path):
     sched._conn.commit()
     results = sched.run_due(now=NOW)
     assert len(runs) == 1, results
-    assert any(r["status"] == "duplicate_skipped"
-               for r in results)
+    assert sorted(r["status"] for r in results) == [
+        "done", "duplicate_skipped"]
 
 
 # ------------------------------------------------ media gaps
@@ -267,18 +268,21 @@ def test_pause_compound_keeps_pause_drops_resume():
 
 
 # ------------------------------------------------ desktop phrasing gaps
-@pytest.mark.parametrize("text", [
-    "😀 chrome kholo",
-    "chrome\u200bkholo",
-    "chrome khol doge kya",
-    "kya chrome khol doge",
-    "notepad khol dijiye",
-    "🔥🔥 spotify kholo please",
+@pytest.mark.parametrize("text,app", [
+    ("😀 chrome kholo", "chrome"),
+    ("chrome\u200bkholo", "chrome"),
+    ("chrome khol doge kya", "chrome"),
+    ("kya chrome khol doge", "chrome"),
+    ("notepad khol dijiye", "notepad"),
+    ("🔥🔥 spotify kholo please", "spotify"),
 ])
-def test_emoji_zwsp_polite_open(text):
+def test_emoji_zwsp_polite_open(text, app):
     plan = match_desktop_command(text)
     assert plan is not None, text
     assert plan.routine == "open_app"
+    assert plan.args == {"app": app}
+    assert [(st.action, st.target) for st in plan.steps] == [
+        ("open", app)]
     assert p(text).intent == "operator_task", p(text).to_dict()
 
 

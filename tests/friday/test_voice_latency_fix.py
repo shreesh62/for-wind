@@ -59,8 +59,11 @@ def test_manifest_quantized_pinned_hash_consent():
     for mid in ("whisper_cpp_base_q5_1", "whisper_cpp_small_q5_1",
                 "whisper_cpp_large_v3_turbo_q5_0"):
         m = by_id[mid]
-        assert m.hash_verified and m.pinned and m.sha256
-        assert m.licence == "MIT" and m.tier
+        assert m.hash_verified is True and m.pinned is True
+        assert len(m.sha256) == 64
+        assert all(c in "0123456789abcdef" for c in m.sha256)
+        assert m.licence == "MIT"
+        assert m.tier in ("base-q5_1", "small-q5_1", "large-v3-turbo-q5_0")
     defaults = [m.id for m in default_download_specs(
         {"cpus": 8, "ram_gb": 15.3})]
     assert "whisper_cpp_base_q5_1" in defaults
@@ -119,13 +122,14 @@ def test_silence_never_reaches_decoder(tmp_path):
     assert stt.transcribe(pcm(0.1)) == ""          # too short
     assert stt.transcribe(pcm(1.0, amp=50)) == ""  # near-silence
     assert called == []
-    assert stt.transcribe(SPEECH, language="hi") == "you" or True
-    assert called  # real energy does decode
+    assert stt.transcribe(SPEECH, language="hi") == "you"
+    assert len(called) == 1  # real energy does decode, exactly once
+    assert called[0][called[0].index("-l") + 1] == "hi"
 
 
 def test_hallucination_gate_low_energy_only():
     quiet = pcm(1.0, amp=500)
-    assert not is_silence(quiet)
+    assert is_silence(quiet) is False
     assert clean_transcript("you", quiet) == ""
     assert clean_transcript("Thank you for watching.", quiet) == ""
     assert clean_transcript("[BLANK_AUDIO]", quiet) == ""
@@ -176,9 +180,9 @@ def test_silero_odd_lengths_and_empty():
     sess = FakeSession()
     vad = SileroVAD(session=sess)
     assert vad.probability(b"") == 0.0
-    assert vad.probability(pcm(0.1)) > 0.5       # multi-window
-    assert all(s == (1, 576) for s in sess.shapes)
-    assert vad.probability(pcm(0.01)) > 0.5      # padded tail
+    assert vad.probability(pcm(0.1)) == pytest.approx(0.9)  # multi-window
+    assert sess.shapes and all(s == (1, 576) for s in sess.shapes)
+    assert vad.probability(pcm(0.01)) == pytest.approx(0.9)  # padded tail
 
 
 # -- endpointing ---------------------------------------------------------

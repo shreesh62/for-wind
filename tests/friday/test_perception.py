@@ -1,9 +1,9 @@
 """Tests for friday.perception — screen, OCR, desktop, and browser adapters."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 import pytest
 
-from friday.perception.types import BoundingBox, UIElement, BrowserElement, WindowInfo, PerceptionSource
+from friday.perception.types import WindowInfo
 from friday.perception.screen import ScreenCapture, Screenshot, MSS_AVAILABLE
 from friday.perception.ocr import OCREngine, TESSERACT_AVAILABLE
 from friday.perception.desktop import DesktopPerception
@@ -108,8 +108,7 @@ class TestDesktopPerception:
         assert perception.available is False
         # get_active_window may return data via pyautogui fallback
         window = perception.get_active_window()
-        if window is not None:
-            assert isinstance(window, WindowInfo)
+        assert window is None
         assert perception.get_ui_elements() == []
 
     def test_get_active_window_from_cache(self):
@@ -167,6 +166,7 @@ class TestDesktopPerception:
         pos = perception.get_cursor_position()
         assert isinstance(pos, tuple)
         assert len(pos) == 2
+        assert all(isinstance(v, int) for v in pos)
 
 
 class TestBrowserPerception:

@@ -24,7 +24,7 @@ from friday.human.vision_loop import (
 from friday.windows.audio import MediaState
 from tests.friday.test_overlay14_general_holdouts import (
     FakeAudio, FakeDesktop, FakeElement, FakeWindow, Rect,
-    make_surface, plays, search_box)
+    plays, search_box)
 
 WIN = (0, 0, 1400, 900)
 ROW = (300, 200, 600, 48)
@@ -140,12 +140,13 @@ def test_same_title_other_kind_duplicate_consults_vision(trap_kind):
     trap = cand(f"Copper Lane The Bells {trap_kind.title()}")
     d = vl.verify_before(expect(), [cand(), trap],
                          foreground=True, occluded=False)
-    # Duplicate label shapes are not identical labels here; the
-    # trap row shares the title but the exact track row is
-    # unique+highlighted, so either fast path or a vision
-    # refusal is honest -- a blind proceed past a vision
-    # mismatch is not.
-    assert d.ok or vision.calls
+    # The exact track row is unique+highlighted and the trap
+    # row's label/kind both differ, so structure is conclusive:
+    # proceed with zero vision calls.  (The old `d.ok or
+    # vision.calls` passed even if vision had been consulted
+    # and had refused.)
+    assert d.verdict == "proceed" and d.ok
+    assert vision.calls == [] and d.vision_calls == 0
 
 
 def test_same_label_two_kinds_vision_decides_refuse():
@@ -242,7 +243,7 @@ def test_truncated_label_consults_vision():
 def test_truncated_scan_without_highlight_consults():
     vision = FakeVision(verdict())
     vl = loop(vision=vision)
-    d = vl.verify_before(
+    vl.verify_before(
         expect(), [cand(highlighted=False)], foreground=True,
         truncated=True)
     assert vision.calls
@@ -733,16 +734,15 @@ def test_integration_dialog_duplicate_buttons_vision_gate():
 
     cand = {"buttons": {"close": btn_a, "close2": btn_b},
             "texts": ["Something happened"], "title": "App"}
-    # Duplicate labels under different keys: candidate labels
-    # differ, so make both keys the same label shape the gate
-    # sees by using identical names in buttons dict values.
-    cand["buttons"] = {"close": btn_a}
     gone, tried = surface._activate_dialog_button(
         cand, Decision(), snapshot=None, goal="",
         purpose="test")
-    # Unique button: conclusive, clicked, dialog-gone check is
-    # structured; vision not needed for the click itself.
-    assert clicked == ["a"]
+    # Two identical Close buttons under different dict keys are
+    # ambiguous identity: the gate must consult vision, and a
+    # vision mismatch must refuse -- never click the first.
+    assert vision.calls
+    assert clicked == []
+    assert gone is False and tried == []
 
 
 def test_router_adapter_actually_sends_image():

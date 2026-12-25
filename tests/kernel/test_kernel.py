@@ -1,6 +1,5 @@
 """M1 tests — CognitiveKernel: A1 continuous run, A3 replay, A6, A7, A8."""
 
-import time
 
 from hypothesis import given, settings, strategies as st
 

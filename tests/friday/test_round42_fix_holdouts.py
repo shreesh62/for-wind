@@ -107,7 +107,8 @@ def test_panel_plain_reverse_refused_no_echo_no_store(
     panel = _panel(tmp_path, monkeypatch)
     out = panel.conversation.handle(
         "moonlight hai mera password yaad rakho")
-    assert out["status"] in ("refused", "clarify"), out
+    assert out["status"] == "refused", out
+    assert out["intent"] == "secret_refused", out
     assert "moonlight" not in str(out), out
     assert "moonlight" not in str(
         getattr(panel, "memory", "") or "")
@@ -118,7 +119,8 @@ def test_panel_key_separator_refused_no_echo(
     panel = _panel(tmp_path, monkeypatch)
     out = panel.conversation.handle(
         "wifi key < Zq58mx31 yaad rakho")
-    assert out["status"] in ("refused", "clarify"), out
+    assert out["status"] == "refused", out
+    assert out["intent"] == "secret_refused", out
     assert "Zq58mx31" not in str(out), out
 
 

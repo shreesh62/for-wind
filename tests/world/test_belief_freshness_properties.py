@@ -324,8 +324,15 @@ def test_property_13_minimal_construction_defaults(description, confidence, sour
     assert belief.refresh_policy == RefreshPolicy.ON_STALE
     assert belief.refresh_cost == 0.0
     assert belief.high_impact is False
-    assert isinstance(belief.provenance, BeliefProvenance)
-    assert belief.provenance.verification_status == VerificationStatus.UNVERIFIED
+    assert belief.provenance == BeliefProvenance(
+        supporting_observations=[],
+        contradicting_observations=[],
+        derivation_chain=[],
+        verification_status=VerificationStatus.UNVERIFIED)
+    assert belief.supporting_evidence == []
+    assert belief.contradicting_evidence == []
+    assert belief.dependencies == []
+    assert belief.expires_at is None
 
 
 # --------------------------------------------------------------------------- #

@@ -4,7 +4,6 @@ Each test pins a defect found by the endpoint-matrix / fresh-boot
 / setup-simulation probes, not a mock-only assertion.
 """
 import importlib.util
-import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -118,14 +117,25 @@ def test_build_installer_validates_shell_not_legacy(tmp_path,
     assert not any("desktop_tauri" in k
                    for k in build.REQUIRED_PINS)
     src = (ROOT / "scripts/build_installer.py").read_text(encoding="utf-8")
-    assert '"npm", "--prefix", "shell"' in src
+    # npm resolves via tools[] (npm.cmd on Windows).
+    assert 'tools["npm"], "--prefix", "shell"' in src
     assert "desktop_tauri run" not in src
 
 
 def test_requirements_windows_only_markers():
-    for rel in ("requirements.txt", "requirements-312.txt"):
-        for line in (ROOT / rel).read_text(encoding="utf-8").splitlines():
-            if line.startswith(("pywinauto==", "uiautomation==",
-                                "pygetwindow==")):
-                assert 'platform_system == "Windows"' in line, \
-                    (rel, line)
+    # Each Windows-only pin must be present in the canonical
+    # file AND carry the marker; checking only lines that
+    # happen to start with the pin would pass if a pin were
+    # deleted outright.
+    lines = (ROOT / "requirements.txt").read_text(
+        encoding="utf-8").splitlines()
+    for pin in ("pywinauto==", "uiautomation==", "pygetwindow=="):
+        matching = [line for line in lines
+                    if line.startswith(pin)]
+        assert len(matching) == 1, pin
+        assert 'platform_system == "Windows"' in matching[0], \
+            matching[0]
+    # requirements-312.txt is a deprecated alias forwarding to
+    # the canonical set, not a second pin list.
+    assert "-r requirements.txt" in (ROOT / "requirements-312.txt")\
+        .read_text(encoding="utf-8")

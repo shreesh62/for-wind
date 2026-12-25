@@ -1,8 +1,7 @@
 """Tests for friday.verification — verifier and evidence collection."""
 
-import pytest
 
-from friday.actions.result import ActionEvidence, ActionResult, ActionStatus
+from friday.actions.result import ActionResult, ActionStatus
 from friday.perception.types import BoundingBox, BrowserElement, UIElement, WindowInfo
 from friday.perception.world_state import WorldState, WorldStateBuilder
 from friday.verification.evidence import collect_evidence
@@ -56,7 +55,7 @@ class TestCollectEvidence:
         evidence = collect_evidence(state, state)
 
         # Same state, same hash => technically no change
-        assert evidence.before_hash == evidence.after_hash
+        assert evidence.before_hash == evidence.after_hash != ""
         assert evidence.state_changed is False
 
     def test_url_changed(self):
@@ -82,8 +81,7 @@ class TestCollectEvidence:
         after = _make_state(ui_texts=["OK", "Success message"], screenshot_hash="c2")
         evidence = collect_evidence(before, after)
 
-        assert evidence.text_appeared is not None
-        assert "Success" in evidence.text_appeared
+        assert evidence.text_appeared == "Success message"
 
     def test_text_disappeared(self):
         """Text disappearing is detected."""
@@ -91,8 +89,7 @@ class TestCollectEvidence:
         after = _make_state(ui_texts=[], screenshot_hash="d2")
         evidence = collect_evidence(before, after)
 
-        assert evidence.text_disappeared is not None
-        assert "Error" in evidence.text_disappeared
+        assert evidence.text_disappeared == "Error: Connection failed"
 
     def test_element_appeared(self):
         """New element appearing is detected."""
@@ -100,7 +97,8 @@ class TestCollectEvidence:
         after = _make_state(ui_texts=["Input", "Submit Form"], screenshot_hash="e2")
         evidence = collect_evidence(before, after)
 
-        assert evidence.element_appeared is not None
+        assert evidence.element_appeared == "submit form"
+        assert evidence.text_appeared == "Submit Form"
 
 
 class TestActionVerifier:
@@ -117,7 +115,7 @@ class TestActionVerifier:
         result = self.verifier.verify("click", "Next button", before, after)
 
         assert result.verdict == VerificationVerdict.VERIFIED
-        assert result.confidence > 0.7
+        assert result.confidence == 0.85
 
     def test_click_unverified_on_no_change(self):
         """Click is unverified when nothing changes."""
@@ -126,7 +124,8 @@ class TestActionVerifier:
         result = self.verifier.verify("click", "button", state, state)
 
         assert result.verdict == VerificationVerdict.UNVERIFIED
-        assert "retry_click" in result.repair_hints
+        assert result.repair_hints == [
+            "retry_click", "check_element_exists", "scroll_to_element"]
 
     def test_navigate_verified_on_url_match(self):
         """Navigation is verified when URL changes to target."""
@@ -140,7 +139,7 @@ class TestActionVerifier:
         )
 
         assert result.verdict == VerificationVerdict.VERIFIED
-        assert result.confidence >= 0.9
+        assert result.confidence == 0.95
 
     def test_navigate_unverified_no_url_change(self):
         """Navigation is unverified when URL doesn't change."""
@@ -149,7 +148,8 @@ class TestActionVerifier:
         result = self.verifier.verify("navigate", "gmail.com", state, state)
 
         assert result.verdict == VerificationVerdict.UNVERIFIED
-        assert "retry_navigation" in result.repair_hints
+        assert result.repair_hints == [
+            "check_browser_open", "retry_navigation", "wait_for_load"]
 
     def test_type_verified_with_text_present(self):
         """Typing is verified when typed text appears in state."""
@@ -163,7 +163,7 @@ class TestActionVerifier:
         )
 
         assert result.verdict == VerificationVerdict.VERIFIED
-        assert result.confidence >= 0.8
+        assert result.confidence == 0.9
 
     def test_type_unverified_no_change(self):
         """Typing is unverified when nothing changes."""
@@ -172,7 +172,8 @@ class TestActionVerifier:
         result = self.verifier.verify("type", "input", state, state)
 
         assert result.verdict == VerificationVerdict.UNVERIFIED
-        assert "retype" in result.repair_hints
+        assert result.repair_hints == [
+            "check_focus", "click_input_first", "retype"]
 
     def test_scroll_verified_on_content_change(self):
         """Scroll is verified when screen content changes."""
@@ -182,6 +183,7 @@ class TestActionVerifier:
         result = self.verifier.verify("scroll", "down", before, after)
 
         assert result.verdict == VerificationVerdict.VERIFIED
+        assert result.confidence == 0.7
 
     def test_scroll_with_target_text_appearing(self):
         """Scroll is verified when target text becomes visible."""
@@ -191,7 +193,7 @@ class TestActionVerifier:
         result = self.verifier.verify("scroll", "Footer", before, after)
 
         assert result.verdict == VerificationVerdict.VERIFIED
-        assert result.confidence >= 0.7
+        assert result.confidence == 0.7
 
     def test_focus_verified_on_window_change(self):
         """Focus is verified when window changes to target."""
@@ -201,7 +203,7 @@ class TestActionVerifier:
         result = self.verifier.verify("focus", "Notepad", before, after)
 
         assert result.verdict == VerificationVerdict.VERIFIED
-        assert result.confidence >= 0.9
+        assert result.confidence == 0.95
 
     def test_dismiss_verified_when_dialog_gone(self):
         """Dismiss is verified when error dialog disappears."""
@@ -214,6 +216,7 @@ class TestActionVerifier:
         result = self.verifier.verify("dismiss_dialog", "error", before, after)
 
         assert result.verdict == VerificationVerdict.VERIFIED
+        assert result.confidence == 0.85
 
     def test_login_verified_when_login_screen_gone(self):
         """Login is verified when login keywords disappear."""
@@ -231,7 +234,7 @@ class TestActionVerifier:
         result = self.verifier.verify("login", "google", before, after)
 
         assert result.verdict == VerificationVerdict.VERIFIED
-        assert result.confidence >= 0.8
+        assert result.confidence == 0.9
 
     def test_login_failed_with_error(self):
         """Login fails when error appears after attempt."""
@@ -249,7 +252,8 @@ class TestActionVerifier:
         result = self.verifier.verify("login", "example", before, after)
 
         assert result.verdict == VerificationVerdict.FAILED
-        assert "check_credentials" in result.repair_hints
+        assert result.repair_hints == [
+            "check_credentials", "retry_login", "handle_captcha"]
 
     def test_generic_verification_with_evidence(self):
         """Unknown action types use generic hash-based verification."""
@@ -286,4 +290,5 @@ class TestActionVerifier:
 
         # Should be downgraded since verification found no evidence
         assert upgraded.status == ActionStatus.NEEDS_REPAIR
-        assert "retry_click" in upgraded.repair_hints
+        assert upgraded.repair_hints == [
+            "retry_click", "check_element_exists", "scroll_to_element"]

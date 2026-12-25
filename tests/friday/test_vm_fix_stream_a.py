@@ -104,7 +104,7 @@ def test_gui_lock_cancelled_waiter_does_not_leak(tmp_path):
         async with runtime._gui_lock:
             assert runtime._gui_lock.locked
     asyncio.run(scenario())
-    assert not runtime._gui_lock.locked
+    assert runtime._gui_lock.locked is False
 
 
 # ------------------------------------------- cursor anchored to window
@@ -174,16 +174,22 @@ def test_write_file_cursor_anchored_to_editor_not_screen_centre():
         "write my shopping list", "files",
         [RoutineStep("write_file", r"D:\lists\shopping-list.txt",
                      text="milk\neggs", expect="shopping-list.txt")])
-    assert result.ok, result.detail
+    assert result.ok is True
+    assert result.detail == ""
     visible = [i for i in _intents(tracker) if i["visible"]]
-    assert visible, _intents(tracker)
-    # Editor centre (1630, 470), never the fake 960,540 centre.
-    assert all(i["target"] != {"x": 960.0, "y": 540.0}
-               for i in visible)
-    assert any(i["phase"] == "type" and
-               i["target"] == {"x": 1630.0, "y": 470.0}
-               for i in visible)
-    assert visible[-1]["phase"] == "success"
+    # Docked status first, then editor centre (1630, 470),
+    # never the fake 960,540 centre.
+    assert [(i["phase"], i["label"], i["target"], i["delivery"])
+            for i in visible] == [
+        ("type", "Writing shopping-list.txt",
+         {"x": 1872.0, "y": 992.0}, "none"),
+        ("type", "Writing shopping-list.txt",
+         {"x": 1630.0, "y": 470.0}, "foreground"),
+        ("success", "Done", {"x": 1630.0, "y": 470.0},
+         "foreground")]
+    assert visible[0]["reason"] == (
+        "editor window not visible yet; status docked on "
+        "progress card, not pointing at a document")
     task = tracker.get(result.task_id)
     assert task["state"] == "done"
     assert task["steps_done"] == task["steps_total"] == 1
@@ -198,13 +204,14 @@ def test_close_reopen_cursor_phases_observable():
         [RoutineStep("close_reopen_file",
                      r"D:\lists\shopping-list.txt",
                      expect="shopping-list.txt")])
-    assert result.ok, result.detail
+    assert result.ok is True
+    assert result.detail == ""
     visible = [i for i in _intents(tracker) if i["visible"]]
-    phases = [i["phase"] for i in visible]
-    assert "click" in phases and phases[-1] == "success"
-    assert all(i["target"] == {"x": 1630.0, "y": 470.0}
-               for i in visible)
-    assert all(i["label"] for i in visible)
+    assert [(i["phase"], i["label"], i["target"])
+            for i in visible] == [
+        ("click", "Reopening shopping-list.txt",
+         {"x": 1630.0, "y": 470.0}),
+        ("success", "Done", {"x": 1630.0, "y": 470.0})]
     task = tracker.get(result.task_id)
     assert task["state"] == "done"
     assert task["steps_done"] == task["steps_total"] == 1
@@ -222,15 +229,20 @@ def test_file_step_without_any_window_is_honest_not_fake():
         "write note", "files",
         [RoutineStep("write_file", r"D:\lists\shopping-list.txt",
                      text="milk", expect="shopping-list.txt")])
-    assert result.ok, result.detail
+    assert result.ok is True
     intents = _intents(tracker)
-    # No fabricated centre journey; the type phase is still
-    # emitted with the honest reason.
-    assert not any(i["visible"] and
-                   i["target"] == {"x": 960.0, "y": 540.0}
-                   for i in intents)
-    assert any(i["phase"] == "type" and not i["visible"] and
-               i["reason"] for i in intents)
+    # No fabricated centre journey; docked status + an invisible
+    # type phase with the honest reason, exact sequence.
+    assert [(i["visible"], i["phase"], i["target"], i["reason"])
+            for i in intents] == [
+        (True, "type", {"x": 1872.0, "y": 992.0},
+         "editor window not visible yet; status docked on "
+         "progress card, not pointing at a document"),
+        (False, "type", None,
+         "resulting window rect unknown; progress only"),
+        (True, "success", {"x": 1872.0, "y": 992.0},
+         "editor window not visible; status docked on progress "
+         "card, not pointing at a document")]
 
 
 def test_desktop_surface_window_rect_lookups():
@@ -271,7 +283,7 @@ def test_operator_card_terminal_on_failure_and_kill():
         "write note", "files",
         [RoutineStep("write_file", r"D:\x\note.txt", text="hi",
                      expect="note.txt")])
-    assert not result.ok
+    assert result.ok is False
     card = tracker.get(result.task_id)
     assert card["state"] == "error"
     assert card["steps_done"] == 0
@@ -302,7 +314,7 @@ def test_cancel_of_queued_or_waiting_task_is_terminal():
             tracker.waiting_approval(tid, detail="needs you")
         elif park == "blocked":
             tracker.blocked(tid, detail="which one?")
-        assert tracker.request_cancel(tid)
+        assert tracker.request_cancel(tid) is True
         card = tracker.get(tid)
         assert card["state"] == "killed", park
         assert card["finished_at"] is not None
@@ -310,7 +322,7 @@ def test_cancel_of_queued_or_waiting_task_is_terminal():
     tracker = ProgressTracker()
     tid = tracker.create_task("running job")
     tracker.task_started(tid)
-    assert tracker.request_cancel(tid)
+    assert tracker.request_cancel(tid) is True
     assert tracker.get(tid)["state"] == "cancelling"
 
 
@@ -324,7 +336,7 @@ def test_terminal_card_counts_final_after_fast_routine():
          RoutineStep("close_reopen_file",
                      r"D:\lists\shopping-list.txt",
                      expect="shopping-list.txt")])
-    assert result.ok, result.detail
+    assert result.ok is True
     card = tracker.get(result.task_id)
     assert card["state"] == "done"
     assert card["steps_done"] == card["steps_total"] == 2
@@ -404,10 +416,10 @@ def test_harness_polls_until_operator_task_terminal():
     harness.shot = lambda name: None
     res = harness.submit("T99", "write note", timeout=30,
                          settle_s=0)
-    assert res.poll_count >= 4, res.poll_count
-    assert res.final_states.get("task-42") == "done"
-    assert res.cursor_seen
-    assert "type" in res.cursor_phases
+    assert res.poll_count == 5
+    assert res.final_states == {"task-42": "done"}
+    assert res.cursor_seen is True
+    assert res.cursor_phases == ["type"]
     assert res.progress_ids == ["task-42"]
 
 

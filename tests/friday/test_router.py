@@ -1,14 +1,11 @@
 """Tests for friday.router — request classification and routing."""
 
-import pytest
-
 from friday.router.classifier import (
-    ClassificationResult,
     ComplexityLevel,
     RequestClassifier,
     RequestMode,
 )
-from friday.router.request_router import RequestRouter, RouteResult
+from friday.router.request_router import RequestRouter
 
 
 class TestRequestClassifier:
@@ -119,24 +116,24 @@ class TestRequestClassifier:
     def test_friday_wake_word_forces_agent(self):
         result = self.classifier.classify("send Om the report", wake_word="friday")
         assert result.mode == RequestMode.FRIDAY
-        assert result.confidence >= 0.9
+        assert result.confidence == 0.95
         assert result.wake_word_override == "friday"
 
     def test_jarvis_wake_word_forces_assistant(self):
         result = self.classifier.classify("open chrome", wake_word="jarvis")
         assert result.mode == RequestMode.JARVIS
-        assert result.confidence >= 0.9
+        assert result.confidence == 0.95
         assert result.wake_word_override == "jarvis"
 
     # --- Confidence ---
 
     def test_high_confidence_on_clear_question(self):
         result = self.classifier.classify("What time is it?")
-        assert result.confidence >= 0.8
+        assert result.confidence == 0.85
 
     def test_high_confidence_on_clear_action(self):
         result = self.classifier.classify("Open Chrome")
-        assert result.confidence >= 0.8
+        assert result.confidence == 0.85
 
     # --- Edge Cases ---
 
@@ -166,7 +163,8 @@ class TestRequestRouter:
         assert result.mode == RequestMode.JARVIS
         assert result.is_conversation is True
         assert jarvis_called[0] is True
-        assert "programming" in result.response
+        assert result.response == \
+            "Python is a programming language."
 
     def test_routes_action_to_friday(self):
         """Actions go to FRIDAY handler."""

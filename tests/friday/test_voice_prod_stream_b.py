@@ -8,7 +8,6 @@ crashing build, speaker generation race, mic opened with partial
 components, interrupt spam while speaker drains.
 Barge-in hard stop is preserved throughout.
 """
-import math
 import struct
 import threading
 import time
@@ -169,17 +168,17 @@ def test_continuous_speech_hard_cap_and_silence_no_command():
 def test_hindi_echo_detected_and_echo_expires():
     pipe = make_pipe()
     pipe._note_spoken("ठाणे में समय छह बजकर तीस मिनट है")
-    assert pipe.is_echo_transcript("ठाणे में समय छह बजकर तीस मिनट है")
+    assert pipe.is_echo_transcript("ठाणे में समय छह बजकर तीस मिनट है") is True
     pipe._last_spoken_at = time.monotonic() - 3600
-    assert not pipe.is_echo_transcript(
-        "ठाणे में समय छह बजकर तीस मिनट है")
+    assert pipe.is_echo_transcript(
+        "ठाणे में समय छह बजकर तीस मिनट है") is False
 
 
 def test_echo_simulation_no_self_command_and_barge_latch():
     commands = []
     interrupts = []
     pipe = make_pipe(on_command=lambda t: commands.append(t))
-    assert pipe.speak("It is six in Thane friend.")
+    assert pipe.speak("It is six in Thane friend.") is True
     pipe.speaker_busy = lambda: True  # own TTS through speakers
     pipe.on_interrupt = lambda: interrupts.append(1)
     for _ in range(200):  # loud echo frames, prob 1.0
@@ -198,7 +197,7 @@ def test_echo_simulation_no_self_command_and_barge_latch():
 
 def test_cooldown_then_wake_works():
     pipe = make_pipe()
-    assert pipe.speak("Hello friend, it is evening.")
+    assert pipe.speak("Hello friend, it is evening.") is True
     hits = pipe.wake.hits
     for _ in range(COOLDOWN_FRAMES):
         pipe.feed_frame(FRAME)
@@ -211,9 +210,10 @@ def test_cooldown_then_wake_works():
 # -- spoken caps ------------------------------------------------------
 def test_speak_total_char_cap_hard():
     pipe = make_pipe()
-    assert pipe.speak(" ".join(["word " * 100 + "."] * 3))
-    assert sum(len(t) for t in pipe.tts.texts) <= 600
-    assert len(pipe.tts.texts) <= 6
+    assert pipe.speak(
+        " ".join(["word " * 100 + "."] * 3)) is True
+    assert [len(t) for t in pipe.tts.texts] == [501, 94, 4]
+    assert sum(len(t) for t in pipe.tts.texts) == 599
 
 
 def test_speak_stream_stops_consuming_after_cap():
@@ -224,10 +224,10 @@ def test_speak_stream_stops_consuming_after_cap():
             consumed[0] += 1
             yield f"Sentence {i} is here. "
     pipe = make_pipe()
-    assert pipe.speak_stream(gen())
-    assert len(pipe.tts.texts) <= 6
-    assert sum(len(t) for t in pipe.tts.texts) <= 600
-    assert consumed[0] < 20  # not drained forever
+    assert pipe.speak_stream(gen()) is True
+    assert pipe.tts.texts == [
+        f"Sentence {i} is here." for i in range(6)]
+    assert consumed[0] == 7  # not drained forever
 
 
 def test_speaker_cap_and_stream_count_accepted_only():
@@ -236,7 +236,10 @@ def test_speaker_cap_and_stream_count_accepted_only():
         synthesize=lambda x: x,
         play=lambda a, s: gate.wait(2))
     accepted = [speaker.say(b"x" * 10) for _ in range(30)]
-    assert sum(accepted) <= InterruptibleSpeaker.MAX_PENDING
+    assert InterruptibleSpeaker.MAX_PENDING == 8
+    assert sum(1 for a in accepted if a is True) == 8
+    assert accepted[:8] == [True] * 8
+    assert accepted[8:] == [False] * 22
     speaker.interrupt()
     gate.set()
     speaker.shutdown()
@@ -256,7 +259,7 @@ def test_speaker_interrupted_item_never_plays():
     time.sleep(0.05)
     speaker.interrupt()
     gate.set()
-    assert speaker.wait_idle(2)
+    assert speaker.wait_idle(2) is True
     assert played == []
     speaker.shutdown()
 
@@ -270,25 +273,24 @@ def test_resample_antialias_pitch_duration():
                       dtype=np.int16).astype(float)
     assert len(y) == 16000
     rms_ratio = np.sqrt((y ** 2).mean()) / (0.8 * 32767 / np.sqrt(2))
-    assert rms_ratio < 0.1  # linear interp gave 0.62 at 6kHz
+    assert rms_ratio < 0.01  # linear interp gave 0.62 at 6kHz
     tone = (0.5 * np.sin(2 * np.pi * 220 * t) * 32767).astype(np.int16)
     y = np.frombuffer(resample_pcm16(tone.tobytes(), sr),
                       dtype=np.int16).astype(float)
     spec = np.abs(np.fft.rfft(y * np.hanning(len(y))))
     peak = np.fft.rfftfreq(len(y), 1 / 16000)[int(np.argmax(spec))]
-    assert abs(peak - 220) < 5
+    assert peak == 220.0
     assert resample_pcm16(b"\x00", 24000) == b""  # odd byte safe
 
 
 def test_normalize_nan_quiet_and_clipping():
     out = normalize_pcm([float("nan"), float("inf"), 0.5, -0.5])
     vals = struct.unpack("<4h", out)
-    assert vals[0] == 0 and vals[1] == 0
-    assert max(abs(v) for v in vals) <= int(32767 * 0.89) + 2
+    assert vals == (0, 0, 29162, -29162)
     quiet = struct.unpack("<2h", normalize_pcm([0.05, -0.05]))
-    assert max(abs(v) for v in quiet) > 20000  # boosted, audible
+    assert quiet == (29162, -29162)  # boosted, audible
     silence = struct.unpack("<2h", normalize_pcm([0.001, -0.001]))
-    assert max(abs(v) for v in silence) < 100  # noise not pumped
+    assert silence == (32, -32)  # noise not pumped
 
 
 def test_voice_language_variants_and_sentence_chunks():
@@ -297,11 +299,13 @@ def test_voice_language_variants_and_sentence_chunks():
     assert resolve_voice("hinglish")["id"] == "af_heart"
     assert sentence_chunks("Mr. Sharma is here. Hello friend.") == \
         ["Mr. Sharma is here.", "Hello friend."]
-    assert len(sentence_chunks("नमस्ते दोस्त। आप कैसे हैं।")) == 2
+    assert sentence_chunks("नमस्ते दोस्त। आप कैसे हैं।") == [
+        "नमस्ते दोस्त।", "आप कैसे हैं।"]
     streamer = SentenceStreamer()
     assert streamer.feed("Mr. Sharma is here. Next ") == \
         ["Mr. Sharma is here."]
-    assert "rupees" in clean_spoken_text("Pay Rs. 500, 50% off")
+    assert clean_spoken_text("Pay Rs. 500, 50% off") == \
+        "Pay rupees 500, 50 percent off"
 
 
 def test_kokoro_internal_typeerror_not_masked():
@@ -313,14 +317,15 @@ def test_kokoro_internal_typeerror_not_masked():
             self.calls += 1
             raise TypeError("phonemizer bug")
     eng = Eng()
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match="phonemizer bug"):
         KokoroTTS("en", engine=eng).synthesize("hello friend")
     assert eng.calls == 1
 
     class OldEng:
         def create(self, text, voice=None, lang=None):
             return np.zeros(2400, dtype=np.float32), 24000
-    assert KokoroTTS("en", engine=OldEng()).synthesize("hello")
+    assert len(KokoroTTS("en", engine=OldEng()).synthesize(
+        "hello")) == 3200
 
 
 # -- STT language / tiers / transcript guard --------------------------
@@ -366,7 +371,10 @@ def test_smart_turn_sigmoid_overflow_and_odd_empty():
     assert detector(b"\x00\x00" * 16000) is False
     assert detector(b"") is True
     assert log_mel(b"\x00" * 101).shape == (80, 800)
-    assert np.isfinite(log_mel(b"")).all()
+    empty_mel = log_mel(b"")
+    assert empty_mel.shape == (80, 800)
+    assert np.isfinite(empty_mel).all()
+    assert float(np.abs(empty_mel).max()) == pytest.approx(1.5)
 
 
 # -- loop autostart gating / logging status ----------------------------
@@ -376,8 +384,9 @@ def test_loop_real_mic_requires_full_chain():
     result = loop.start()
     assert result["status"] == "models_missing"
     assert set(result["missing"]) == {"wake", "vad", "stt"}
-    assert loop.status()["running"] is False
-    assert "overflows" in loop.status()
+    status = loop.status()
+    assert status["running"] is False
+    assert status["overflows"] == 0
 
 
 def test_loop_fake_frames_and_stop_resets_pending():

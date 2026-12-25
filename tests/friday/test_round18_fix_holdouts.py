@@ -273,20 +273,20 @@ def test_vision_bare_enable_turn_on(label, expected):
     assert is_consequential_label(label) is expected, label
 
 
-@pytest.mark.parametrize("text,subject", [
-    ("paint mein titli banao", "butterfly"),
-    ("paint mein naav banao", "boat"),
-    ("paint mein machli banao", "fish"),
-    ("draw a butterfly in paint", "butterfly"),
-    ("draw a boat in paint", "boat"),
+@pytest.mark.parametrize("text,subject,steps", [
+    ("paint mein titli banao", "butterfly", 8),
+    ("paint mein naav banao", "boat", 7),
+    ("paint mein machli banao", "fish", 7),
+    ("draw a butterfly in paint", "butterfly", 8),
+    ("draw a boat in paint", "boat", 7),
 ])
-def test_paint_new_subjects(text, subject):
+def test_paint_new_subjects(text, subject, steps):
     from friday.motor.paint import match_paint_command
     from friday.motor.drawing import drawing_plan
     cmd = match_paint_command(text)
     assert cmd is not None, text
     assert cmd.subject == subject, text
-    assert len(drawing_plan(cmd.subject).steps) >= 5, text
+    assert len(drawing_plan(cmd.subject).steps) == steps, text
 
 
 def test_paint_per_part_colour_compound():

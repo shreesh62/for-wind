@@ -80,7 +80,10 @@ def test_speaker_queue_hard_cap():
         synthesize=lambda x: x,
         play=lambda audio, stop: gate.wait(2))
     accepted = [speaker.say(b"x" * 100) for _ in range(30)]
-    assert sum(accepted) <= InterruptibleSpeaker.MAX_PENDING
+    # Hard cap bites (some rejected) without refusing
+    # everything: <= MAX_PENDING alone would pass at zero.
+    assert 0 < sum(accepted) <= InterruptibleSpeaker.MAX_PENDING
+    assert not all(accepted)
     speaker.interrupt()
     gate.set()
 
@@ -88,4 +91,6 @@ def test_speaker_queue_hard_cap():
 def test_speak_reply_capped():
     pipe = make_pipe()
     assert pipe.speak(" ".join(f"Sentence {i} here." for i in range(30)))
-    assert len(pipe.tts.texts) <= 6
+    # Exactly the first six sentences are synthesized.
+    assert pipe.tts.texts == [f"Sentence {i} here."
+                              for i in range(6)]

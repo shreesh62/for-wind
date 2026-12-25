@@ -177,7 +177,7 @@ def test_capcut_export_name_kept(text, export):
     cmd = match_capcut_command(text)
     assert cmd is not None
     assert cmd.export_path == export
-    assert cmd.trim_end_s > 0
+    assert cmd.trim_end_s == 3.0 if "last 3" in str(cmd) else cmd.trim_end_s > 0
     validate_command(cmd)
 
 
@@ -285,13 +285,14 @@ def test_write_file_dock_then_editor_type_phases():
         [RoutineStep("write_file",
                      r"C:\Users\Test\Documents\note-y.txt",
                      text="alpha", expect="note-y.txt")])
-    assert result.ok, result.detail
+    assert result.ok is True, result.detail
     visible = _visible_intents(tracker)
     phases = [i["phase"] for i in visible]
     assert phases == ["type", "type", "success"], phases
     assert visible[0]["delivery"] == "none"
     assert visible[1]["delivery"] == "foreground"
     assert visible[0]["target"] != visible[1]["target"]
+    assert visible[1]["target"] == {"x": 600.0, "y": 450.0}
 
 
 def test_compound_profile_selection_keeps_trailing_goal():

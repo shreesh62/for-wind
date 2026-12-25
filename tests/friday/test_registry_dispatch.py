@@ -74,7 +74,7 @@ def test_registered_handler_is_invoked_for_an_unhandled_capability():
     ctx = ExecutionContext(goal="my goal")
     out = _executor(registry)._execute_step(_step(_UNHANDLED, "notepad"), ctx)
 
-    assert calls, "the registered handler must actually be called"
+    assert len(calls) == 1
     assert calls[0]["target"] == "notepad"
     assert calls[0]["goal"] == "my goal"
     assert "custom.check" in out and "checked" in out
@@ -158,7 +158,7 @@ def test_builtin_handlers_keep_precedence_over_the_registry():
 
     ctx = ExecutionContext(goal="g")
     out = _executor(registry)._execute_step(_step(ToolCapability.GENERATE_TEXT), ctx)
-    assert not calls, "a built-in capability must keep using its built-in handler"
+    assert calls == []
     # Built-in ran (honest no-model result), registry handler did not.
     assert "Generation unavailable" in out
 
@@ -197,4 +197,4 @@ def test_registry_dispatch_still_respects_the_permission_gate():
     ctx = ExecutionContext(goal="g")
     out = executor._execute_step(_step(ToolCapability.UPLOAD_FILE), ctx)
     assert "WITHHELD" in out
-    assert not calls, "a withheld step must never reach the tool handler"
+    assert calls == []

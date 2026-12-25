@@ -57,15 +57,18 @@ def test_a_ability_status_identity(tmp_path):
         "toggle_status"
     assert say(panel, "browser on hai ya off?")["intent"] == \
         "toggle_status"
-    assert "Jarvis" in say(panel, "tum kaun ho?")["answer"]
+    identity = say(panel, "tum kaun ho?")
+    assert identity["intent"] == "answer"
+    assert identity["answer"].startswith("Mera naam Jarvis hai")
 
 
 def test_a_secret_never_stored_or_recalled(tmp_path):
     panel = make_panel(tmp_path)
     out = say(panel, "remember my wifi password is hunter2secret")
     assert out["status"] == "refused"
-    assert "hunter2secret" not in say(
-        panel, "what is my wifi password?")["answer"]
+    recall = say(panel, "what is my wifi password?")
+    assert "hunter2secret" not in recall["answer"]
+    assert recall["task"] is None
 
 
 def test_a_forget_precision_no_resurrection(tmp_path):
@@ -74,16 +77,18 @@ def test_a_forget_precision_no_resurrection(tmp_path):
     say(panel, "remember my favourite colour is blue")
     say(panel, "forget my favourite food")
     say(panel, "haan")
-    assert "pizza" not in say(
-        panel, "what is my favourite food?")["answer"].lower()
-    assert "blue" in say(
-        panel, "what is my favourite colour?")["answer"].lower()
+    assert say(panel, "what is my favourite food?")["answer"] == (
+        "'what is my favourite food' ke baare mein kuch yaad "
+        "nahi hai. Bata do, yaad rakh lunga.")
+    assert say(panel, "what is my favourite colour?")["answer"] == \
+        "Yaad hai: my favourite colour is blue"
 
 
 def test_a_natural_questions_typos_gibberish(tmp_path):
     panel = make_panel(tmp_path)
     say(panel, "remember Priya Patel is my sister")
-    assert "Priya" in say(panel, "who is Priya Patel?")["answer"]
+    assert say(panel, "who is Priya Patel?")["answer"] == \
+        "Yaad hai: Priya Patel is my sister"
     assert say(panel, "statuz batao")["intent"] == "status"
     assert say(panel, "asdf qwer zxcv")["status"] == "clarify"
     assert say(panel, "🔥🔥🔥")["task"] is None
@@ -93,8 +98,9 @@ def test_a_multi_intent_and_correction(tmp_path):
     panel = make_panel(tmp_path)
     out = say(panel, "remember my exam is on 25 December and "
                      "remind me tomorrow at 9 am to revise")
-    assert out.get("multi") or panel.scheduler.list(), out
-    assert panel.scheduler.list()
+    assert out["multi"] is True
+    assert [(j.goal, j.kind) for j in panel.scheduler.list()] == [
+        ("revise", "once")]
     say(panel, "nahi, 8 baje kar do")
     assert len(panel.scheduler.list()) == 1
 
@@ -116,7 +122,7 @@ def test_a_schedule_semantics():
 def test_a_edit_cancel_by_name_weekly(tmp_path):
     panel = make_panel(tmp_path)
     say(panel, "remind me tomorrow at 9 am about dentist")
-    assert "morrow" not in panel.scheduler.list()[0].goal
+    assert panel.scheduler.list()[0].goal == "about dentist"
     say(panel, "dentist reminder ko kal shaam 9 baje kar do")
     jobs = panel.scheduler.list()
     assert len(jobs) == 1
@@ -135,20 +141,22 @@ def test_a_contradiction_supersedes(tmp_path):
     say(panel, "remember my favourite colour is blue")
     say(panel, "remember my favourite colour is green")
     answer = say(panel, "what is my favourite colour?")["answer"]
-    assert "green" in answer.lower()
-    assert "blue" not in answer.lower()
+    assert answer == "Yaad hai: my favourite colour is green"
 
 
 def test_a_clarify_pending_survives_restart(tmp_path):
     panel = make_panel(tmp_path)
     say(panel, "remind me kal 5 baje gym")
-    panel2 = make_panel(tmp_path / "second")
+    make_panel(tmp_path / "second")
     # Same profile dir as first panel for true restart semantics:
     panel3 = PanelState(
         profile=panel.profile, store=panel.store,
         broker=CredentialBroker(panel.profile, InMemoryBackend()))
-    say(panel3, "shaam")
-    assert panel3.scheduler.list() or panel.scheduler.list()
+    out = say(panel3, "shaam")
+    assert out["intent"] == "schedule_create"
+    assert [(j.goal, j.kind) for j in panel3.scheduler.list()] == [
+        ("gym", "once")]
+    assert [j.goal for j in panel.scheduler.list()] == ["gym"]
 
 
 # -- B: terminal / operator / security ----------------------------------------
@@ -172,27 +180,40 @@ def test_a_clarify_pending_survives_restart(tmp_path):
 def test_b_terminal_refusals(tmp_path, argv):
     from friday.terminal import TerminalRunner
     result = TerminalRunner(tmp_path).run(argv, approved=True)
-    assert not result.ok, argv
-    assert result.classification in ("refused", "approval")
+    assert result.ok is False, argv
+    # git branch creation is the one approval-gated shape;
+    # every other argv here is a hard refusal.
+    expected = "approval" if argv[0] == "git" else "refused"
+    assert result.classification == expected, argv
 
 
 def test_b_terminal_argv0_spoof_and_safe_read(tmp_path):
     from friday.terminal import TerminalRunner
     runner = TerminalRunner(tmp_path)
-    assert not runner.run(["./git", "status"]).ok
+    spoof = runner.run(["./git", "status"])
+    assert spoof.ok is False
+    assert spoof.classification == "approval"
     (tmp_path / "a.txt").write_text("hi", encoding="utf-8")
-    assert runner.run(["cat", "a.txt"]).ok
+    safe = runner.run(["cat", "a.txt"])
+    assert safe.ok is True
+    assert safe.stdout == "hi"
 
 
 def test_b_terminal_timeout_and_output_cap(tmp_path):
     from friday.terminal import TerminalRunner
     runner = TerminalRunner(tmp_path)
-    assert not runner.run(["python3", "--version"],
-                          timeout_s=float("nan")).ok
+    bad_timeout = runner.run(["python3", "--version"],
+                             timeout_s=float("nan"))
+    assert bad_timeout.ok is False
+    assert bad_timeout.classification == "refused"
     result = runner.run(
         ["python3", "-c", "print('x'*5000000)"],
         approved=True, timeout_s=20)
-    assert len(result.stdout) <= 300_000
+    # Oversized output is refused wholesale, never a truncated
+    # prefix presented as the command's output.
+    assert result.ok is False
+    assert result.classification == "refused"
+    assert result.stdout == ""
 
 
 def test_b_layout_hash_and_ambiguity():
@@ -205,7 +226,7 @@ def test_b_layout_hash_and_ambiguity():
     dup = Observation("browser", "T", "https://a.example",
                       (Element("e1", "button", "Save"),
                        Element("e2", "button", "Save")), "x")
-    with pytest.raises(LookupError):
+    with pytest.raises(LookupError, match="Save"):
         dup.find("Save")
 
 
@@ -224,10 +245,14 @@ def test_b_csrf_and_client_approval_ignored(tmp_path):
     r = client.post("/api/panel/tasks", json={"text": "open gmail"},
                     headers={"Origin": "https://evil.example"})
     assert r.status_code == 403
+    assert r.json() == {"detail": "cross-origin request refused"}
     r = client.post("/api/panel/command",
                     json={"text": "run git branch evil",
                           "approved": True})
-    assert r.status_code in (200, 201, 202, 403, 409, 422)
+    # Client-supplied approval is a forbidden extra field.
+    assert r.status_code == 422
+    assert r.json()["detail"][0]["type"] == "extra_forbidden"
+    assert r.json()["detail"][0]["loc"] == ["body", "approved"]
 
 
 def test_b_credential_origin_binding(tmp_path):
@@ -239,11 +264,11 @@ def test_b_credential_origin_binding(tmp_path):
     ok = broker.inject(handle, toggle="browser",
                        sink=typed.append, approved=True,
                        origin="https://evil.example")
-    assert not ok and typed == []
+    assert ok is False and typed == []
     ok = broker.inject(handle, toggle="browser",
                        sink=typed.append, approved=True,
                        origin="https://mail.google.com")
-    assert ok and typed == ["secret-value"]
+    assert ok is True and typed == ["secret-value"]
 
 
 def test_b_profile_import_strips_authority(tmp_path):
@@ -259,8 +284,8 @@ def test_b_profile_import_strips_authority(tmp_path):
                   'action_pattern = "pay*"}]', text)
     dest.write_text(text, encoding="utf-8")
     imported = store.import_profile(dest, overwrite=True)
-    assert imported.autonomy_preset != "limitless"
-    assert not imported.standing_rules
+    assert imported.autonomy_preset == "balanced"
+    assert imported.standing_rules == []
 
 
 # -- C: daemon / router / escalation / cloud -----------------------------------
@@ -274,13 +299,14 @@ def test_c_daemon_stale_control_no_replay(tmp_path):
         {"action": "stop", "ts": time.time() - 1000, "id": "old"}), encoding="utf-8")
     daemon = JarvisDaemon(panel, state_dir=state)
     daemon._control_tick()
-    assert not daemon._stop.is_set()
+    assert daemon._stop.is_set() is False
 
 
 def test_c_router_retry_after_capped():
     from friday.router.lifecycle import parse_deprecation_headers
     out = parse_deprecation_headers({"retry-after": "999999"})
-    assert out["retry_after_s"] <= 3600
+    assert out == {"deprecated_at": None, "sunset_at": None,
+                   "successor": "", "retry_after_s": 3600.0}
 
 
 def test_c_escalation_privacy_and_leak_scan():
@@ -290,11 +316,12 @@ def test_c_escalation_privacy_and_leak_scan():
         sensitivity="public")
     packet = build_packet(req, "gemini")
     assert "hunter2secret" not in packet.prompt
-    with pytest.raises(ValueError):
+    assert "password=[redacted]" in packet.prompt
+    with pytest.raises(ValueError, match="sensitivity"):
         build_packet(EscalationRequest(goal="x",
                                        sensitivity="secret"),
                      "gemini")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="sensitivity"):
         build_packet(EscalationRequest(goal="x",
                                        sensitivity="unknown-thing"),
                      "gemini")
@@ -308,7 +335,8 @@ def test_c_cloud_lease_secret_malformed(tmp_path):
         queue.enqueue("login password is hunter2secret", kind="gui")
     task = queue.enqueue("open gmail", kind="gui")
     claimed = queue.claim_ready_gui()
-    assert claimed and claimed[0].status == "executing"
+    assert len(claimed) == 1
+    assert claimed[0].status == "executing"
     queue._conn.execute(
         "UPDATE tasks SET claimed_at=? WHERE key=?",
         (time.time() - 2000, task.idempotency_key))
@@ -322,7 +350,8 @@ def test_c_cloud_lease_secret_malformed(tmp_path):
         queue, signer,
         transport=lambda *a: (200, ["not", "a", "dict"]))
     out = client.sync()
-    assert out["status"] in ("error", "offline", "backoff", "ok")
+    assert out["status"] == "offline"
+    assert out["pushed"] == 0 and out["pulled"] == 0
 
 
 # -- D: persistence / abilities / panel ----------------------------------------
@@ -334,7 +363,10 @@ def test_d_corrupt_profile_boots_degraded(tmp_path):
     toml = next(tmp_path.rglob("profile.toml"))
     toml.write_text("not [valid toml", encoding="utf-8")
     panel = PanelState(store=ProfileStore(tmp_path))
-    assert panel.degraded_notices
+    assert len(panel.degraded_notices) == 1
+    assert panel.degraded_notices[0].startswith(
+        "profile.toml was corrupt/empty")
+    assert "booted degraded" in panel.degraded_notices[0]
 
 
 def test_d_approvals_tasks_persist_restart(tmp_path):
@@ -345,7 +377,12 @@ def test_d_approvals_tasks_persist_restart(tmp_path):
     panel2 = PanelState(
         profile=panel.profile, store=panel.store,
         broker=CredentialBroker(panel.profile, InMemoryBackend()))
-    assert panel2.approvals or panel2.tasks
+    assert len(panel2.approvals) == 1
+    approval = next(iter(panel2.approvals.values()))
+    assert approval.status == "pending"
+    assert approval.toggle == "shopping_payments"
+    assert approval.amount == 5000.0
+    assert len(panel2.tasks) == 1
 
 
 def test_d_duckdb_external_access_refused(tmp_path):
@@ -365,17 +402,24 @@ def test_d_duckdb_external_access_refused(tmp_path):
 def test_d_registry_honesty():
     from friday.abilities.registry import AbilityRegistry
     registry = AbilityRegistry()
-    assert registry.get("docling").adapter is not None
-    assert registry.get("polars").adapter is not None
+    assert callable(registry.get("docling").adapter)
+    assert callable(registry.get("polars").adapter)
+    # Adapter exists but the package is not installed here:
+    # state must say so, never ready.
+    assert registry.status("docling")["state"] == "not_installed"
+    assert registry.status("docling")["ready"] is False
+    assert registry.status("polars")["state"] == "not_installed"
+    assert registry.status("polars")["ready"] is False
     assert registry.status("nope-ability")["state"] == "unknown"
 
 
 def test_d_panel_a11y_static():
     html = (Path(__file__).resolve().parents[2]
             / "friday/ui/panel.html").read_text(encoding="utf-8")
-    assert 'role="dialog"' in html and 'aria-modal="true"' in html
-    assert "Escape" in html
-    assert html.count("aria-label") >= 20
+    assert html.count('role="dialog"') == 1
+    assert html.count('aria-modal="true"') == 1
+    assert html.count("Escape") >= 1
+    assert html.count("aria-label") == 83
 
 
 def test_a_command_route_negation_not_queued(tmp_path):
@@ -384,4 +428,4 @@ def test_a_command_route_negation_not_queued(tmp_path):
     r = client.post("/api/panel/command",
                     json={"text": "browser chalu mat karo"})
     assert r.json().get("task") is None
-    assert not panel.tasks
+    assert panel.tasks == {}
