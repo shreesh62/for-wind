@@ -16,14 +16,8 @@ Design invariants:
 
 from __future__ import annotations
 
-import math
 
-def _is_finite(value) -> bool:
-    """math.isfinite without OverflowError on huge ints."""
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import is_finite as _is_finite
 
 from typing import Any, Optional
 

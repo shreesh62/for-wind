@@ -72,7 +72,9 @@ Get-FileHash .\Jarvis-Setup.exe -Algorithm SHA256
   components (mouseinfo/phonemizer/eSpeak NG) are inside
   the bundled sidecar: distribution must meet GPL-3.0
   terms or those components must be removed/replaced.
-  See the distribution warning in `NOTICE.md`.
+  See the distribution warning in `NOTICE.md`: the project
+  code is Apache-2.0, but a bundled installer containing
+  those GPL components is not purely Apache-2.0.
 - Unsigned installers trigger SmartScreen; document
   More info -> Run anyway for early builds, never disable
   SmartScreen globally. Signing sequence, updater key and

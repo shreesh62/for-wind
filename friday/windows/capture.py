@@ -6,7 +6,6 @@ lock) is uncapturable by design: human lane.
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import Optional
 
@@ -52,30 +51,5 @@ def validate_region(region: tuple = ()) -> tuple:
         raise SurfaceUnavailable(
             f"capture region out of bounds: {tuple(values)!r}")
     return tuple(values)
-
-
-def _frame_problem(frame: object) -> Optional[str]:
-    """Why ``frame`` is unusable, or None when it is acceptable."""
-    width = getattr(frame, "width", None)
-    height = getattr(frame, "height", None)
-    if not isinstance(width, int) or not isinstance(height, int) \
-            or isinstance(width, bool) or isinstance(height, bool) \
-            or width <= 0 or height <= 0 \
-            or width > _MAX_DIM or height > _MAX_DIM:
-        return ("degenerate frame size "
-                f"{type(width).__name__}x{type(height).__name__}")
-    max_luma = getattr(frame, "max_luma", None)
-    if max_luma is not None:
-        if isinstance(max_luma, bool) or not isinstance(
-                max_luma, (int, float)):
-            return "unreadable frame brightness"
-        if isinstance(max_luma, float) \
-                and not math.isfinite(max_luma):
-            return "non-finite frame brightness"
-        if max_luma > 255:
-            return "non-finite frame brightness"
-        if max_luma <= 0:
-            return "uniformly black frame (protected content or failed grab)"
-    return None
 
 

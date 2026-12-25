@@ -101,6 +101,14 @@ class Tool:
     priority: int = 5  # Higher = preferred when multiple tools have same capability
 
     @property
+    def implemented(self) -> bool:
+        """True only with a real handler.  A handler-less
+        registration is a stub/catalogue row: planners may
+        see the capability exists in principle, but it must
+        never be selected as an executable tool."""
+        return callable(self.handler)
+
+    @property
     def capability_names(self) -> List[str]:
         # A tool mutated after registration must not crash the
         # planner's capability listing.
@@ -329,6 +337,7 @@ class ToolRegistry:
         self,
         capability: ToolCapability,
         environment: Optional[str] = None,
+        implemented_only: bool = False,
     ) -> List[Tool]:
         """Find tools that provide a capability.
 
@@ -344,6 +353,10 @@ class ToolRegistry:
         # capability the planner proved.
         if not isinstance(capability, ToolCapability):
             return []
+        if not isinstance(implemented_only, bool):
+            # "false"/1 is a corrupt filter, not "include
+            # handler-less stubs".
+            return []
         if environment is not None:
             if not isinstance(environment, str) \
                     or not environment.strip() \
@@ -358,6 +371,9 @@ class ToolRegistry:
             if not isinstance(tool, Tool):
                 continue
             caps = tool.capabilities
+            if implemented_only is True and not callable(
+                    getattr(tool, "handler", None)):
+                continue
             if isinstance(caps, (list, tuple)) \
                     and capability in caps[:32]:
                 tool_env = tool.environment.strip().lower() \
@@ -417,10 +433,13 @@ class ToolRegistry:
 
 
 def build_default_registry() -> ToolRegistry:
-    """Build the default tool registry with all FRIDAY capabilities.
+    """Build the default tool registry (capability catalogue).
 
-    This registers the standard tool set. The planner uses this to
-    determine what's possible.
+    These rows are handler-less stubs (implemented=False):
+    they describe capabilities the planner may plan around,
+    while execution goes through primitives/executor lanes
+    with real handlers.  find_tools(implemented_only=True)
+    excludes them; the planner prefers implemented tools.
     """
     registry = ToolRegistry()
 

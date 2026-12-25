@@ -159,8 +159,12 @@ class AudioAdapter:
             text) or _re.findall(
             r"(?:level|volume)\s*[:=]?\s*"
             r"(\d+(?:\.\d+)?)\s*%?", text)
-        for raw in labelled:
-            got = float(raw)
+        if labelled:
+            # The LAST read-back is the settled endpoint:
+            # an earlier figure at target followed by a
+            # settled figure elsewhere is drift, not proof,
+            # and correction history ending on target is.
+            got = float(labelled[-1])
             fraction = got / 100.0 if got > 1.5 else got
             if abs(fraction - level) <= 0.02 + 1e-9:
                 return
@@ -184,6 +188,39 @@ class AudioAdapter:
         from friday.actions.result import failure_evidence_text
         if failure_evidence_text(result):
             raise TypeError("backend returned no volume evidence")
+        # Opposite-state wording is not evidence for this
+        # action: "unmuted" contains "muted", and a backend
+        # reporting the other direction/state beside success
+        # wording must not be claimed upstream.  A measured
+        # read-back figure is required, as for absolute set.
+        import re as _re
+        text = str(result).lower()
+        if action == "mute" and not (
+                _re.search(r"\bmuted\b", text)
+                and not _re.search(r"\bunmuted\b", text)):
+            raise TypeError(
+                "backend mute evidence does not report muted: "
+                + _redact(str(result))[:200])
+        if action == "unmute" and not _re.search(
+                r"\bunmuted\b", text):
+            raise TypeError(
+                "backend unmute evidence does not report "
+                "unmuted: " + _redact(str(result))[:200])
+        if action in ("up", "down"):
+            opposite = "down" if action == "up" else "up"
+            if _re.search(
+                    r"\bvolume\s+" + opposite + r"\b", text):
+                raise TypeError(
+                    "backend volume evidence reports the "
+                    "opposite direction: "
+                    + _redact(str(result))[:200])
+        if action in ("up", "down", "mute", "unmute") and not (
+                _re.search(
+                    r"read-?back[^0-9]{0,24}\d", text)
+                or _re.search(r"\bat\s+\d+(?:\.\d+)?\s*%", text)):
+            raise TypeError(
+                "backend volume evidence has no measured "
+                "read-back: " + _redact(str(result))[:200])
         return _redact(result)[:500]
 
     def media(self, action: str, prefer_app: str = "",

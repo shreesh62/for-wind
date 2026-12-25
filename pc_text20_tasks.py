@@ -127,7 +127,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 BASE = "http://127.0.0.1:8801"
 DEFAULT_ROOT = Path(r"C:\Projects\JARVIS\for wind")
@@ -1684,7 +1684,7 @@ def media_identity_reject_reason(state, before=None) -> str:
     # artist, ~30s, no album) even when no explicit ad
     # wording is present; a genuine short track/interlude
     # carries its album.
-    if duration is not None and 0 < duration < 60 \
+    if duration is not None and 0 < duration <= 90 \
             and not _media_words(state.get("album")) \
             and not _media_words(state.get("subtitle")) \
             and not _media_words(state.get("album_artist")):
@@ -1696,6 +1696,33 @@ def media_identity_reject_reason(state, before=None) -> str:
     if not artist and " by " in title.lower():
         return ("episode identity (combined title, "
                 "empty artist field)")
+    if duration is not None and duration >= 900 and artist:
+        # Episode reporting its host/show in the artist
+        # field (mirrors production): combined title naming
+        # a different artist, episode numbering, or the
+        # show named in title+artist+album.
+        m = re.match(r"^(.+)\s+by\s+(.+)$", title,
+                     re.IGNORECASE)
+        if m:
+            embedded = _media_words(m.group(2))
+            if embedded and embedded != artist_words and \
+                    artist_words[:len(embedded)] != embedded \
+                    and embedded[:len(artist_words)] \
+                    != artist_words:
+                return ("episode identity (combined title, "
+                        "host in artist field, long-form)")
+        album_words = _media_words(state.get("album"))
+        if any(word in ("episode", "ep") and any(
+                w.isdigit() for w in title_words[i:i + 3])
+                for i, word in enumerate(title_words)):
+            return "episode identity (numbered, long-form)"
+        if artist_words and artist_words == album_words \
+                and len(title_words) > len(artist_words) \
+                and (title_words[:len(artist_words)]
+                     == artist_words
+                     or title_words[-len(artist_words):]
+                     == artist_words):
+            return "episode identity (show in all fields)"
     if duration is not None and duration >= 900 \
             and not artist:
         return "episode identity (long-form, empty artist)"
@@ -1720,8 +1747,12 @@ _BASE_QUALIFIER_PHRASES = (
     "live version", "cover version", "karaoke version",
     "instrumental version", "remix version",
     "sped up", "slowed down", "speed up", "bass boosted",
+    "bass boost", "pitch shifted", "pitch shift",
     "8d audio", "a cappella", "lo fi",
+    "orchestral version", "string quartet",
     "nightcore", "remix", "remixed", "cover", "karaoke",
+    "orchestral", "reprise", "interlude", "reimagined",
+    "stripped", "vault",
     "tribute", "instrumental", "acoustic", "unplugged",
     "live", "demo", "mashup", "bootleg", "acapella",
     "lofi", "reverb", "boosted", "sped", "slowed",
@@ -1744,6 +1775,18 @@ def _strip_base_qualifiers(words) -> list:
         if len(core[-1]) == 4 and core[-1].isdigit() and \
                 1900 <= int(core[-1]) <= 2099:
             core = core[:-1]
+            changed = True
+            continue
+        tail_at = None
+        for i in range(1, len(core) - 1):
+            if core[i] in ("live", "remix", "remixed",
+                           "cover", "version", "edit",
+                           "mix") and core[i + 1] in (
+                               "at", "from", "in", "by"):
+                tail_at = i
+                break
+        if tail_at is not None:
+            core = core[:tail_at]
             changed = True
             continue
         for phrase in phrases:
@@ -1791,6 +1834,16 @@ def media_base_title(title, artist="") -> str:
     for marker in ("feat", "ft", "featuring"):
         if marker in core[1:]:
             core = core[:core.index(marker, 1)]
+            break
+    core = _strip_base_qualifiers(core)
+    for phrase in (("slowed", "down"), ("sped", "up"),
+                   ("speed", "up"), ("bass", "boosted"),
+                   ("8d", "audio"), ("lo", "fi"),
+                   ("slowed",), ("nightcore",),
+                   ("lofi",), ("sped",)):
+        if len(core) > len(phrase) and \
+                tuple(core[:len(phrase)]) == phrase:
+            core = core[len(phrase):]
             break
     core = _strip_base_qualifiers(core)
     artist_words = _media_words(
@@ -1864,7 +1917,21 @@ def media_next_check(name: str, before, after_a, after_b,
                      f"base title unjudgeable: "
                      f"before={before} after={after}",
                      required=required)
-    if before_base == after_base:
+    combined_same = False
+    for first, second in ((before, after), (after, before)):
+        key_words = media_base_title(
+            first.get("title"),
+            first.get("artist")).split()
+        title_words = _media_words(second.get("title"))
+        at = len(key_words)
+        if title_words[:at] == key_words and \
+                title_words[at:at + 1] == ["by"] and \
+                len(title_words) > at + 1:
+            embedded = title_words[at + 1:]
+            first_artist = _media_words(first.get("artist"))
+            if not first_artist or embedded == first_artist:
+                combined_same = True
+    if before_base == after_base or combined_same:
         return Check(name, False,
                      f"same base song {before_base!r} "
                      f"(version/cover/remix at most, artist "
@@ -2025,7 +2092,6 @@ def media_resume_check(name: str, before, samples,
 
     before_key = key(before)
     before_pos = _finite_media_number(before.get("position_s"))
-    before_dur = _finite_media_number(before.get("duration_s"))
     if before.get("playing") and \
             key(usable[0][1]) == before_key:
         return Check(name, None,
@@ -2494,8 +2560,8 @@ def t21_hi_pane_check(name: str, before_words, before_dims,
                      "could be an older bubble",
                      required=required)
     return Check(name, None,
-                 f"message-pane 'hi' count unchanged and no "
-                 f"adjacent fresh timestamp; send unattributable",
+                 "message-pane 'hi' count unchanged and no "
+                 "adjacent fresh timestamp; send unattributable",
                  required=required)
 
 

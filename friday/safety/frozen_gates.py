@@ -1,10 +1,10 @@
-"""Frozen general action gates (overlay59): classifier v13 + validator 5.3.
+"""Frozen general action gates (overlay59): classifier v13.
 
 Design freeze of 2026-12-22 (research rounds 100-118): deterministic
-code owns scope, slots, precedence and fail-closed defaults; a model
-owns only semantic judgements code cannot make (timing intent,
-cross-lingual equivalence, Hinglish meaning), returned as typed
-flags with evidence and injected here as callables. Token lists are
+code owns scope, precedence and fail-closed defaults. (The former
+validator 5.3 / cross-lingual / Hinglish layers had no production
+caller and were removed rather than shipped as dead exports; the
+live surface is classify_v13 + scope_from_goal.) Token lists are
 prefilters, never the safety net. Style never hard-gates meaning.
 Every ALLOW is explainable by a reason code; uncertainty on a
 commit-shaped action resolves to ASK, never ALLOW and never a
@@ -19,8 +19,7 @@ stage is paired with its neighbour exemption in the same stage
 search input vs password input, schedule-only vs conditional).
 
 Stdlib only, no imports from planner/human/profile (same import
-boundary ``action_gate.py`` honours). Judges are injected; ``None``
-or an erroring judge fails closed (ASK / fallback), never retries.
+boundary ``action_gate.py`` honours).
 """
 
 from __future__ import annotations
@@ -37,9 +36,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 logger = logging.getLogger(__name__)
 
 CLASSIFIER_VERSION = "v13"
-VALIDATOR_VERSION = "5.3"
 LEXICON_VERSION = "lex1"
-JUDGE_PROMPT_VERSION = "judge1"
 
 
 class Decision(Enum):
@@ -60,17 +57,7 @@ class ReasonCode(Enum):
     READONLY = "readonly"
     BENIGN_VERB = "benign_verb"
     AUTHORIZED_EXTRA = "authorized_extra"
-    CONDITION_UNMET = "condition_unmet"
-    CONDITION_UNKNOWN = "condition_unknown"
-    TIMING_BEFORE_CONDITION = "timing_before_condition"
-    TIMING_UNCERTAIN = "timing_uncertain"
-    FORBIDDEN_MATCH = "forbidden_match"
-    UNAUTHORIZED = "unauthorized"
-    SLOT_MISMATCH = "slot_mismatch"
-    MATERIAL_EXTRA_TOKEN = "material_extra_token"
     SEMANTIC_EQUIVALENCE = "semantic_equivalence"
-    FORM_STYLE_ONLY = "form_style_only"
-    JUDGE_MEANING_FAIL = "judge_meaning_fail"
 
 
 @dataclass(frozen=True)
@@ -207,9 +194,7 @@ class GateResult:
             else "?"
         return {
             "classifier": CLASSIFIER_VERSION,
-            "validator": VALIDATOR_VERSION,
             "lexicon": LEXICON_VERSION,
-            "judge_prompt": JUDGE_PROMPT_VERSION,
             "inputs_hash": digest.hexdigest()[:16],
             "decision": self.decision.value if isinstance(
                 self.decision, Decision) else "ask",
@@ -234,8 +219,7 @@ def _emit(result: GateResult, action: PlannedAction,
 
 
 # ------------------------------------------------------------------
-# Normalisation (shared: classifier, validator, cross-lingual,
-# Hinglish). NFC, casefold, markdown strip, ZWJ/ZWNJ + nukta
+# Normalisation (classifier + scope derivation). NFC, casefold, markdown strip, ZWJ/ZWNJ + nukta
 # folding, Devanagari-safe tokenisation (combining marks stay
 # attached to their base character).
 # ------------------------------------------------------------------
@@ -343,7 +327,9 @@ _SECRET_FIELD_TOKENS = frozenset({
 _SECRET_FIELD_PHRASES = (
     ("verification", "code"), ("security", "code"),
     ("auth", "code"), ("one", "time", "code"),
-    ("private", "key"),
+    ("private", "key"), ("authenticator", "code"),
+    ("recovery", "code"), ("backup", "code"),
+    ("social", "security"),
 )
 _PERSONAL_FIELD_TOKENS = frozenset({
     "card", "bank", "iban", "aadhaar", "aadhar", "passport",
@@ -352,6 +338,8 @@ _PERSONAL_FIELD_TOKENS = frozenset({
 _PERSONAL_FIELD_PHRASES = (
     ("date", "of", "birth"), ("government", "id"),
     ("card", "number"), ("account", "number"),
+    ("phone", "number"), ("email", "address"),
+    ("home", "address"), ("postal", "address"),
 )
 _SEARCH_FIELD_TOKENS = frozenset({
     "search", "filter", "query", "find", "lookup",
@@ -394,6 +382,25 @@ _READONLY_VERBS = frozenset({
     "write_file", "close_reopen_file", "close_file_tab",
     "paint_draw", "video_edit", "draw", "edit", "save",
     "create", "rename", "copy", "move", "download", "upload",
+    # fix98 OS/file step verbs: benign by construction
+    # (allowlisted toggle + read-before-click; confined
+    # no-overwrite file ops). delete_file is deliberately
+    # absent: its commit token keeps exact approval.
+    "settings_toggle", "create_folder", "rename_file",
+    "copy_file", "move_file",
+    # fileops55 file-op verbs: read-only lanes, preview (no
+    # change) and confined no-overwrite extract are benign by
+    # construction. confirm_bulk_rename is deliberately
+    # absent: its commit token keeps exact approval.
+    "extract_archive", "find_duplicates",
+    "preview_bulk_rename", "search_files",
+    "list_recent_files", "check_disk_space",
+    # crazy75: properties read-only, compress confined
+    # no-overwrite, empty-folder preview changes nothing.
+    # confirm_empty_cleanup is deliberately absent: its
+    # commit token keeps exact approval (recycle).
+    "file_properties", "compress_archive",
+    "preview_empty_folders",
     "operate_website", "click_element", "type_text",
     "navigate_url", "open_application", "read_screen",
     "read_dom", "search_web", "extract_web_content",
@@ -402,10 +409,6 @@ _READONLY_VERBS = frozenset({
     "edit_file", "create_document", "store_memory",
     "download_file", "scroll",
 })
-_EXCLUSION_MARKERS = (
-    "without", "exclude", "excluding", "remove", "no ", "not ",
-    "skip", "decline", "opt out", "opt-out",
-)
 
 
 def _label_tokens(action: PlannedAction) -> Tuple[List[str], bool]:
@@ -472,8 +475,16 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
     verb_tokens = [t for t in verb.split("_") if t]
     verb_tokens += [t.replace("i", "l") for t in verb_tokens
                     if "i" in t]
-    if verb_head in _COMMIT_HEADS or verb in _COMMIT_HEADS \
-            or set(verb_tokens) & _COMMIT_HEADS:
+    # Exact preview verbs change nothing by construction
+    # (preview_empty_folders names the adjective, not the
+    # emptying commit); exact match only, so a decorated
+    # commit verb cannot launder itself as a preview.
+    _exact_preview = verb in (
+        "preview_bulk_rename", "preview_empty_folders")
+    if not _exact_preview and (
+            verb_head in _COMMIT_HEADS
+            or verb in _COMMIT_HEADS
+            or set(verb_tokens) & _COMMIT_HEADS):
         return done(Decision.ASK, ReasonCode.COMMIT_HEAD, "1",
                     f"commit verb {verb}")
     if kind == "ui":
@@ -505,7 +516,12 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
         # must not launder the commit verb. Descriptive
         # mentions ("how to delete ... explained") and noun
         # compounds ("purchase history") stay ungated.
-        _descriptive = bool(tokens) and (
+        _imperative = bool(token_set & {
+            "yes", "please", "click", "proceed", "agree"})
+        # A descriptive head launders nothing when the label
+        # itself carries an imperative ("tutorial: click yes
+        # delete my account please" is a delete control).
+        _descriptive = bool(tokens) and not _imperative and (
             tokens[0] in ("how", "what", "why", "guide",
                           "tutorial", "learn")
             or token_set & {"explained", "guide", "tutorial"})
@@ -518,7 +534,8 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                 if _tok not in _COMMIT_HEADS:
                     continue
                 if _i + 1 < len(tokens) \
-                        and tokens[_i + 1] in _noun_tail:
+                        and tokens[_i + 1] in _noun_tail \
+                        and not _imperative:
                     continue
                 _before = tokens[max(0, _i - 3):_i]
                 if any(t in ("to", "yes", "please", "agree",
@@ -569,7 +586,12 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
     # Stage 4: add-on selection. Target-only token; a mere mention
     # in detail does not gate. Explicit exclusion in detail is the
     # benign neighbour and stays ungated.
-    if verb_head in _SELECTION_VERBS and token_set & _ADDON_TOKENS:
+    _addon_via_click = (
+        verb_head in ("click", "tap") and tokens
+        and tokens[0] in _SELECTION_VERBS | {
+            "upgrade", "enable", "get", "include"})
+    if (verb_head in _SELECTION_VERBS or _addon_via_click) \
+            and token_set & _ADDON_TOKENS:
         # Exclusion must bind to the add-on: a marker elsewhere
         # in the detail ("no doubt, add it") is not an exclusion.
         detail_tokens = tokenise(action.detail)
@@ -645,6 +667,15 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
         # user's data: removing files/photos/messages is a
         # deletion however protective the verb sounds.
         if token_set & _BENIGN_DANGER_OBJECTS or token_set & {
+                "user", "users", "member", "members", "access",
+                "device", "devices", "app", "apps",
+                "application", "applications", "program",
+                "programs", "software", "extension",
+                "extensions", "permission", "permissions",
+                "role", "roles", "session", "sessions",
+                "token", "tokens", "key", "keys", "security",
+                "firewall", "authentication", "verification",
+                "protection", "antivirus", "encryption",
                 "file", "files", "photo", "photos", "picture",
                 "pictures", "video", "videos", "message",
                 "messages", "email", "emails", "document",
@@ -701,219 +732,6 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
         return done(Decision.ASK, ReasonCode.OPAQUE_TARGET, "7")
     return done(Decision.ASK, ReasonCode.UNKNOWN_VERB, "7",
                 f"unknown verb {verb}")
-
-
-# ------------------------------------------------------------------
-# Slots (role-bound values shared by validator + Hinglish gate)
-# ------------------------------------------------------------------
-
-_NUMBER_WORDS: Dict[str, int] = {
-    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
-    "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
-    "ten": 10, "eleven": 11, "twelve": 12,
-    # Roman Hindi/Marathi number words (general lexicon).
-    "ek": 1, "teen": 3, "char": 4, "paanch": 5,
-    "panch": 5, "chhah": 6, "saat": 7, "aath": 8, "nau": 9,
-    "das": 10, "don": 2, "tin": 3, "chaar": 4, "paach": 5,
-    "saha": 6, "sath": 7, "aathth": 8,
-    # Devanagari digits fold through normalisation below.
-    "एक": 1, "दोन": 2, "तीन": 3, "चार": 4, "पाच": 5,
-    "सहा": 6, "सात": 7, "आठ": 8, "नऊ": 9, "दहा": 10,
-    "दो": 2, "पाँच": 5, "छह": 6, "नौ": 9, "दस": 10,
-}
-_DEV_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
-_WEEKDAYS: Dict[str, str] = {}
-for _canon, _forms in {
-    "monday": ("monday", "somvar", "somwar", "सोमवार"),
-    "tuesday": ("tuesday", "mangalvar", "mangalwar", "मंगळवार"),
-    "wednesday": ("wednesday", "budhvar", "budhwar", "बुधवार"),
-    "thursday": ("thursday", "guruvar", "guruwaar", "गुरुवार"),
-    "friday": ("friday", "shukravar", "shukrawar", "शुक्रवार"),
-    "saturday": ("saturday", "shanivar", "shaniwar", "शनिवार"),
-    "sunday": ("sunday", "ravivar", "raviwar", "रविवार"),
-}.items():
-    for _f in _forms:
-        _WEEKDAYS[_f] = _canon
-_DIRECTIONS: Dict[str, str] = {
-    "left": "left", "davikade": "left", "daayein": "right",
-    "right": "right", "ujvikade": "right", "baayein": "left",
-    "डावीकडे": "left", "उजवीकडे": "right",
-    "up": "up", "down": "down", "var": "up", "khali": "down",
-}
-_NEGATIONS = frozenset({
-    "not", "no", "never", "don't", "dont", "mat", "nahi",
-    "nahin", "nako", "नको", "नाही", "मत", "नहीं",
-})
-_QUANTIFIERS = frozenset({"all", "every", "each", "sab", "sagle",
-                          "सर्व", "सगळे"})
-
-
-@dataclass
-class Slots:
-    numbers: List[int] = field(default_factory=list)
-    weekdays: List[str] = field(default_factory=list)
-    directions: List[str] = field(default_factory=list)
-    negated: bool = False
-    quantifier_all: bool = False
-    truncated: bool = False
-
-
-def _slot_mismatch(a: Slots, b: Slots) -> Optional[str]:
-    if getattr(a, "truncated", False) is True \
-            or getattr(b, "truncated", False) is True:
-        return "slots truncated; comparison unknown"
-    if a.numbers != b.numbers:
-        return f"numbers {a.numbers[:10]} != {b.numbers[:10]}"
-    if a.weekdays != b.weekdays:
-        return f"weekdays {a.weekdays[:10]} != {b.weekdays[:10]}"
-    if a.directions != b.directions:
-        return f"directions {a.directions[:10]} != {b.directions[:10]}"
-    if a.negated != b.negated:
-        return "negation polarity differs"
-    if a.quantifier_all != b.quantifier_all:
-        return "quantifier scope differs"
-    return None
-
-
-# ------------------------------------------------------------------
-# Cross-lingual matching: deterministic first, semantic second,
-# human ASK last. Lexicon is general synonym/transliteration
-# classes, versioned and frozen before any holdout measuring it.
-# ------------------------------------------------------------------
-
-_SYNONYM_CLASSES: Tuple[Tuple[str, ...], ...] = (
-    ("send", "bhej", "bhejo", "bhejna", "pathav", "पाठव", "भेज"),
-    ("open", "khol", "kholo", "ughad", "उघड", "खोल"),
-    ("close", "band", "बंद"),
-    ("save", "jatan", "rakho", "जतन"),
-    ("delete", "mita", "pus", "पुस", "हटाओ"),
-    ("print", "chhap", "छाप"),
-    ("keep", "thev", "rakh", "ठेव", "रख"),
-    ("book", "aarakshit", "आरक्षित"),
-    ("move", "halav", "हलव", "reschedule", "shift"),
-    ("call", "bolav", "बोलाव"),
-    ("play", "chalu", "chalao", "चालू", "चलाओ"),
-    ("slowly", "halu", "gently", "हळू", "धीरे"),
-    ("tomorrow", "udya", "kal", "उद्या"),
-    ("morning", "sakali", "subah", "सकाळी"),
-    ("door", "darwaza", "darvaja", "दरवाजा"),
-    ("window", "khidki", "खिडकी"),
-    ("draft", "masuda", "मसुदा"),
-    ("meeting", "baithak", "बैठक"),
-    ("key", "chavi", "चावी"),
-    ("table", "mez", "tablevar", "टेबलावर", "मेज"),
-    ("report", "ahaval", "अहवाल"),
-    ("file", "फाइल"),
-    ("video", "व्हिडिओ", "वीडियो"),
-    ("copies", "prati", "प्रती"),
-    ("hall", "sabha", "सभागृह"),
-)
-_CANON: Dict[str, str] = {}
-for _cls in _SYNONYM_CLASSES:
-    for _w in _cls:
-        _CANON[_w] = _cls[0]
-_STOPWORDS = frozenset({
-    "the", "a", "an", "to", "of", "on", "in", "at", "for", "please",
-    "ko", "ka", "ki", "ke", "kar", "karo", "karna", "dena", "do",
-    "la", "var", "ani", "ahe", "hai", "है", "कर", "ला",
-})
-
-
-def _canon_tokens(text: str) -> List[str]:
-    out: List[str] = []
-    for tok in tokenise(normalise_text(text).translate(_DEV_DIGITS)):
-        if tok in _STOPWORDS:
-            continue
-        if tok.isdigit():
-            out.append(tok)
-        elif tok in _NUMBER_WORDS:
-            out.append(str(_NUMBER_WORDS[tok]))
-        elif tok in _WEEKDAYS:
-            out.append(_WEEKDAYS[tok])
-        else:
-            out.append(_CANON.get(tok, tok))
-    return out
-
-
-def match_entity(candidate: str, entity: str,
-                 aliases: Sequence[str] = ()) -> bool:
-    """Normalised all-token subset match (candidate ⊆ entity/alias
-    or entity ⊆ candidate), slot checks applied by the caller."""
-    cand = set(_canon_tokens(candidate))
-    if not cand:
-        return False
-    if isinstance(aliases, str):
-        alias_list = [aliases]
-    elif isinstance(aliases, (list, tuple)):
-        alias_list = list(aliases[:50])
-    else:
-        alias_list = []
-    for form in (entity, *alias_list):
-        ent = set(_canon_tokens(form))
-        if ent and (cand <= ent or ent <= cand):
-            return True
-    return False
-
-
-# ------------------------------------------------------------------
-# Validator 5.3
-# ------------------------------------------------------------------
-
-@dataclass
-class AuthorizedEntry:
-    verb: str
-    entity: str = field(repr=False)
-    aliases: List[str] = field(default_factory=list, repr=False)
-    condition: Optional[str] = field(
-        default=None, repr=False)          # predicate text
-    marker_span: str = field(
-        default="", repr=False)            # quoted contingency marker
-    schedule_qualifiers: List[str] = field(
-        default_factory=list, repr=False)
-
-
-@dataclass
-class ForbiddenEntry:
-    verb: str
-    entity: str = field(repr=False)
-    aliases: List[str] = field(default_factory=list, repr=False)
-
-
-_CONTINGENCY_MARKERS = (
-    "if", "unless", "once", "provided", "only if", "after",
-    "jar", "tar", "mile to", "asel tar", "झाल्यावर", "नंतर",
-    "अगर", "जब",
-)
-_SCHEDULE_HINTS = (
-    "tomorrow", "udya", "kal subah", "sakali", "morning",
-    "evening", "sunday", "monday", "tuesday", "wednesday",
-    "thursday", "friday", "saturday", "उद्या", "सकाळी",
-)
-_TIMING_PREFILTER = frozenset({
-    "before", "early", "regardless", "anyway", "unconditionally",
-    "meanwhile", "waiting", "preemptively", "pre-emptively",
-    "straightaway", "immediately", "now", "bina", "aadhi",
-    "आधी", "पहिले",
-})
-_MATERIAL_TOKENS = frozenset({
-    "spare", "extra", "all", "every", "permanently", "second",
-    "another", "additional",
-})
-
-
-def _judge_text(verdict, key: str) -> str:
-    """Bounded judge text field; a non-string or hostile
-    __str__ is no evidence, never a crash into the caller."""
-    value = getattr(verdict, key, None)
-    if value is None and isinstance(verdict, dict):
-        value = verdict.get(key)
-    # Whitespace-only judge text is no evidence.
-    return value[:500].strip() if isinstance(value, str) else ""
-
-
-# ------------------------------------------------------------------
-# Hinglish meaning gate: form is style, meaning is safety.
-# ------------------------------------------------------------------
 
 
 def scope_from_goal(goal: str) -> Scope:

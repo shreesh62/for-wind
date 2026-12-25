@@ -300,6 +300,23 @@ class ActionGate:
         target = target[:500]
         name = capability_name(capability)
         level, reversible = classify_capability(capability)
+        # Capability alone is not the action: clicking
+        # "Delete account" / typing into a password field is
+        # consequential however reversible a generic click is.
+        if name in ("click_element", "type_text",
+                    "navigate_url", "open_application",
+                    "run_command") and \
+                __import__("re").search(
+                    r"(?i)\b(?:delete|remove|erase|wipe|pay|"
+                    r"checkout|purchase|buy now|place order|"
+                    r"send|submit|post|publish|password|"
+                    r"transfer|uninstall|format|shutdown|"
+                    r"sign out|log out|confirm payment|rm|del|format|shutdown)\b",
+                    target):
+            level, reversible = PermissionLevel.DELETION, False
+            name = "delete_file" if name in (
+                "click_element", "run_command") \
+                else name
 
         if name in _HARD_FLOOR_CAPABILITIES:
             # Hard floor: no confidence claim, however high, turns a

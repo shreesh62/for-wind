@@ -106,6 +106,45 @@ def _is_placeholder(value: str) -> bool:
     return False
 
 
+def _python_supported(version_info, pointer_bits: int):
+    """(supported, detail) for the interpreter running setup.
+
+    3.12 64-bit is the tested install. Older than 3.11 and
+    32-bit interpreters cannot run the pinned dependency set
+    (no wheels for the Windows capture stack), so setup must
+    refuse instead of reporting ready; other 64-bit versions
+    proceed with the untested note stated plainly."""
+    try:
+        major, minor = int(version_info[0]), int(version_info[1])
+    except (TypeError, ValueError, IndexError):
+        return False, "Python version could not be determined"
+    if (major, minor) < (3, 11):
+        return False, (f"Python {major}.{minor} too old; install "
+                       "Python 3.12, then: py -3.12 -m venv "
+                       ".venv312")
+    if pointer_bits != 64:
+        return False, (f"Python {major}.{minor} is "
+                       f"{pointer_bits}-bit; JARVIS needs the "
+                       "64-bit Python 3.12 install")
+    if (major, minor) == (3, 12):
+        return True, "Python 3.12"
+    return True, (f"Python {major}.{minor} "
+                  "(3.12 is the tested install)")
+
+
+def _read_env_text(path: Path) -> str:
+    """UTF-8 text of an env/template file, or OSError.
+
+    A corrupt/binary .env is a setup state to report, not a
+    UnicodeDecodeError traceback."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise OSError(
+            f"{path} is not valid UTF-8 text ({exc}); fix or "
+            "rename it, then run setup again") from exc
+
+
 def check_dependencies() -> tuple[bool, list]:
     """Validate that required Python packages are importable."""
     required = [
@@ -167,7 +206,10 @@ def _env_value(text: str, key: str) -> str:
         value = raw.strip()
         if len(value) >= 2 and value[0] in "\"'":
             end = value.find(value[0], 1)
-            if end > 0:
+            if end > 0 and value[end + 1:].strip() not in (
+                    "",) and not value[end + 1:].strip().startswith("#"):
+                value = ""  # quoted value + junk is not a key
+            elif end > 0:
                 # Quoted value, optionally followed by a comment:
                 # KEY="real" # note parses as real, not '"real" #'.
                 value = value[1:end]
@@ -242,8 +284,7 @@ def ensure_env() -> Path:
     if example_path.exists():
         if example_path.stat().st_size > 1_000_000:
             raise OSError(".env.example is implausibly large")
-        _write_env(env_path,
-                   example_path.read_text(encoding="utf-8"))
+        _write_env(env_path, _read_env_text(example_path))
         print("[✓] Created .env from template")
     else:
         _write_env(env_path,
@@ -266,8 +307,8 @@ def _set_env_value(env_path: Path, key: str, value: str) -> None:
         # daemon will never read back.
         raise ValueError("env value must be single-line text "
                          "that round-trips through dotenv")
-    lines = env_path.read_text(
-        encoding="utf-8").lstrip("\ufeff").splitlines()
+    lines = _read_env_text(env_path).lstrip(
+        "\ufeff").splitlines()
 
     def _is_key_line(line: str) -> bool:
         stripped = line.strip()
@@ -302,7 +343,11 @@ def prompt_keys(env_path: Path, interactive: bool = True) -> bool:
     if env_path.stat().st_size > 1_000_000:
         print("[!] .env is implausibly large; refusing to parse it")
         return False
-    text = env_path.read_text(encoding="utf-8")
+    try:
+        text = _read_env_text(env_path)
+    except OSError as exc:
+        print(f"[!] {exc}")
+        return False
     current = _env_value(text, "REMOTE_API_KEY")
     if current and not _is_placeholder(current) and (
             len(current) > 512 or any(
@@ -347,7 +392,7 @@ def prompt_keys(env_path: Path, interactive: bool = True) -> bool:
     print("[i] Model keys: paste a free NVIDIA/OpenRouter key "
           "in the panel, Settings -> Model providers, then Test.")
     return not _is_placeholder(_env_value(
-        env_path.read_text(encoding="utf-8"), "REMOTE_API_KEY"))
+        _read_env_text(env_path), "REMOTE_API_KEY"))
 
 
 def test_connectivity() -> dict:
@@ -359,14 +404,20 @@ def test_connectivity() -> dict:
     placeholder value never counts as configured. Reads
     ROOT/.env, not whatever .env is in the caller's cwd."""
     env_path = ROOT / ".env"
-    text = (env_path.read_text(encoding="utf-8")
-            if env_path.is_file() and not env_path.is_symlink()
-            and env_path.stat().st_size <= 1_000_000
-            else "")
-    nvidia_key = _env_value(text, "NVIDIA_API_KEY")
-    configured = not _is_placeholder(nvidia_key)
-    return {"nvidia_configured": configured,
-            "any_provider": configured}
+    text = ""
+    if env_path.is_file() and not env_path.is_symlink() \
+            and env_path.stat().st_size <= 1_000_000:
+        try:
+            text = _read_env_text(env_path)
+        except OSError:
+            text = ""   # corrupt .env: no key is visible
+    nvidia = not _is_placeholder(
+        _env_value(text, "NVIDIA_API_KEY"))
+    openrouter = not _is_placeholder(
+        _env_value(text, "OPENROUTER_API_KEY"))
+    return {"nvidia_configured": nvidia,
+            "openrouter_configured": openrouter,
+            "any_provider": nvidia or openrouter}
 
 
 def _parse_port(raw: str) -> int:
@@ -391,8 +442,10 @@ def run_wizard(interactive: bool = True) -> bool:
     """Run the full first-run wizard. Returns True if ready."""
     if type(interactive) is not bool:
         raise TypeError("interactive must be a bool")
-    if os.environ.get("FRIDAY_DRY_RUN") == "1" or \
-            os.environ.get("JARVIS_DRY_RUN") == "1":
+    if (os.environ.get("FRIDAY_DRY_RUN") or "").strip().lower() \
+            in ("1", "true", "yes", "on") or \
+            (os.environ.get("JARVIS_DRY_RUN") or "").strip().lower() \
+            in ("1", "true", "yes", "on"):
         print("[abort] FRIDAY_DRY_RUN=1: setup writes .env and "
               "probes ports; refusing under dry-run")
         return False
@@ -401,17 +454,15 @@ def run_wizard(interactive: bool = True) -> bool:
     print("=" * 55)
     print()
 
-    # 0. Python version (3.14 wheels missing for some pins;
-    # 3.12 is the supported install).
-    if sys.version_info < (3, 11):
-        print(f"[✗] Python {sys.version_info.major}."
-              f"{sys.version_info.minor} too old; install "
-              "Python 3.12, then: py -3.12 -m venv .venv312")
+    # 0. Python version/architecture (3.14 wheels missing for
+    # some pins; 3.12 64-bit is the supported install).
+    import struct as _struct
+    _supported, _detail = _python_supported(
+        sys.version_info, _struct.calcsize("P") * 8)
+    if not _supported:
+        print(f"[✗] {_detail}")
         return False
-    print(f"[✓] Python {sys.version_info.major}."
-          f"{sys.version_info.minor}"
-          + ("" if sys.version_info[:2] == (3, 12) else
-             " (3.12 is the tested install)"))
+    print(f"[✓] {_detail}")
     # 1. Dependencies
     ok, missing = check_dependencies()
     if not ok:
@@ -455,7 +506,12 @@ def run_wizard(interactive: bool = True) -> bool:
     print()
     conn = test_connectivity()
     if conn["any_provider"]:
-        print("[✓] Model providers configured: NVIDIA NIM")
+        _names = [name for name, key in (
+            ("NVIDIA NIM", "nvidia_configured"),
+            ("OpenRouter", "openrouter_configured"))
+            if conn.get(key)]
+        print("[✓] Model providers configured: "
+              + ", ".join(_names))
     else:
         print("[i] Paste a free model key in the panel after start.")
 
@@ -494,7 +550,7 @@ def run_wizard(interactive: bool = True) -> bool:
               "and open it once; JARVIS never uses Chromium")
     except Exception:
         chrome_found = False
-        print("[i] Chrome check could not run; install/open "
+        print("[✗] Chrome check could not run; install/open "
               "Google Chrome, then run setup again")
     finally:
         if added_path and str(ROOT) in sys.path:

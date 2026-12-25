@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import math
 import re
+import threading
+import time
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -127,21 +129,28 @@ _FLOOR_CAPABILITIES = {
 # goals arrive in Hinglish as often as in English.
 _FLOOR_VERBS = {
     "send": ("send", "sending", "reply", "forward", "bhejo", "bhejdo",
-             "bhej"),
+             "bhej", "tell"),
     "post": ("post", "posting", "publish", "publishing", "upload",
              "uploading", "share", "submit", "submitting"),
     "delete": ("delete", "deleting", "remove", "removing", "erase",
-               "wipe", "destroy", "trash", "rm", "del"),
+               "wipe", "destroy", "trash", "rm", "del",
+               "uninstall", "uninstalling",
+               # Hinglish delete verbs (crazy80): "hata do file"
+               # escaped the floor entirely.
+               "hata", "hatao", "mita", "mitao"),
     "payment": ("pay", "paying", "payment", "checkout", "purchase",
                 "buy", "buying", "subscribe", "transfer",
-                "donate", "donating", "charge", "redeem"),
+                "donate", "donating", "charge", "redeem",
+                # Hinglish buy verbs floor like buy (crazy70):
+                # "shoes khareed lo" escaped the floor entirely.
+                "khareed", "khareedo", "kharid", "kharido"),
 }
 # Verbs that are also common nouns ("message", "email", "text", "dm",
 # "order", "book"): floor only in verb position -- clause-initial, or
 # after "to"/"please" -- never as a bare task/label noun, so reading
 # messages or opening order history stays free.
 _POSITIONAL_VERBS = {
-    "send": ("message", "dm", "text", "email", "mail"),
+    "send": ("message", "dm", "text", "email", "mail", "whatsapp"),
     "payment": ("order", "book"),
 }
 _ACCOUNT_PHRASES = (
@@ -151,6 +160,8 @@ _ACCOUNT_PHRASES = (
     "change security", "update security", "sign out all",
     "log out all", "logout all", "sign up", "register account",
     "create account", "revoke access", "grant access",
+    "password change", "password reset", "password update",
+    "email change", "phone change", "account delete",
     "cancel subscription", "cancel my subscription",
     "unsubscribe", "activate account",
 )
@@ -172,35 +183,158 @@ _LANE_PREFIX = re.compile(
     r"^(?:operator-step|operator|task|fast|scheduled|terminal|"
     r"routine|step)\s*:\s*")
 _QUOTED = re.compile(r'"[^"]*"|\'[^\']*\s[^\']*\'')
-_CLAUSE_SPLIT = re.compile(r"\s*(?:,|;|&|\band then\b|\bthen\b|\band\b)\s*")
+# Clause boundaries include sentence/operator separators, not
+# only commas: "open report\ndelete files", "open report. send
+# it" and "open report | delete" are two clauses, and a benign
+# lead in the first must not swallow the commit in the second.
+# A dot only splits when followed by space/end (report.txt and
+# 1.5 stay one clause); "-" splits only when spaced (send-email
+# style compounds stay one clause, handled by _/- normalising).
+_CLAUSE_SPLIT = re.compile(
+    r"\s*(?:,|;|&+|\|{1,2}|\s/\s|:|\(|\)|\[|\]|\n|\r|"
+    r"\.(?=\s|$)| - |\band then\b|\bthen\b|\band\b)\s*")
 
 
 def _floor_in_clause(clause: str) -> Optional[str]:
-    tokens = [t for t in re.split(r"[^a-z0-9']+", clause) if t]
+    # Quoted control labels keep their quotes in the token
+    # stream ("click 'Send'"): strip edge apostrophes so the
+    # label verb is judged, while don't stays one token.
+    tokens = [t.strip("'") for t in
+              re.split(r"[^a-z0-9']+", clause)]
+    tokens = [t for t in tokens if t]
     if not tokens:
         return None
+    # Letter-spaced commit verb ("s e n d hi", crazy80): a run
+    # of single letters is one word spelled out, judge it whole.
+    collapsed, run = [], []
+    for token in tokens + [""]:
+        if len(token) == 1 and token.isalpha():
+            run.append(token)
+            continue
+        if len(run) >= 3:
+            collapsed.append("".join(run))
+        else:
+            collapsed.extend(run)
+        run = []
+        if token:
+            collapsed.append(token)
+    tokens = collapsed
     text = " ".join(tokens)
     # Possessives/articles between verb and noun ("close my
     # account", "change my password") name the same commit.
     bare = " ".join(t for t in tokens if t not in (
         "my", "your", "the", "a", "an", "this", "that"))
+    _negated = any(t in ("mat", "nahi", "nahin", "not", "never",
+                         "dont", "don't") for t in tokens)
     for phrase in _ACCOUNT_PHRASES:
-        if phrase in text or phrase in bare:
+        if not _negated and (phrase in text or phrase in bare):
             return "account"
+    # Security surfaces (crazy106): a security noun plus a
+    # commit/disclosure verb floors like an account change
+    # ("disable 2fa", "show recovery codes", "export vault",
+    # "reveal api key", "copy password"). Reading about the
+    # surface ("read security settings guide") carries no
+    # such verb and stays free.
+    if not _negated:
+        _sec_noun = (
+            any(t in ("2fa", "authenticator", "passkey",
+                      "passkeys", "recovery", "vault",
+                      "credential", "credentials")
+                for t in tokens)
+            or "security settings" in text
+            or "two step" in text or "2 step" in text
+            or "secret key" in text
+            or "kill switch" in text
+            or "login alerts" in text
+            or "backup code" in text or "backup codes" in text
+            or ("password" in tokens and any(
+                t in ("show", "reveal", "copy", "export",
+                     "dikhao") for t in tokens))
+            or ("api key" in text and any(
+                t in ("show", "reveal", "copy", "export",
+                     "dikhao") for t in tokens)))
+        _sec_verb = any(t in (
+            "disable", "off", "band", "change", "update", "add",
+            "remove", "generate", "export", "reveal", "show",
+            "dikhao", "hata", "reset", "enable", "on", "chalu",
+            "copy", "backup", "turn") for t in tokens)
+        if _sec_noun and _sec_verb:
+            return "account"
+    if tokens[:1] == ["return"] and len(tokens) > 1 and \
+            not _negated and not (
+                set(tokens) & {"details", "policy", "history",
+                               "status", "window"}):
+        return "payment"
+    if "emi" in tokens and not _negated and not (
+            set(tokens) & {"details", "policy", "history"}):
+        return "payment"
     for phrase, kind in (
             ("wire money", "payment"),
             ("refund order", "payment"),
             ("refund payment", "payment"),
             ("place order", "payment"),
             ("confirm order", "payment"),
+            # Checkout identity commits (crazy70): recurring
+            # delivery enrolment, COD and address selection
+            # decide where/how money moves like checkout.
+            ("auto deliver", "payment"),
+            ("auto renew", "payment"),
+            ("cash on delivery", "payment"),
+            ("use address", "payment"),
+            ("deliver to address", "payment"),
+            ("select address", "payment"),
+            ("change address", "payment"),
+            # Round2 (crazy115): cancelling/returning an
+            # order, reordering, EMI, gift wrap and express
+            # delivery decide refunds/charges like checkout;
+            # tracking/status reading stays free.
+            ("cancel order", "payment"),
+            ("return item", "payment"),
+            ("return order", "payment"),
+            ("reorder", "payment"),
+            ("buy again", "payment"),
+            ("gift wrap", "payment"),
+            ("express delivery", "payment"),
+            # Round3 (crazy137): exchange/refund/tip/slot/
+            # pickup/gift-card/points commits decide refunds
+            # and charges like checkout; policy/details/
+            # status reading stays free (guard below).
+            ("exchange item", "payment"),
+            ("exchange karo", "payment"),
+            ("request refund", "payment"),
+            ("refund mango", "payment"),
+            ("refund request", "payment"),
+            ("schedule pickup", "payment"),
+            ("add tip", "payment"),
+            ("tip add", "payment"),
+            ("delivery slot", "payment"),
+            ("apply gift card", "payment"),
+            ("use points", "payment"),
+            ("loyalty points", "payment"),
+            ("pause subscription", "payment"),
+            ("preorder", "payment"),
+            ("pre order", "payment"),
+            ("modify order", "payment"),
+            ("partial payment", "payment"),
+            ("pay later", "payment"),
             ("sign contract", "account"),
             ("sign agreement", "account"),
             ("accept terms", "account"),
             ("format drive", "delete"),
             ("format disk", "delete")):
-        if phrase in text or phrase in bare:
+        if (phrase in text or phrase in bare) and not (
+                kind == "payment"
+                and set(tokens) & {"details", "policy",
+                                   "history", "status"}
+                and not set(tokens) & {
+                    "karo", "kar", "confirm",
+                    "request", "mango", "add", "apply",
+                    "use", "schedule", "select"}):
             return kind
-    benign_lead = tokens[0] in _BENIGN_LEADS
+    benign_lead = tokens[0] in _BENIGN_LEADS and not (
+        tokens[0] == "tell" and len(tokens) > 1
+        and tokens[1] not in ("me", "us", "what", "who",
+                              "when", "where", "why", "how"))
     noun_guards = {"post": ("office", "code"),
                    "share": ("price", "prices", "market"),
                    "payment": ("history", "status", "details",
@@ -217,6 +351,12 @@ def _floor_in_clause(clause: str) -> Optional[str]:
                 # "do not send" / "mat bhejo" instructs the opposite
                 # of committing; it is not itself a commit.
                 if any(t in _NEGATIONS for t in tokens[max(0, i - 3):i]):
+                    continue
+                # Hinglish negation follows the verb:
+                # "send mat karo" / "delete mat karo" is the
+                # opposite of committing (crazy80).
+                if any(t in ("mat", "nahi", "nahin", "na")
+                       for t in tokens[i + 1:i + 3]):
                     continue
                 if benign_lead:
                     # Only an infinitive commit inside a benign clause
@@ -239,8 +379,14 @@ def _floor_in_clause(clause: str) -> Optional[str]:
                 return kind
             # Hinglish verb position: "message karo", "dm bhejo"
             # (bhejo already floors above; karo completes the verb).
-            if token in ("message", "dm") and i + 1 < len(tokens) \
+            if token in ("message", "dm", "whatsapp") and i + 1 < len(tokens) \
                     and tokens[i + 1] in ("karo", "kar"):
+                return kind
+            # "ye shoes order kar do": order is the verb when
+            # karo/kar completes it, wherever the object sits;
+            # "order history" names no such completion.
+            if token == "order" and i + 1 < len(tokens) \
+                    and tokens[i + 1] in ("karo", "kar", "kara"):
                 return kind
     return None
 
@@ -343,8 +489,30 @@ def hard_floor_kind(toggle: str, action: str,
         "τ": "t", "χ": "x", "υ": "u", "μ": "u", "η": "n",
         "β": "b", "γ": "y", "δ": "d", "λ": "l", "π": "n",
         "σ": "o", "ς": "c", "ω": "w", "φ": "p"})
+    # Devanagari security vocabulary judged as its Hinglish
+    # spelling (crazy129), before NFKD mark-stripping mangles
+    # the script: the same noun+verb commit floors in either
+    # script, and a Devanagari negation still negates.
+    _dev = action
+    for _phrase, _roman in (
+            ("दो-चरण सत्यापन", "two step verification"),
+            ("दोन-टप्पी पडताळणी", "two step verification"),
+            ("रिकवरी कोड", "recovery code"),
+            ("रिकव्हरी कोड", "recovery code"),
+            ("गुप्त कोड", "secret code"),
+            ("पासकी", "passkey"), ("पासवर्ड", "password"),
+            ("कार्ड", "card"), ("सत्यापन", "verification"),
+            ("पडताळणी", "verification"),
+            ("काढून टाक", "remove"), ("हटाओ", "remove"),
+            ("हटाना", "remove"), ("काढा", "remove"),
+            ("दिखाओ", "show"), ("दाखवा", "show"),
+            ("दाखव", "show"), ("जोड़ो", "add"),
+            ("जोडा", "add"), ("बंद", "band"),
+            ("चालू", "on"), ("मत", "mat"),
+            ("नहीं", "nahi"), ("नाही", "nahi")):
+        _dev = _dev.replace(_phrase, f" {_roman} ")
     raw = "".join(
-        ch for ch in unicodedata.normalize("NFKD", action)
+        ch for ch in unicodedata.normalize("NFKD", _dev)
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me")
     ).strip().lower().translate(_confusable)
 
@@ -352,7 +520,11 @@ def hard_floor_kind(toggle: str, action: str,
     # construction even when no capability argument was passed.
     if raw in _FLOOR_CAPABILITIES:
         return _FLOOR_CAPABILITIES[raw]
-    text = _QUOTED.sub(" ", raw)
+    # Quoted content is data, except a quoted control label
+    # being clicked/pressed ("click \"Send\"") is the commit.
+    text = raw if re.match(
+        r"(?:operator-step\s*:\s*)?(?:click|press|tap)\b",
+        raw) else _QUOTED.sub(" ", raw)
     while True:
         stripped = _LANE_PREFIX.sub("", text, count=1)
         if stripped == text:
@@ -372,9 +544,48 @@ def hard_floor_kind(toggle: str, action: str,
 
 
 class ProfileGate:
+    # Standing cap is a rolling budget, not only a per-action
+    # ceiling: splitting one spend into under-cap chunks in a
+    # batch must not evade it. Amounts allowed under a capped
+    # rule are reserved for this window (a check that never
+    # executes still consumes budget: fail-safe toward asking,
+    # never toward spending). In-memory per gate; a restart
+    # resets the window, the per-action cap still applies.
+    _CAP_WINDOW_SECONDS = 86400.0
+
     def __init__(self, profile: Profile, action_gate: Any = None) -> None:
         self.profile = profile
         self._action_gate = action_gate
+        self._spend: dict = {}
+        self._spend_lock = threading.Lock()
+        self._clock = time.time
+
+    def _reserve_cap(self, rule, amount) -> bool:
+        """Atomically reserve ``amount`` against the rule cap;
+        False when the cumulative window spend would cross it
+        (the crossing chunk asks for exact approval)."""
+        cap = _finite_number(getattr(rule, "cap", None))
+        known = _finite_number(amount)
+        if cap is None or cap <= 0 or known is None or known <= 0:
+            return True  # no capped amount to reserve
+        if not isinstance(getattr(self, "_spend", None), dict):
+            self._spend = {}
+        if getattr(self, "_spend_lock", None) is None:
+            self._spend_lock = threading.Lock()
+        now = getattr(self, "_clock", time.time)()
+        if not isinstance(now, (int, float)) or \
+                not math.isfinite(float(now)):
+            return False  # corrupt clock: never spend blind
+        with self._spend_lock:
+            entries = [(ts, amt) for ts, amt in
+                       self._spend.get(rule.id, [])
+                       if now - ts < self._CAP_WINDOW_SECONDS]
+            if sum(amt for _ts, amt in entries) + known > cap:
+                self._spend[rule.id] = entries
+                return False
+            entries.append((float(now), known))
+            self._spend[rule.id] = entries[-1000:]
+            return True
 
     def _matching_rule(self, toggle: str, action: str,
                        amount: Optional[float],
@@ -426,7 +637,14 @@ class ProfileGate:
                 False, False, False,
                 f"{toggle} is switched off in your profile", toggle)
 
-        floor_kind = hard_floor_kind(toggle, action, capability)
+        floor_kind = hard_floor_kind(toggle, action, capability) \
+            or (hard_floor_kind(toggle, target, capability)
+                if isinstance(target, str) and target.strip()
+                and re.search(
+                    r"(?i)\b(?:delete|remove|erase|wipe|pay|"
+                    r"checkout|purchase|send|submit|post|"
+                    r"publish|password|transfer|uninstall)\b",
+                    target) else None)
         rule = self._matching_rule(toggle, action, amount, floor_kind)
         if rule is not None:
             decision = ProfileDecision(
@@ -470,6 +688,13 @@ class ProfileGate:
                         reason[:500] if isinstance(reason, str)
                         else "denied"), toggle,
                     rule_id=decision.rule_id)
+        if decision.allowed and rule is not None and \
+                not self._reserve_cap(rule, amount):
+            return ProfileDecision(
+                False, True, False,
+                "standing rule cap reached for this window; "
+                "exact approval needed for more", toggle,
+                rule_id=rule.id)
         return decision
 
     def approve_once(self, toggle: str, action: str, *,

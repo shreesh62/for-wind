@@ -1227,8 +1227,17 @@ class PycawAudioBackend:
         is an honest failure, never a claimed seek."""
         from friday.windows.audio import _parse_number
         secs = _parse_number(text, "seek seconds")
-        if secs <= 0 or secs > 3600:
-            raise ValueError("seek needs 1..3600 seconds")
+        # A relative seek is bounded by an hour; an absolute
+        # seek-to names a position in long-form content and
+        # may legitimately sit past it (the planner accepts
+        # timestamps to 36000s, so the backend must too).
+        cap = 36000 if action == "seek_to" else 3600
+        # Seek-to 0:00 is the start, a real position; only
+        # a relative seek of zero moves nothing (crazy108).
+        floor = 0 if action == "seek_to" else 1
+        if secs < floor or secs > cap:
+            raise ValueError(
+                f"seek needs {floor}..{cap} seconds")
         pos = _finite_number(getattr(before, "position_s", None)) \
             if before is not None else None
         if action != "seek_to" and (pos is None or pos < 0):
@@ -1241,9 +1250,11 @@ class PycawAudioBackend:
         # read-back as a relative seek (fix87).
         target = secs if action == "seek_to" else \
             pos - secs if action == "seek_back" else pos + secs
+        raw_target = target
         target = max(0.0, target)
         if dur is not None and dur > 0:
             target = min(target, dur)
+        clamped = abs(target - raw_target) > 0.5
         fn = getattr(session,
                      "try_change_playback_position_async", None)
         if not callable(fn):
@@ -1272,19 +1283,45 @@ class PycawAudioBackend:
                 break
             got = _finite_number(
                 getattr(media, "position_s", None))
-            if got is not None and abs(got - target) <= 3.0:
+            # Identity is part of the proof: an ad or the
+            # next track landing near the target position is
+            # not this track seeked.  Keep polling (a break
+            # may pass), then fail honestly naming the
+            # landing instead of claiming the seek.
+            def _identity(state):
+                return (
+                    " ".join(str(getattr(
+                        state, "title", "") or "")
+                        .casefold().split()),
+                    " ".join(str(getattr(
+                        state, "artist", "") or "")
+                        .casefold().split()))
+            same_identity = before is None or not _identity(
+                before)[0] or _identity(media) == _identity(
+                    before)
+            if got is not None and same_identity and \
+                    abs(got - target) <= 3.0:
                 state = "playing" if media.playing else "paused"
                 return (f"evidence: playback {state}: "
                         f"{media.title} by {media.artist}; "
                         f"position {got:g}s "
-                        f"({action} {secs:g}s)")
+                        f"({action} {secs:g}s"
+                        + (f", clamped to {target:g}s"
+                           if clamped else "") + ")")
             if _attempt + 1 < 12:
                 # No sleep after the final read-back (poll14).
                 self._sleep(self._media_poll_s)
         got = getattr(media, "position_s", None)
+        landed = ""
+        if media is not None and before is not None and \
+                (getattr(media, "title", "") or "") != \
+                (getattr(before, "title", "") or ""):
+            landed = (f"; playback is now "
+                      f"{media.title!r} by {media.artist!r}, "
+                      "not the seeked track")
         raise SurfaceUnavailable(
             f"seek sent but position read-back is {got}, "
-            f"not near {target:g}s"
+            f"not near {target:g}s{landed}"
             + (f" (read-back failed: {refresh_error})"
                if refresh_error else ""))
 
@@ -1509,12 +1546,6 @@ def bitblt_capture(region: tuple = (), *, gui: Any = None,
             except Exception as exc:
                 log.warning("BitBlt %s cleanup failed: %s",
                             label, _exc_note(exc))
-
-
-def _wgc_capture(region: tuple = ()):
-    raise SurfaceUnavailable(
-        "WGC binding present but frame callback wiring is PC-verify "
-        "item; DXGI/BitBlt rungs remain")
 
 
 # ------------------------------------------------------------------ system

@@ -1,5 +1,14 @@
 # Evaluation: Scrapling
 
+> **Historical / superseded — do not follow as current instructions.**
+> Dated snapshot from before the singular-JARVIS consolidation
+> (2026-12-20); it may describe the retired kernel, JSON memory
+> tiers, FRIDAY branding, Groq, Chromium or File Explorer paths
+> that are not current. Current truth: `README.md`,
+> `docs/QUICKSTART.md`, `docs/spec-compliance.md`,
+> `docs/legacy-quarantine.md`. Kept for history; not rewritten.
+
+
 **Tier**: 2 (MEDIUM-HIGH)
 **Source**: https://github.com/D4Vinci/Scrapling (PyPI: scrapling 0.3.x)
 **Date**: 2026-06-09

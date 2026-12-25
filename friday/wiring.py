@@ -28,7 +28,6 @@ import re
 import sys
 import threading
 import time
-import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 from friday.exc_note import exc_note
@@ -63,7 +62,12 @@ _FAILURE_WORDS = frozenset({
     "skipped", "unknown", "pending", "probing", "blocked",
     "unverified", "not_verified", "unsuccessful",
     "rejected", "declined", "errored", "not_approved",
-    "not_accepted", "not_finished", "truncated"})
+    "not_accepted", "not_finished", "truncated",
+    "missing", "offline", "not_found", "stale", "expired",
+    "invalid", "crashed", "gone", "absent", "unreachable",
+    "disconnected", "forbidden", "unauthorized", "corrupt",
+    "broken", "dead", "lost", "halted", "malformed",
+    "not_available", "not_present", "not_connected"})
 _SUCCESS_KEYS = (
     "ok", "success", "done", "complete", "completed",
     "verified", "approved", "accepted", "connected",
@@ -474,7 +478,7 @@ class CompositeSurface:
                 f"desktop="
                 f"{'attached' if self.desktop is not None else 'no'}")
 
-    def _call_desktop(self, method, *args):
+    def _call_desktop(self, method, *args, **kwargs):
         """Run a desktop-hand action; a failed action (raise
         or explicit failure result) restores the previously
         active hand so observe/verify keep reading the surface
@@ -482,7 +486,7 @@ class CompositeSurface:
         previous = self._active
         self._active = self.desktop
         try:
-            result = method(*args)
+            result = method(*args, **kwargs)
         except Exception:
             self._active = previous
             raise
@@ -771,6 +775,25 @@ class CompositeSurface:
     def set_brightness(self, target: str) -> str:
         return self._call_desktop(
             self._desktop_method("set_brightness"), target)
+
+    def settings_toggle(self, name: str, desired: str) -> str:
+        # Settings page + UIA toggle read/click/verify lives
+        # on the desktop hand, whichever hand last acted.
+        method = self._desktop_method("settings_toggle")
+        return self._call_desktop(method, name, desired)
+
+    def file_mutate(self, op: str, source: str, dest: str,
+                    confirmed: bool = False) -> str:
+        # Confined verified file mutation on the desktop hand.
+        method = self._desktop_method("file_mutate")
+        return self._call_desktop(
+            method, op, source, dest, confirmed)
+
+    def file_operation(self, op: str, **kwargs) -> dict:
+        # Confined file operations round 2 on the desktop hand
+        # (its preview stash binds a later confirm).
+        method = self._desktop_method("file_operation")
+        return self._call_desktop(method, op, **kwargs)
 
     def paint_draw(self, subject: str, spec_json: str) -> str:
         # Motor-layer Paint drawing lives on the desktop hand
@@ -1360,6 +1383,14 @@ def make_surface(settings: Optional[Dict[str, Any]] = None, *,
                     "perception.vision_closed_loop"),
                 vision_max_calls=_vision_calls,
                 chrome_profile_directory=_profile_dir)
+            # Protected roots from boot settings (crazy119):
+            # apply_settings only runs on later updates, and
+            # the file lanes must honour profile roots from
+            # the first task, not the first settings save.
+            from friday.protected_roots import (
+                collect_protected_roots)
+            desktop._protected_roots = collect_protected_roots(
+                settings=settings)
         if not _is_surface_like(desktop):
             desktop = None
         status["desktop"] = "attached" if desktop is not None \
@@ -2255,42 +2286,25 @@ def _validate_opener_result(raw: Any):
     return status, body
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """A loopback catalogue endpoint must not redirect the
-    probe off this machine (spoofed catalogue, SSRF-shaped
-    GET); a 3xx is reported as its HTTP status instead."""
-
-    def redirect_request(self, req, fp, code, msg, headers,
-                         newurl):
-        return None
-
-
-def _local_catalogue_opener():
-    """Direct loopback opener: no redirects off this
-    machine and no environment proxy (a proxy would take
-    the 'local' probe, and later trust in its catalogue,
-    off-box)."""
-    return urllib.request.build_opener(
-        _NoRedirectHandler(),
-        urllib.request.ProxyHandler({}))
-
-
 def _fetch_local_catalogue(base: str, timeout_s: float):
-    """Real loopback GET /models: (status, body_text)."""
-    import urllib.error
-    req = urllib.request.Request(base + "/models")
-    opener = _local_catalogue_opener()
+    """Real loopback GET /models: (status, body_text).
+
+    Pinned fetch with allow_loopback: localhost pins to
+    127.0.0.1 without DNS (a poisoned hosts entry cannot take
+    the "local" probe off-box), redirects are not followed
+    (a 3xx returns as its status and degrades), and no proxy
+    environment is consulted by construction."""
+    from friday.safety.web_fetch import FetchError, pinned_fetch
     try:
-        with opener.open(req, timeout=timeout_s) as resp:
-            from friday.safety.web_fetch import capped_read
-            status = getattr(resp, "status", None) \
-                or resp.getcode()
-            body = capped_read(
-                resp, _LOCAL_MAX_BODY_BYTES).decode(
-                    "utf-8", "replace")
-            return status, body
-    except urllib.error.HTTPError as exc:
-        return exc.code, ""
+        result = pinned_fetch(
+            "GET", base + "/models", timeout=timeout_s,
+            max_bytes=_LOCAL_MAX_BODY_BYTES, allow_loopback=True,
+            max_redirects=0)
+    except (FetchError, ValueError, OSError):
+        return 0, ""
+    if result.status != 200:
+        return result.status, ""
+    return result.status, result.body.decode("utf-8", "replace")
 
 
 def _ollama_show_url(base: Any) -> Optional[str]:
@@ -2323,30 +2337,26 @@ def _fetch_ollama_show(url: str, payload: dict,
                        timeout_s: float):
     """Real loopback POST /api/show: (status, body_text).
 
-    Same direct opener as the catalogue probe: no redirects
-    (a 3xx comes back as its status and degrades) and no
-    environment proxy. The model id travels in the JSON
-    body, never in the URL, so ids with spaces or other
-    URL-hostile characters cannot reshape the request."""
-    import urllib.error
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url, data=data, method="POST",
-        headers={"Content-Type": "application/json"})
-    opener = _local_catalogue_opener()
+    Same pinned no-redirect lane as the catalogue probe. The
+    model id travels in the JSON body, never in the URL, so ids
+    with spaces or other URL-hostile characters cannot reshape
+    the request."""
+    from friday.safety.web_fetch import FetchError, pinned_fetch
     try:
-        with opener.open(req, timeout=timeout_s) as resp:
-            from friday.safety.web_fetch import capped_read
-            status = getattr(resp, "status", None) \
-                or resp.getcode()
+        result = pinned_fetch(
+            "POST", url,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(payload).encode("utf-8"),
+            timeout=timeout_s,
             # cap+1 so an oversized body is detected and
             # degraded, not silently truncated into a parse.
-            body = capped_read(
-                resp, _SHOW_MAX_BODY_BYTES + 1).decode(
-                    "utf-8", "replace")
-            return status, body
-    except urllib.error.HTTPError as exc:
-        return exc.code, ""
+            max_bytes=_SHOW_MAX_BODY_BYTES + 1,
+            allow_loopback=True, max_redirects=0)
+    except (FetchError, ValueError, OSError):
+        return 0, ""
+    if result.status != 200:
+        return result.status, ""
+    return result.status, result.body.decode("utf-8", "replace")
 
 
 def _sane_context_value(value: Any) -> Optional[int]:

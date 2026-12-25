@@ -31,6 +31,7 @@ from __future__ import annotations
 import itertools
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -82,10 +83,20 @@ def _is_dry_run() -> bool:
     BOM/zero-width padded "1" that read as not-dry-run would
     touch the real OS keychain in a run the operator believed
     was hermetic."""
-    raw = os.environ.get("FRIDAY_DRY_RUN") or ""
-    cleaned = "".join(
-        c for c in raw if c not in "\ufeff\u200b\u200c\u200d\u2060")
-    return cleaned.strip().lower() in ("1", "true", "yes", "on")
+    # Both spellings count: the rest of the system honours
+    # JARVIS_DRY_RUN, and a vault that only read FRIDAY_DRY_RUN
+    # would touch the real keychain in a run the operator
+    # believed was hermetic.
+    for name in ("FRIDAY_DRY_RUN", "JARVIS_DRY_RUN"):
+        raw = os.environ.get(name) or ""
+        if not isinstance(raw, str):
+            continue
+        cleaned = "".join(
+            c for c in raw
+            if c not in "\ufeff\u200b\u200c\u200d\u2060")
+        if cleaned.strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    return False
 
 
 class SecretVault:
@@ -112,6 +123,11 @@ class SecretVault:
         # key -> True only when verified in OS keychain;
         # session-only copies are explicitly False.
         self._persisted: Dict[str, bool] = {}
+        # Serialises set/get/delete/has/keys/persisted: a
+        # delete racing a set could verify the keychain
+        # absent, then pop the new secret's name/session
+        # copy, leaving a live credential keys() hid.
+        self._lock = threading.RLock()
 
         if _is_dry_run():
             # Dry-run: in-memory only. Touch no real credential store and no file.
@@ -176,7 +192,25 @@ class SecretVault:
 
     # ---- public API ---------------------------------------------------------
 
+    def _keyring_live(self) -> bool:
+        """Keychain may be touched only outside dry-run, judged
+        at call time: dry-run toggled on after construction
+        must still never read a real secret into the dry run,
+        write one, or delete one."""
+        return getattr(self, "_backend", None) == "keyring" \
+            and not _is_dry_run()
+
+    def _vault_lock(self):
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = self._lock = threading.RLock()
+        return lock
+
     def set(self, key: str, value: str) -> bool:
+        with self._vault_lock():
+            return self._set_locked(key, value)
+
+    def _set_locked(self, key: str, value: str) -> bool:
         """Store ``value`` under ``key``; True iff verified in
         the OS keychain. Session-only fallback returns False
         and is recorded in ``persisted(key)`` -- a caller must
@@ -193,7 +227,7 @@ class SecretVault:
         if key not in self._names and key not in self._store \
                 and len(self._names | set(self._store)) >= _MAX_ENTRIES:
             raise ValueError("secret vault entry cap reached")
-        if self._backend == "keyring":
+        if self._keyring_live():
             try:
                 self._keyring.set_password(
                     self._service, key, value)
@@ -219,10 +253,35 @@ class SecretVault:
         return False
 
     def persisted(self, key: str) -> Optional[bool]:
+        with self._vault_lock():
+            return self._persisted_locked(key)
+
+    def _persisted_locked(self, key: str) -> Optional[bool]:
         """True verified keychain, False session-only, None
         unknown/not set through this instance."""
         cleaned = _clean_key(key)
-        if not cleaned or not isinstance(
+        if not cleaned:
+            return None
+        recorded = getattr(self, "_persisted", None)
+        if isinstance(recorded, dict) and cleaned in recorded \
+                and recorded[cleaned] is not True \
+                and recorded[cleaned] is not False:
+            # Mutated verdict ("false"/1) is unknown in every
+            # backend, dry-run included: never a claim.
+            return None
+        if _is_dry_run():
+            # A corrupt persisted marker ("false"/1) is unknown
+            # in dry-run too, never a session-only verdict.
+            markers = getattr(self, "_persisted", None)
+            if isinstance(markers, dict) \
+                    and cleaned in markers \
+                    and markers[cleaned] is not True \
+                    and markers[cleaned] is not False:
+                return None
+            store = getattr(self, "_store", None)
+            return False if isinstance(store, dict) \
+                and cleaned in store else None
+        if not isinstance(
                 getattr(self, "_persisted", None), dict):
             return None
         value = self._persisted.get(cleaned)
@@ -231,6 +290,10 @@ class SecretVault:
         return value if value is True or value is False else None
 
     def get(self, key: str) -> Optional[str]:
+        with self._vault_lock():
+            return self._get_locked(key)
+
+    def _get_locked(self, key: str) -> Optional[str]:
         """Return the secret for ``key``, or ``None``. Never logs the value."""
         key = _clean_key(key)
         if key is None:
@@ -246,7 +309,7 @@ class SecretVault:
                 self.last_error = "session secret malformed"
                 return None
             return value
-        if self._backend == "keyring":
+        if self._keyring_live():
             try:
                 value = self._keyring.get_password(self._service, key)
                 if value is not None and (not isinstance(value, str)
@@ -270,6 +333,10 @@ class SecretVault:
         return None
 
     def has(self, key: str) -> bool:
+        with self._vault_lock():
+            return self._has_locked(key)
+
+    def _has_locked(self, key: str) -> bool:
         """True when a secret is stored under ``key``."""
         key = _clean_key(key)
         if key is None:
@@ -277,11 +344,15 @@ class SecretVault:
         if isinstance(getattr(self, "_store", None), dict) \
                 and key in self._store:
             return self.get(key) is not None
-        if self._backend == "keyring":
+        if self._keyring_live():
             return self.get(key) is not None
         return False
 
     def delete(self, key: str) -> None:
+        with self._vault_lock():
+            return self._delete_locked(key)
+
+    def _delete_locked(self, key: str) -> None:
         """Remove the secret stored under ``key`` (no-op if absent).
 
         Keyring delete errors are only swallowed when the entry
@@ -291,7 +362,7 @@ class SecretVault:
         and the name/session copy are kept so keys() stays
         truthful. The value itself is never in the error."""
         key = _validate_key_value(key)
-        if self._backend == "keyring":
+        if self._keyring_live():
             delete_error = ""
             try:
                 self._keyring.delete_password(self._service, key)
@@ -323,6 +394,10 @@ class SecretVault:
             persisted.pop(key, None)
 
     def keys(self) -> List[str]:
+        with self._vault_lock():
+            return self._keys_locked()
+
+    def _keys_locked(self) -> List[str]:
         """Return known key NAMES only — never values (Property 4)."""
         # The keyring backend cannot enumerate its entries, so
         # report the names set through this instance (names
@@ -345,6 +420,8 @@ class SecretVault:
         count = len(self.keys())
         backend = self._backend if self._backend in (
             "memory", "keyring") else "unknown"
+        if backend == "keyring" and _is_dry_run():
+            backend = "memory"
         return f"SecretVault(backend={backend!r}, keys={count})"
 
     __str__ = __repr__

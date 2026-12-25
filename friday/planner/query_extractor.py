@@ -13,6 +13,13 @@ so the planner searches the actual subject of interest.
 
 Pure string logic — no LLM. The LLM decomposer remains the primary path;
 this only improves the no-LLM fallback so it stops searching whole sentences.
+
+Wiring truth (fix98 audit): this serves the legacy Level 2-3
+Operator lane only (friday.operator.Operator via bridge/kernel
+execution, through OperatorPlanner). The main panel lane is
+friday.brain.planner.GoalPlanner + the human operator; nothing
+there imports this module. It is live code on that legacy lane,
+not dead code, and not the primary planner.
 """
 
 from __future__ import annotations
@@ -24,6 +31,14 @@ _LEADING_VERBS = (
     "research", "find", "search for", "search", "look up", "look for",
     "find out", "get me", "get", "tell me about", "tell me", "show me",
     "give me", "i want to know about", "i want", "please",
+    # Container frames name where to search, not the topic:
+    # "search the web for X", "google X", "open chrome and
+    # search X" all search X alone.
+    "search the web for", "search the web", "search web for",
+    "search online for", "search google for", "google for",
+    "google", "open chrome and search for",
+    "open chrome and search", "open browser and search for",
+    "open browser and search",
 )
 
 # Clause markers that introduce OUTPUT / DELIVERY actions, not the topic.
@@ -38,6 +53,16 @@ _OUTPUT_MARKERS = (
     " in a spreadsheet", " in a document", " in a file",
     " make a ", " create a ", " save it", " save them", " save as",
     " write a ", " compile into ", " put it in ", " put them in ",
+    # Read/summarise/open-result tails are what to DO with the
+    # results, never part of the topic -- including at end of
+    # string, where a trailing-space marker cannot match.
+    " and summarise", " and summarize", " then summarise",
+    " then summarize", " and read it", " and read them",
+    " then read", " and open first", " then open first",
+    " and open the first", " then open the first",
+    " and compare", " then compare", " and explain",
+    " then explain", " and tell me", " then tell me",
+    ", summarise", ", summarize", ", then ", " then open ",
 )
 
 
@@ -95,8 +120,12 @@ def extract_search_query(goal_text: str) -> str:
         if not stripped:
             break
 
-    # 3. Tidy up trailing conjunctions/punctuation.
+    # 3. Tidy up trailing conjunctions/punctuation and the
+    # search container ("cats on chrome" searches cats).
     q = re.sub(r"[\s,;:.]+$", "", q).strip()
+    q = re.sub(
+        r"\s+(?:on|in)\s+(?:chrome|google|youtube|the web|"
+        r"browser)$", "", q, flags=re.IGNORECASE).strip()
     q = re.sub(r"\s+(and|then|to)$", "", q, flags=re.IGNORECASE).strip()
 
     # 4. Never return empty — fall back to the original goal, unless

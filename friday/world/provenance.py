@@ -28,17 +28,24 @@ def _clean_ids(value: Any, limit: int = 512) -> List[str]:
     out = []
     seen = set()
     for v in value[:10000]:
-        if isinstance(v, str) and v.strip() and len(v) <= 512:
+        if isinstance(v, str) and v.strip():
             # Secret-shaped ids hash: identity/dedupe preserved,
             # raw secret never stored or repr'd.
+            # Overlong ids hash like secret-shaped ones:
+            # dropping them erased ancestry/evidence and let
+            # a long self-id slip past the cycle check.
             try:
                 from friday.secrets_text import redact
-                clean = v if redact(v) == v \
+                clean = v if len(v) <= 512 and redact(v) == v \
                     else "id-sha256:" + hashlib.sha256(
-                        v.encode("utf-8")).hexdigest()[:32]
+                        v.encode(
+                            "utf-8", "surrogatepass")
+                    ).hexdigest()[:32]
             except Exception:  # noqa: BLE001
                 clean = "id-sha256:" + hashlib.sha256(
-                    v.encode("utf-8")).hexdigest()[:32]
+                    v.encode(
+                        "utf-8", "surrogatepass")
+                ).hexdigest()[:32]
             if clean in seen:
                 continue
             seen.add(clean)
@@ -122,8 +129,18 @@ def derive_verification_status(
     Pure and total: no side effects, never raises.
     """
     # A bare string is not an evidence list ("support" != observations).
-    supporting_ids = _clean_ids(supporting)
-    contradicting_ids = _clean_ids(contradicting)
+    # An overlong id is hashed by _clean_ids to preserve
+    # identity for cycle checks, but a >512-char blob is not
+    # a real observation id and must not promote a belief to
+    # VERIFIED (or contradict it) on its own.
+    def _evidence_ids(value):
+        if not isinstance(value, (list, tuple)):
+            return []
+        return _clean_ids([
+            v for v in value
+            if isinstance(v, str) and len(v) <= 512])
+    supporting_ids = _evidence_ids(supporting)
+    contradicting_ids = _evidence_ids(contradicting)
     if not isinstance(current, VerificationStatus):
         current = VerificationStatus.UNVERIFIED
     # Evidence that contradicts itself cannot verify: only

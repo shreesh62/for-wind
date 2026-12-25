@@ -10,6 +10,7 @@ whole thing testable and portable.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tomllib
@@ -18,6 +19,8 @@ from typing import Any, Dict, List, Optional
 
 from friday.profile.model import Profile, slugify
 from friday.exc_note import exc_note
+
+logger = logging.getLogger(__name__)
 
 PROFILE_FILE = "profile.toml"
 ACTIVE_FILE = "active-profile.txt"
@@ -116,7 +119,8 @@ def dumps_toml(data: Dict[str, Any]) -> str:
                 for item in v:
                     tables.append(f"\n[[{key}]]")
                     for ik, iv in item.items():
-                        tables.append(f"{_toml_key(ik)} = {_toml_value(iv)}")
+                        tables.append(
+                            f"{_toml_key(str(ik))} = {_toml_value(iv)}")
 
     emit("", data)
     return "\n".join(lines + tables).strip() + "\n"
@@ -130,6 +134,20 @@ def _strip_secrets(obj: Any, _depth: int = 0) -> Any:
         return "[redacted]"
     if isinstance(obj, dict):
         def _secret_key(k) -> bool:
+            # Shared spelling rules (leet, userPass,
+            # database_url): a second weaker copy here leaked
+            # exactly the keys dependencies.py already knew.
+            try:
+                from friday.api.dependencies import secret_key_name
+                if secret_key_name(k):
+                    return True
+            except Exception as exc:  # noqa: BLE001
+                # A failed secret check must not export the
+                # key on the hope it was innocent: drop it.
+                logger.warning(
+                    "secret-key check failed (%s); "
+                    "treating key as secret", exc_note(exc))
+                return True
             if isinstance(k, str):
                 from friday.secrets_text import contains_secret
                 if contains_secret(k):
@@ -191,12 +209,8 @@ def _strip_secrets(obj: Any, _depth: int = 0) -> Any:
     if isinstance(obj, str):
         try:
             from friday.escalation.core import redact
-            return re.sub(
-                r"(?:sk-[A-Za-z0-9_-]{8,}"
-                r"|gh[pousr]_[A-Za-z0-9]{8,}"
-                r"|AKIA[0-9A-Z]{12,}"
-                r"|xox[baprs]-[A-Za-z0-9-]{8,})",
-                "[redacted]", redact(obj))
+            from friday.api.dependencies import mask_glued_secrets
+            return mask_glued_secrets(redact(obj))
         except Exception:
             # Fail closed: an unredactable string never exports
             # verbatim on the hope it was innocent.
@@ -262,7 +276,21 @@ class ProfileStore:
         hashed = self._collision_dir(name)
         if hashed != slug_dir and \
                 (hashed / PROFILE_FILE).is_file():
-            if self._identity_in(hashed) == name:
+            try:
+                identity = self._identity_in(hashed)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "hashed profile identity unreadable (%s); "
+                    "treating folder as this profile's",
+                    type(exc).__name__)
+                # The hashed folder is this name's by
+                # construction (hash of the exact name); a
+                # corrupt file there is this profile's
+                # corruption to surface/quarantine, never a
+                # reason to fall back to the slug folder's
+                # different person.
+                return hashed
+            if identity == name:
                 return hashed
             raise ValueError(
                 "profile folder identity mismatch; refusing "
@@ -487,9 +515,21 @@ class ProfileStore:
         return Profile.from_dict(data)
 
     def quarantine(self, name: str) -> Optional[Path]:
-        """Move a corrupt profile.toml aside, never delete it."""
-        target = self.profile_dir(name) / PROFILE_FILE
-        if not target.is_file():
+        """Move a corrupt profile.toml aside, never delete it.
+
+        Resolve the folder that actually holds this identity:
+        a slug-colliding profile lives in its hashed folder,
+        and quarantining by bare slug moved the OTHER
+        person's healthy profile.toml aside instead.
+        """
+        # No slug fallback on resolution failure: identity
+        # mismatch means the slug folder may be a different
+        # person, and quarantining it would move THEIR
+        # healthy profile aside.  The caller surfaces the
+        # refusal and leaves every file untouched.
+        folder = self._folder_for_identity(name)
+        target = folder / PROFILE_FILE
+        if not target.is_file() and not target.is_symlink():
             return None
         import time as _time
         import uuid as _uuid
@@ -568,6 +608,16 @@ class ProfileStore:
             if level > int(AutonomyLevel.ASK):
                 profile.toggle_levels[toggle] = int(AutonomyLevel.ASK)
                 stripped.append(f"{toggle} capped at ask")
+        # Mic consent is per-install, like the settings below:
+        # an imported voice_listening override is exactly the
+        # explicit opt-in voice autostart gates on, so even an
+        # ASK-level value must not survive import. An explicit
+        # OFF grants nothing and is kept.
+        if profile.toggle_levels.get("voice_listening", 0) > 0:
+            del profile.toggle_levels["voice_listening"]
+            stripped.append(
+                "voice listening opt-in removed "
+                "(mic consent is per-install)")
         settings = dict(profile.settings or {})
         for key in list(settings):
             # Consent and privacy choices are per-install, like
@@ -613,6 +663,7 @@ class ProfileStore:
                         "perception", "desktop", "hardening",
                         "gui", "consent", "onboarding",
                         "background", "models", "daemon",
+                        "shell",
                         "scheduler", "autonomy", "security",
                         "privacy", "provider", "providers",
                         "api", "auth", "quota", "payments",
@@ -629,6 +680,11 @@ class ProfileStore:
                     "consent.", "onboarding.", "background.",
                     "models.", "daemon.", "scheduler.",
                     "autonomy.", "security.", "privacy.",
+                    # shell.autostart is logon persistence and
+                    # shell.update_check phones home: per-install
+                    # authority an import must not self-grant
+                    # (crazy113).
+                    "shell.",
                     "provider.", "providers.", "api.",
                     "auth.", "quota.", "payments.",
                     "voice.listening")) or \

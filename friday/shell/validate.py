@@ -140,9 +140,21 @@ def _list(value) -> list:
         value, (list, tuple)) else []
 
 
+# Strict semver (what the Tauri updater's semver parser
+# accepts): no leading zeros in core or numeric prerelease
+# identifiers, no empty identifiers, bounded component size.
+# "01.2.3"/"1.2.3-alpha..1" once passed here and produced a
+# manifest the updater itself would refuse.
 _SEMVER = re.compile(
-    r"^\d+\.\d+\.\d+"
-    r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+    r"^(0|[1-9]\d{0,9})\.(0|[1-9]\d{0,9})\.(0|[1-9]\d{0,9})"
+    r"(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$")
+
+
+def _is_semver(value) -> bool:
+    return isinstance(value, str) and len(value) <= 128 \
+        and bool(_SEMVER.match(value))
 
 
 def _validate_csp(csp) -> List[str]:
@@ -200,6 +212,22 @@ def _validate_csp(csp) -> List[str]:
         if "'unsafe-inline'" in directives.get(name, []):
             problems.append(
                 f"CSP {name} must not allow 'unsafe-inline'")
+    _known = {
+        "default-src", "script-src", "script-src-elem",
+        "script-src-attr", "object-src", "base-uri",
+        "form-action", "worker-src", "child-src", "img-src",
+        "media-src", "font-src", "style-src", "style-src-elem",
+        "style-src-attr", "manifest-src", "prefetch-src",
+        "frame-ancestors", "connect-src", "frame-src",
+        "navigate-to", "report-uri", "report-to", "sandbox",
+        "trusted-types", "require-trusted-types-for",
+        "upgrade-insecure-requests", "block-all-mixed-content",
+    }
+    for name in directives:
+        if name not in _known:
+            problems.append(
+                f"CSP {name} is not a recognised directive; "
+                "unknown policy must not ride along unvalidated")
     for name in ("navigate-to", "report-uri", "report-to",
                  "sandbox"):
         if name in directives:
@@ -222,6 +250,13 @@ def _validate_csp(csp) -> List[str]:
                 problems.append(
                     f"CSP frame-src origin {token} is not the "
                     "loopback daemon origin")
+    for name in ("object-src", "base-uri", "form-action"):
+        # base-uri/form-action do not fall back to default-src;
+        # absent means unrestricted <base>/form targets.
+        if directives.get(name) != ["'none'"]:
+            problems.append(
+                f"CSP {name} must be exactly 'none' (the shell "
+                "has no plugins, base element or forms)")
     for token in directives.get("connect-src", []):
         if token == "'self'":
             continue
@@ -334,7 +369,7 @@ def validate_tauri_config(conf: dict) -> List[str]:
                 f"window {label} additionalBrowserArgs is "
                 "refused (browser flags can disable web "
                 "security / open remote debugging)")
-        if win.get("devtools") is True:
+        if win.get("devtools") not in (None, False):
             problems.append(
                 f"window {label} devtools must not ship enabled")
         if win.get("proxyUrl"):
@@ -354,12 +389,13 @@ def validate_tauri_config(conf: dict) -> List[str]:
     # devUrl, and build-time shell commands in config.
     security = _dict(app.get("security"))
     asset = _dict(security.get("assetProtocol"))
-    if asset.get("enable") is True or asset.get("scope"):
+    if asset.get("enable") not in (None, False) \
+            or asset.get("scope"):
         problems.append(
             "app.security.assetProtocol is refused: the shell "
             "must not serve local files to the webview")
     if security.get("dangerousDisableAssetCspModification") \
-            is True:
+            not in (None, False):
         problems.append(
             "dangerousDisableAssetCspModification is refused")
     inline_caps = security.get("capabilities")
@@ -391,7 +427,26 @@ def validate_tauri_config(conf: dict) -> List[str]:
     bundle = _dict(conf.get("bundle"))
     if not isinstance(conf.get("bundle"), dict):
         problems.append("bundle config missing or not an object")
-    if bundle.get("createUpdaterArtifacts") is not True:
+    # createUpdaterArtifacts pairs with the updater pubkey:
+    # true + placeholder pubkey traps the build (Tauri demands
+    # TAURI_SIGNING_PRIVATE_KEY for a keypair that does not
+    # exist yet); false + real pubkey ships releases with no
+    # signed update artifacts. Placeholder + false is the
+    # honest pre-release state (the placeholder itself is
+    # already reported by _validate_pubkey).
+    _updater_conf = _dict(_dict(conf.get("plugins")).get("updater"))
+    _pubkey = _updater_conf.get("pubkey")
+    _artifacts = bundle.get("createUpdaterArtifacts")
+    if _artifacts not in (True, False):
+        problems.append("bundle.createUpdaterArtifacts must be "
+                        "a bool")
+    elif _pubkey == _PLACEHOLDER_PUBKEY and _artifacts is True:
+        problems.append(
+            "bundle.createUpdaterArtifacts must be false while "
+            "the updater pubkey is a placeholder (true traps "
+            "the build demanding a signing key that does not "
+            "exist yet); set both together at release")
+    elif _pubkey != _PLACEHOLDER_PUBKEY and _artifacts is not True:
         problems.append("bundle.createUpdaterArtifacts must be true "
                         "so releases carry signed update artifacts")
     targets = bundle.get("targets")
@@ -465,6 +520,15 @@ def validate_tauri_config(conf: dict) -> List[str]:
     # name does not prove the bundle carries the built sidecar.
     # (The canonical ../../dist/jarvis-daemon mapping is the one
     # sanctioned relative escape from src-tauri.)
+    if isinstance(resources, dict):
+        for _dest in resources.values():
+            _dnorm = str(_dest).replace("\\", "/")
+            if _dnorm.startswith("/") or re.match(
+                    r"^[A-Za-z]:/", _dnorm) or \
+                    ".." in _dnorm.split("/"):
+                problems.append(
+                    f"bundle resource destination {_dest!r} "
+                    "escapes the shell tree")
     for _rp in _res_paths:
         _norm = _rp.replace("\\", "/")
         if _norm.startswith("/") or re.match(
@@ -533,7 +597,7 @@ def validate_tauri_config(conf: dict) -> List[str]:
                          ident):
         problems.append("identifier should be reverse-DNS")
     version = conf.get("version")
-    if not isinstance(version, str) or not _SEMVER.match(version):
+    if not _is_semver(version):
         problems.append("version must be semver")
     return problems
 
@@ -661,78 +725,140 @@ def validate_capabilities(
     return problems
 
 
+def _latest_url_problems(label: str, url) -> List[str]:
+    problems: List[str] = []
+    if not isinstance(url, str) or len(url) > 2000 or \
+            not url.startswith("https://"):
+        return [f"{label} update url must be https"]
+    # A published manifest url is fetched verbatim by every
+    # installed copy: query/fragment (signed-url credentials
+    # ride there), whitespace, backslashes, dot segments and
+    # trailing-dot hosts are never a plain release asset url.
+    if url != url.strip() or any(
+            c in url for c in " \t\r\n?#\\") or any(
+            ord(c) < 0x20 or ord(c) == 0x7f for c in url):
+        problems.append(
+            f"{label} update url must be a plain https url "
+            "with no query, fragment or whitespace")
+    host = url.split("/", 3)[2] if url.count("/") >= 2 else ""
+    if not host or "@" in host:
+        problems.append(
+            f"{label} update url must not carry credentials")
+    if host.endswith("."):
+        problems.append(
+            f"{label} update url host must not end in a dot")
+    if _host_is_private_or_encoded(host):
+        problems.append(
+            f"{label} update url must not be private/loopback")
+    path = url.split("/", 3)[3] if url.count("/") >= 3 else ""
+    segments = [s.lower() for s in path.split("/")]
+    if any(s in (".", "..", "%2e", "%2e%2e", ".%2e", "%2e.")
+           for s in segments):
+        problems.append(
+            f"{label} update url must not contain dot segments")
+    if "replace" in url.lower() or "owner/repo" in url.lower():
+        problems.append(
+            f"{label} update url is still a placeholder")
+    if re.match(r"^https://([^/]+\.)?example\."
+                r"(com|org|net)(/|$)", url):
+        problems.append(
+            f"{label} update url points at an example host")
+    return problems
+
+
+def _latest_sig_problems(label: str, sig) -> List[str]:
+    if not isinstance(sig, str) or not sig or len(sig) > 10000:
+        return [f"{label} update signature missing: "
+                "updater will (correctly) refuse it"]
+    try:
+        decoded = base64.b64decode(
+            sig, validate=True).decode("utf-8")
+    except ValueError:  # binascii.Error/UnicodeDecodeError
+        return [f"{label} signature is not valid base64"]
+    lines = [ln.strip() for ln in decoded.splitlines()
+             if ln.strip()]
+    # A real minisign .sig is exactly four lines: untrusted
+    # comment, 74-byte signature blob (2-byte algorithm +
+    # 8-byte key id + 64-byte Ed25519 signature), trusted
+    # comment, 64-byte global signature. Anything else is a
+    # signature the updater will refuse at install time.
+    if len(lines) != 4 or not lines[0].startswith(
+            "untrusted comment:") or not lines[2].startswith(
+            "trusted comment:"):
+        return [f"{label} signature is not a four-line "
+                "minisign signature (untrusted comment, "
+                "74-byte blob, trusted comment, global "
+                "signature)"]
+    try:
+        blob = base64.b64decode(lines[1], validate=True)
+    except ValueError:  # binascii.Error: length check refuses
+        blob = b""
+    if len(blob) != 74 or blob[:2] not in (b"Ed", b"ED"):
+        return [f"{label} signature has no 74-byte minisign "
+                "signature blob"]
+    try:
+        global_sig = base64.b64decode(lines[3], validate=True)
+    except ValueError:  # binascii.Error: length check refuses
+        global_sig = b""
+    if len(global_sig) != 64:
+        return [f"{label} signature global signature line "
+                "is not 64 bytes"]
+    return []
+
+
 def validate_latest_json(manifest: dict) -> List[str]:
     """GitHub Releases latest.json shape for the Tauri updater."""
     problems: List[str] = []
     if not isinstance(manifest, dict):
         return ["latest.json is not an object"]
     version = manifest.get("version", "")
-    if not isinstance(version, str) or not _SEMVER.match(version):
+    if not _is_semver(version):
         problems.append("latest.json version must be semver")
-    platforms = _dict(manifest.get("platforms"))
-    win = platforms.get("windows-x86_64")
-    if win is not None and not isinstance(win, dict):
-        problems.append("latest.json windows platform malformed")
-        win = None
-    if not win:
-        problems.append("latest.json missing windows-x86_64 platform")
-    else:
-        _url = win.get("url", "")
-        if not isinstance(_url, str) or len(_url) > 2000 or \
-                not _url.startswith("https://"):
-            problems.append("windows update url must be https")
-        else:
-            _host = _url.split("/", 3)[2] if _url.count("/") >= 2 \
-                else ""
-            if not _host or "@" in _host:
-                problems.append(
-                    "windows update url must not carry credentials")
-            if _host_is_private_or_encoded(_host):
-                problems.append(
-                    "windows update url must not be "
-                    "private/loopback")
-            if "replace" in _url.lower() or \
-                    "owner/repo" in _url.lower():
-                problems.append(
-                    "windows update url is still a placeholder")
-            if re.match(r"^https://([^/]+\.)?example\."
-                        r"(com|org|net)(/|$)", _url):
-                problems.append(
-                    "windows update url points at an example host")
-        sig = win.get("signature", "")
-        if not isinstance(sig, str) or not sig or len(sig) > 10000:
-            problems.append("windows update signature missing: "
-                            "updater will (correctly) refuse it")
-        else:
+    notes = manifest.get("notes", "")
+    if not isinstance(notes, str) or len(notes) > 10000:
+        problems.append(
+            "latest.json notes must be bounded text")
+    pub_date = manifest.get("pub_date", "")
+    if pub_date:
+        from datetime import datetime, timedelta, timezone
+        parsed = None
+        if isinstance(pub_date, str):
             try:
-                decoded = base64.b64decode(
-                    sig, validate=True).decode("utf-8")
-            except Exception:
-                problems.append("signature is not valid base64")
-                decoded = ""
-            if decoded:
-                lines = [ln.strip() for ln in
-                         decoded.splitlines() if ln.strip()]
-                if not any(ln.startswith("trusted comment:")
-                           for ln in lines):
-                    problems.append(
-                        "signature has no minisign trusted "
-                        "comment line")
-                blobs = []
-                for ln in lines:
-                    try:
-                        blobs.append(base64.b64decode(
-                            ln, validate=True))
-                    except Exception:
-                        pass
-                # Minisign signature blob: 2-byte algorithm +
-                # 8-byte key id + 64-byte Ed25519 signature.
-                if not any(len(b) == 74
-                           and b[:2] in (b"Ed", b"ED")
-                           for b in blobs):
-                    problems.append(
-                        "signature has no 74-byte minisign "
-                        "signature blob")
+                parsed = datetime.fromisoformat(
+                    pub_date.replace("Z", "+00:00"))
+            except ValueError:
+                parsed = None
+        if parsed is None or parsed.tzinfo is None:
+            problems.append(
+                "latest.json pub_date must be ISO-8601 "
+                "with a timezone")
+        elif parsed > datetime.now(timezone.utc) + timedelta(
+                days=1):
+            problems.append(
+                "latest.json pub_date is in the future")
+    platforms = manifest.get("platforms")
+    if not isinstance(platforms, dict) or not platforms:
+        problems.append(
+            "latest.json missing windows-x86_64 platform")
+        return problems
+    if len(platforms) > 20:
+        problems.append("latest.json has too many platforms")
+    if "windows-x86_64" not in platforms:
+        problems.append(
+            "latest.json missing windows-x86_64 platform")
+    # Every platform entry is published update surface, not
+    # just windows: an http/unsigned entry beside a good
+    # windows one must not ride along unvalidated.
+    for label, entry in platforms.items():
+        label = str(label)[:64]
+        if not isinstance(entry, dict):
+            problems.append(
+                f"latest.json {label} platform malformed")
+            continue
+        problems += _latest_url_problems(
+            label, entry.get("url", ""))
+        problems += _latest_sig_problems(
+            label, entry.get("signature", ""))
     return problems
 
 
@@ -766,8 +892,10 @@ def _ico_sizes(data: bytes) -> Optional[List[int]]:
 def _validate_icons(root: Path, conf: dict) -> List[str]:
     problems: List[str] = []
     for rel in _list(_dict(conf.get("bundle")).get("icon")):
-        if not isinstance(rel, str) or ".." in Path(rel).parts \
-                or Path(rel).is_absolute():
+        if not isinstance(rel, str) or ".." in re.split(
+                r"[/\\]+", rel) or Path(rel).is_absolute() \
+                or re.match(r"^[A-Za-z]:", rel) \
+                or rel[:1] in ("/", "\\"):
             problems.append(f"bundle icon path unsafe: {rel!r}")
             continue
         path = root / "src-tauri" / rel
@@ -891,7 +1019,7 @@ def validate_shell_tree(root: Path) -> List[str]:
     if cargo.is_file():
         cargo_text = _read_capped(cargo)
         for dep in ("tauri", "tauri-plugin-autostart",
-                    "tauri-plugin-updater", "tauri-plugin-process"):
+                    "tauri-plugin-updater"):
             if dep not in cargo_text:
                 problems.append(f"Cargo.toml missing {dep}")
         if 'tauri = { version = "2"' not in cargo_text and \
@@ -936,6 +1064,23 @@ def validate_shell_tree(root: Path) -> List[str]:
                 problems.append(
                     "shell/package-lock.json has no pinned "
                     "packages; `npm ci` cannot pin frontend deps")
+            elif isinstance(_lock_data.get("packages"), dict):
+                _root_pkg = _dict(
+                    _lock_data["packages"].get(""))
+                _lock_deps = {
+                    **_dict(_root_pkg.get("dependencies")),
+                    **_dict(_root_pkg.get(
+                        "devDependencies"))}
+                _pkg = pkg if isinstance(pkg, dict) else {}
+                _pkg_deps = {
+                    **_dict(_pkg.get("dependencies")),
+                    **_dict(_pkg.get("devDependencies"))}
+                if _lock_deps != _pkg_deps:
+                    problems.append(
+                        "package-lock.json root dependencies "
+                        "drift from package.json; `npm ci` "
+                        "would refuse or install a different "
+                        "frontend than package.json declares")
         except ValueError as exc:
             problems.append(
                 f"package-lock.json invalid JSON: {exc_note(exc)}")
@@ -975,10 +1120,30 @@ def validate_shell_tree(root: Path) -> List[str]:
         problems.append("src-tauri/src/lib.rs missing")
     else:
         lib_text = _read_capped(lib_rs)
+        # Honest surface: a tray feature with no tray built,
+        # or a silent env-triggered auto-install, must fail
+        # here rather than ship as claimed capability.
+        if "tray-icon" in cargo_text and \
+                "TrayIconBuilder" not in lib_text:
+            problems.append(
+                "Cargo.toml enables tray-icon but lib.rs "
+                "builds no tray (remove the feature or wire "
+                "a real tray)")
+        if "JARVIS_SHELL_UPDATE_CHECK" in lib_text:
+            problems.append(
+                "lib.rs still has the silent env-triggered "
+                "update install; updates must prompt via "
+                "check_for_update/install_pending_update")
+        if "download_and_install" in lib_text and \
+                "install_pending_update" not in lib_text:
+            problems.append(
+                "lib.rs downloads/installs an update outside "
+                "the prompted install_pending_update command")
         for needle in ("tauri_plugin_autostart",
-                       "tauri_plugin_process",
                        "tauri_plugin_updater",
-                       "open_panel", "hide_panel",
+                       "open_panel", "hide_panel", "quit_shell",
+                       "set_autostart", "check_for_update",
+                       "install_pending_update",
                        "generate_handler!"):
             if needle not in lib_text:
                 problems.append(
@@ -1037,4 +1202,103 @@ def validate_shell_tree(root: Path) -> List[str]:
                         f"shell/src/{f.name} uses {origin} but "
                         "the CSP frame-src/connect-src does not "
                         "allow it (panel would be blocked)")
+    problems += _validate_frontend_mechanisms(root, caps)
+    return problems
+
+
+def _validate_frontend_mechanisms(root: Path, caps) -> List[str]:
+    """Frontend truth: no masked states, fake buttons, dead
+    commands or unused permissions.
+
+    Every orb state the JS can display must have its own CSS
+    (a state with no selector renders as idle: paused/unknown
+    once did), the orb must start unknown (not idle before the
+    first daemon proof), every panel button must be wired,
+    every invoke() must name a registered Rust command, and
+    every granted capability permission must be exercised by
+    the frontend that holds it."""
+    problems: List[str] = []
+    src = root / "src"
+    texts = {}
+    for name in ("orb.html", "panel.html", "bridge.js"):
+        f = src / name
+        texts[name] = _read_capped(f) if f.is_file() else ""
+    orb = texts["orb.html"]
+    if orb:
+        m = re.search(r'KNOWN_STATES\s*=\s*\[([^\]]+)\]', orb)
+        states = re.findall(r'"([a-z_]+)"', m.group(1)) if m else []
+        if not states:
+            problems.append(
+                "orb.html KNOWN_STATES not found; orb state "
+                "rendering cannot be validated")
+        for state in states:
+            if f'[data-state="{state}"]' not in orb:
+                problems.append(
+                    f"orb state {state} has no CSS selector; "
+                    "it would render as idle (masked state)")
+        for required in ("killed", "paused", "unknown",
+                         "offline"):
+            if required not in states:
+                problems.append(
+                    f"orb KNOWN_STATES missing {required}: "
+                    "that condition must never read as idle")
+        if 'data-state="unknown"' not in orb:
+            problems.append(
+                "orb must start in unknown state, not idle "
+                "before the first daemon response")
+    panel = texts["panel.html"]
+    if panel:
+        for btn in re.findall(
+                r'<button[^>]*\bid="([A-Za-z0-9_-]+)"', panel):
+            if f'getElementById("{btn}")' not in panel:
+                problems.append(
+                    f"panel button #{btn} has no JS wiring "
+                    "(fake/stub button)")
+    lib = root / "src-tauri" / "src" / "lib.rs"
+    lib_text = _read_capped(lib) if lib.is_file() else ""
+    handler = re.search(
+        r"generate_handler!\[([^\]]+)\]", lib_text)
+    commands = set(re.findall(
+        r"[a-z_][a-z0-9_]*", handler.group(1))) if handler else set()
+    invoked = set()
+    for text in texts.values():
+        invoked |= set(re.findall(
+            r'invoke\(\s*"([a-z_][a-z0-9_]*)"', text))
+        # shellInvoke("name") indirection in panel.html
+        invoked |= set(re.findall(
+            r'shellInvoke\(\s*"([a-z_][a-z0-9_]*)"', text))
+    for name in sorted(invoked - commands):
+        problems.append(
+            f"frontend invokes {name} but lib.rs registers "
+            "no such command (dead button at runtime)")
+    for name in sorted(commands - invoked):
+        problems.append(
+            f"lib.rs command {name} is never invoked by the "
+            "frontend (dead surface; wire it or remove it)")
+    # Permission <-> use: core window methods the JS calls.
+    method_perm = {
+        "startDragging": "core:window:allow-start-dragging",
+        "setIgnoreCursorEvents":
+            "core:window:allow-set-ignore-cursor-events",
+        "show": "core:window:allow-show",
+        "hide": "core:window:allow-hide",
+        "close": "core:window:allow-close",
+    }
+    used = {perm for method, perm in method_perm.items()
+            if any(f".{method}(" in text
+                   for text in texts.values())}
+    if any("core:event" in text or ".listen(" in text
+           or ".emit(" in text for text in texts.values()):
+        used |= {"core:event:allow-listen",
+                 "core:event:allow-emit"}
+    for cap_name, cap in (caps or {}).items():
+        if not isinstance(cap, dict):
+            continue
+        for perm in _list(cap.get("permissions")):
+            p = perm if isinstance(perm, str) else ""
+            if p and p not in used:
+                problems.append(
+                    f"{cap_name}: permission {p} is granted "
+                    "but no frontend code exercises it "
+                    "(least privilege: remove it)")
     return problems

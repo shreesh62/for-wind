@@ -404,6 +404,11 @@ class RequirementsDiscovery:
             requirements=reqs,
             reasoning="Fallback requirements (LLM unavailable)",
             from_llm=False,
+            # The generic fallback is a weaker denominator
+            # than discovered requirements whether the model
+            # failed or was never configured: it must never
+            # read as a complete, all-satisfiable set.
+            incomplete=True,
         )
 
     def _ensure_produce_requirement(self, goal: str, reqs: List[Requirement]) -> List[Requirement]:

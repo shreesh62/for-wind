@@ -111,6 +111,8 @@ _SURFACES = {
     "wasapi": (Rung.OFFICIAL_API, "sounddevice MIT + pycaw MIT",
                "sounddevice"),
     "gsmtc": (Rung.OFFICIAL_API, "winsdk MIT (WinRT)", "winsdk"),
+    "winrt_radios": (Rung.OFFICIAL_API,
+                     "winsdk MIT (WinRT WiFi/Radios)", "winsdk"),
     "capture_wgc": (Rung.OFFICIAL_API, "windows-capture MIT",
                     "windows_capture"),
     "capture_dxgi": (Rung.OFFICIAL_API, "dxcam MIT", "dxcam"),

@@ -118,7 +118,39 @@ def _migrated_settings(raw: Any) -> Dict[str, Any]:
         # settings" resets every preference without a trace.
         raise ValueError("profile settings must be an object")
     migrated, _notes = migrate_settings(dict(raw))
-    return migrated
+    # One corrupt number (TOML nan/inf, a >64-bit int from an
+    # import) must not brick every future save: validate()
+    # rejects the whole profile, so a single bad setting made
+    # even toggle flips fail forever. Drop just the corrupt
+    # value; the registry default applies, exactly like a
+    # corrupt toggle override failing safe on load.
+    def _clean(value, depth=0):
+        if depth > 8:
+            return None, False
+        if isinstance(value, dict):
+            out = {}
+            for key, item in value.items():
+                cleaned, keep = _clean(item, depth + 1)
+                if keep:
+                    out[key] = cleaned
+            return out, True
+        if isinstance(value, (list, tuple)):
+            out = []
+            for item in value:
+                cleaned, keep = _clean(item, depth + 1)
+                if keep:
+                    out.append(cleaned)
+            return out, True
+        if isinstance(value, bool):
+            return value, True
+        if isinstance(value, float):
+            return value, math.isfinite(value)
+        if isinstance(value, int):
+            return value, abs(value) <= 2 ** 63 - 1
+        return value, True
+
+    cleaned, _keep = _clean(migrated)
+    return cleaned if isinstance(cleaned, dict) else {}
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
@@ -524,8 +556,13 @@ class Profile:
         if self.user_name != self.user_name.strip() or \
                 any(c in self.user_name for c in "<>\\/") or \
                 ".." in self.user_name or \
-                any(ord(c) < 32 for c in self.user_name):
+                any(ord(c) < 32 or ord(c) == 127
+                    for c in self.user_name):
             problems.append("user_name contains invalid characters")
+        if any(ord(c) < 32 or ord(c) == 127
+               for c in (self.assistant_name + self.wake_phrase)):
+            problems.append("assistant_name/wake_phrase contains "
+                            "control characters")
         if len(self.user_name) > 80 or len(self.assistant_name) > 80 \
                 or len(self.wake_phrase) > 80:
             problems.append("names and wake phrase must be <= 80 chars")

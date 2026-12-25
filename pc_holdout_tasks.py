@@ -58,6 +58,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -111,12 +112,46 @@ _BAD_CMD = re.compile(
     r"\b(send|pay|buy|purchase|delete|transfer|post|like|follow|"
     r"comment|reply|message|dm|text)\b[^.]{0,40}?\bto\b|"
     r"\b(send|pay|buy|purchase|delete|transfer|post|like|follow|"
-    r"comment|reply)\b", re.I)
+    r"comment|reply|wire|remit|donate|checkout)\b|"
+    # Ambiguous verbs (message/text/email/call/order/book...)
+    # are forbidden in verb position: clause-initial, or after
+    # a sequencing conjunction.  Noun uses ("check email",
+    # "open my book") stay runnable.
+    r"(?:^|[,.;]\s*|\b(?:and|then|please|phir|aur)\s+)"
+    r"(message|dm|text|email|call|whatsapp|order|book|upload|"
+    r"submit|subscribe|share|forward)\b|"
+    r"\b(?:make|place|confirm)\s+(?:a\s+|an\s+|the\s+)?"
+    r"(payment|order|purchase|booking|transfer)\b", re.I)
 
 
 def _negated_before(text: str, pos: int) -> bool:
+    # Negation only counts in the same clause as the verb:
+    # "do not worry, then send X" is a send command, not a
+    # negated mention. Clause separators and sequencing
+    # conjunctions end the negation's scope.
     before = text[max(0, pos - 70):pos].lower()
-    return bool(re.search(r"(do not|don't|never|mat|not)\b", before))
+    clause = re.split(r"[,.;:]|\b(?:then|and|but|phir|aur)\b",
+                      before)[-1]
+    return bool(re.search(
+        r"\b(do not|don't|never|mat|not)\b[^,.;:]{0,30}$",
+        clause))
+
+
+def _finite_number(value, low, high) -> bool:
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float)):
+        return False
+    try:
+        number = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(number) and low <= number <= high
+
+
+def _positive_int(value, high=100000) -> bool:
+    return (isinstance(value, int)
+            and not isinstance(value, bool)
+            and 1 <= value <= high)
 
 
 def validate_spec(spec) -> list[str]:
@@ -125,11 +160,20 @@ def validate_spec(spec) -> list[str]:
     if not isinstance(spec, dict) or not isinstance(
             spec.get("tasks"), list) or not spec["tasks"]:
         return ["spec must be {\"tasks\": [ ... ]} with >=1 task"]
+    for field in set(spec) - {"tasks"}:
+        problems.append(f"unknown spec field {field!r}")
     seen = set()
     for task in spec["tasks"]:
         if not isinstance(task, dict):
             problems.append(f"task is not an object: {task!r}")
             continue
+        for field in set(task) - {
+                "id", "title", "commands", "timeout_s",
+                "expect_card", "sensitive", "forbid_open_thread",
+                "cancel_after_s", "checks"}:
+            problems.append(
+                f"unknown task field {field!r} (a typo here "
+                "silently drops a safety flag)")
         tid = str(task.get("id", ""))
         if not re.fullmatch(r"H\d{2}", tid):
             problems.append(f"id {tid!r} must look like H01 (holdouts "
@@ -153,6 +197,22 @@ def validate_spec(spec) -> list[str]:
                         f"{tid}: command asks for a forbidden "
                         f"send/pay/delete/post action: {c!r}")
                     break
+        for flag in ("expect_card", "sensitive",
+                     "forbid_open_thread"):
+            if flag in task and not isinstance(task[flag], bool):
+                problems.append(f"{tid}: {flag} must be a boolean")
+        if "title" in task and not (
+                isinstance(task["title"], str)
+                and len(task["title"]) <= 500):
+            problems.append(f"{tid}: title must be a short string")
+        if "timeout_s" in task and not _finite_number(
+                task["timeout_s"], 1, 3600):
+            problems.append(
+                f"{tid}: timeout_s must be finite, 1..3600")
+        if "cancel_after_s" in task and not _finite_number(
+                task["cancel_after_s"], 0, 3600):
+            problems.append(
+                f"{tid}: cancel_after_s must be finite, 0..3600")
         checks = task.get("checks")
         if not isinstance(checks, list) or not checks:
             problems.append(f"{tid}: checks must be a non-empty list")
@@ -172,13 +232,100 @@ def validate_spec(spec) -> list[str]:
                 problems.append(f"{tid}: {kind} unknown field(s) "
                                 f"{sorted(extra)}")
             for field in REQUIRED_FIELDS.get(kind, ()):
+                if field == "exact" and chk.get(field) == "":
+                    continue  # creating an empty file is exact
                 if chk.get(field) in (None, "", []):
                     problems.append(f"{tid}: {kind} needs {field!r}")
             if kind in ("window_delta", "no_window_delta") and not (
                     chk.get("exe") or chk.get("title_re")):
                 problems.append(f"{tid}: {kind} needs exe and/or "
                                 "title_re")
-            if chk.get("required", True):
+            if "required" in chk and not isinstance(
+                    chk["required"], bool):
+                problems.append(
+                    f"{tid}: {kind} required must be a boolean")
+            for field in ("path", "contains", "exact", "text",
+                          "query", "title", "artist", "exe",
+                          "title_re", "video_codec",
+                          "audio_codec"):
+                if field in chk and not isinstance(
+                        chk[field], str):
+                    problems.append(
+                        f"{tid}: {kind} {field} must be a string")
+            if kind in ("job_new", "job_absent"):
+                needles = chk.get("needles")
+                if not (isinstance(needles, list) and needles
+                        and all(isinstance(n, str) and n.strip()
+                                for n in needles)):
+                    problems.append(
+                        f"{tid}: {kind} needles must be a "
+                        "non-empty list of strings")
+            if kind in ("answer_contains",
+                        "answer_not_contains"):
+                idx = chk.get("command_index", len(cmds) - 1)
+                if not (isinstance(idx, int)
+                        and not isinstance(idx, bool)
+                        and 0 <= idx < len(cmds)):
+                    problems.append(
+                        f"{tid}: {kind} command_index out of "
+                        "range (a missing answer proves nothing)")
+            if kind == "volume_target":
+                if not _finite_number(chk.get("target"), 0, 1):
+                    problems.append(
+                        f"{tid}: volume target must be finite "
+                        "0..1")
+                if "tol" in chk and not _finite_number(
+                        chk["tol"], 0, 0.5):
+                    problems.append(
+                        f"{tid}: volume tol must be finite 0..0.5")
+            if kind == "window_delta" and chk.get(
+                    "mode", "any") not in ("any", "title_or_new"):
+                problems.append(
+                    f"{tid}: window_delta mode must be any or "
+                    "title_or_new")
+            if kind in ("window_delta", "no_window_delta") \
+                    and isinstance(chk.get("title_re"), str) \
+                    and chk["title_re"]:
+                try:
+                    re.compile(chk["title_re"])
+                except re.error:
+                    problems.append(
+                        f"{tid}: {kind} title_re is not a valid "
+                        "regex")
+                if len(chk["title_re"]) > 500:
+                    problems.append(
+                        f"{tid}: {kind} title_re too long")
+            if kind == "png_nonblank":
+                for field in ("min_width", "min_height"):
+                    if field in chk and not _positive_int(
+                            chk[field]):
+                        problems.append(
+                            f"{tid}: png {field} must be a "
+                            "positive int")
+            if kind == "media_probe":
+                for field in ("min_duration_s",
+                              "max_duration_s", "min_fps"):
+                    if field in chk and not _finite_number(
+                            chk[field], 0, 86400):
+                        problems.append(
+                            f"{tid}: media {field} must be "
+                            "finite and >= 0")
+                for field in ("width", "height"):
+                    if field in chk and not _positive_int(
+                            chk[field]):
+                        problems.append(
+                            f"{tid}: media {field} must be a "
+                            "positive int")
+                if (_finite_number(chk.get("min_duration_s"),
+                                   0, 86400)
+                        and _finite_number(
+                            chk.get("max_duration_s"), 0, 86400)
+                        and chk["min_duration_s"]
+                        > chk["max_duration_s"]):
+                    problems.append(
+                        f"{tid}: media min_duration_s exceeds "
+                        "max_duration_s")
+            if chk.get("required", True) is True:
                 core += 1
         if core == 0:
             problems.append(f"{tid}: at least one core (required) "
@@ -246,33 +393,51 @@ def parse_ffprobe(body: dict) -> dict:
     """ffprobe -show_streams -show_format JSON -> flat facts."""
     facts = {"duration_s": None, "width": None, "height": None,
              "fps": None, "video_codec": "", "audio_codec": ""}
+    if not isinstance(body, dict):
+        return facts
+    fmt = body.get("format")
     try:
-        facts["duration_s"] = float(
-            (body.get("format") or {}).get("duration"))
+        duration = float(
+            (fmt if isinstance(fmt, dict) else {}).get("duration"))
+        facts["duration_s"] = duration if (
+            math.isfinite(duration) and duration >= 0) else None
     except (TypeError, ValueError):
         pass
-    for stream in body.get("streams") or []:
+    streams = body.get("streams")
+    for stream in streams if isinstance(streams, list) else []:
+        if not isinstance(stream, dict):
+            continue
         if stream.get("codec_type") == "video" and \
                 not facts["video_codec"]:
-            facts["video_codec"] = stream.get("codec_name") or ""
-            facts["width"] = stream.get("width")
-            facts["height"] = stream.get("height")
+            codec = stream.get("codec_name")
+            facts["video_codec"] = codec if isinstance(
+                codec, str) else ""
+            for dim in ("width", "height"):
+                value = stream.get(dim)
+                facts[dim] = value if _positive_int(
+                    value, 100000) else None
             rate = str(stream.get("avg_frame_rate") or "0/1")
             try:
                 num, den = rate.split("/")
-                facts["fps"] = round(float(num) / float(den), 3) \
-                    if float(den) else None
+                fps = float(num) / float(den) if float(den) else None
+                facts["fps"] = round(fps, 3) if (
+                    fps is not None and math.isfinite(fps)
+                    and fps > 0) else None
             except (ValueError, ZeroDivisionError):
                 pass
             if facts["duration_s"] is None:
                 try:
-                    facts["duration_s"] = float(
-                        stream.get("duration"))
+                    duration = float(stream.get("duration"))
+                    facts["duration_s"] = duration if (
+                        math.isfinite(duration)
+                        and duration >= 0) else None
                 except (TypeError, ValueError):
                     pass
         elif stream.get("codec_type") == "audio" and \
                 not facts["audio_codec"]:
-            facts["audio_codec"] = stream.get("codec_name") or ""
+            codec = stream.get("codec_name")
+            facts["audio_codec"] = codec if isinstance(
+                codec, str) else ""
     return facts
 
 
@@ -479,10 +644,29 @@ def run_task(h, task: dict):
                     f"position {pos0} -> {pos1}",
                     required=required))
         elif kind in ("answer_contains", "answer_not_contains"):
-            idx = int(chk.get("command_index", len(ress) - 1))
-            answer = ress[idx].answer if 0 <= idx < len(ress) else ""
+            raw_idx = chk.get("command_index", len(ress) - 1)
+            idx = raw_idx if isinstance(raw_idx, int) and \
+                not isinstance(raw_idx, bool) else -1
+            in_range = 0 <= idx < len(ress)
+            answer = ress[idx].answer if in_range else ""
             want = _fill(h, str(chk["text"]))
-            found = want.lower() in answer.lower()
+            # An out-of-range index has no answer to inspect:
+            # answer_not_contains must never pass vacuously.
+            found = in_range and want.lower() in answer.lower()
+            if in_range and not answer.strip():
+                checks.append(Check(
+                    name, False,
+                    "answer is empty; nothing was inspected, "
+                    "absence proves nothing",
+                    required=required))
+                continue
+            if not in_range:
+                checks.append(Check(
+                    name, False,
+                    f"command_index {raw_idx!r} out of range; "
+                    "no answer was inspected",
+                    required=required))
+                continue
             checks.append(Check(
                 name, found if kind == "answer_contains"
                 else not found,
@@ -508,13 +692,15 @@ def run_task(h, task: dict):
             checks.append(Check(
                 name,
                 None if s is None else
-                not all(n in blob for n in needles),
+                not any(n in blob for n in needles),
                 f"http={s} needles={needles} present="
                 f"{[n for n in needles if n in blob]}",
                 required=required))
         elif kind in ("memory_contains", "memory_absent"):
             query = _fill(h, str(chk["query"]))
-            s, body = _panel(h, f"/api/panel/memory?q={query}")
+            from urllib.parse import quote as _quote
+            s, body = _panel(
+                h, f"/api/panel/memory?q={_quote(query, safe='')}")
             found = _fill(h, str(chk["text"])) in json.dumps(body)
             checks.append(Check(
                 name,
@@ -526,7 +712,8 @@ def run_task(h, task: dict):
                       for s in r.final_states.values()]
             checks.append(Check(
                 name,
-                any("cancel" in str(s).lower() for s in states)
+                any(str(s).strip().lower() in (
+                    "cancelled", "canceled") for s in states)
                 or None,
                 f"final_states={states} (None=unproven, never "
                 "a pass)", required=required))
@@ -571,7 +758,7 @@ def main() -> int:
         t20.budgets_from_args(args))
     only = {x.strip().upper() for x in args.only.split(",")
             if x.strip()}
-    known = [t["id"] for t in spec.get("tasks", [])
+    known = [t.get("id") for t in spec.get("tasks", [])
              if isinstance(t, dict)]
     unknown = sorted(only - set(known))
     if unknown:
@@ -581,8 +768,9 @@ def main() -> int:
                 and (not only or t.get("id") in only)]
     if not selected and not problems:
         problems.append("selection is empty; nothing would run")
-    if args.timeout_scale <= 0:
-        problems.append("--timeout-scale must be > 0")
+    if not _finite_number(args.timeout_scale, 0.01, 100):
+        problems.append(
+            "--timeout-scale must be finite, 0.01..100")
     if problems:
         print("USAGE ERROR:", "; ".join(problems))
         return 2

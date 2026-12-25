@@ -17,8 +17,8 @@ thin quirk layer:
 - auth styles: bearer, x-api-key, query, none-local.
 
 The transport is injectable. Tests use a fake transport: no real
-keys, no network. The real transport is stdlib urllib, imported
-lazily, and receives headers already built by the key vault -- the
+keys, no network. The real transport is the pinned fetcher
+(friday.safety.web_fetch), imported lazily, and receives headers already built by the key vault -- the
 adapter itself never holds a key value as an attribute, never logs
 headers, and error messages never echo request payloads.
 """
@@ -26,14 +26,15 @@ headers, and error messages never echo request payloads.
 from __future__ import annotations
 
 import json
-import math
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Protocol
 
 from friday.router.providers import (ProviderConfigError,
                                      ProviderSpec, Role,
-                                     ROLE_BUDGETS, parse_bool)
+                                     ROLE_BUDGETS, is_free_model_id,
+                                     model_id_is_groq, parse_bool,
+                                     provider_identity_has)
 
 _MAX_MESSAGES = 1000
 _MAX_MESSAGE_CHARS = 4_000_000
@@ -41,117 +42,17 @@ _MAX_TOOLS = 128
 _MAX_TOOL_CALLS = 64
 
 
-
-def _canon(value) -> str:
-    """Canonical verdict/key spelling: fullwidth, zero-width,
-    camelCase and separator variants are one identity."""
-    if not isinstance(value, str):
-        return ""
-    import re as _re
-    import unicodedata as _ud
-    text = "".join(ch for ch in _ud.normalize("NFKC", value)
-                   if _ud.category(ch) != "Cf")
-    text = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
-    return _re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
-
-
-def _claim_ok(value) -> bool:
-    return value is True or (isinstance(value, int)
-                             and not isinstance(value, bool)
-                             and value == 1) or _canon(value) in (
-                                 "true", "yes", "on", "1", "ok",
-                                 "success", "done", "verified",
-                                 "completed", "passed", "finished",
-                                 "complete")
-
-
-def _flag_set(value) -> bool:
-    if value is None or value is False:
-        return False
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value != 0
-    if isinstance(value, str):
-        return _canon(value) not in (
-            "", "false", "no", "off", "0", "none", "error_free",
-            "no_error", "not_failed", "failure_free")
-    return True
-
-
-_FAILURE_STATUSES = frozenset({
-    "failed", "failure", "error", "denied", "killed",
-    "cancelled", "canceled", "partial", "incomplete", "unknown",
-    "timeout", "timed_out", "refused", "landed_unknown",
-    "needs_approval", "queued", "blocked", "paused",
-    "human_lane", "waiting", "not_completed", "not_done",
-    "pending", "running", "skipped", "unverified",
-    "not_started", "in_progress", "needs_choice", "incomplete",
-    "needs_choice", "awaiting_approval", "approval_needed"})
-
-
-def _record_failure(record) -> bool:
-    """Explicit failure evidence in a verdict record, under any
-    canonical key/status spelling. Benign error_free/error_code=0
-    and author/verification_status fields stay clean."""
-    if not isinstance(record, dict):
-        return True
-    for key, value in list(record.items())[:256]:
-        name = _canon(key)
-        if name in ("error", "errors", "failed", "is_failed", "has_failed",
-                    "truncated", "is_truncated", "landed_unknown",
-                    "needs_approval", "refusal", "refused",
-                    "blocked", "cancelled", "canceled"):
-            if _flag_set(value):
-                return True
-        elif name in ("error_code", "status_code", "http_status",
-                      "code"):
-            if isinstance(value, bool) or value is None:
-                if value is not None:
-                    return True
-            elif isinstance(value, (int, float)):
-                if value not in (0, 200, 201, 202, 204) and not (
-                        name == "code" and value == 0):
-                    # error_code=0 is benign; a bare code is only
-                    # failure evidence when it is an HTTP error.
-                    if name != "code" or value >= 400:
-                        return True
-            elif _canon(value) not in ("", "0", "ok", "success",
-                                       "none", "error_free"):
-                return True
-        elif name == "status":
-            if value is not None and not isinstance(value, str):
-                if isinstance(value, (int, float)) and not isinstance(
-                        value, bool):
-                    if value >= 400:
-                        return True
-                else:
-                    return True
-            elif _canon(value) in _FAILURE_STATUSES:
-                return True
-        elif name in ("ok", "success", "done", "verified",
-                      "completed", "passed", "finished",
-                      "complete", "is_done", "is_complete",
-                      "is_success", "succeeded"):
-            if not _claim_ok(value):
-                return True
-        elif name in ("finish_reason", "finishreason"):
-            if _canon(value) in ("length", "content_filter",
-                                 "error", "max_tokens", "refusal",
-                                 "incomplete", "failed"):
-                return True
-    return False
-
-def _is_finite_number(value) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(float(value))
-    except OverflowError:
-        return False
+from friday.verdict import FAILURE_STATUSES as _FAILURE_STATUSES  # noqa: F401  re-exported
+from friday.verdict import canon as _canon
+from friday.verdict import claim_ok as _claim_ok  # noqa: F401  re-exported
+from friday.verdict import flag_set as _flag_set  # noqa: F401  re-exported
+from friday.verdict import record_failure as _record_failure
+from friday.verdict import is_finite_number as _is_finite_number
 
 
 def _clean_timeout(value, default: float) -> float:
     """Finite bounded timeout. NaN/inf passed straight to
-    urlopen hangs forever; negative/zero is not a deadline."""
+    a socket hangs forever; negative/zero is not a deadline."""
     if not _is_finite_number(value) or value <= 0:
         return float(default)
     return max(0.1, min(float(value), 600.0))
@@ -161,6 +62,37 @@ def _clean_count(value, cap: int = 10_000_000) -> int:
     if not _is_finite_number(value):
         return 0
     return max(0, min(int(value), cap))
+
+
+def _identity_has(spec, token: str, base_url=None) -> bool:
+    # Alias-aware: groq2, my-groq-proxy, openrouter2 and
+    # open-router are the same identity as the canonical
+    # name; exact-token checks fail open on a suffix. A proxy
+    # path segment (decoded) carries the identity too.
+    return provider_identity_has(
+        token, getattr(spec, "id", ""), getattr(spec, "name", ""),
+        base_url if isinstance(base_url, str)
+        else getattr(spec, "base_url", ""))
+
+
+def _is_groq_spec(spec, base_url=None) -> bool:
+    return _identity_has(spec, "groq", base_url)
+
+
+def _is_openrouter_spec(spec, base_url=None) -> bool:
+    return _identity_has(spec, "openrouter", base_url)
+
+
+def _clean_answer_text(text: str) -> str:
+    """Provider text is untrusted display/speech input: C0/C1
+    controls, DEL and bidi/format overrides (except ZWJ/ZWNJ,
+    which Indic/emoji shaping needs) never reach panel/TTS."""
+    import unicodedata as _ud
+    return "".join(
+        ch for ch in text
+        if ch in "\n\t\u200c\u200d"
+        or (_ud.category(ch) not in ("Cc", "Cf")
+            and ord(ch) != 0x7f))
 
 
 def _clean_model_id(model_id) -> str:
@@ -306,43 +238,67 @@ class Transport(Protocol):
                  timeout_s: float) -> TransportResponse: ...
 
 
+def _pinned_lane(url):
+    """(allow_loopback, refusal) for a provider endpoint URL.
+
+    Provider traffic carries API keys and personal payloads, so
+    it goes through resolve+validate+pin (DNS rebinding cannot
+    steer it to LAN/metadata) and plain http is loopback-only.
+    Loopback hosts pin without DNS: localhost resolves to
+    127.0.0.1 inside the guard, never via a poisoned hosts file.
+    """
+    from urllib.parse import urlparse
+    if not isinstance(url, str) or not url.strip():
+        return False, "empty provider url"
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower().rstrip(".")
+    loopback = host in ("localhost", "::1") or host.endswith(
+        ".localhost") or host.startswith("127.")
+    if parsed.scheme == "http" and not loopback:
+        return False, "plain http provider url refused (https or loopback only)"
+    if parsed.scheme not in ("http", "https") or not host:
+        return False, "provider url must be http(s) with a host"
+    return loopback, ""
+
+
 def urllib_transport(method: str, url: str,
                      headers: Dict[str, str],
                      payload: Optional[Dict[str, Any]],
                      timeout_s: float) -> TransportResponse:
-    """Real transport (stdlib only). Never used in tests."""
-    import urllib.error
-    import urllib.request
+    """Real transport: pinned fetch (resolve+validate+pin per
+    hop), never a re-resolving generic client. A hostname that
+    rebinds to a private/metadata address is refused before
+    connecting, and credential headers never ride a cross-host
+    redirect. Never used in tests (fake transport injected)."""
+    from friday.safety.web_fetch import FetchError, pinned_fetch
     data = (json.dumps(payload).encode("utf-8")
             if payload is not None else None)
-    req = urllib.request.Request(url, data=data, method=method)
-    for k, v in headers.items():
-        req.add_header(k, v)
+    send_headers = dict(headers or {})
     if data is not None:
-        req.add_header("Content-Type", "application/json")
+        send_headers.setdefault("Content-Type", "application/json")
     started = time.monotonic()
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            from friday.safety.web_fetch import capped_read
-            raw = capped_read(resp, 4_000_000).decode(
-                "utf-8", "replace")
-            return TransportResponse(
-                status=resp.status, headers=dict(resp.headers),
-                body=_maybe_json(raw), text=raw,
-                latency_s=time.monotonic() - started)
-    except urllib.error.HTTPError as exc:
-        from friday.safety.web_fetch import capped_read
-        raw = capped_read(exc, 4_000_000).decode("utf-8", "replace")
+    allow_loopback, refusal = _pinned_lane(url)
+    if refusal:
         return TransportResponse(
-            status=exc.code,
-            headers=dict(exc.headers or {}),
-            body=_maybe_json(raw), text=raw,
+            status=0, headers={}, body=None,
+            text=f"transport error: {refusal}",
             latency_s=time.monotonic() - started)
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    try:
+        result = pinned_fetch(
+            method, url, headers=send_headers, body=data,
+            timeout=max(0.1, min(_clean_timeout(timeout_s, 30.0),
+                                 300.0)),
+            max_bytes=4_000_000, allow_loopback=allow_loopback)
+    except (FetchError, ValueError, OSError) as exc:
         return TransportResponse(
             status=0, headers={}, body=None,
             text=f"transport error: {type(exc).__name__}",
             latency_s=time.monotonic() - started)
+    raw = result.body.decode("utf-8", "replace")
+    return TransportResponse(
+        status=result.status, headers=dict(result.headers),
+        body=_maybe_json(raw), text=raw,
+        latency_s=time.monotonic() - started)
 
 
 class StreamError(RuntimeError):
@@ -362,11 +318,165 @@ class StreamError(RuntimeError):
         self.headers = _sanitize_headers(headers)
 
 
-def parse_sse_lines(lines):
+def parse_strict_json(text):
+    """Strict JSON: Python's json accepts NaN/Infinity and
+    silently keeps the last duplicate key -- neither is the
+    JSON the provider was asked for, and a duplicated key in
+    tool arguments is ambiguous evidence of what to execute.
+    Raises ValueError on any of those shapes."""
+    def _no_constant(value):
+        raise ValueError(f"non-strict JSON constant {value}")
+
+    def _no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate JSON object key")
+            obj[key] = value
+        return obj
+
+    return json.loads(
+        text, parse_constant=_no_constant,
+        object_pairs_hook=_no_duplicates)
+
+
+def _json_depth_ok(value, depth=0) -> bool:
+    """Bounded nesting: a 60-deep tool argument is not an
+    argument shape any offered tool declared, and unbounded
+    nesting is a stack/memory hazard for every consumer."""
+    if depth > 32:
+        return False
+    if isinstance(value, dict):
+        return all(_json_depth_ok(v, depth + 1)
+                   for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return all(_json_depth_ok(v, depth + 1) for v in value)
+    return True
+
+
+_COST_KEYS = frozenset({
+    "cost", "total_cost", "cost_usd", "price", "charge",
+    "amount_charged", "billed", "billing_amount"})
+
+_COST_CONTAINERS = frozenset({
+    "usage", "billing", "pricing", "meta", "metadata",
+    "invoice"})
+
+
+def _cost_key(key) -> bool:
+    canon = _canon(key)
+    return canon in _COST_KEYS or canon.startswith((
+        "cost_", "price_", "charge_", "charged_", "billed_",
+        "billing_", "usd_")) or canon.endswith((
+        "_cost", "_price", "_usd", "_charged")) \
+        or canon in ("charged", "amount", "total")
+
+
+def _positive_number(value, depth=0) -> bool:
+    if depth > 4:
+        return False
+    if isinstance(value, str):
+        import re as _re
+        match = _re.search(
+            r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?",
+            value.strip().lstrip("$")[:64])
+        if not match:
+            return False
+        try:
+            value = float(match.group(0))
+        except ValueError:
+            return False
+    if isinstance(value, (int, float)) \
+            and not isinstance(value, bool):
+        return _is_finite_number(value) and value > 0
+    if isinstance(value, dict):
+        return any(_positive_number(item, depth + 1)
+                   for item in list(value.values())[:64])
+    if isinstance(value, (list, tuple)):
+        return any(_positive_number(item, depth + 1)
+                   for item in list(value)[:64])
+    return False
+
+
+def _positive_cost(value, depth=0, _in_container=False,
+                   _money=False) -> bool:
+    """True when a usage/body fragment reports money charged.
+    A free request that comes back with a positive cost was
+    rerouted to a paid lane, whatever model name it claims.
+    Cost evidence is read only from billing-shaped containers
+    (usage/billing/pricing/meta) or top-level cost keys, so a
+    tool argument literally named ``cost`` -- caller data --
+    is not billing evidence."""
+    if depth > 5:
+        return False
+    if isinstance(value, (list, tuple)):
+        return _in_container and any(
+            _positive_cost(item, depth + 1, True, _money)
+            for item in list(value)[:64])
+    if not isinstance(value, dict):
+        # Bare numeric leaf inside a pricing/billing
+        # container (pricing:{prompt:0.1}) is money; a bare
+        # leaf inside usage is a token count, not money.
+        return _money and _positive_number(value, depth + 1)
+    for key, item in list(value.items())[:64]:
+        canon = _canon(key)
+        if canon in _COST_CONTAINERS and isinstance(
+                item, (dict, list, tuple)):
+            if _positive_cost(
+                    item, depth + 1, True,
+                    _money or canon in ("pricing", "billing",
+                                        "invoice")):
+                return True
+        elif _cost_key(key) and (
+                _in_container or canon in _COST_KEYS
+                or canon.startswith("cost_")):
+            if _positive_number(item, depth + 1):
+                return True
+        elif _in_container and isinstance(
+                item, (dict, list, tuple)):
+            if _positive_cost(item, depth + 1, True, _money):
+                return True
+        elif _money and _positive_number(item, depth + 1):
+            return True
+    return False
+
+
+def _provider_is_groq(value, depth=0) -> bool:
+    """Upstream provider identity in a response body: a Groq
+    answer is a Groq answer whoever relayed it, however
+    deeply the relay nests it (upstream/provider lists)."""
+    if depth > 5:
+        return False
+    if isinstance(value, str):
+        return "groq" in _canon(value).replace("_", "")
+    if isinstance(value, dict):
+        return any(
+            _provider_is_groq(item, depth + 1)
+            for key, item in list(value.items())[:32]
+            if _canon(key) in (
+                "name", "id", "provider", "upstream",
+                "upstream_provider", "served_by", "host"))
+    if isinstance(value, (list, tuple)):
+        return any(_provider_is_groq(item, depth + 1)
+                   for item in list(value)[:32])
+    return False
+
+
+def _body_provider_is_groq(body) -> bool:
+    if not isinstance(body, dict):
+        return False
+    return any(
+        _provider_is_groq(body.get(key))
+        for key in ("provider", "upstream_provider",
+                    "upstream", "served_by"))
+
+
+def parse_sse_lines(lines, requested_model=""):
     """OpenAI SSE -> content deltas. Reasoning deltas dropped
     (thinking-off quirks already set; never speak reasoning)."""
     _count = 0
     _total_chars = 0
+    _finished = False
     for line in lines:
         _count += 1
         if _count > 100000:
@@ -407,6 +517,23 @@ def parse_sse_lines(lines):
             raise StreamError(redact(str(msg))[:300], status=status)
         if _record_failure(obj):
             raise StreamError("stream explicit failure", status=0)
+        # Reroute evidence rides the chunks too: a free
+        # request answered by a paid/Groq identity, or with
+        # money charged, is rejected however clean the text.
+        _chunk_model = obj.get("model")
+        if isinstance(_chunk_model, str) and _chunk_model and (
+                model_id_is_groq(_chunk_model)
+                or (is_free_model_id(requested_model)
+                    and not is_free_model_id(_chunk_model))):
+            raise StreamError(
+                "stream silent reroute detected", status=0)
+        if _body_provider_is_groq(obj):
+            raise StreamError(
+                "stream silent reroute detected", status=0)
+        if is_free_model_id(requested_model) \
+                and _positive_cost(obj):
+            raise StreamError(
+                "stream silent reroute detected", status=0)
         if "choices" not in obj:
             continue  # usage-only chunk
         choices = obj.get("choices")
@@ -436,6 +563,9 @@ def parse_sse_lines(lines):
                 # already arrived. Missing finish stays allowed.
                 raise StreamError(
                     "stream ended incomplete", status=0)
+            _was_finished = _finished
+            if finish is not None:
+                _finished = True
             delta = choice.get("delta")
             if delta is None:
                 continue
@@ -456,6 +586,13 @@ def parse_sse_lines(lines):
                     and not isinstance(content, str):
                 raise StreamError("stream malformed event",
                                   status=0)
+            if _was_finished and isinstance(content, str) \
+                    and content:
+                # Text after a stop finish is a second answer
+                # spliced onto the first, not a completion.
+                # (A usage-only chunk after finish stays fine.)
+                raise StreamError(
+                    "stream content after finish", status=0)
             if isinstance(content, str) and content:
                 if len(content) > 100000:
                     raise StreamError(
@@ -464,60 +601,89 @@ def parse_sse_lines(lines):
                 if _total_chars > 1000000:
                     raise StreamError(
                         "stream answer too large", status=0)
-                yield content
+                cleaned = _clean_answer_text(content)
+                if cleaned:
+                    yield cleaned
     # EOF without [DONE] is a truncated stream, not a
     # complete answer however much text already arrived.
     raise StreamError("stream ended without [DONE]", status=0)
 
 
-def _capped_lines(resp, *, total_cap=8_000_000, line_cap=1_000_000):
-    """SSE line iteration under total+per-line hard caps: a
-    hostile/broken provider stream cannot buffer unbounded."""
+def _capped_lines(chunks, *, total_cap=8_000_000,
+                  line_cap=1_000_000):
+    """SSE line iteration over body chunks under total+per-line
+    hard caps: a hostile/broken provider stream cannot buffer
+    unbounded, and an overlong line is truncated, never held."""
     total = 0
-    while total < total_cap:
-        line = resp.readline(line_cap + 1)
-        if not line:
+    pending = bytearray()
+    for chunk in chunks:
+        if not isinstance(chunk, (bytes, bytearray)):
+            raise StreamError("stream malformed event", status=0)
+        total += len(chunk)
+        if total > total_cap:
             return
-        total += len(line)
-        yield line[:line_cap]
+        pending += chunk
+        while b"\n" in pending:
+            line, _, rest = bytes(pending).partition(b"\n")
+            pending = bytearray(rest)
+            yield line[:line_cap]
+        if len(pending) > line_cap:
+            yield bytes(pending[:line_cap])
+            pending = bytearray()
+    if pending:
+        yield bytes(pending[:line_cap])
 
 
 def urllib_stream_transport(url, headers, payload, timeout_s):
-    import urllib.error
-    import urllib.request
-    req = urllib.request.Request(
-        url, data=json.dumps(payload).encode("utf-8"),
-        method="POST")
-    for k, v in headers.items():
-        req.add_header(k, v)
-    req.add_header("Content-Type", "application/json")
-    req.add_header("Accept", "text/event-stream")
+    """Streaming provider transport over pinned_stream: same
+    resolve+validate+pin as the sync lane, body yielded as SSE
+    lines under caps. Redirects are not followed for a POST
+    stream (a 3xx is an error status, never a replay)."""
+    from friday.safety.web_fetch import FetchError, pinned_stream
+    send_headers = dict(headers or {})
+    send_headers.setdefault("Content-Type", "application/json")
+    send_headers.setdefault("Accept", "text/event-stream")
+    allow_loopback, refusal = _pinned_lane(url)
+    if refusal:
+        raise StreamError(f"stream transport refused: {refusal}",
+                          status=0)
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with pinned_stream(
+                "POST", url, headers=send_headers,
+                body=json.dumps(payload).encode("utf-8"),
+                timeout=max(0.1, min(
+                    _clean_timeout(timeout_s, 60.0), 300.0)),
+                max_bytes=8_000_000,
+                allow_loopback=allow_loopback,
+                max_redirects=0) as resp:
             if resp.status != 200:
+                # Read the error body: "data policy" in it is
+                # what lets the router quarantine the model
+                # instead of retrying the dead route forever.
+                raw = b""
+                try:
+                    for chunk in resp.chunks:
+                        raw += chunk[:65536 - len(raw)]
+                        if len(raw) >= 65536:
+                            break
+                except Exception:
+                    raw = raw or b""
                 raise StreamError(
-                    f"stream HTTP {resp.status}",
+                    _error_detail(TransportResponse(
+                        status=resp.status,
+                        body=_maybe_json(
+                            raw.decode("utf-8", "replace")),
+                        text=raw.decode("utf-8", "replace")))
+                    or f"stream HTTP {resp.status}",
                     status=resp.status,
                     headers=dict(resp.headers or {}))
-            yield from parse_sse_lines(_capped_lines(resp))
-    except urllib.error.HTTPError as exc:
-        # Read the error body: "data policy" in it is what lets
-        # the router quarantine the model instead of retrying
-        # the dead route on every question.
-        try:
-            from friday.safety.web_fetch import capped_read
-            raw = capped_read(exc, 65536).decode("utf-8", "replace")
-        except Exception:
-            raw = ""
-        raise StreamError(
-            _error_detail(TransportResponse(
-                status=exc.code, body=_maybe_json(raw),
-                text=raw)) or f"stream HTTP {exc.code}",
-            status=exc.code,
-            headers=dict(exc.headers or {})) from None
+            yield from parse_sse_lines(
+                _capped_lines(resp.chunks),
+                requested_model=payload.get("model", "")
+                if isinstance(payload, dict) else "")
     except StreamError:
         raise
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (FetchError, ValueError, OSError) as exc:
         raise StreamError(
             f"stream transport {type(exc).__name__}",
             status=0) from None
@@ -546,6 +712,10 @@ class ChatResult:
     stripped_params: List[str] = field(default_factory=list)
     response_model: str = ""
     degraded: bool = False
+    # Provider requests actually sent for this result (a
+    # strip-and-retry 400 burns two, not one): quota
+    # accounting must count every request that left.
+    requests_made: int = 1
 
     def __post_init__(self) -> None:
         # Corrupt/mutated fields fail closed: ok="false"/1, an
@@ -554,7 +724,8 @@ class ChatResult:
         self.status = self.status if isinstance(self.status, int) \
             and not isinstance(self.status, bool) \
             and 0 <= self.status <= 999 else 0
-        self.text = self.text if isinstance(self.text, str) \
+        self.text = _clean_answer_text(self.text) \
+            if isinstance(self.text, str) \
             and len(self.text) <= 1_000_000 else ""
         if not isinstance(self.tool_calls, list) \
                 or len(self.tool_calls) > _MAX_TOOL_CALLS \
@@ -580,6 +751,9 @@ class ChatResult:
             self.response_model[:20000])[:256] \
             if isinstance(self.response_model, str) else ""
         self.degraded = self.degraded is True
+        self.requests_made = max(1, min(int(self.requests_made), 8)) \
+            if isinstance(self.requests_made, int) \
+            and not isinstance(self.requests_made, bool) else 1
         _detail_canon = _canon(self.detail)
         detail_failure = _detail_canon.startswith((
             "error_", "failed", "failure", "not_completed",
@@ -653,7 +827,8 @@ class OpenAIAdapter:
                 f"{spec.name} is not ready: its endpoint URL "
                 "was refused; no request was sent",
                 provider_id=spec.id)
-        if _host == "groq.com" or _host.endswith(".groq.com"):
+        if _host == "groq.com" or _host.endswith(".groq.com") \
+                or _is_groq_spec(spec, base_url):
             raise ProviderConfigError(
                 "unsupported_provider",
                 "groq is not a JARVIS provider; no request "
@@ -736,7 +911,8 @@ class OpenAIAdapter:
                 f"{self.spec.name} is not ready: its endpoint "
                 "URL was refused; no request was sent",
                 provider_id=self.spec.id)
-        if host == "groq.com" or host.endswith(".groq.com"):
+        if host == "groq.com" or host.endswith(".groq.com") \
+                or _is_groq_spec(self.spec, base_url):
             raise ProviderConfigError(
                 "unsupported_provider",
                 "groq is not a JARVIS provider; no request "
@@ -781,13 +957,17 @@ class OpenAIAdapter:
                 role = Role(str(role).strip().lower())
             except ValueError:
                 raise ValueError(f"unknown role {role!r}")
+        if model_id_is_groq(model_id):
+            raise ValueError(
+                "groq is not a JARVIS provider; no request "
+                "was sent")
         _host = self._revalidate_base_url()
         _is_openrouter = _host == "openrouter.ai" \
-            or _host.endswith(".openrouter.ai")
+            or _host.endswith(".openrouter.ai") \
+            or _is_openrouter_spec(self.spec, self.base_url)
         if (_is_openrouter
                 or "free_suffix_models" in self.spec.quirks) and \
-                not (model_id.endswith(":free")
-                     and len(model_id) > len(":free")):
+                not is_free_model_id(model_id):
             raise ValueError(
                 f"refused non-free model for {self.spec.id}: "
                 f"{model_id}")
@@ -979,6 +1159,10 @@ class OpenAIAdapter:
         # but dot segments/query/fragment would walk the auth
         # header to a different endpoint on the host.
         model_id = _clean_model_id(model_id)
+        if model_id_is_groq(model_id):
+            raise ValueError(
+                "groq is not a JARVIS provider; no request "
+                "was sent")
         if any(seg in (".", "..") for seg in model_id.split("/")) \
                 or any(c in model_id for c in "?#\\%"):
             raise ValueError(
@@ -1013,7 +1197,14 @@ class OpenAIAdapter:
         stripped: List[str] = []
         _detail = _error_detail(resp).lower() if resp.status == 400 \
             else ""
-        if resp.status == 400 and "degraded" not in _detail:
+        if resp.status == 400 and "degraded" not in _detail \
+                and not any(phrase in _detail for phrase in (
+                    "context length", "context_length",
+                    "too many tokens", "maximum context",
+                    "token limit", "prompt is too long")):
+            # A context-too-long 400 is request-shaped, not a
+            # param quirk: stripping and resending the same
+            # oversized prompt burns quota for the same refusal.
             # Strip named param; NV Qwen 400 often does not name
             # reasoning_effort, so strip it unnamed once too.
             param = _unsupported_param(resp)
@@ -1043,11 +1234,32 @@ class OpenAIAdapter:
                         "POST", self._url("/chat/completions"),
                         self._headers(require_auth=True), payload,
                         _clean_timeout(_remaining, deadline))
-        return _parse_chat(resp, stripped,
-                           requested_model=model_id,
-                           detect_reroute=(
-                               "silent_reroute_detect"
-                               in self.spec.quirks))
+        result = _parse_chat(
+            resp, stripped, requested_model=model_id,
+            detect_reroute=(
+                "silent_reroute_detect" in self.spec.quirks),
+            expect_tool=(tool_choice == "required"
+                         or isinstance(tool_choice, dict)),
+            structured=parse_bool(structured, default=False,
+                                  field_name="structured"),
+            tools=tools, tool_choice=tool_choice)
+        # A stripped-param retry is a second provider request:
+        # quota accounting counts both (see ChatResult).
+        result.requests_made = 1 + len(stripped)
+        if result.ok:
+            # Missing/zero usage is not free usage: TPM and
+            # neuron budgets would read a large call as 0.
+            # Estimate from what actually crossed the wire.
+            if not result.tokens_in:
+                prompt_chars = len(json.dumps(
+                    payload.get("messages") or [],
+                    default=str))
+                result.tokens_in = max(1, prompt_chars // 4)
+            if not result.tokens_out:
+                out_chars = len(result.text) + len(json.dumps(
+                    result.tool_calls, default=str))
+                result.tokens_out = max(1, out_chars // 4)
+        return result
 
     def chat_stream(self, model_id: str, messages: List[dict], *,
                     role: Role = Role.EXECUTOR,
@@ -1077,13 +1289,17 @@ class OpenAIAdapter:
         # base_url must not carry embeddings (often personal
         # memory text) to a host the stale _host never saw,
         # bypassing the free/deny hard rules.
+        if model_id_is_groq(model_id):
+            raise ValueError(
+                "groq is not a JARVIS provider; no request "
+                "was sent")
         _host = self._revalidate_base_url()
         _is_openrouter = _host == "openrouter.ai" \
-            or _host.endswith(".openrouter.ai")
+            or _host.endswith(".openrouter.ai") \
+            or _is_openrouter_spec(self.spec, self.base_url)
         if (_is_openrouter
                 or "free_suffix_models" in self.spec.quirks) and \
-                not (model_id.endswith(":free")
-                     and len(model_id) > len(":free")):
+                not is_free_model_id(model_id):
             raise ValueError(
                 f"refused non-free model for {self.spec.id}: "
                 f"{model_id}")
@@ -1160,8 +1376,10 @@ class OpenAIAdapter:
                     vectors.append(row)
             usage = resp.body.get("usage")
             if isinstance(usage, dict):
-                result.tokens_in = _clean_count(
-                    usage.get("prompt_tokens", 0))
+                result.tokens_in, _ = _parse_usage(usage)
+            if vectors and not result.tokens_in:
+                result.tokens_in = max(
+                    1, sum(len(i) for i in inputs) // 4)
             if vectors:
                 result.ok = True
                 result.text = f"{len(vectors)} vectors"
@@ -1282,10 +1500,355 @@ def redact(text: str) -> str:
         r"\1[redacted]", text)
     return text
 
+def _usage_count(value) -> int:
+    """One usage field: ints, integral floats and numeric
+    strings count; bool/negative/NaN/garbage is unknown (0)."""
+    if isinstance(value, str) and value.strip().isdigit() \
+            and len(value.strip()) <= 12:
+        value = int(value.strip())
+    return _clean_count(value)
+
+
+def _parse_usage(usage) -> tuple:
+    """(tokens_in, tokens_out) across provider dialects.
+
+    prompt/completion_tokens and input/output_tokens are the
+    same accounting in different dialects; a total-only usage
+    still sums exactly (remainder lands on the missing side)
+    instead of recording a landed call as zero tokens."""
+    if not isinstance(usage, dict):
+        return 0, 0
+    folded = {_canon(k): v for k, v in usage.items()
+              if isinstance(k, str)}
+    tokens_in = _usage_count(folded.get(
+        "prompt_tokens", folded.get("input_tokens", 0)))
+    tokens_out = _usage_count(folded.get(
+        "completion_tokens", folded.get("output_tokens", 0)))
+    total = _usage_count(folded.get("total_tokens", 0))
+    if total > tokens_in + tokens_out:
+        remainder = total - tokens_in - tokens_out
+        if not tokens_in and not tokens_out:
+            # Total-only: split so the sum stays exact and
+            # neither side reads as zero/free.
+            tokens_in = total // 2
+            tokens_out = total - tokens_in
+        elif not tokens_out:
+            tokens_out = remainder
+        elif not tokens_in:
+            tokens_in = remainder
+        else:
+            tokens_out += remainder
+    return tokens_in, tokens_out
+
+
+def named_tool_choice(tool_choice) -> str:
+    if isinstance(tool_choice, dict):
+        fn = tool_choice.get("function")
+        name = fn.get("name") if isinstance(fn, dict) \
+            else tool_choice.get("name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    return ""
+
+
+def _schema_type_ok(value, type_name) -> bool:
+    if type_name == "string":
+        return isinstance(value, str)
+    if type_name == "integer":
+        return isinstance(value, int) \
+            and not isinstance(value, bool)
+    if type_name == "number":
+        return isinstance(value, (int, float)) \
+            and not isinstance(value, bool) \
+            and _is_finite_number(value)
+    if type_name == "boolean":
+        return isinstance(value, bool)
+    if type_name == "object":
+        return isinstance(value, dict)
+    if type_name == "array":
+        return isinstance(value, list)
+    if type_name == "null":
+        return value is None
+    return False  # unknown declared type: fail closed
+
+
+def _args_match_schema(value, schema, depth=0) -> bool:
+    """Bounded JSON-Schema subset for tool arguments.
+
+    The offered schema is the caller's contract for what may
+    execute: a model returning count="three", a missing
+    required field, an enum violation or an undeclared extra
+    property has not made the call that was offered. Unknown
+    annotation keywords (description/format/examples) are
+    ignored; a corrupt schema shape fails closed."""
+    if depth > 16:
+        return False
+    if schema is None:
+        return True
+    if isinstance(schema, bool):
+        return schema
+    if not isinstance(schema, dict):
+        return False
+    if "const" in schema and value != schema["const"]:
+        return False
+    enum = schema.get("enum")
+    if enum is not None:
+        if not isinstance(enum, (list, tuple)) \
+                or value not in enum:
+            return False
+    for key, combiner in (("allOf", all), ("anyOf", any)):
+        subs = schema.get(key)
+        if subs is not None:
+            if not isinstance(subs, (list, tuple)) or not subs \
+                    or not combiner(
+                        _args_match_schema(value, sub, depth + 1)
+                        for sub in subs[:32]):
+                return False
+    one_of = schema.get("oneOf")
+    if one_of is not None:
+        if not isinstance(one_of, (list, tuple)) or sum(
+                1 for sub in one_of[:32]
+                if _args_match_schema(value, sub, depth + 1)) != 1:
+            return False
+    if "not" in schema and _args_match_schema(
+            value, schema["not"], depth + 1):
+        return False
+    declared = schema.get("type")
+    if declared is not None:
+        types = declared if isinstance(
+            declared, (list, tuple)) else [declared]
+        if not types or not all(
+                isinstance(t, str) for t in types) or not any(
+                _schema_type_ok(value, t) for t in types):
+            return False
+    if isinstance(value, (int, float)) \
+            and not isinstance(value, bool):
+        for key, check in (
+                ("minimum", lambda v, b: v >= b),
+                ("maximum", lambda v, b: v <= b),
+                ("exclusiveMinimum", lambda v, b: v > b),
+                ("exclusiveMaximum", lambda v, b: v < b)):
+            bound = schema.get(key)
+            if bound is not None:
+                if not _is_finite_number(bound) \
+                        or not check(float(value), float(bound)):
+                    return False
+        multiple = schema.get("multipleOf")
+        if multiple is not None:
+            if not _is_finite_number(multiple) \
+                    or float(multiple) == 0:
+                return False
+            quotient = float(value) / float(multiple)
+            if abs(quotient - round(quotient)) > 1e-9:
+                return False
+    if isinstance(value, str):
+        for key, check in (
+                ("minLength", lambda v, b: len(v) >= b),
+                ("maxLength", lambda v, b: len(v) <= b)):
+            bound = schema.get(key)
+            if bound is not None:
+                if not isinstance(bound, int) \
+                        or isinstance(bound, bool) \
+                        or not check(value, bound):
+                    return False
+        pattern = schema.get("pattern")
+        if pattern is not None:
+            if not isinstance(pattern, str) \
+                    or len(pattern) > 512:
+                return False
+            import re as _re
+            try:
+                if not _re.search(pattern, value[:100000]):
+                    return False
+            except _re.error:
+                return False
+    if isinstance(value, list):
+        for key, check in (
+                ("minItems", lambda v, b: len(v) >= b),
+                ("maxItems", lambda v, b: len(v) <= b)):
+            bound = schema.get(key)
+            if bound is not None:
+                if not isinstance(bound, int) \
+                        or isinstance(bound, bool) \
+                        or not check(value, bound):
+                    return False
+        if schema.get("uniqueItems") is True:
+            seen = []
+            for item in value[:1024]:
+                marker = json.dumps(item, sort_keys=True,
+                                    default=str)
+                if marker in seen:
+                    return False
+                seen.append(marker)
+        contains = schema.get("contains")
+        if contains is not None and not any(
+                _args_match_schema(item, contains, depth + 1)
+                for item in value[:1024]):
+            return False
+        prefix = schema.get("prefixItems")
+        prefix_len = 0
+        if prefix is not None:
+            if not isinstance(prefix, (list, tuple)):
+                return False
+            prefix_len = min(len(prefix), 1024)
+            for item, sub in zip(value, prefix):
+                if not _args_match_schema(item, sub, depth + 1):
+                    return False
+        items = schema.get("items")
+        if isinstance(items, (list, tuple)):
+            # Legacy tuple form of prefixItems.
+            for item, sub in zip(value[prefix_len:], items):
+                if not _args_match_schema(item, sub, depth + 1):
+                    return False
+        elif items is not None and not all(
+                _args_match_schema(item, items, depth + 1)
+                for item in value[prefix_len:1024]):
+            return False
+    if isinstance(value, dict):
+        required = schema.get("required")
+        if required is not None:
+            if not isinstance(required, (list, tuple)) \
+                    or not all(isinstance(r, str)
+                               for r in required) \
+                    or not set(required) <= set(value):
+                return False
+        for key, check in (
+                ("minProperties", lambda v, b: len(v) >= b),
+                ("maxProperties", lambda v, b: len(v) <= b)):
+            bound = schema.get(key)
+            if bound is not None:
+                if not isinstance(bound, int) \
+                        or isinstance(bound, bool) \
+                        or not check(value, bound):
+                    return False
+        dependent = schema.get("dependentRequired")
+        if dependent is not None:
+            if not isinstance(dependent, dict):
+                return False
+            for key, needs in list(dependent.items())[:64]:
+                if key in value and (
+                        not isinstance(needs, (list, tuple))
+                        or not all(isinstance(n, str)
+                                   for n in needs)
+                        or not set(needs) <= set(value)):
+                    return False
+        names_schema = schema.get("propertyNames")
+        if names_schema is not None and not all(
+                _args_match_schema(key, names_schema, depth + 1)
+                for key in value):
+            return False
+        properties = schema.get("properties")
+        if properties is not None \
+                and not isinstance(properties, dict):
+            return False
+        properties = properties or {}
+        patterns = schema.get("patternProperties")
+        if patterns is not None \
+                and not isinstance(patterns, dict):
+            return False
+        patterns = patterns or {}
+        import re as _re
+        compiled = []
+        for pattern, sub in list(patterns.items())[:64]:
+            if not isinstance(pattern, str) \
+                    or len(pattern) > 512:
+                return False
+            try:
+                compiled.append((_re.compile(pattern), sub))
+            except _re.error:
+                return False
+        for key, item in value.items():
+            matched = False
+            if key in properties:
+                matched = True
+                if not _args_match_schema(
+                        item, properties[key], depth + 1):
+                    return False
+            for regex, sub in compiled:
+                if regex.search(key):
+                    matched = True
+                    if not _args_match_schema(
+                            item, sub, depth + 1):
+                        return False
+            if not matched:
+                additional = schema.get("additionalProperties")
+                if additional is False:
+                    return False
+                if isinstance(additional, (dict, bool)) \
+                        and not _args_match_schema(
+                            item, additional, depth + 1):
+                    return False
+    return True
+
+
+def _offered_tool_schemas(tools) -> dict:
+    """name -> [parameter schemas]; None schema = undeclared
+    (any arguments), a corrupt declared schema stays in the
+    list so validation fails closed on it."""
+    schemas: dict = {}
+    if isinstance(tools, (list, tuple)):
+        for tool in tools[:128]:
+            if not isinstance(tool, dict):
+                continue
+            fn = tool.get("function")
+            if isinstance(fn, dict):
+                name, params = fn.get("name"), \
+                    fn.get("parameters")
+            else:
+                name, params = tool.get("name"), \
+                    tool.get("parameters")
+            if isinstance(name, str) and name.strip():
+                schemas.setdefault(name.strip(), []).append(params)
+    return schemas
+
+
+def tool_calls_allowed(calls, tools, tool_choice) -> bool:
+    """Returned calls must be tools that were offered (and the
+    named one, when a name was forced), with arguments
+    matching the offered schema. A model inventing an
+    unoffered tool -- or the right tool with wrong-shaped
+    arguments -- is injection-shaped output, not an action
+    the caller authorised. tool_choice="none" forbids calls
+    outright."""
+    if not calls:
+        return True
+    if isinstance(tool_choice, str) \
+            and _canon(tool_choice) == "none":
+        return False
+    offered = _offered_tool_schemas(tools)
+    named = named_tool_choice(tool_choice)
+    seen_calls = set()
+    for call in calls:
+        # Identical duplicate calls in one response would
+        # execute the same action twice; distinct parallel
+        # calls (different arguments) stay allowed.
+        marker = json.dumps(call, sort_keys=True, default=str) \
+            if isinstance(call, dict) else ""
+        if marker and marker in seen_calls:
+            return False
+        seen_calls.add(marker)
+        name = call.get("name") if isinstance(call, dict) else None
+        if not isinstance(name, str) or name not in offered:
+            return False
+        if named and name != named:
+            return False
+        arguments = call.get("arguments")
+        if not isinstance(arguments, dict) \
+                or not _json_depth_ok(arguments):
+            return False
+        if not any(_args_match_schema(arguments, schema)
+                   for schema in offered[name]):
+            return False
+    return True
+
+
 def _parse_chat(resp: TransportResponse,
                 stripped: List[str], *,
                 requested_model: str = "",
-                detect_reroute: bool = False) -> ChatResult:
+                detect_reroute: bool = False,
+                expect_tool: bool = False,
+                structured: bool = False,
+                tools=None, tool_choice=None) -> ChatResult:
     """Provider body is untrusted: every field is type-checked.
     Malformed shapes are a failed result, never a crash after
     a landed call and never fabricated ok."""
@@ -1323,6 +1886,19 @@ def _parse_chat(resp: TransportResponse,
     except (TypeError, ValueError):
         blob = ""
     result.degraded = "degraded" in blob
+    if result.response_model and (
+            model_id_is_groq(result.response_model)
+            or (is_free_model_id(requested_model)
+                and not is_free_model_id(result.response_model))):
+        # A free request answered by a paid (or Groq) model
+        # identity is a reroute we never authorised, quirk
+        # flag or not.
+        result.detail = (
+            "silent reroute detected: requested "
+            f"{requested_model}, provider answered as "
+            f"{result.response_model}; result rejected")
+        result.error_kind = "silent_reroute"
+        return result
     if detect_reroute and requested_model and \
             result.response_model and \
             result.response_model != requested_model:
@@ -1330,6 +1906,19 @@ def _parse_chat(resp: TransportResponse,
             f"silent reroute detected: requested "
             f"{requested_model}, provider answered as "
             f"{result.response_model}; result rejected")
+        result.error_kind = "silent_reroute"
+        return result
+    if _body_provider_is_groq(resp.body) or (
+            is_free_model_id(requested_model)
+            and _positive_cost(resp.body)):
+        # The model name can claim :free while the upstream
+        # identity / charged cost tells the truth: a Groq or
+        # paid answer to a free request is a reroute we never
+        # authorised, and accepting it would spend money /
+        # use a refused provider silently.
+        result.detail = (
+            "silent reroute detected: free request answered "
+            "by a paid or refused upstream; result rejected")
         result.error_kind = "silent_reroute"
         return result
     choices = resp.body.get("choices")
@@ -1365,6 +1954,15 @@ def _parse_chat(resp: TransportResponse,
         # not a successful answer.
         result.detail = "provider refused the request"
         result.error_kind = "provider_refusal"
+        return result
+    if message.get("function_call"):
+        # Legacy function_call shape: this adapter speaks
+        # tool_calls only. Ignoring it beside text presented
+        # a requested action as a plain answer (and an
+        # unoffered legacy call must never slip through).
+        result.detail = "malformed tool call in response"
+        result.error_kind = "malformed_tool_call"
+        result.tool_json_valid = False
         return result
     content = message.get("content")
     _oversized = False
@@ -1424,27 +2022,30 @@ def _parse_chat(resp: TransportResponse,
             valid = False
             continue
         try:
-            args = (json.loads(args_raw)
+            args = (parse_strict_json(args_raw)
                     if isinstance(args_raw, str) else args_raw)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             valid = False
             continue
-        if not isinstance(args, dict):
+        if not isinstance(args, dict) \
+                or not _json_depth_ok(args):
+            valid = False
+            continue
+        entry = {"name": name.strip(), "arguments": args}
+        if entry in parsed:
+            # Identical duplicate call (id or not): executing
+            # both would run the same action twice.
             valid = False
             continue
         # An invalid call is never repaired into an
         # executable empty-argument call.
-        parsed.append({"name": name.strip(), "arguments": args})
+        parsed.append(entry)
     if isinstance(calls, list) and len(calls) > _MAX_TOOL_CALLS:
         valid = False
     result.tool_calls = parsed
     result.tool_json_valid = valid
-    usage = resp.body.get("usage")
-    if isinstance(usage, dict):
-        result.tokens_in = _clean_count(
-            usage.get("prompt_tokens", 0))
-        result.tokens_out = _clean_count(
-            usage.get("completion_tokens", 0))
+    result.tokens_in, result.tokens_out = _parse_usage(
+        resp.body.get("usage"))
     finish_raw = next(
         (v for k, v in choices[0].items()
          if _canon(k) == "finish_reason"), None)
@@ -1485,6 +2086,71 @@ def _parse_chat(resp: TransportResponse,
         result.detail = "malformed tool call in response"
         result.error_kind = "malformed_tool_call"
         return result
+    result.text = _clean_answer_text(result.text)
+    if structured and result.text.strip() and not parsed:
+        # json_object was requested: a markdown fence around
+        # the JSON is transport dressing, not the answer.
+        # Unwrap only when the inner text really is JSON.
+        _fenced = result.text.strip()
+        if _fenced.startswith("```") and \
+                _fenced.endswith("```") and len(_fenced) > 6:
+            _inner = _fenced[3:-3].strip()
+            if _inner.lower().startswith("json"):
+                _inner = _inner[4:].strip()
+            try:
+                parse_strict_json(_inner)
+            except (ValueError, TypeError, RecursionError):
+                pass
+            else:
+                result.text = _inner
+    if expect_tool and not parsed and result.text.strip():
+        # A required/named tool call answered as tool-call
+        # JSON in plain text is not a tool call and not a
+        # final answer: executing or presenting it would
+        # fabricate the action. Fail so routing falls back.
+        _candidate = result.text.strip()
+        if _candidate.startswith("```") and \
+                _candidate.endswith("```"):
+            _candidate = _candidate[3:-3].strip()
+            if _candidate.lower().startswith("json"):
+                _candidate = _candidate[4:].strip()
+        try:
+            _shape = parse_strict_json(_candidate)
+        except (ValueError, TypeError, RecursionError):
+            _shape = None
+        if isinstance(_shape, dict) and (
+                "tool_calls" in _shape or (
+                    isinstance(_shape.get("name"), str)
+                    and "arguments" in _shape) or (
+                    isinstance(_shape.get("function"), dict))):
+            result.ok = False
+            result.detail = ("tool call returned as text, "
+                             "not as a tool call")
+            result.error_kind = "malformed_tool_call"
+            return result
+    if parsed and not tool_calls_allowed(
+            parsed, tools, tool_choice):
+        result.ok = False
+        result.detail = ("tool call for a tool that was not "
+                         "offered; not executable")
+        result.error_kind = "malformed_tool_call"
+        result.tool_json_valid = False
+        return result
+    if structured and result.text.strip() and not parsed:
+        # json_object was requested: prose, a JSON array or
+        # trailing text is not the structured result, however
+        # confident it reads. Fail so routing falls back.
+        try:
+            shape = parse_strict_json(result.text.strip())
+        except (ValueError, TypeError, RecursionError):
+            shape = None
+        if not isinstance(shape, dict) \
+                or not _json_depth_ok(shape):
+            result.ok = False
+            result.detail = ("structured output was not a "
+                             "JSON object")
+            result.error_kind = "malformed_structured"
+            return result
     result.ok = bool(result.text.strip() or parsed)
     if not result.ok:
         result.detail = ("degraded upstream: empty response"

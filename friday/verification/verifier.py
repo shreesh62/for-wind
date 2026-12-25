@@ -11,14 +11,9 @@ And produces a verification verdict: VERIFIED, UNVERIFIED, or FAILED.
 
 from __future__ import annotations
 
-import math
+import re
 
-def _is_finite(value) -> bool:
-    """math.isfinite without OverflowError on huge ints."""
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import is_finite as _is_finite
 
 from dataclasses import dataclass
 from enum import Enum
@@ -88,6 +83,12 @@ def _url_matches_target(target_url: Any, after_url: Any) -> bool:
     from urllib.parse import urlsplit
     target = target_url.strip()
     parsed_after = urlsplit(after_url.strip())
+    # Only a real web navigation counts, whatever shape the
+    # target was written in (javascript://host is not it).
+    if parsed_after.scheme.lower() not in ("http", "https"):
+        return False
+    if parsed_after.username or parsed_after.password:
+        return False
     after_host = (parsed_after.hostname or "").lower().rstrip(".")
     if not after_host:
         return False
@@ -98,8 +99,16 @@ def _url_matches_target(target_url: Any, after_url: Any) -> bool:
         # Scheme downgrade / different port is a different origin.
         if parsed_after.scheme.lower() != parsed_target.scheme.lower():
             return False
+        if parsed_after.username or parsed_after.password \
+                or parsed_target.username or parsed_target.password:
+            return False
         try:
-            if (parsed_after.port or None) != (parsed_target.port or None):
+            defaults = {"http": 80, "https": 443}
+            after_port = parsed_after.port or defaults.get(
+                parsed_after.scheme.lower())
+            target_port = parsed_target.port or defaults.get(
+                parsed_target.scheme.lower())
+            if after_port != target_port:
                 return False
         except ValueError:
             return False
@@ -114,8 +123,19 @@ def _url_matches_target(target_url: Any, after_url: Any) -> bool:
         return False
     if target_path and target_path != "/":
         after_path = parsed_after.path or ""
-        return after_path == target_path or after_path.startswith(
-            target_path.rstrip("/") + "/")
+        # Dot segments resolve elsewhere: /login/../admin is
+        # not under /login however it is spelled.
+        from urllib.parse import unquote as _unquote
+        segments = _unquote(after_path).replace(
+            "\\", "/").split("/")
+        if ".." in segments or "." in segments:
+            return False
+        if not (after_path == target_path or after_path.startswith(
+                target_path.rstrip("/") + "/")):
+            return False
+    target_query = parsed_target.query
+    if target_query and parsed_after.query != target_query:
+        return False
     return True
 
 
@@ -206,7 +226,7 @@ class ActionVerifier:
 
         # Use specific strategy if available
         strategy = self._strategies.get(
-            action_type.lower()[:100]
+            action_type.strip().lower()[:100]
             if isinstance(action_type, str) else "")
         if strategy:
             try:
@@ -416,7 +436,9 @@ class ActionVerifier:
         # Window changed (maybe opened new browser)
         if evidence.window_changed is True:
             after_title = after.active_window.title if after.active_window else ""
-            if "chrome" in after_title.lower() or "firefox" in after_title.lower() or "edge" in after_title.lower():
+            _tokens = set(re.findall(
+                r"[a-z0-9]+", after_title.lower()))
+            if _tokens & {"chrome", "firefox", "edge"}:
                 return VerificationResult(
                     verdict=VerificationVerdict.VERIFIED,
                     evidence=evidence,
@@ -481,7 +503,11 @@ class ActionVerifier:
         if evidence.window_changed is True:
             after_title = after.active_window.title if after.active_window else ""
             if target and isinstance(target, str) and \
-                    target.lower() in after_title.lower():
+                    re.search(
+                        r"(?<![a-z0-9])" + re.escape(
+                            target.strip().lower())
+                        + r"(?![a-z0-9])",
+                        after_title.lower()):
                 return VerificationResult(
                     verdict=VerificationVerdict.VERIFIED,
                     evidence=evidence,
@@ -573,7 +599,15 @@ class ActionVerifier:
 
         # URL changed away from login page
         if evidence.url_changed is True and before.browser_url and after.browser_url:
-            if "login" in before.browser_url.lower() and "login" not in after.browser_url.lower():
+            def _login_path(url):
+                from urllib.parse import urlsplit as _split
+                parts = [p for p in _split(url).path.lower()
+                         .replace("-", "_").split("/") if p]
+                return any(p in ("login", "signin", "sign_in",
+                                 "auth", "authenticate")
+                           for p in parts)
+            if _login_path(before.browser_url) and \
+                    not _login_path(after.browser_url):
                 return VerificationResult(
                     verdict=VerificationVerdict.VERIFIED,
                     evidence=evidence,

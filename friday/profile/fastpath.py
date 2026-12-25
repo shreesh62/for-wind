@@ -240,7 +240,10 @@ _BUILTIN: List[tuple] = [
     (r"^(?:open|launch) (?P<app>[a-z0-9 ._-]+)$", "open_app"),
     (r"^(?:search|google)(?: for)? (?P<query>.+)$", "web_search"),
     (r"^what(?:'s| is) the time$", "tell_time"),
+    (r"^what time is it$", "tell_time"),
     (r"^what(?:'s| is) (?:the )?date(?: today)?$", "tell_date"),
+    (r"^what(?:'s| is) today'?s date$", "tell_date"),
+    (r"^what day is it(?: today)?$", "tell_date"),
     (r"^(?:take a )?screenshot$", "screenshot"),
     (r"^(?P<action>pause|play|resume|next|previous|skip)"
      r"(?: the| this| any| all)? (?:music|song|track|playback|"

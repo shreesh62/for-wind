@@ -1,4 +1,6 @@
-"""JARVIS entrypoint (PyInstaller entry script).
+"""JARVIS entrypoint (source-tree launcher; the PyInstaller
+sidecar entry is friday/daemon/__main__.py, see
+packaging/jarvis-daemon.spec).
 
 Delegates to the one launcher in friday.api.server: same
 host/port validation, kernel decision and singular wiring as

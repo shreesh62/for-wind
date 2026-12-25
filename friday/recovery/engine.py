@@ -24,6 +24,7 @@ communicate only through kernel events (Ch 52).
 
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass
 from enum import Enum, IntEnum
@@ -186,6 +187,9 @@ class RecoveryPlan:
             "chosen": _alt(self.chosen) if self.chosen else None,
             "reversible": reversible,
             "required_confidence": required,
+            # The diagnosis note is part of the audit record;
+            # dropping it left the proposal unexplained.
+            "note": _clean(getattr(self, "note", ""), 500),
         }
 
 
@@ -206,9 +210,10 @@ class RecoveryEngine:
     REVERSIBLE_CONFIDENCE_FLOOR: float = 0.3
 
     def __init__(self, diagnoser: Optional[RepairDiagnoser] = None) -> None:
-        self._diagnoser = diagnoser or RepairDiagnoser()
+        self._diagnoser = diagnoser if diagnoser is not None \
+            else RepairDiagnoser()
         self._kernel: Any = None
-        self._attached_kernel_ids = set()
+        self._attached_kernels = []
         self.last_error = ""
 
     # --------------------------------------------------------- classification
@@ -274,7 +279,20 @@ class RecoveryEngine:
             competence = 0.0
         else:
             competence = competence_value
-        goal_id = str(goal_id)[:200]
+        # Goal identity is preserved, never truncated into an
+        # alias of a different goal: overlong/secret-shaped
+        # ids hash (same shape as belief/provenance ids).
+        goal_text = goal_id if isinstance(goal_id, str) \
+            else str(goal_id or "")
+        try:
+            from friday.secrets_text import redact as _redact
+            _clean_goal = _redact(goal_text) == goal_text
+        except Exception:  # noqa: BLE001
+            _clean_goal = False
+        goal_id = goal_text if len(goal_text) <= 200 \
+            and _clean_goal else "id-sha256:" + \
+            hashlib.sha256(goal_text.encode(
+                "utf-8", "surrogatepass")).hexdigest()[:32]
         requirement = requirement[:4000] if isinstance(
             requirement, str) else ""
         diagnosis = self._diagnoser.diagnose(requirement, evidence, blocked=blocked)
@@ -368,10 +386,17 @@ class RecoveryEngine:
 
     def attach(self, kernel: Any) -> None:
         """Subscribe to ``verification.completed`` (Ch 52 — kernel-driven)."""
-        if id(kernel) in self._attached_kernel_ids:
+        # Identity, holding a reference: a bare id() set
+        # aliases a new kernel that reuses a dead kernel's id
+        # and silently never subscribes.
+        if any(kernel is seen for seen in self._attached_kernels):
             return  # duplicate attach = duplicate recovery events
-        kernel.subscribe("verification.completed", self._on_verification)
-        self._attached_kernel_ids.add(id(kernel))
+        if kernel.subscribe(
+                "verification.completed",
+                self._on_verification) is False:
+            self.last_error = "recovery subscribe refused"
+            return
+        self._attached_kernels.append(kernel)
         self._kernel = kernel
 
     def _on_verification(self, event: Any) -> None:
@@ -467,6 +492,8 @@ class RecoveryEngine:
                     # recovery in flight; say so.
                     self.last_error = (
                         "recovery proposal was not delivered")
+                else:
+                    self.last_error = ""
         except Exception as exc:  # noqa: BLE001 - never break loop
             self.last_error = f"recovery event failed: {exc_note(exc)}"
             return

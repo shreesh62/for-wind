@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import json
 import logging
-import math
+import threading
 import time
 from pathlib import Path
 from dataclasses import dataclass
@@ -37,117 +37,17 @@ from typing import Any, Callable, Dict, List, Optional
 
 from friday.profile.credentials import CredentialBroker, CredentialHandle
 from friday.router.adapter import OpenAIAdapter, Transport, redact
-from friday.router.providers import ProviderRegistry, Role
-
-def _is_finite_number(value) -> bool:
-    """math.isfinite that survives huge ints (10**400 raises
-    OverflowError in float conversion, crashing the caller)."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(float(value))
-    except OverflowError:
-        return False
+from friday.router.providers import (ProviderRegistry, Role,
+                                     is_free_model_id)
 
 
+from friday.verdict import FAILURE_STATUSES as _FAILURE_STATUSES  # noqa: F401  re-exported
+from friday.verdict import canon as _canon
+from friday.verdict import claim_ok as _claim_ok  # noqa: F401  re-exported
+from friday.verdict import flag_set as _flag_set  # noqa: F401  re-exported
+from friday.verdict import record_failure as _record_failure
+from friday.verdict import is_finite_number as _is_finite_number
 
-def _canon(value) -> str:
-    """Canonical verdict/key spelling: fullwidth, zero-width,
-    camelCase and separator variants are one identity."""
-    if not isinstance(value, str):
-        return ""
-    import re as _re
-    import unicodedata as _ud
-    text = "".join(ch for ch in _ud.normalize("NFKC", value)
-                   if _ud.category(ch) != "Cf")
-    text = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
-    return _re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
-
-
-def _claim_ok(value) -> bool:
-    return value is True or (isinstance(value, int)
-                             and not isinstance(value, bool)
-                             and value == 1) or _canon(value) in (
-                                 "true", "yes", "on", "1", "ok",
-                                 "success", "done", "verified",
-                                 "completed", "passed", "finished",
-                                 "complete")
-
-
-def _flag_set(value) -> bool:
-    if value is None or value is False:
-        return False
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value != 0
-    if isinstance(value, str):
-        return _canon(value) not in (
-            "", "false", "no", "off", "0", "none", "error_free",
-            "no_error", "not_failed", "failure_free")
-    return True
-
-
-_FAILURE_STATUSES = frozenset({
-    "failed", "failure", "error", "denied", "killed",
-    "cancelled", "canceled", "partial", "incomplete", "unknown",
-    "timeout", "timed_out", "refused", "landed_unknown",
-    "needs_approval", "queued", "blocked", "paused",
-    "human_lane", "waiting", "not_completed", "not_done",
-    "pending", "running", "skipped", "unverified",
-    "not_started", "in_progress", "needs_choice", "incomplete",
-    "needs_choice", "awaiting_approval", "approval_needed"})
-
-
-def _record_failure(record) -> bool:
-    """Explicit failure evidence in a verdict record, under any
-    canonical key/status spelling. Benign error_free/error_code=0
-    and author/verification_status fields stay clean."""
-    if not isinstance(record, dict):
-        return True
-    for key, value in list(record.items())[:256]:
-        name = _canon(key)
-        if name in ("error", "errors", "failed", "is_failed", "has_failed",
-                    "truncated", "is_truncated", "landed_unknown",
-                    "needs_approval", "refusal", "refused",
-                    "blocked", "cancelled", "canceled"):
-            if _flag_set(value):
-                return True
-        elif name in ("error_code", "status_code", "http_status",
-                      "code"):
-            if isinstance(value, bool) or value is None:
-                if value is not None:
-                    return True
-            elif isinstance(value, (int, float)):
-                if value not in (0, 200, 201, 202, 204) and not (
-                        name == "code" and value == 0):
-                    # error_code=0 is benign; a bare code is only
-                    # failure evidence when it is an HTTP error.
-                    if name != "code" or value >= 400:
-                        return True
-            elif _canon(value) not in ("", "0", "ok", "success",
-                                       "none", "error_free"):
-                return True
-        elif name == "status":
-            if value is not None and not isinstance(value, str):
-                if isinstance(value, (int, float)) and not isinstance(
-                        value, bool):
-                    if value >= 400:
-                        return True
-                else:
-                    return True
-            elif _canon(value) in _FAILURE_STATUSES:
-                return True
-        elif name in ("ok", "success", "done", "verified",
-                      "completed", "passed", "finished",
-                      "complete", "is_done", "is_complete",
-                      "is_success", "succeeded"):
-            if not _claim_ok(value):
-                return True
-        elif name in ("finish_reason", "finishreason"):
-            if _canon(value) in ("length", "content_filter",
-                                 "error", "max_tokens", "refusal",
-                                 "incomplete", "failed"):
-                return True
-    return False
 
 logger = logging.getLogger(__name__)
 
@@ -252,6 +152,7 @@ class KeyVault:
         self.transport = transport
         self.toggle = toggle
         self.state_path = Path(state_path) if state_path else None
+        self._lock = threading.RLock()
         self._handles: Dict[str, CredentialHandle] = {}
         self._status: Dict[str, KeyStatus] = {}
         # None/absent = unknown (assume), False = probed absent.
@@ -377,9 +278,10 @@ class KeyVault:
             return
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            data = {pid: st.to_dict() for pid, st in
-                    self._status.items()
-                    if st.state in ("green", "red")}
+            with self._lock:
+                data = {pid: st.to_dict() for pid, st in
+                        list(self._status.items())
+                        if st.state in ("green", "red")}
             from friday.atomic_io import write_text_atomic
             write_text_atomic(self.state_path, json.dumps(data))
         except Exception as exc:  # noqa: BLE001
@@ -391,6 +293,10 @@ class KeyVault:
 
     # -- storage -------------------------------------------------------
     def store_key(self, provider_id: str, secret: str) -> KeyStatus:
+        with self._lock:
+            return self._store_key_locked(provider_id, secret)
+
+    def _store_key_locked(self, provider_id: str, secret: str) -> KeyStatus:
         spec = self.registry.get(provider_id)
         if spec.needs_key is not True:
             raise KeyInputError(
@@ -464,6 +370,10 @@ class KeyVault:
         return self.status(provider_id)
 
     def attach_existing(self, provider_id: str) -> bool:
+        with self._lock:
+            return self._attach_existing_locked(provider_id)
+
+    def _attach_existing_locked(self, provider_id: str) -> bool:
         """Re-attach to a keychain entry from a previous session
         without reading its value. No entry -> no phantom saved
         state; returns whether a key is actually present."""
@@ -486,6 +396,10 @@ class KeyVault:
         return True
 
     def delete_key(self, provider_id: str) -> bool:
+        with self._lock:
+            return self._delete_key_locked(provider_id)
+
+    def _delete_key_locked(self, provider_id: str) -> bool:
         self.registry.get(provider_id)  # unknown provider -> KeyError
         handle = self._handles.get(provider_id)
         if handle is None:
@@ -523,6 +437,11 @@ class KeyVault:
 
     def set_local_present(self, provider_id: str,
                           present: bool) -> None:
+        with self._lock:
+            self._set_local_present_locked(provider_id, present)
+
+    def _set_local_present_locked(self, provider_id: str,
+                                  present: bool) -> None:
         # Only a local/keyless provider has a presence state:
         # writing one onto a keyed/unknown provider would
         # overwrite its saved-key status with local theatre.
@@ -588,8 +507,13 @@ class KeyVault:
 
     def status(self, provider_id: str) -> KeyStatus:
         self.registry.get(provider_id)  # validate
-        status = self._status.get(provider_id,
-                                  KeyStatus(provider_id))
+        with self._lock:
+            stored = self._status.get(provider_id,
+                                      KeyStatus(provider_id))
+            # Callers must not mutate vault state through the
+            # returned status (saved/state are routing inputs).
+            from dataclasses import replace as _copy
+            status = _copy(stored)
         error = self._config_error(provider_id)
         if error is not None and status.state != "no_key":
             # Saved/green/local must not outlive the config
@@ -952,9 +876,11 @@ class KeyVault:
                   "seen (lower bound, not the full catalogue)")
         status.state = state
         status.detail = redact(detail)
-        self._status[status.provider] = status
-        self._persist()
-        return status
+        with self._lock:
+            self._status[status.provider] = status
+            self._persist()
+        from dataclasses import replace as _copy
+        return _copy(status)
 
 
 # Catalogue parsing bounds (audit-catalog21): a catalogue body is
@@ -1043,11 +969,54 @@ def _model_ids(body: Any) -> List[str]:
 def _price_value(value: Any) -> Optional[float]:
     if isinstance(value, bool):
         return None
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("free", "no charge", "included"):
+            return 0.0
+        # Currency/unit dressing ("$0.001", "0.001 USD",
+        # "0.001/1k") is still a price, not unknown.
+        import re as _re
+        match = _re.search(
+            r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?",
+            text.replace(",", ""))
+        if match is None:
+            return None
+        # Only dressing around the number may remain.
+        rest = _re.sub(r"[\s$€£¥]|usd|eur|gbp|per|tokens?|"
+                       r"requests?|/1k|/1m|/k|/m", "",
+                       text[:match.start()] + text[match.end():])
+        if rest:
+            return None
+        value = match.group(0)
     try:
         price = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
     return price if _is_finite_number(price) else None
+
+
+def _collect_prices(value: Any, depth: int = 0):
+    """(prices, unknown) from any pricing shape: nested
+    amount/value dicts, lists of rate rows, plain numbers.
+    An unparseable leaf is unknown, never zero."""
+    if depth > 4:
+        return [], True
+    if isinstance(value, dict):
+        prices, unknown = [], False
+        for item in list(value.values())[:64]:
+            sub, sub_unknown = _collect_prices(item, depth + 1)
+            prices.extend(sub)
+            unknown = unknown or sub_unknown
+        return prices, unknown or not prices
+    if isinstance(value, (list, tuple)):
+        prices, unknown = [], False
+        for item in list(value)[:64]:
+            sub, sub_unknown = _collect_prices(item, depth + 1)
+            prices.extend(sub)
+            unknown = unknown or sub_unknown
+        return prices, unknown or not prices
+    price = _price_value(value)
+    return ([price], False) if price is not None else ([], True)
 
 
 def _row_free_status(row: Any, model_id: str) -> Optional[bool]:
@@ -1087,24 +1056,60 @@ def _row_free_status(row: Any, model_id: str) -> Optional[bool]:
                 # Corrupt free flag: unknown, and it must not
                 # fall through to the :free suffix as proof.
                 flag_unknown = True
-        pricing = next(
-            (v for k, v in row.items()
-             if _canon(k) == "pricing"), None)
-        if isinstance(pricing, dict) and pricing:
-            prices = [_price_value(v) for v in pricing.values()]
-            known = [p for p in prices if p is not None]
-            if any(p != 0 for p in known):
+        # Pricing under any of its catalogue names/shapes:
+        # pricing{prompt:{amount}}, price: 0.01, cost{...},
+        # pricing:[{...}], cost_per_request, billing{amount},
+        # pricePerToken, charges{...} all carry the same fact.
+        # Any price-bearing key name counts; an unparseable
+        # value under one is unknown, never free proof.
+        # An explicit paid tier/plan is not-free evidence even
+        # beside a :free id.
+        for key, value in list(row.items()):
+            if _canon(key) in ("tier", "plan", "billing_tier") \
+                    and isinstance(value, str) \
+                    and _canon(value) in ("paid", "premium",
+                                          "pro", "paid_tier"):
                 return False
-            if known and len(known) == len(prices):
+
+        def _price_key(key):
+            canon = _canon(key)
+            return canon in ("pricing", "price", "cost",
+                             "costs", "rate", "rates", "billing",
+                             "charges") or any(
+                part in canon for part in (
+                    "cost_per", "price_per", "per_token",
+                    "per_request", "billing_",
+                    "_billing", "charge_", "_price", "price_",
+                    "_cost", "cost_", "usd_per", "per_1m",
+                    "per_million"))
+        price_values = [v for k, v in row.items()
+                        if _price_key(k) and v is not None]
+        # Pricing nested one container down (meta/metadata/
+        # details) is the same fact with an extra wrapper.
+        for key, value in list(row.items()):
+            if _canon(key) in ("meta", "metadata", "details") \
+                    and isinstance(value, dict):
+                price_values.extend(
+                    v for k, v in list(value.items())[:32]
+                    if _price_key(k) and v is not None)
+        if price_values:
+            prices, unknown = [], False
+            for value in price_values:
+                sub, sub_unknown = _collect_prices(value)
+                prices.extend(sub)
+                unknown = unknown or sub_unknown
+            if any(p != 0 for p in prices):
+                return False
+            if prices and not unknown:
                 return True
-            # Some prices unparseable: not proof of free.
-            if known:
-                return None
+            # Unparseable pricing is unknown, never proof of
+            # free via the :free suffix.
+            return None
         if flag_unknown:
             return None
         if flag_true:
             return True
-    if model_id.endswith(":free") and len(model_id) > len(":free"):
+    if is_free_model_id(model_id):
         return True
     return None
 
@@ -1727,9 +1732,8 @@ def _probe_models(spec, catalogue_ids: List[str]) -> List[str]:
                 model.deny_compatible is not True:
             return False
         # Free-suffix providers: :free ids only, always.
-        if "free_suffix_models" in spec.quirks and not (
-                model.id.endswith(":free")
-                and len(model.id) > len(":free")):
+        if "free_suffix_models" in spec.quirks and not \
+                is_free_model_id(model.id):
             return False
         return True
 
@@ -1745,8 +1749,3 @@ def _probe_models(spec, catalogue_ids: List[str]) -> List[str]:
         if plain:
             out = [plain[0]]
     return out
-
-
-def _probe_model(spec, catalogue_ids: List[str]) -> Optional[str]:
-    models = _probe_models(spec, catalogue_ids)
-    return models[0] if models else None

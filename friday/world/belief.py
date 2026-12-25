@@ -2,14 +2,9 @@
 
 from __future__ import annotations
 
-import math
 
-def _is_finite(value) -> bool:
-    """math.isfinite without OverflowError on huge ints."""
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import is_finite as _is_finite
+from friday.verdict import strict_number as _strict
 
 import hashlib
 import time
@@ -39,16 +34,6 @@ def _unit(value: object) -> float:
     return max(0.0, min(1.0, number))
 
 
-def _strict(value: object):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        number = float(value)
-    except OverflowError:  # huge int is corrupt, not a crash
-        return None
-    return number if _is_finite(number) else None
-
-
 def _clean_text(value: object, limit: int = 512) -> str:
     if not isinstance(value, str):
         return ""
@@ -71,7 +56,8 @@ def _safe_id(value: object, limit: int = 512) -> str:
         clean = ""
     if len(value) <= limit and clean == value:
         return value
-    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
+    digest = hashlib.sha256(
+        value.encode("utf-8", "surrogatepass")).hexdigest()[:32]
     return f"id-sha256:{digest}"
 
 
@@ -163,7 +149,11 @@ class Belief:
             return replace(self, confidence=0.0,
                            last_updated=_strict(self.observed_at) or 0.0)
         observed = _strict(self.observed_at) or 0.0
-        dt = max(0.0, current - observed)
+        # Decay is incremental from the last update: decaying
+        # an already-decayed belief at the same instant must
+        # be idempotent, not subtract the whole age twice.
+        updated = _strict(self.last_updated) or 0.0
+        dt = max(0.0, current - max(observed, updated))
         parsed_rate = _strict(rate)
         if parsed_rate is None or parsed_rate < 0:
             # Corrupt decay rate: unknown decay is not preserved

@@ -75,9 +75,6 @@ _SECRET_NAME = re.compile(
 _SECRET_PARTS = {".aws", ".ssh", ".gnupg"}
 _CHAIN_TOKENS = {";", "&&", "||", "|", ">", ">>", "<", "<<", "&",
                  "`", "$(", "${", "\n", "\r"}
-_ENV_DROP = re.compile(
-    r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|SESSION"
-    r"|COOKIE|PRIVATE|BEARER)", re.IGNORECASE)
 
 # git subcommands that only read.
 _GIT_READ = {"status", "log", "diff", "branch", "show", "rev-parse",
@@ -129,6 +126,19 @@ _INTRANET_SUFFIXES = (".local", ".internal", ".home", ".corp",
 _NATIVE_BUILTINS = {"dir", "ls", "mkdir", "echo", "type", "cat",
                     "head", "tail", "wc", "pwd", "ver", "copy",
                     "cp", "move", "mv", "ren", "rename", "touch"}
+# Windows reserved device names: opening one reaches a device
+# (CON reads the keyboard and blocks), never a workspace file.
+_RESERVED_DEVICES = (
+    {"con", "prn", "aux", "nul", "conin$", "conout$", "clock$"}
+    | {f"com{i}" for i in range(10)}
+    | {f"lpt{i}" for i in range(10)})
+
+
+def _is_device_operand(arg: str) -> bool:
+    stem = arg.replace("\\", "/").rstrip("/").split("/")[-1]
+    stem = stem.split(".")[0].strip().lower().translate(
+        {0xB9: "1", 0xB2: "2", 0xB3: "3"})
+    return stem in _RESERVED_DEVICES
 
 
 _POSIX_SYS_ROOTS = ("/usr/bin", "/usr/local/bin", "/bin",
@@ -286,7 +296,27 @@ class CommandResult:
             and (not isinstance(self.duration_s, float)
                  or math.isfinite(self.duration_s)) else 0.0
         from friday.secrets_text import redact
-        argv = [redact(a[:5000])[:500] for a in self.argv[:256]
+
+        def _pii(value):
+            # Serialised output also drops plain PII shapes
+            # (crazy138): an email, grouped phone or grouped
+            # card in command output must not ride into
+            # panel/log/history serialisation. Raw stdout on
+            # the result object is untouched for the user.
+            value = re.sub(
+                r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b",
+                "[redacted]", value)
+            value = re.sub(
+                r"\b\d{4}[\s-]\d{4}[\s-]\d{4}[\s-]\d{4}\b",
+                "[redacted]", value)
+            return re.sub(
+                r"(?:\+\d{1,3}[\s-]?)?\b\d{5}[\s-]\d{5}\b",
+                "[redacted]", value)
+
+        def _redact(value):
+            return redact(_pii(value))
+
+        argv = [_redact(a[:5000])[:500] for a in self.argv[:256]
                 if isinstance(a, str)] \
             if isinstance(self.argv, (list, tuple)) else []
         def _text(value, cap):
@@ -302,7 +332,7 @@ class CommandResult:
                 return ""
             text = value[:cap]
             if len(text) <= 4000:
-                return redact(text)
+                return _redact(text)
             trigger = re.compile(
                 r"(password|passwd|passcode|secret|token|"
                 r"api[_ -]?key|bearer|otp|cvv|credential|"
@@ -323,10 +353,10 @@ class CommandResult:
                 else:
                     spans.append((start, end))
                 if sum(b - a for a, b in spans) > 20000:
-                    return redact(text[:4000]) + \
+                    return _redact(text[:4000]) + \
                         "\n[output withheld: secret-shaped]"
             if not spans:
-                return text
+                return _pii(text)
             out, pos = [], 0
             for start, end in spans:
                 if end < len(text) and not text[end].isspace() \
@@ -350,7 +380,7 @@ class CommandResult:
                 out.append(redact(text[start:end]))
                 pos = end
             out.append(text[pos:])
-            return "".join(out)
+            return _pii("".join(out))
         return {
             "argv": argv,
             "ok": ok,
@@ -469,6 +499,50 @@ def _split_windows_argv(text: str) -> List[str]:
     return argv
 
 
+def _unquoted_redirect(text: str, windows: bool) -> bool:
+    """True when a > or < sits outside quotes in a typed command.
+
+    POSIX: single quotes are literal, backslash escapes the next
+    character outside them. Windows: only double quotes group,
+    and a backslash run before a quote halves (odd run = literal
+    quote), matching _split_windows_argv.
+    """
+    in_single = in_double = False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if windows:
+            if ch == "\\":
+                j = i
+                while j < n and text[j] == "\\":
+                    j += 1
+                if j < n and text[j] == '"' and (j - i) % 2 == 0:
+                    in_double = not in_double
+                    i = j + 1
+                    continue
+                i = j
+                continue
+            if ch == '"':
+                in_double = not in_double
+            elif ch in "><" and not in_double:
+                return True
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+        elif ch == "\\":
+            i += 1  # escaped character is data
+        elif ch == "'" and not in_double:
+            in_single = True
+        elif ch == '"':
+            in_double = not in_double
+        elif ch in "><" and not in_double:
+            return True
+        i += 1
+    return False
+
+
 def parse_command_string(text: str, *,
                          windows: Optional[bool] = None) -> List[str]:
     """Tokenise a typed command; refuse shell chaining/injection."""
@@ -493,8 +567,16 @@ def parse_command_string(text: str, *,
     except ValueError as exc:
         raise ValueError(
             "unparseable command: " + _exc_note(exc)) from exc
+    # Redirection is a shell shape only outside quotes: a quoted
+    # "fix a > b" commit message is inert argv data (no shell
+    # ever runs), while an unquoted >/< anywhere -- attached or
+    # standalone -- is refused exactly as before.
+    if _unquoted_redirect(text, windows):
+        raise ValueError(
+            "shell redirection refused: no chaining, piping or "
+            "redirection through JARVIS terminal")
     for tok in argv:
-        if tok in _CHAIN_TOKENS or ">" in tok or "<" in tok \
+        if tok in _CHAIN_TOKENS \
                 or tok.endswith((";", "&")) and tok not in ("&",):
             raise ValueError(
                 f"shell metacharacter {tok!r} refused: no chaining, "
@@ -516,7 +598,8 @@ class TerminalRunner:
                  audit: Optional[Callable[[dict], None]] = None,
                  popen_factory: Optional[Callable] = None,
                  platform_name: Optional[str] = None,
-                 environ: Optional[dict] = None) -> None:
+                 environ: Optional[dict] = None,
+                 protected_roots=None) -> None:
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         # Corrupt default timeout falls back to a bounded
@@ -555,7 +638,28 @@ class TerminalRunner:
         self.platform_name = _norm_platform(platform_name)
         self._environ = dict(os.environ if environ is None
                              else environ)
+        # Protected roots (crazy116 mechanism, crazy119
+        # wiring): canonical folders where destructive git
+        # (checkout/switch/restore/reset/clean/stash/
+        # branch-delete) and file writes are refused outright,
+        # even approved -- approval is not a licence to discard
+        # the canonical working tree. The running install
+        # folder is always included (derived from runtime
+        # location, never hard-coded); profile/panel/executor
+        # callers pass terminal.protected_roots via this
+        # argument, and JARVIS_PROTECTED_ROOTS (pathsep list)
+        # adds env roots. Reads stay safe_read. Raw shapes are
+        # kept beside resolved paths so Windows spellings judge
+        # case-insensitively on any host.
+        from friday.protected_roots import collect_protected_roots
+        _extra = [p for p in protected_roots
+                  if isinstance(p, (str, Path)) and str(p)] \
+            if isinstance(protected_roots, (list, tuple)) else []
+        self._protected_shapes = [str(p) for p in _extra]
+        self.protected_roots = collect_protected_roots(
+            environ=self._environ, extra=_extra)
         self.history: List[dict] = []
+        self._history_lock = threading.Lock()
         self.last_audit_error = ""
         self.last_confine_error = ""
         self.last_processes_error = ""
@@ -1016,6 +1120,8 @@ class TerminalRunner:
             # simple file ops stay inside the workspace root
             # whether they run as a real binary or the native
             # builtin lane.
+            _operands = []
+            _target_dir = None
             for arg in args:
                 if arg.startswith(("-", "/")) and \
                         re.fullmatch(r"[-/][a-zA-Z-]+(:.*)?", arg):
@@ -1031,6 +1137,7 @@ class TerminalRunner:
                                 REFUSED, "path_escape",
                                 f"path outside workspace root "
                                 f"refused: {value!r}")
+                        _target_dir = value
                     continue
                 if re.fullmatch(r"-t.+", arg):
                     value = arg[2:]
@@ -1039,22 +1146,46 @@ class TerminalRunner:
                             REFUSED, "path_escape",
                             f"path outside workspace root "
                             f"refused: {value!r}")
+                    _target_dir = value
                     continue
                 if _has_ads(arg):
                     return Classification(
                         REFUSED, "ads_path",
                         "alternate data stream paths refused")
+                if _is_device_operand(arg):
+                    return Classification(
+                        REFUSED, "device_path",
+                        f"reserved device name {arg!r} refused")
                 if not self._confined(arg):
                     return Classification(
                         REFUSED, "path_escape",
                         f"path outside workspace root refused: "
                         f"{arg!r}")
+                _operands.append(arg)
+            # Protected canonical roots (crazy119): approval
+            # cannot move/rename out of, copy into, or create
+            # inside them. Copying OUT is a read and stays in
+            # the approval lane.
+            def _abs_op(value):
+                _p = Path(str(value).replace("\\", "/"))
+                return _p if _p.is_absolute() else self.root / _p
+            if prog in ("mkdir", "touch"):
+                _bad = _operands
+            elif prog in ("mv", "move", "ren", "rename"):
+                _bad = _operands
+            else:  # cp/copy: destination only
+                _bad = ([_target_dir] if _target_dir
+                        else _operands[-1:])
+            if any(self._in_protected(_abs_op(v)) for v in _bad):
+                return Classification(
+                    REFUSED, "protected_root",
+                    f"{prog} in a protected canonical root is "
+                    "refused outright, even approved")
             return Classification(APPROVAL, "file_write",
                                   "file changes need approval")
         if prog in ("tar", "zip", "unzip", "7z", "robocopy",
                     "xcopy"):
-            return Classification(APPROVAL, "file_write",
-                                  "file changes need approval")
+            return self._classify_archive(prog, args)
         if prog in ("rm", "del", "erase", "rmdir", "rd", "shred",
                     "sdelete"):
             return Classification(
@@ -1068,6 +1199,167 @@ class TerminalRunner:
             REFUSED, "unknown",
             f"{prog!r} is not on the terminal allowlist; use the "
             "operator lane or add it deliberately with a category")
+
+    def _classify_archive(self, prog: str,
+                          args: List[str]) -> Classification:
+        """Archive/copy-tree lane: approval, never a licence to
+        read or write outside the workspace root (same rule as
+        cp/mv). Every path operand and path-valued flag is
+        confined; flags that execute a helper command are
+        refused outright; wildcard operands are refused for
+        tools that expand them themselves (one named operand
+        must not become an implicit set incl. secret files),
+        except robocopy file-spec patterns, which only select
+        inside the already-confined source tree."""
+        # Flags whose value is a separate path argument.
+        _path_value_flags = {
+            "tar": {"-C", "-f", "-T", "-X", "--file",
+                    "--directory", "--files-from",
+                    "--exclude-from", "--listed-incremental",
+                    "--newer-mtime-file", "--volno-file"},
+            "zip": {"-b", "--out", "--temp-path"},
+            "unzip": {"-d"},
+            "7z": set(),
+            "robocopy": set(),
+            "xcopy": set(),
+        }[prog]
+        # Attached path values: --file=X, -oX (7z), /LOG:X.
+        _attached = {
+            "tar": ("--file=", "--directory=", "--files-from=",
+                    "--exclude-from=", "--listed-incremental="),
+            "zip": ("--out=", "--temp-path="),
+            "unzip": (),
+            "7z": ("-o", "-w", "-i@", "-x@", "-sfx"),
+            "robocopy": ("/log:", "/unilog:", "/job:", "/save:",
+                         "/xd:", "/xf:", "/if:", "/lev:"),
+            "xcopy": ("/exclude:",),
+        }[prog]
+        _exec_flags = ("--to-command", "--checkpoint-action",
+                       "--use-compress-program", "--test-command",
+                       "-TT")
+        operands = []
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            i += 1
+            low = arg.lower()
+            if any(low == f.lower()
+                   or low.startswith(f.lower() + "=")
+                   for f in _exec_flags) or (
+                    prog == "tar" and (
+                        arg == "-I" or re.fullmatch(
+                            r"-[a-zA-Z]*I.+", arg))):
+                return Classification(
+                    REFUSED, "archive_exec",
+                    "archive helper-command flags execute code; "
+                    "refused")
+            if arg in _path_value_flags:
+                if i >= len(args):
+                    return Classification(
+                        REFUSED, "invalid",
+                        f"{arg} needs a path argument")
+                operands.append(args[i])
+                i += 1
+                continue
+            matched = False
+            for prefix in _attached:
+                if low.startswith(prefix) and len(arg) > len(
+                        prefix):
+                    value = arg[len(prefix):]
+                    if prefix not in ("/lev:",):
+                        operands.append(value)
+                    matched = True
+                    break
+            if matched:
+                continue
+            if prog == "tar" and re.fullmatch(
+                    r"-[a-zA-Z]*[fCTX]", arg):
+                # Cluster ending in a path-valued letter:
+                # -czf archive, -xf archive -C dir.
+                if i >= len(args):
+                    return Classification(
+                        REFUSED, "invalid",
+                        f"{arg} needs a path argument")
+                operands.append(args[i])
+                i += 1
+                continue
+            if prog == "tar" and re.fullmatch(
+                    r"-[a-zA-Z]*[fCTX].+", arg):
+                operands.append(re.sub(
+                    r"^-[a-zA-Z]*?[fCTX]", "", arg, count=1))
+                continue
+            if arg.startswith(("-", "/")) and arg not in ("-",) \
+                    and re.fullmatch(r"[-/][^\s]*", arg) and (
+                    prog in ("robocopy", "xcopy")
+                    or arg.startswith("-")):
+                # Plain flag; an =value/:value carrying a path
+                # spelling is still a path operand.
+                for sep in ("=", ":"):
+                    if sep in arg:
+                        value = arg.split(sep, 1)[1]
+                        if "/" in value or "\\" in value or \
+                                value.startswith(("~", "..")):
+                            operands.append(value)
+                        break
+                continue
+            operands.append(arg)
+        # 7z subcommand (a/x/e/l/t/...) is not a path.
+        if prog == "7z" and operands and re.fullmatch(
+                r"[a-z]{1,2}", operands[0].lower()):
+            operands = operands[1:]
+        # Old-style tar mode cluster (czf/xf) is not a path;
+        # its archive operand follows and stays confined.
+        if prog == "tar" and operands and re.fullmatch(
+                r"[a-zA-Z]{1,6}", operands[0]) and any(
+                c in operands[0] for c in "cxtr"):
+            operands = operands[1:]
+        for index, arg in enumerate(operands):
+            if prog == "robocopy" and index >= 2 and \
+                    "/" not in arg and "\\" not in arg and \
+                    arg not in ("..",) and \
+                    not self._home_spelling(arg):
+                continue  # file-spec pattern inside confined src
+            if any(c in arg for c in "*?"):
+                return Classification(
+                    REFUSED, "wildcard_content",
+                    f"wildcard archive operand {arg!r} refused: "
+                    "name files explicitly")
+            if "://" in arg:
+                return Classification(REFUSED, "url",
+                                      "URL file arguments refused")
+            if _has_ads(arg):
+                return Classification(
+                    REFUSED, "ads_path",
+                    "alternate data stream paths refused")
+            if not self._confined(arg):
+                return Classification(
+                    REFUSED, "path_escape",
+                    f"path outside workspace root refused: "
+                    f"{arg!r}")
+        # Protected canonical roots (crazy119): extraction /
+        # copy-tree destinations inside them refuse even
+        # approved; archiving FROM them is a read.
+        _dests = []
+        if prog in ("robocopy", "xcopy") and len(operands) >= 2:
+            _dests.append(operands[1])
+        for _i, _a in enumerate(args):
+            if _a in ("-d", "-C", "--directory") and \
+                    _i + 1 < len(args):
+                _dests.append(args[_i + 1])
+            elif _a.startswith(("--directory=", "-o")) and \
+                    len(_a) > 2:
+                _dests.append(_a.split("=", 1)[1]
+                              if "=" in _a else _a[2:])
+        def _abs_dest(value):
+            _p = Path(str(value).replace("\\", "/"))
+            return _p if _p.is_absolute() else self.root / _p
+        if any(self._in_protected(_abs_dest(d)) for d in _dests):
+            return Classification(
+                REFUSED, "protected_root",
+                f"{prog} into a protected canonical root is "
+                "refused outright, even approved")
+        return Classification(APPROVAL, "file_write",
+                              "file changes need approval")
 
     @staticmethod
     def _home_spelling(arg: str) -> bool:
@@ -1085,15 +1377,20 @@ class TerminalRunner:
             return True
         if not isinstance(arg, str) or self._home_spelling(arg):
             return False
-        # Foreign-platform absolute spellings (drive, UNC,
-        # rooted backslash) resolve as relative segments on
-        # this host, so host resolution would call them
-        # confined while the target platform reads them as
-        # absolute paths outside the root.
+        # Drive/UNC/rooted-backslash spellings resolve as
+        # relative segments on a POSIX host, so host
+        # resolution would call them confined while the
+        # approver (and Windows) reads an absolute path
+        # outside the root (files25: ls "C:\\Users" was
+        # safe_read here while the builtin lane refused it).
+        # Only a Windows host may judge them by resolution,
+        # and then only inside the root.
         if re.match(r"^[A-Za-z]:", arg) or arg.startswith(
                 ("\\\\", "\\")):
-            if self.platform_name != _norm_platform(sys.platform):
+            if os.name != "nt":
                 return False
+            if re.match(r"^[A-Za-z]:(?![\\/])", arg):
+                return False  # drive-relative: another cwd
         if arg.startswith(("\\.\\", "/dev/")):
             return arg == "/dev/null"
         p = Path(arg.replace("\\", "/"))
@@ -1203,6 +1500,11 @@ class TerminalRunner:
                 return Classification(
                     REFUSED, "ads_path",
                     "alternate data stream paths refused")
+            if _is_device_operand(arg):
+                return Classification(
+                    REFUSED, "device_path",
+                    f"reserved device name {arg!r} refused: "
+                    "it reaches a device, not a workspace file")
             if not self._confined(arg):
                 return Classification(
                     REFUSED, "path_escape",
@@ -1716,6 +2018,42 @@ class TerminalRunner:
                               "pinned external scanner, "
                               "workspace-confined read-only scan")
 
+    def set_protected_roots(self, settings=None) -> int:
+        """Live-refresh profile-supplied roots (panel settings
+        change applies without restart). Install + env roots
+        are re-derived, so removing a profile root can never
+        unprotect the canonical install folder."""
+        from friday.protected_roots import collect_protected_roots
+        self.protected_roots = collect_protected_roots(
+            settings=settings if isinstance(settings, dict)
+            else None,
+            environ=getattr(self, "_environ", None))
+        self._protected_shapes = [
+            str(p) for p in self.protected_roots]
+        return len(self.protected_roots)
+
+    def _in_protected(self, path) -> bool:
+        from friday.protected_roots import is_protected
+        roots = list(getattr(self, "protected_roots", []) or [])
+        roots.extend(
+            getattr(self, "_protected_shapes", []) or [])
+        return is_protected(
+            path, roots,
+            platform_name=getattr(self, "platform_name", None))
+
+    @staticmethod
+    def _protected_destructive_git(sub: str, rest) -> bool:
+        if sub in ("checkout", "switch", "restore", "reset",
+                   "clean"):
+            return True
+        if sub == "stash":
+            return not (rest and rest[0] in ("list", "show"))
+        if sub == "branch":
+            return any(a in ("-d", "-D", "--delete")
+                       or a.startswith("--delete=")
+                       for a in rest)
+        return False
+
     def _classify_git(self, args: List[str]) -> Classification:
         if not args or args[0] in ("--version", "-v", "--help"):
             return Classification(SAFE_READ, "git")
@@ -1727,6 +2065,7 @@ class TerminalRunner:
         # unknown global options are approval, never skipped
         # past as if they were the subcommand.
         i = 0
+        _git_targets = []
         while i < len(args) and args[i].startswith("-") \
                 and args[i] != "--":
             arg = args[i]
@@ -1741,6 +2080,7 @@ class TerminalRunner:
                     return Classification(
                         REFUSED, "git",
                         "git directory outside workspace refused")
+                _git_targets.append((arg, args[i + 1]))
                 i += 2
                 continue
             if arg.startswith(("--git-dir=", "--work-tree=")):
@@ -1748,6 +2088,9 @@ class TerminalRunner:
                     return Classification(
                         REFUSED, "git",
                         "git directory outside workspace refused")
+                _git_targets.append(
+                    (arg.split("=", 1)[0],
+                     arg.split("=", 1)[1]))
                 i += 1
                 continue
             if arg.startswith("-C") and len(arg) > 2:
@@ -1755,6 +2098,7 @@ class TerminalRunner:
                     return Classification(
                         REFUSED, "git",
                         "git directory outside workspace refused")
+                _git_targets.append(("-C", arg[2:]))
                 i += 1
                 continue
             if arg in ("--no-pager", "--no-optional-locks",
@@ -1780,6 +2124,44 @@ class TerminalRunner:
                 "bounded allowlist")
         sub = args[i] if i < len(args) else ""
         rest = args[i + 1:]
+        if self._protected_destructive_git(sub, rest):
+            # Effective tree, not just runner root: -C /
+            # --work-tree / --git-dir can aim a destructive
+            # command at a protected subfolder from a parent
+            # workspace, and a pathspec can name a protected
+            # file from outside it.
+            def _abs(value):
+                p = Path(str(value).replace("\\", "/"))
+                return p if p.is_absolute() else self.root / p
+            _effective = self.root
+            for _kind, _value in _git_targets:
+                if _kind in ("-C", "--work-tree"):
+                    _effective = _abs(_value)
+            _targets = [_effective] + [
+                _abs(v) for k, v in _git_targets
+                if k == "--git-dir"]
+            _after_dd = False
+            for _a in rest:
+                if _a == "--":
+                    _after_dd = True
+                    continue
+                if _after_dd or "/" in _a or "\\" in _a:
+                    _p = Path(_a.replace("\\", "/"))
+                    _targets.append(
+                        _p if _p.is_absolute()
+                        else _effective / _p)
+            from friday.protected_roots import overlaps_protected
+            _roots = list(self.protected_roots) + list(
+                getattr(self, "_protected_shapes", []) or [])
+            if any(overlaps_protected(
+                    t, _roots,
+                    platform_name=self.platform_name)
+                    for t in _targets):
+                return Classification(
+                    REFUSED, "git_protected",
+                    f"git {sub} in a protected canonical root "
+                    "is refused outright, even approved: it "
+                    "can discard the canonical working tree")
         if sub in _GIT_NEVER:
             return Classification(REFUSED, "git",
                                   f"git {sub} rewrites history: "
@@ -2598,6 +2980,61 @@ class TerminalRunner:
                 cwd=str(self.root))
             self._record(result)
             return result
+        # Protected canonical root via cwd (crazy116): classify
+        # sees only the runner root, so a destructive git run
+        # whose cwd sits inside a protected folder is refused
+        # here even when approved. Global options are parsed,
+        # not assumed away (crazy138): "git -C . checkout" from
+        # a protected cwd has subcommand checkout and an
+        # effective tree of cwd + -C/--work-tree, and an
+        # ancestor effective tree overlaps the protected root
+        # inside it.
+        _git_sub, _git_rest, _git_effective = "", [], workdir
+        if _prog(argv[0]) == "git":
+            _i = 1
+            while _i < len(argv) and argv[_i].startswith("-") \
+                    and argv[_i] != "--":
+                _a = argv[_i]
+                if _a in ("-C", "--work-tree") \
+                        and _i + 1 < len(argv):
+                    _t = Path(argv[_i + 1].replace("\\", "/"))
+                    _git_effective = _t if _t.is_absolute() \
+                        else workdir / _t
+                    _i += 2
+                    continue
+                if _a.startswith("--work-tree="):
+                    _t = Path(_a.split("=", 1)[1]
+                              .replace("\\", "/"))
+                    _git_effective = _t if _t.is_absolute() \
+                        else workdir / _t
+                elif _a.startswith("-C") and len(_a) > 2:
+                    _t = Path(_a[2:].replace("\\", "/"))
+                    _git_effective = _t if _t.is_absolute() \
+                        else workdir / _t
+                elif _a in ("--git-dir", "-c") \
+                        and _i + 1 < len(argv):
+                    _i += 1
+                _i += 1
+            if _i < len(argv):
+                _git_sub = argv[_i]
+                _git_rest = list(argv[_i + 1:])
+        from friday.protected_roots import overlaps_protected
+        if _git_sub and self._protected_destructive_git(
+                _git_sub, _git_rest) and overlaps_protected(
+                    _git_effective,
+                    list(self.protected_roots) + list(
+                        getattr(self, "_protected_shapes",
+                                []) or []),
+                    platform_name=self.platform_name):
+            result = CommandResult(
+                argv, False, None, classification=REFUSED,
+                category="git_protected",
+                detail=("refused: destructive git in a "
+                        "protected canonical root, even "
+                        "approved"),
+                cwd=str(workdir))
+            self._record(result)
+            return result
         # Safe-read git must not execute repository-configured
         # commands: a workspace repo's .git/config can name an
         # fsmonitor/pager/hooks/external-diff/filter/textconv
@@ -2757,7 +3194,8 @@ class TerminalRunner:
             self._record(result)
             return result
         try:
-            result = (self._run_builtin(argv, cls, workdir, started)
+            result = (self._run_builtin(argv, cls, workdir, started,
+                                        timeout)
                       if builtin else
                       self._execute(exe_argv, argv, cls, workdir,
                                     timeout, stdin_text, started,
@@ -2767,7 +3205,8 @@ class TerminalRunner:
         self._record(result)
         return result
 
-    def _run_builtin(self, argv, cls, workdir, started) \
+    def _run_builtin(self, argv, cls, workdir, started,
+                     timeout=None) \
             -> CommandResult:
         """Native bounded equivalent of a shell builtin.
 
@@ -2779,19 +3218,37 @@ class TerminalRunner:
         """
         prog = _prog(argv[0])
         args = list(argv[1:])
+        # Native lane honours the same deadline/kill as a
+        # spawned process: long loops check in, and a stop
+        # mid-write is reported as partial, never success.
+        _deadline = (started + timeout) if isinstance(
+            timeout, (int, float)) and not isinstance(
+            timeout, bool) and timeout > 0 else None
+
+        class _Stopped(Exception):
+            pass
+
+        def check():
+            if self._kill_tripped():
+                raise _Stopped("kill switch tripped")
+            if _deadline is not None and time.time() >= _deadline:
+                raise _Stopped("timed out")
+
 
         def done(ok, out="", err="", detail="",
-                 truncated=False):
+                 truncated=False, timed_out=False):
             out, trunc = self._cap(out)
             return CommandResult(
                 argv, ok=ok, returncode=0 if ok else 1,
-                stdout=out, stderr=err,
+                stdout=out, stderr=err, timed_out=timed_out,
                 truncated=trunc or truncated,
                 classification=cls.level, category=cls.category,
                 detail=detail, cwd=str(workdir),
                 duration_s=round(time.time() - started, 3))
 
         def confined(arg):
+            if _is_device_operand(arg):
+                return None
             if _has_ads(arg) or self._home_spelling(arg) \
                     or re.match(r"^[A-Za-z]:", arg) \
                     or arg.startswith(("\\\\", "\\")):
@@ -2817,6 +3274,7 @@ class TerminalRunner:
             return None
 
         try:
+            check()
             if prog == "echo":
                 return done(True, " ".join(args) + "\n")
             if prog == "pwd":
@@ -2860,6 +3318,7 @@ class TerminalRunner:
                     entries = []
                     for e in (t.rglob("*") if recursive
                               else t.iterdir()):
+                        check()
                         entries.append(e)
                         if len(entries) >= 5000:
                             listing_truncated = True
@@ -2903,6 +3362,7 @@ class TerminalRunner:
                                            "bad line count\n")
                 out = []
                 for p in paths:
+                    check()
                     t = confined(p)
                     if t is None:
                         return done(False, detail="path outside "
@@ -2918,6 +3378,7 @@ class TerminalRunner:
                         in_word = False
                         with t.open("rb") as handle:
                             while True:
+                                check()
                                 chunk = handle.read(65536)
                                 if not chunk:
                                     break
@@ -2957,6 +3418,7 @@ class TerminalRunner:
                 if not paths:
                     return done(False, err="no path given\n")
                 for p in paths:
+                    check()
                     t = confined(p)
                     if t is None:
                         return done(False, detail="path outside "
@@ -2993,6 +3455,7 @@ class TerminalRunner:
                     # symlink, bounded walk.
                     entries = 0
                     for entry in src.rglob("*"):
+                        check()
                         entries += 1
                         if entries > 5000 or entry.is_symlink():
                             return done(
@@ -3004,14 +3467,46 @@ class TerminalRunner:
                     return done(False, err="source is a symlink; "
                                            "refusing\n")
                 dst.parent.mkdir(parents=True, exist_ok=True)
+                check()
                 if prog in ("copy", "cp"):
+                    def _copy_file(s_, d_):
+                        d_.parent.mkdir(parents=True,
+                                        exist_ok=True)
+                        with open(s_, "rb") as fin, \
+                                open(d_, "xb") as fout:
+                            while True:
+                                check()
+                                chunk = fin.read(262144)
+                                if not chunk:
+                                    break
+                                fout.write(chunk)
+                        shutil.copystat(s_, d_)
                     if src.is_dir():
-                        shutil.copytree(src, dst)
+                        dst.mkdir(parents=True, exist_ok=False)
+                        for entry in sorted(src.rglob("*")):
+                            check()
+                            target = dst / entry.relative_to(src)
+                            if entry.is_dir():
+                                target.mkdir(parents=True,
+                                             exist_ok=True)
+                            else:
+                                _copy_file(entry, target)
                     else:
-                        shutil.copy2(src, dst)
+                        _copy_file(src, dst)
                 else:
                     shutil.move(str(src), str(dst))
+                check()
                 return done(True)
+        except _Stopped as exc:
+            partial = prog in (
+                "mkdir", "touch", "copy", "cp", "move", "mv",
+                "ren", "rename")
+            return done(
+                False, err=f"{prog}: {_exc_note(exc)}\n",
+                detail=(f"{_exc_note(exc)}; write may have "
+                        "partially applied before the stop"
+                        if partial else _exc_note(exc)),
+                timed_out=str(exc) == "timed out")
         except (OSError, ValueError) as exc:
             partial = prog in (
                 "mkdir", "touch", "copy", "cp", "move", "mv",
@@ -3298,8 +3793,9 @@ class TerminalRunner:
                             "audit failed: "
                             + self.last_audit_error) if d)
             return
-        self.history.append(entry)
-        del self.history[:-200]
+        with self._history_lock:
+            self.history.append(entry)
+            del self.history[:-200]
         if self.audit:
             try:
                 self.audit(dict(entry))

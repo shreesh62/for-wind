@@ -341,6 +341,11 @@ class _Hasher:
         fed are identical to the exact-type paths above.
         """
         update = hasher.update
+        # Canonical VALUE identity: a str/int/list subclass
+        # carrying the same value is the same measured
+        # state as the base type (perf16 pin). Tagging by
+        # type name also collided distinct classes that
+        # share a name and split equal states.
         if isinstance(value, bool):
             update(b"B\x01" if value else b"B\x00")
         elif isinstance(value, int):

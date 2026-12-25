@@ -64,6 +64,28 @@ CONSEQUENTIAL_MARKERS = (
     "friday/events/", "friday/recovery/",
     "friday/observability/", "friday/atomic_io",
     "friday/bounded_io",
+    # Credential injection, key routing, the operator that
+    # types secrets and holds the kill switch, the approval
+    # binding, the wiring that constructs gate/kill/repair,
+    # and profile persistence decide security verdicts for
+    # every other surface: none auto-promotes on tests alone.
+    "vault", "signin", "sign_in", "friday/human/",
+    "friday/router/", "friday/conversation/",
+    "friday/mechanisms", "friday/wiring", "friday/windows/",
+    "friday/profile/", "friday/models/", "friday/shell/",
+    "friday/config/", "friday/executor", "friday/operator",
+    "friday/core.py",
+    # Verdict/delivery/execution/personal-data surfaces decide
+    # whether work is proven, sent, typed or remembered: a
+    # patch weakening them must not auto-promote on tests alone.
+    "friday/verification/", "friday/verdict", "friday/actions/",
+    "friday/bridge", "friday/onboarding/", "friday/memory",
+    "friday/cloudqueue/", "friday/overlay/privacy",
+    "friday/planner/_constraints", "token_store", "tokenstore",
+    # Composite CI actions, git/editor hooks and compose files
+    # execute outside the test sandbox with repo/user rights.
+    ".github/actions/", ".githooks/", ".husky/",
+    ".vscode/tasks.json", "docker-compose",
 )
 _IGNORE = shutil.ignore_patterns(
     ".git", "__pycache__", ".venv*", "node_modules", ".pytest_cache",
@@ -109,9 +131,34 @@ _IGNORE = shutil.ignore_patterns(
     "recovery_code*", "oauth.json", "oauth.txt",
     "bearer.json", "bearer.txt", "vault.txt",
     "vault.yaml", "vault.yml", "sessionid*",
-    "cookie_jar*")
+    "cookie_jar*",
+    # Profile/memory/API-key data files and browser stores
+    # under their everyday names (code modules such as
+    # friday/memory/stores.py are not matched by these):
+    "profile.json", "profile.yaml", "profile.yml",
+    "memory.json", "memory.yaml", "memory.yml",
+    "api_keys.*", "apikeys.*", "api-keys.*",
+    "keys.json", "keys.yaml", "keys.yml",
+    "private_keys.*", "Cookies", "cookies",
+    "Login Data", "Web Data", "Local State",
+    "*.bak", "*.backup", "backups", "*.keychain", "keychain*",
+    ".history", "history.json", "browser_history*",
+    "chrome_profile*", "browser_profile*", "user_data",
+    "personal_data*", "private_data*", "sessionstore*",
+    ".coverage", "htmlcov")
+# Personal-data directories at the SOURCE ROOT only: the same
+# names deeper in the tree are code packages (friday/memory/)
+# the proof copy legitimately needs.
+_ROOT_DATA_DIRS = frozenset({
+    "memory", "profile", "profiles", "user_data",
+    "personal", "private", "friday_data", "jarvis_memory",
+})
 _MAX_PATCH_BYTES = 2_000_000
 _MAX_PATCH_FILES = 200
+# Rollback snapshots retained (newest first). Unbounded
+# retention grew the work dir by one source copy per repair
+# forever; the current repair snapshot is always protected.
+_MAX_SNAPSHOTS_KEPT = 20
 _RESERVED_NAMES = frozenset(
     {"con", "prn", "aux", "nul", "conin$", "conout$"}
     | {f"com{i}" for i in range(1, 10)}
@@ -316,6 +363,51 @@ def diagnose(text: str) -> Diagnosis:
     return Diagnosis(kind, summary, exc, files, failing, fp)
 
 
+_DATA_COMPONENTS = frozenset({
+    "profiles", "friday_data", "jarvis_memory", "user_data",
+    ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure",
+})
+_DATA_BASENAMES = frozenset({
+    ".netrc", ".npmrc", ".pypirc", ".git-credentials",
+    "auth.json", "logins.json", "kubeconfig", "wallet.dat",
+    "cookies", "login data", "web data", "local state",
+    "profile.json", "profile.yaml", "profile.yml",
+    "memory.json", "memory.yaml", "memory.yml",
+    "keys.json", "keys.yaml", "keys.yml",
+})
+_DATA_SUFFIXES = (
+    ".pem", ".key", ".p12", ".pfx", ".keystore", ".ppk",
+    ".kdbx", ".db", ".sqlite", ".sqlite3", ".secret",
+)
+
+
+def _is_data_path(safe: str) -> bool:
+    """Secret/profile/memory DATA path (never patchable, even
+    with approval: self-repair repairs code, it does not rewrite
+    the user's secrets or personal data). Code about those
+    topics (friday/memory/stores.py, friday/secrets_text.py)
+    stays patchable under the consequential gate."""
+    parts = [p.casefold() for p in PurePosixPath(safe).parts]
+    if not parts:
+        return False
+    if any(part in _DATA_COMPONENTS for part in parts[:-1]):
+        return True
+    if parts[0] in _ROOT_DATA_DIRS or parts[0] == "security":
+        return True
+    base = parts[-1]
+    if base.endswith(".py") and not base.startswith(".env"):
+        return False  # code module, gated as consequential
+    if base.startswith(".env") or base in _DATA_BASENAMES:
+        return True
+    if base.startswith(("credentials", "api_keys", "apikeys",
+                        "api-keys", "private_keys", "id_rsa",
+                        "id_ed25519", "id_ecdsa", "id_dsa")):
+        return True
+    # Key/database material under any name; a .py module is code.
+    return base.endswith(_DATA_SUFFIXES) \
+        and not base.endswith(".py")
+
+
 # ---------------------------------------------------------------- proposal
 @dataclass
 class PatchProposal:
@@ -348,6 +440,10 @@ class PatchProposal:
                           PurePosixPath(safe).parts]:
                 # .GIT aliases .git on case-insensitive volumes.
                 problems.append(f"refuses to patch .git: {safe}")
+            if _is_data_path(safe):
+                problems.append(
+                    "refuses to patch secret/profile/memory "
+                    f"data: {safe}")
             if any(0xD800 <= ord(c) <= 0xDFFF for c in safe):
                 problems.append(
                     f"path is not encodable text: {safe}")
@@ -449,12 +545,34 @@ class PatchProposal:
                 return True
             base_name = low.rsplit("/", 1)[-1]
             if low.endswith((".ps1", ".bat", ".cmd", ".sh",
-                             ".bash", ".zsh")):
-                # Executable scripts run with the user's
+                             ".bash", ".zsh", ".pyw", ".vbs",
+                             ".jse", ".wsf", ".wsh", ".hta",
+                             ".exe", ".dll", ".so", ".dylib",
+                             ".com", ".scr", ".msi", ".cpl",
+                             ".pyc", ".pyo", ".pth", ".jar",
+                             ".reg", ".lnk")):
+                # Executable scripts/binaries/bytecode (and
+                # .pth startup hooks) run with the user's
                 # privileges outside the test sandbox.
                 return True
+            if "/" not in low and base_name.endswith(".py"):
+                stem = base_name[:-3]
+                # Entrypoints execute the whole system; a
+                # root module named like the stdlib or the
+                # test runner shadows it for every import.
+                if base_name in ("main.py", "start_friday.py",
+                                 "start_jarvis.py",
+                                 "start_remote_server.py") \
+                        or stem in ("pytest", "friday", "tests",
+                                    "jarvis") \
+                        or stem in getattr(
+                            sys, "stdlib_module_names", ()):
+                    return True
             if base_name.startswith("requirements") \
                     and base_name.endswith(".txt") or \
+                    base_name in ("constraints.txt",
+                                  "environment.yml",
+                                  "environment.yaml") or \
                     low.endswith((
                         "pyproject.toml", "cargo.toml",
                         "package.json", "go.mod", "go.sum",
@@ -817,21 +935,147 @@ def default_test_runner(cwd: Path, targets: List[str],
     return TestResult(passed, failed, out[-4000:])
 
 
+def _neighbour_tests(source_root: Path,
+                     modules: List[str]) -> List[str]:
+    """Existing tests importing a patched module, directly or
+    through a test helper/conftest/dynamic import. The guessed
+    test_<stem>.py name alone let a patch pass golden while
+    breaking a neighbour that imports the module under a
+    different name, via a helper, as *_test.py, through a
+    conftest fixture, or with importlib.import_module. Bounded
+    scan of the isolated copy only: symlinks never followed,
+    file count/size capped, AST import names (a mention in a
+    string is not an import; an import_module string is)."""
+    import ast
+    root = Path(source_root)
+    tests_root = root / "tests"
+    if tests_root.is_symlink() or not tests_root.is_dir() \
+            or not modules:
+        return []
+    wanted = set(modules)
+
+    def _matches(name):
+        return any(name == mod or name.startswith(mod + ".")
+                   or mod.startswith(name + ".")
+                   for mod in wanted)
+
+    # rel -> (imported names, module aliases for this file)
+    graph = {}
+    scanned = 0
+    for path in sorted(tests_root.rglob("*.py")):
+        if scanned >= 2000:
+            break
+        if path.is_symlink() or not path.is_file():
+            continue
+        scanned += 1
+        try:
+            if path.stat().st_size > 262144:
+                continue
+            tree = ast.parse(path.read_text(
+                encoding="utf-8", errors="replace"))
+        except (OSError, SyntaxError, ValueError):
+            continue
+        rel = path.relative_to(root).as_posix()
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    # Relative import inside the tests tree:
+                    # resolve against this file's package.
+                    pkg = rel.split("/")[:-node.level]
+                    base = ".".join(pkg)
+                    mod = ".".join(
+                        x for x in (base, node.module) if x)
+                else:
+                    mod = node.module or ""
+                if mod:
+                    imported.add(mod)
+                    imported.update(
+                        f"{mod}.{a.name}" for a in node.names)
+            elif isinstance(node, ast.Call):
+                func = node.func
+                fname = getattr(func, "attr", "") or \
+                    getattr(func, "id", "")
+                if fname in ("import_module", "__import__") \
+                        and node.args and isinstance(
+                            node.args[0], ast.Constant) \
+                        and isinstance(node.args[0].value, str):
+                    imported.add(node.args[0].value)
+        dotted = rel[:-3].replace("/", ".")
+        aliases = {dotted, path.stem}
+        if dotted.endswith(".__init__"):
+            aliases.add(dotted[:-len(".__init__")])
+        graph[rel] = (imported, aliases)
+    # Transitive closure: a file depends on the patch when it
+    # imports a patched module or a tests-tree file that does.
+    depends = {rel for rel, (imported, _a) in graph.items()
+               if any(_matches(name) for name in imported)}
+    changed = True
+    while changed:
+        changed = False
+        dep_aliases = set()
+        for rel in depends:
+            dep_aliases.update(graph[rel][1])
+        for rel, (imported, _a) in graph.items():
+            if rel not in depends and imported & dep_aliases:
+                depends.add(rel)
+                changed = True
+    out: List[str] = []
+
+    def _add(rel):
+        safe = _safe_test_target(rel)
+        if safe and safe not in out and len(out) < 100:
+            out.append(safe)
+
+    for rel in sorted(depends):
+        name = rel.rsplit("/", 1)[-1]
+        if name.startswith("test_") or name.endswith("_test.py"):
+            _add(rel)
+        elif name == "conftest.py":
+            # pytest loads it for every test under its
+            # directory: those tests are the proof surface.
+            prefix = rel.rsplit("/", 1)[0] + "/"
+            for other in sorted(graph):
+                other_name = other.rsplit("/", 1)[-1]
+                if other.startswith(prefix) and (
+                        other_name.startswith("test_")
+                        or other_name.endswith("_test.py")):
+                    _add(other)
+    return out
+
 def targeted_tests_for(proposal: PatchProposal,
-                       diagnosis: Diagnosis) -> List[str]:
+                       diagnosis: Diagnosis,
+                       source_root: Optional[Path] = None
+                       ) -> List[str]:
     targets = [t for t in (
         _safe_test_target(t)
         for t in (diagnosis.failing_tests or [])[:100])
         if t and t.startswith("tests/")]
     files = proposal.files if isinstance(proposal.files, dict) \
         else {}
+    modules: List[str] = []
     for rel in files:
         p = PurePosixPath(str(rel).replace("\\", "/"))
-        if p.suffix == ".py" and p.parts and p.parts[0] == "friday":
-            guess = "tests/" + "/".join(p.parts[:-1]) + \
-                    f"/test_{p.stem}.py"
+        if p.suffix == ".py" and p.parts \
+                and p.parts[0] != "tests":
+            # Any package/top-level module, not only friday/:
+            # jarvis/calc.py and widget.py have neighbours too.
+            guess = "tests/" + (
+                "/".join(p.parts[:-1]) + "/" if len(p.parts) > 1
+                else "") + f"test_{p.stem}.py"
             if guess not in targets:
                 targets.append(guess)
+            dotted = ".".join(p.with_suffix("").parts)
+            if dotted.endswith(".__init__"):
+                dotted = dotted[:-len(".__init__")]
+            modules.append(dotted)
+    if source_root is not None:
+        for neighbour in _neighbour_tests(
+                Path(source_root), modules):
+            if neighbour not in targets:
+                targets.append(neighbour)
     return targets
 
 
@@ -898,13 +1142,31 @@ def _strict_json_loads(text: str):
             ValueError(f"non-finite JSON constant {c}")))
 
 
+_AUDIT_LOCKS: Dict[str, threading.RLock] = {}
+_AUDIT_LOCKS_GUARD = threading.Lock()
+
+
+def _audit_lock_for(path: Path) -> threading.RLock:
+    """One lock per audit path across instances in this
+    process: panel + pipeline AuditTrail objects on the same
+    file each held only their own lock, so concurrent records
+    read the same prev hash and forked the chain."""
+    key = str(Path(path).absolute())
+    with _AUDIT_LOCKS_GUARD:
+        lock = _AUDIT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _AUDIT_LOCKS[key] = lock
+        return lock
+
+
 class AuditTrail:
     """Append-only hash-chained JSONL. Tampering breaks verify()."""
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = _audit_lock_for(self.path)
 
     def _last_hash(self) -> str:
         if not self.path.exists():
@@ -1012,6 +1274,10 @@ class AuditTrail:
             return entry
 
     def entries(self, limit: int = 5000) -> List[dict]:
+        with self._lock:
+            return self._entries_locked(limit)
+
+    def _entries_locked(self, limit: int = 5000) -> List[dict]:
         """Newest ``limit`` entries, tail-read (bounded bytes)."""
         if not self.path.exists() and not self.path.is_symlink():
             return []
@@ -1042,6 +1308,10 @@ class AuditTrail:
         return out
 
     def verify(self) -> bool:
+        with self._lock:
+            return self._verify_locked()
+
+    def _verify_locked(self) -> bool:
         from friday.bounded_io import iter_lines_capped
         prev = "genesis"
         if not self.path.exists() and not self.path.is_symlink():
@@ -1081,13 +1351,94 @@ class RepairOutcome:
     diagnosis: Optional[dict] = None
     tests: Optional[dict] = None
     consequential: bool = False
+    # What the proposal actually was, on every outcome: an
+    # outcome that cannot name its files/patch hash cannot be
+    # audited against the approval that authorised it.
+    files: List[str] = field(default_factory=list)
+    patch_hash: str = ""
 
     def to_dict(self) -> dict:
         return {"status": self.status, "detail": self.detail,
                 "repair_id": self.repair_id,
                 "snapshot_id": self.snapshot_id,
                 "diagnosis": self.diagnosis, "tests": self.tests,
-                "consequential": self.consequential}
+                "consequential": self.consequential,
+                "files": list(self.files),
+                "patch_hash": self.patch_hash}
+
+
+_PROOF_RELEVANT_SUFFIXES = frozenset({
+    ".py", ".pyi", ".pyw", ".pth", ".json", ".yaml", ".yml",
+    ".toml", ".ini", ".cfg", ".txt", ".sh", ".bat", ".cmd",
+    ".ps1", ".js", ".ts", ".pyc",
+})
+
+
+def _proof_relevant(rel: str) -> bool:
+    return rel.startswith(("friday/", "tests/")) \
+        or PurePosixPath(rel).suffix.lower() \
+        in _PROOF_RELEVANT_SUFFIXES
+
+
+def _tree_fingerprint(root: Path, keep=frozenset()) -> dict:
+    """{rel: (kind, digest, hardlinked)} for a tree, with the
+    same exclusions the isolated copy uses (secrets/data/
+    caches never enter it, root personal-data dirs excluded).
+    ``keep`` paths (the patch targets) are always recorded.
+    Symlinks/other types are recorded, never followed/read."""
+    root = Path(root)
+    entries: dict = {}
+    if not root.is_dir() or root.is_symlink():
+        return entries
+    for dirpath, dirnames, filenames in os.walk(
+            root, followlinks=False):
+        here = Path(dirpath)
+        rel_dir = here.relative_to(root).as_posix()
+        if rel_dir == ".":
+            rel_dir = ""
+        kept_dirs = []
+        for name in sorted(dirnames):
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            candidate = here / name
+            if candidate.is_symlink():
+                if rel in keep or _proof_relevant(rel) \
+                        or not rel_dir:
+                    try:
+                        entries[rel] = ("link",
+                                        os.readlink(candidate),
+                                        False)
+                    except OSError:
+                        entries[rel] = ("link", "", False)
+                continue
+            if not rel_dir and (
+                    name in _ROOT_DATA_DIRS
+                    or name in (".repair-sandbox-home",
+                                ".repair-sandbox-tmp")):
+                continue
+            if _IGNORE(dirpath, [name]) and not any(
+                    k.startswith(rel + "/") for k in keep):
+                continue
+            kept_dirs.append(name)
+        dirnames[:] = kept_dirs
+        for name in sorted(filenames):
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            if rel not in keep and _IGNORE(dirpath, [name]):
+                continue
+            candidate = here / name
+            try:
+                if candidate.is_symlink():
+                    entries[rel] = ("link",
+                                    os.readlink(candidate), False)
+                elif candidate.is_file():
+                    entries[rel] = (
+                        "file", _sha_file(candidate),
+                        candidate.stat().st_nlink > 1)
+                else:
+                    entries[rel] = ("other", "", False)
+            except OSError as exc:
+                entries[rel] = ("unreadable",
+                                type(exc).__name__, False)
+    return entries
 
 
 class RepairPipeline:
@@ -1099,6 +1450,7 @@ class RepairPipeline:
                  max_attempts_per_fingerprint: int = 3,
                  budget_window_seconds: float = 86400.0,
                  require_approval_consequential: bool = True,
+                 pause_checker: Optional[Callable[[], bool]] = None,
                  hooks: Optional[Dict[str, Callable]] = None) -> None:
         self.source = Path(source_root)
         self.work = Path(work_root)
@@ -1110,6 +1462,9 @@ class RepairPipeline:
         self.runner = test_runner
         self.approve = approve
         self.kill = kill_switch
+        self.pause_checker = pause_checker
+        self._work_lock_token = ""
+        self._active_promoted = ("", [])
         # NaN window made every attempt comparison False, so
         # loop/budget prevention silently never fired; inf
         # attempts never exhaust. Invalid falls back bounded.
@@ -1161,17 +1516,106 @@ class RepairPipeline:
                            type(exc).__name__)
             return True
 
+    def _paused(self) -> bool:
+        """Paused (or unreadable pause state) blocks repair
+        exactly like kill: autonomous self-repair must not run
+        or promote while the user paused the daemon."""
+        if self.pause_checker is None:
+            return False
+        try:
+            return self.pause_checker() is not False
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("repair pause-state check failed "
+                           "(%s); treating as paused",
+                           type(exc).__name__)
+            return True
+
+    # Cross-instance/process lock: the threading lock alone let
+    # two pipelines sharing a work root (daemon + panel, or a
+    # restart overlap) run concurrently, fork the audit chain
+    # and promote interleaved. A token lockfile in the work
+    # root serialises repair and rollback across instances; a
+    # lock older than any bounded test run is stale (crashed
+    # holder) and may be stolen, a symlinked lock never is.
+    _WORK_LOCK_STALE_SECONDS = 7200.0
+
+    def _acquire_work_lock(self) -> bool:
+        lock_path = self.work / "repair.lock"
+        token = uuid.uuid4().hex
+        for _attempt in range(2):
+            try:
+                fd = os.open(lock_path,
+                             os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                try:
+                    if lock_path.is_symlink() or \
+                            time.time() - lock_path.stat() \
+                            .st_mtime \
+                            < self._WORK_LOCK_STALE_SECONDS:
+                        return False
+                    lock_path.unlink()  # stale: crashed holder
+                except OSError:
+                    return False
+                continue
+            except OSError:
+                return False
+            try:
+                os.write(fd, json.dumps(
+                    {"pid": os.getpid(), "token": token,
+                     "ts": _now()}).encode())
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            self._work_lock_token = token
+            return True
+        return False
+
+    def _release_work_lock(self) -> None:
+        token, self._work_lock_token = self._work_lock_token, ""
+        if not token:
+            return
+        lock_path = self.work / "repair.lock"
+        try:
+            if lock_path.is_symlink():
+                return
+            data = _strict_json_loads(lock_path.read_text(
+                encoding="utf-8"))
+            if isinstance(data, dict) and \
+                    data.get("token") == token:
+                lock_path.unlink()
+        except (OSError, ValueError):
+            pass  # someone else's lock now; never delete it
+
     def _audit_scan(self, fingerprint: str):
-        """(attempts, awaiting_ids) streamed over the whole
-        audit file: a tail-only read let >5000 filler entries
-        push real attempts out of the window and reset the
-        repair budget/loop prevention."""
+        attempts, awaiting, _same, _global, _hashes = \
+            self._audit_scan_full(fingerprint, "")
+        return attempts, awaiting
+
+    def _audit_scan_full(self, fingerprint: str,
+                         patch_hash: str):
+        """(attempts, awaiting_ids, same_hash_attempts,
+        global_attempt_count, awaiting_hashes) streamed over
+        the whole audit file: a tail-only read let >5000 filler
+        entries push real attempts out of the window and reset
+        the repair budget/loop prevention. Same-hash and global
+        counts close the churn evasion: rewording the error (new
+        fingerprint) or tweaking the patch (new hash) must not
+        reset loop prevention or the attempt budget."""
         now = _now()
         cutoff = now - self.window
         out = []
+        same_hash = []
+        global_count = 0
         awaiting = set()
+        # needs_approval exemption is single-use: it arms on
+        # the waiting repair's patch hash and is CONSUMED by
+        # the next attempt with that hash (the approved
+        # retry). Without consumption one approval wait made
+        # the identical patch loop-exempt forever.
+        _hash_by_id = {}
+        _awaiting_hash = {}
         if not self.audit.path.exists():
-            return out, awaiting
+            return out, awaiting, same_hash, global_count, set()
         from friday.bounded_io import iter_lines_capped
         for line in iter_lines_capped(self.audit.path):
             if not line.strip():
@@ -1182,9 +1626,19 @@ class RepairPipeline:
                 continue
             if not isinstance(e, dict):
                 continue
+            if e.get("event") == "attempt" and \
+                    isinstance(e.get("repair_id"), str) and \
+                    isinstance(e.get("patch_hash"), str):
+                _hash_by_id[e["repair_id"]] = e["patch_hash"]
+                _armed = _awaiting_hash.get(e["patch_hash"])
+                if _armed is not None and \
+                        _armed != e["repair_id"]:
+                    del _awaiting_hash[e["patch_hash"]]
             if e.get("event") == "needs_approval" and \
                     isinstance(e.get("repair_id"), str):
-                awaiting.add(e.get("repair_id"))
+                _hash = _hash_by_id.get(e["repair_id"])
+                if _hash is not None:
+                    _awaiting_hash[_hash] = e["repair_id"]
             ts = e.get("ts", 0)
             try:
                 ts_value = float(ts)
@@ -1193,13 +1647,19 @@ class RepairPipeline:
             # A far-future attempt would never leave the window
             # and would exhaust the budget forever.
             if e.get("event") == "attempt" \
-                    and e.get("fingerprint") == fingerprint \
                     and isinstance(ts, (int, float)) \
                     and not isinstance(ts, bool) \
                     and math.isfinite(ts_value) \
                     and cutoff <= ts_value <= now + 300:
-                out.append(e)
-        return out, awaiting
+                global_count += 1
+                if e.get("fingerprint") == fingerprint:
+                    out.append(e)
+                if patch_hash and \
+                        e.get("patch_hash") == patch_hash:
+                    same_hash.append(e)
+        awaiting = set(_awaiting_hash.values())
+        return out, awaiting, same_hash, global_count, \
+            set(_awaiting_hash)
 
     def _attempts(self, fingerprint: str) -> List[dict]:
         return self._audit_scan(fingerprint)[0]
@@ -1238,8 +1698,11 @@ class RepairPipeline:
                             lambda: fin.read(65536), b""):
                         digest.update(chunk)
                         fout.write(chunk)
-                manifest[rel] = {"sha256": digest.hexdigest(),
-                                 "existed": True}
+                manifest[rel] = {
+                    "sha256": digest.hexdigest(),
+                    "existed": True,
+                    "mode": stat.S_IMODE(
+                        src.stat().st_mode)}
             else:
                 manifest[rel] = {"sha256": None, "existed": False}
         (snap / "manifest.json").write_text(
@@ -1247,7 +1710,138 @@ class RepairPipeline:
             newline="")
         return snap
 
+    def _snapshot_state(self, child: Path):
+        """(valid, promoted) for one snapshot dir. Valid means
+        the manifest parses and every stored copy hash-verifies
+        (rollback preflight would accept it); promoted means a
+        patch actually landed from it (the last-good rollback
+        point). A corrupt snapshot proves nothing."""
+        manifest_file = child / "manifest.json"
+        if manifest_file.is_symlink() \
+                or not manifest_file.is_file():
+            return False, False
+        try:
+            from friday.bounded_io import read_text_capped
+            manifest = _strict_json_loads(read_text_capped(
+                manifest_file, 4 * 1024 * 1024))
+        except Exception:  # noqa: BLE001 - corrupt manifest
+            return False, False
+        if not isinstance(manifest, dict) or not manifest \
+                or len(manifest) > _MAX_PATCH_FILES:
+            return False, False
+        promoted = False
+        for rel, info in manifest.items():
+            safe = _safe_rel(rel)
+            if safe is None or not isinstance(info, dict) \
+                    or not isinstance(info.get("existed"), bool):
+                return False, False
+            if "promoted_sha256" in info:
+                promoted = True
+            if info["existed"]:
+                stored = child / "files" / safe
+                if stored.is_symlink() or not stored.is_file():
+                    stored = child / safe
+                try:
+                    if stored.is_symlink() \
+                            or not stored.is_file() \
+                            or _sha_file(stored) \
+                            != info.get("sha256"):
+                        return False, False
+                except OSError:
+                    return False, False
+        return True, promoted
+
+    def _prune_snapshots(self, protect: str = "") -> int:
+        """Bounded snapshot retention. The newest valid
+        snapshots are kept up to _MAX_SNAPSHOTS_KEPT, ``protect``
+        and the newest valid *promoted* snapshot (last good
+        rollback point) are always kept, and corrupt snapshots
+        never consume the quota: 25 newer corrupt dirs once
+        pruned the last good snapshot and kept the corruption.
+        A few newest corrupt dirs stay for forensics. Symlinked
+        entries are never followed or deleted through."""
+        root = self.work / "snapshots"
+        if root.is_symlink() or not root.is_dir():
+            return 0
+        entries = []
+        try:
+            children = list(root.iterdir())
+        except OSError:
+            return 0
+        for child in children:
+            if child.is_symlink() or not child.is_dir():
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}",
+                                child.name):
+                continue
+            try:
+                stamp = child.stat().st_mtime
+                manifest = child / "manifest.json"
+                if manifest.is_file() \
+                        and not manifest.is_symlink():
+                    stamp = max(stamp, manifest.stat().st_mtime)
+            except OSError:
+                continue
+            valid, promoted = self._snapshot_state(child)
+            entries.append((stamp, child.name, child,
+                            valid, promoted))
+        entries.sort(key=lambda item: (item[0], item[1]),
+                     reverse=True)
+        last_good = next(
+            (name for _s, name, _c, valid, promoted in entries
+             if valid and promoted), "")
+        kept_valid = 0
+        kept_corrupt = 0
+        removed = 0
+        for _stamp, name, child, valid, _promoted in entries:
+            if name == protect or name == last_good:
+                kept_valid += 1 if valid else 0
+                continue
+            if not valid:
+                if kept_corrupt < 5:
+                    kept_corrupt += 1
+                    continue
+            elif kept_valid < _MAX_SNAPSHOTS_KEPT:
+                kept_valid += 1
+                continue
+            # Re-check at delete time: a path swapped for a
+            # symlink since the scan must not be followed.
+            if child.is_symlink() or not child.is_dir():
+                continue
+            shutil.rmtree(child, ignore_errors=True)
+            if not child.exists():
+                removed += 1
+        return removed
+
     def rollback(self, snapshot_id: str) -> bool:
+        """Public rollback serialises with any running repair
+        (same instance or another sharing the work root):
+        restoring files mid-promote left a mixed tree neither
+        side proved. Busy is False, never a partial restore.
+        Kill/pause block a public rollback exactly like a
+        repair (the panel already refuses it then); the
+        internal promote-failure rollback bypasses this gate
+        because restoring last-good is part of stopping."""
+        if self._killed() or self._paused():
+            return False
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if not self._acquire_work_lock():
+                return False
+            try:
+                return self._rollback_locked(snapshot_id)
+            finally:
+                self._release_work_lock()
+        finally:
+            self._lock.release()
+
+    def _rollback_locked(self, snapshot_id: str,
+                         only=None) -> bool:
+        # ``only`` restores a subset (files this promotion
+        # actually wrote): a concurrent edit to a not-yet-
+        # promoted file must neither be clobbered nor block
+        # restoring the files that did land.
         if not isinstance(snapshot_id, str) or not re.fullmatch(
                 r"[A-Za-z0-9_-]{1,64}", snapshot_id):
             return False  # snapshot ids are ours, never a path
@@ -1269,10 +1863,32 @@ class RepairPipeline:
             # An empty manifest restores nothing; reporting
             # success would be fabricated rollback proof.
             return False
-        ok = True
+        if only is not None:
+            wanted = set(only)
+            if not wanted:
+                return True  # nothing landed; nothing to undo
+            manifest = {rel: info for rel, info in manifest.items()
+                        if rel in wanted}
+            if set(manifest) != wanted:
+                return False
+
+        def _audit(ok):
+            try:
+                self.audit.record(
+                    "rollback", snapshot_id=snapshot_id, ok=ok)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "repair rollback audit failed (%s)",
+                    type(exc).__name__)
+
+        # Preflight EVERY entry before mutating any file:
+        # restoring a.txt then discovering b.txt's stored
+        # copy is corrupt left a mixed tree that was neither
+        # the patch nor the original.  All-or-nothing keeps
+        # the current state intact for a human when the
+        # snapshot cannot prove a complete restore.
         # Duplicate effective paths (case/NFC variants) in a
-        # tampered manifest restored both onto one file,
-        # the second silently winning with ok=True.
+        # tampered manifest are likewise refused whole.
         import unicodedata
         _seen_folded = {}
         _dup_folded = set()
@@ -1285,36 +1901,82 @@ class RepairPipeline:
             if _folded in _seen_folded:
                 _dup_folded.add(_folded)
             _seen_folded[_folded] = _rel
-        for rel, info in manifest.items():
+        def _plan_entry(rel, info):
             safe = _safe_rel(rel)
             if safe is None or not isinstance(info, dict) \
                     or not isinstance(info.get("existed"), bool):
-                ok = False
-                continue  # tampered manifest cannot escape source
+                return None
             if unicodedata.normalize(
                     "NFC", safe).casefold() in _dup_folded:
-                ok = False
-                continue
+                return None
             dst = self.source / safe
-            # New snapshots store copies under files/; legacy
-            # snapshots stored them at the snapshot root.
             stored_rel = f"files/{safe}"
             stored = snap / "files" / safe
             if not stored.exists() and (snap / safe).exists():
                 stored_rel, stored = safe, snap / safe
             try:
                 if _has_symlink_component(self.source, safe) \
-                        or _has_symlink_component(snap, stored_rel):
-                    ok = False
-                    continue
+                        or _has_symlink_component(
+                            snap, stored_rel):
+                    return None
                 if info["existed"]:
                     digest = info.get("sha256")
                     if not isinstance(digest, str) \
+                            or not stored.is_file() \
                             or _sha_file(stored) != digest:
-                        ok = False
-                        continue
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    if _has_symlink_component(self.source, safe):
+                        return None
+                mode = info.get("mode")
+                if mode is not None and (
+                        isinstance(mode, bool)
+                        or not isinstance(mode, int)
+                        or not 0 <= mode <= 0o7777):
+                    return None
+                if "promoted_sha256" in info:
+                    # Newer-edit guard: current bytes must be
+                    # the original or the promoted patch.
+                    # A third state is work done after the
+                    # repair; rollback must not clobber it.
+                    promoted = info.get("promoted_sha256")
+                    if promoted is not None and not isinstance(
+                            promoted, str):
+                        return None
+                    if dst.is_symlink():
+                        return None
+                    current = _sha_file(dst) \
+                        if dst.is_file() else None
+                    original = info.get("sha256") \
+                        if info["existed"] else None
+                    if current not in (original, promoted):
+                        return None
+            except OSError as exc:
+                logger.warning(
+                    "repair rollback preflight failed (%s)",
+                    type(exc).__name__)
+                return None
+            return (safe, info, dst, stored)
+        plan = []
+        _skipped = False
+        for rel, info in manifest.items():
+            entry = _plan_entry(rel, info)
+            if entry is None:
+                if only is None:
+                    # Public rollback is all-or-nothing.
+                    _audit(False)
+                    return False
+                # Selective promote-failure rollback: a
+                # third-state file is kept, the rest still
+                # restore, and the result reports incomplete.
+                _skipped = True
+                continue
+            plan.append(entry)
+        ok = not _skipped
+        for safe, info, dst, stored in plan:
+            try:
+                if info["existed"]:
+                    dst.parent.mkdir(
+                        parents=True, exist_ok=True)
+                    if _has_symlink_component(
+                            self.source, safe):
                         ok = False
                         continue
                     tmp = _unique_tmp(dst)
@@ -1323,6 +1985,16 @@ class RepairPipeline:
                         for chunk in iter(
                                 lambda: fin.read(65536), b""):
                             fout.write(chunk)
+                    # mkstemp is 0600: restoring through it
+                    # stripped the exec/read mode the file
+                    # had before the repair.
+                    mode = info.get("mode")
+                    if isinstance(mode, int) and not isinstance(
+                            mode, bool):
+                        tmp.chmod(mode)
+                    elif dst.is_file():
+                        tmp.chmod(stat.S_IMODE(
+                            dst.stat().st_mode))
                     _replace(tmp, dst)
                 elif dst.exists() or dst.is_symlink():
                     dst.unlink()
@@ -1336,13 +2008,58 @@ class RepairPipeline:
                 ok = False
                 logger.warning("repair rollback step failed (%s)",
                                type(exc).__name__)
-        try:
-            self.audit.record("rollback", snapshot_id=snapshot_id,
-                              ok=ok)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("repair rollback audit failed (%s)",
-                           type(exc).__name__)
+        _audit(ok)
         return ok
+
+    def _target_problems(self, proposal: PatchProposal) -> List[str]:
+        """Patch shapes that can never be a proven repair:
+        targeting a directory, deleting a file that does not
+        exist, creating under a regular file, or changing
+        nothing at all. Refused before any test executes or
+        budget is consumed, never promoted as a fake fix."""
+        problems: List[str] = []
+        all_noop = bool(proposal.files)
+        for rel, content in proposal.files.items():
+            safe = _safe_rel(rel)
+            if safe is None or _has_symlink_component(
+                    self.source, safe):
+                all_noop = False
+                continue  # validate/snapshot refusals own these
+            dst = self.source / safe
+            ancestor = self.source
+            blocked = False
+            for part in safe.split("/")[:-1]:
+                ancestor = ancestor / part
+                if ancestor.exists() and not ancestor.is_dir():
+                    problems.append(
+                        f"patch parent is not a directory: {safe}")
+                    blocked = True
+                    break
+            if blocked:
+                all_noop = False
+                continue
+            if dst.exists() and not dst.is_file():
+                problems.append(
+                    f"patch target is not a regular file: {safe}")
+                all_noop = False
+            elif content is None:
+                all_noop = False
+                if not dst.is_file():
+                    problems.append(
+                        f"delete target does not exist: {safe}")
+            elif dst.is_file():
+                try:
+                    if _sha_file(dst) != _sha(
+                            content.encode("utf-8")):
+                        all_noop = False
+                except OSError:
+                    all_noop = False
+            else:
+                all_noop = False
+        if all_noop and not problems:
+            problems.append(
+                "patch changes nothing; not a repair")
+        return problems
 
     # -- main ---------------------------------------------------------
     def repair(self, error_text: str, proposal: PatchProposal) -> RepairOutcome:
@@ -1373,7 +2090,9 @@ class RepairPipeline:
                 diagnosis=diagnosis.to_dict(),
                 consequential=True)
         base = dict(repair_id=repair_id, diagnosis=diagnosis.to_dict(),
-                    consequential=proposal.is_consequential())
+                    consequential=proposal.is_consequential(),
+                    files=sorted(str(r) for r in proposal.files),
+                    patch_hash=proposal.patch_hash)
         problems = proposal.validate()
         if problems:
             self.audit.record("invalid_patch", repair_id=repair_id,
@@ -1402,28 +2121,65 @@ class RepairPipeline:
                 "refusing a truncated proof", **base)
         if self._killed():
             return RepairOutcome("killed", "kill switch tripped", **base)
+        if self._paused():
+            return RepairOutcome(
+                "paused", "daemon paused; repair not run", **base)
+        target_problems = self._target_problems(proposal)
+        if target_problems:
+            self.audit.record("invalid_patch", repair_id=repair_id,
+                              problems=target_problems)
+            return RepairOutcome(
+                "invalid_patch", "; ".join(target_problems), **base)
         # loop prevention + budget
-        attempts, awaiting = self._audit_scan(
-            diagnosis.fingerprint)
-        # a patch that passed tests and only waited for approval is
-        # not a loop when re-submitted after approval
-        if any(a.get("patch_hash") == proposal.patch_hash
-               and a.get("repair_id") not in awaiting
-               for a in attempts):
+        attempts, awaiting, same_hash, global_count, \
+            awaiting_hashes = self._audit_scan_full(
+                diagnosis.fingerprint, proposal.patch_hash)
+        # A patch that only waited for approval is not a loop
+        # when re-submitted after approval, and its waiting
+        # attempt must not burn the budget that then blocks the
+        # approved retry (max_attempts=1 made approval useless).
+        awaiting_retry = proposal.patch_hash in awaiting_hashes
+        # Identical patch under a reworded error is still the
+        # same loop: fingerprint churn does not reset it.
+        if any(a.get("repair_id") not in awaiting
+               for a in same_hash):
             self.audit.record("loop_detected", repair_id=repair_id,
                               fingerprint=diagnosis.fingerprint)
             return RepairOutcome(
                 "loop_detected",
-                "identical patch already tried for this error; "
+                "identical patch already tried; "
                 "a different fix is required", **base)
-        if len(attempts) >= self.max_attempts:
+        if not awaiting_retry and (
+                len(attempts) >= self.max_attempts
+                or global_count >= max(10, self.max_attempts * 5)):
             return RepairOutcome(
                 "budget_exhausted",
-                f"{len(attempts)} attempts for this error in window; "
+                f"{len(attempts)} attempts for this error "
+                f"({global_count} total) in window; "
                 "human review required", **base)
+        # Broken audit blocks BEFORE patch code executes, not
+        # only before promotion: running unapproved patch tests
+        # on a tampered chain is unaudited execution. Loop/
+        # budget refusals above still win so a flooded chain
+        # reports the budget it was flooded to evade.
+        try:
+            audit_ok = self.audit.verify() is True
+        except Exception:  # noqa: BLE001 - unverifiable = broken
+            audit_ok = False
+        if not audit_ok:
+            return RepairOutcome(
+                "failed_rolled_back",
+                "audit chain is corrupt or tampered; repair "
+                "refused before any patch code executed and "
+                "the original kept untouched", **base)
         if not self._lock.acquire(blocking=False):
             return RepairOutcome(
                 "busy", "another repair is already running", **base)
+        if not self._acquire_work_lock():
+            self._lock.release()
+            return RepairOutcome(
+                "busy", "another repair is already running "
+                "(shared work root)", **base)
         try:
             return self._repair_locked(repair_id, diagnosis, proposal,
                                        base)
@@ -1432,8 +2188,18 @@ class RepairPipeline:
             # crash, hook/approve error, IO mid-promote): an
             # audited outcome, never an exception to the panel.
             snap = self.work / "snapshots" / repair_id
-            rolled = self.rollback(repair_id) \
-                if (snap / "manifest.json").is_file() else None
+            _active_id, _active_rels = getattr(
+                self, "_active_promoted", ("", []))
+            if (snap / "manifest.json").is_file():
+                # Mid-promote failure: restore only what this
+                # promotion wrote, never clobber a concurrent
+                # edit to a file it had not reached.
+                rolled = self._rollback_locked(
+                    repair_id,
+                    only=list(_active_rels)
+                    if _active_id == repair_id else None)
+            else:
+                rolled = None
             try:
                 self.audit.record(
                     "repair_error", repair_id=repair_id,
@@ -1451,7 +2217,42 @@ class RepairPipeline:
                 "failed_rolled_back", detail,
                 **{**base, "snapshot_id": repair_id})
         finally:
+            # Bounded retention: the isolated copy is proof
+            # scratch, removed on EVERY terminal outcome
+            # (needs_approval/rejected/killed/...), not only
+            # promotion. The rollback snapshot is retained.
+            shutil.rmtree(self.work / "worktrees" / repair_id,
+                          ignore_errors=True)
+            try:
+                self._prune_snapshots(protect=repair_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "repair snapshot prune failed (%s)",
+                    type(exc).__name__)
+            self._active_promoted = ("", [])
+            self._release_work_lock()
             self._lock.release()
+
+    def _change_summary(self, proposal) -> List[dict]:
+        """What approval is actually approving, per file:
+        create/modify/delete with sizes, not just file names."""
+        changes = []
+        for rel in sorted(proposal.files):
+            content = proposal.files[rel]
+            safe = _safe_rel(rel)
+            dst = self.source / safe if safe else None
+            existed = bool(dst is not None and dst.is_file()
+                           and not dst.is_symlink())
+            changes.append({
+                "path": rel,
+                "action": ("delete" if content is None
+                           else "modify" if existed else "create"),
+                "bytes": (len(content.encode("utf-8"))
+                          if isinstance(content, str) else 0),
+                "before_bytes": (dst.stat().st_size
+                                 if existed else 0),
+            })
+        return changes
 
     def _repair_locked(self, repair_id, diagnosis, proposal, base):
         # Freeze the golden set: a hook/approve callback
@@ -1466,12 +2267,27 @@ class RepairPipeline:
                           rationale=_redact(proposal.rationale, 300))
         self._snapshot(repair_id, proposal)  # side effect: writes snapshot
         base = {**base, "snapshot_id": repair_id}
+        # Proof baseline: the exact source tree the isolated
+        # copy is made from. Promotion later refuses if the
+        # source or the copy diverged from it (concurrent task
+        # edit, runner/approve mutation), because then the
+        # tests proved a different tree than the one promoted.
+        keep = frozenset(
+            _safe_rel(rel) or rel for rel in proposal.files)
+        baseline = _tree_fingerprint(self.source, keep)
         copy_root = self.work / "worktrees" / repair_id
         try:
             if copy_root.exists():
                 shutil.rmtree(copy_root)
             def _ignore(directory, names):
                 ignored = set(_IGNORE(directory, names))
+                if Path(directory) == self.source:
+                    # Root personal-data dirs never enter the
+                    # copy unapproved patch code runs in; the
+                    # same names deeper are code packages.
+                    ignored.update(
+                        n for n in names
+                        if n in _ROOT_DATA_DIRS)
                 for name in names:
                     # Symlinks are never copied: following one
                     # imports files outside the source (secrets)
@@ -1534,6 +2350,7 @@ class RepairPipeline:
                     {"repair_id": repair_id,
                      "patch_hash": proposal.patch_hash,
                      "files": sorted(proposal.files),
+                     "changes": self._change_summary(proposal),
                      "rationale": _redact(proposal.rationale, 2000),
                      "diagnosis": diagnosis.to_dict(),
                      "phase": "test"}) is True
@@ -1571,7 +2388,14 @@ class RepairPipeline:
             return RepairOutcome("killed",
                                  "kill switch mid-repair; original "
                                  "untouched", **base)
-        targets = targeted_tests_for(proposal, diagnosis)
+        if self._paused():
+            self.audit.record("paused", repair_id=repair_id,
+                              stage="before_tests")
+            return RepairOutcome("paused",
+                                 "paused mid-repair; original "
+                                 "untouched", **base)
+        targets = targeted_tests_for(proposal, diagnosis,
+                                     source_root=copy_root)
         # only run targeted paths that exist in the copy; golden is
         # the non-negotiable regression proof
         golden = [t for t in (_safe_test_target(t)
@@ -1620,10 +2444,15 @@ class RepairPipeline:
             return RepairOutcome("killed",
                                  "kill switch after tests; not "
                                  "promoted", **base)
+        if self._paused():
+            return RepairOutcome("paused",
+                                 "paused after tests; not "
+                                 "promoted", **base)
         if not proven:
             return RepairOutcome(
                 "rejected_tests",
-                "patch did not pass targeted+golden tests; original "
+                f"patch did not pass tests in "
+                f"{tests.get('targets', [])}; original "
                 "code kept. " + _redact(result.output[-500:], 500),
                 **base)
         if base["consequential"] and self.require_approval:
@@ -1633,6 +2462,7 @@ class RepairPipeline:
                     {"repair_id": repair_id,
                      "patch_hash": proposal.patch_hash,
                      "files": sorted(proposal.files),
+                     "changes": self._change_summary(proposal),
                      "rationale": _redact(proposal.rationale, 2000),
                      "tests": tests,
                      "diagnosis": diagnosis.to_dict(),
@@ -1649,18 +2479,227 @@ class RepairPipeline:
                     "needs_approval",
                     "tests pass but patch is consequential; human "
                     "approval required before promotion", **base)
-        # promote: atomic per file, verify, rollback on any failure
+        # Audit-chain gate: promotion on a tampered/corrupt
+        # audit chain would claim an audited repair that cannot
+        # be verified. Refuse before writing any file; rollback
+        # of earlier snapshots stays available for recovery.
+        try:
+            audit_ok = self.audit.verify() is True
+        except Exception:  # noqa: BLE001 - unverifiable = broken
+            audit_ok = False
+        if not audit_ok:
+            try:
+                self.audit.record(
+                    "promote_refused_audit_broken",
+                    repair_id=repair_id)
+            except Exception:  # noqa: BLE001 - outcome stands
+                pass
+            return RepairOutcome(
+                "failed_rolled_back",
+                "audit chain is corrupt or tampered; promotion "
+                "refused and the original kept untouched",
+                **base)
+        # Source-changed guard: the proof ran against the
+        # snapshot taken at attempt start. A concurrent edit to
+        # a patched file during the (long) test window must not
+        # be clobbered by promotion -- nor by a rollback to the
+        # stale snapshot. Check every file before writing any.
+        _snap_manifest = self.work / "snapshots" / repair_id \
+            / "manifest.json"
+        try:
+            _manifest = _strict_json_loads(
+                _snap_manifest.read_text(encoding="utf-8"))
+        except Exception:
+            _manifest = None
+        # The manifest IS the rollback proof: corrupt, missing
+        # a patched file, or carrying a snapshot copy whose
+        # hash does not verify means promotion could not be
+        # undone.  Refuse before writing any file; the source
+        # is untouched, so no rollback is owed or attempted.
+        _proof_ok = isinstance(_manifest, dict) and \
+            set(_manifest) == set(proposal.files)
+        if _proof_ok:
+            for _rel, _info in _manifest.items():
+                _safe = _safe_rel(_rel)
+                if _safe is None or not isinstance(_info, dict) \
+                        or not isinstance(
+                            _info.get("existed"), bool):
+                    _proof_ok = False
+                    break
+                if _info["existed"]:
+                    _stored = self.work / "snapshots" / \
+                        repair_id / "files" / _safe
+                    if not _stored.is_file() or _sha_file(
+                            _stored) != _info.get("sha256"):
+                        _proof_ok = False
+                        break
+        if not _proof_ok:
+            self.audit.record(
+                "promote_refused_no_rollback_proof",
+                repair_id=repair_id)
+            return RepairOutcome(
+                "failed_rolled_back",
+                "rollback snapshot proof is corrupt or "
+                "incomplete; promotion refused and the "
+                "original kept untouched", **base)
+        if isinstance(_manifest, dict):
+            for _rel, _info in _manifest.items():
+                _safe = _safe_rel(_rel)
+                if _safe is None or not isinstance(_info, dict):
+                    continue
+                _dst = self.source / _safe
+                _changed = (
+                    (_info.get("existed") is True and (
+                        not _dst.is_file()
+                        or _sha_file(_dst) != _info.get("sha256")))
+                    or (_info.get("existed") is False
+                        and _dst.exists()))
+                if _changed:
+                    self.audit.record(
+                        "promote_refused_source_changed",
+                        repair_id=repair_id, file=_safe)
+                    return RepairOutcome(
+                        "failed_rolled_back",
+                        "source changed during proof "
+                        f"({_safe}); promotion refused and the "
+                        "intervening edit kept, original not "
+                        "rolled back over it", **base)
+        # Neighbour/golden source guard: the proof ran in the
+        # copy. If a test file that formed the proof changed
+        # in the real source during the test window, the proof
+        # no longer describes the tree being promoted into.
+        for _target in (base.get("tests") or {}).get(
+                "targets", []):
+            _rel = str(_target).split("::")[0]
+            _safe = _safe_rel(_rel)
+            if _safe is None or _safe in proposal.files:
+                continue
+            _src_file = self.source / _safe
+            _copy_file = copy_root / _safe
+            try:
+                _differs = _src_file.is_file() != \
+                    _copy_file.is_file() or (
+                        _src_file.is_file()
+                        and _sha_file(_src_file)
+                        != _sha_file(_copy_file))
+            except OSError:
+                _differs = True
+            if _differs:
+                self.audit.record(
+                    "promote_refused_source_changed",
+                    repair_id=repair_id, file=_safe)
+                return RepairOutcome(
+                    "failed_rolled_back",
+                    "proof test changed in source during "
+                    f"proof ({_safe}); promotion refused and "
+                    "the intervening edit kept", **base)
+        # Whole-tree proof exactness: the tests proved the
+        # baseline tree plus this patch. A concurrent edit to
+        # any proof-relevant source file (dependency, new
+        # shadow module), or a runner/approve mutation of the
+        # copy (patched file rewritten mid-test, dependency
+        # swapped), means the proof no longer describes the
+        # tree being promoted into. Refuse, keep intervening
+        # edits, original untouched.
+        _source_now = _tree_fingerprint(self.source, keep)
+        _copy_now = _tree_fingerprint(copy_root, keep)
+        _expected_copy = {
+            rel: entry for rel, entry in baseline.items()
+            if entry[0] == "file" and not entry[2]}
+        for _rel, _content in proposal.files.items():
+            _safe = _safe_rel(_rel) or _rel
+            if _content is None:
+                _expected_copy.pop(_safe, None)
+            else:
+                _expected_copy[_safe] = (
+                    "file", _sha(_content.encode("utf-8")), False)
+        _diverged = ""
+        for _rel in sorted(set(baseline) | set(_source_now)):
+            if baseline.get(_rel) != _source_now.get(_rel) and (
+                    _rel in keep or _proof_relevant(_rel)):
+                _diverged = _rel
+                break
+        if not _diverged:
+            for _rel in sorted(set(_expected_copy)
+                               | set(_copy_now)):
+                if _expected_copy.get(_rel) == _copy_now.get(_rel):
+                    continue
+                # A brand-new non-code artifact a test wrote
+                # into the copy is not promoted and does not
+                # invalidate the proof; changed/deleted files
+                # and new code/config always do.
+                if _rel not in _expected_copy and not (
+                        _rel in keep or _proof_relevant(_rel)):
+                    continue
+                _diverged = _rel
+                break
+        if _diverged:
+            self.audit.record(
+                "promote_refused_proof_diverged",
+                repair_id=repair_id, file=_diverged)
+            return RepairOutcome(
+                "failed_rolled_back",
+                "proof tree diverged during testing "
+                f"({_diverged}); promotion refused, "
+                "intervening edits kept and the original "
+                "not rolled back over them", **base)
+        # Record the intended promoted bytes in the manifest
+        # BEFORE writing any: rollback's newer-edit guard
+        # then knows original-vs-patched-vs-third-state even
+        # if promotion dies halfway.
+        if isinstance(_manifest, dict):
+            try:
+                for _rel, _content in proposal.files.items():
+                    if isinstance(_manifest.get(_rel), dict):
+                        _manifest[_rel]["promoted_sha256"] = \
+                            _sha(_content.encode("utf-8")) \
+                            if _content is not None else None
+                _snap_manifest.write_text(
+                    json.dumps(_manifest, indent=1),
+                    encoding="utf-8", newline="")
+            except OSError as exc:
+                # Not a promote block, but the rollback
+                # newer-edit guard is now absent: name it.
+                logger.warning(
+                    "repair manifest guard write failed (%s); "
+                    "rollback newer-edit guard absent",
+                    type(exc).__name__)
+        # promote: atomic per file, verify, rollback on any
+        # failure. Each file is rechecked against the snapshot
+        # immediately before writing (a concurrent edit during
+        # the loop must not be clobbered), kill/pause are
+        # rechecked after the hook, and rollback restores only
+        # files this promotion actually wrote.
+        promoted_rels: List[str] = []
+        self._active_promoted = (repair_id, promoted_rels)
         try:
             hook = self.hooks.get("before_promote_file")
             for rel, content in proposal.files.items():
                 if self._killed():
                     raise InterruptedError("kill switch during promote")
+                if self._paused():
+                    raise InterruptedError("paused during promote")
                 if hook:
                     hook(rel)
+                if self._killed():
+                    raise InterruptedError("kill switch during promote")
+                if self._paused():
+                    raise InterruptedError("paused during promote")
                 if _has_symlink_component(
                         self.source, _safe_rel(rel) or ""):
                     raise OSError(
                         f"refusing to promote through symlink: {rel}")
+                _info = (_manifest or {}).get(rel) or {}
+                _dst_now = self.source / rel
+                _current = (_sha_file(_dst_now)
+                            if _dst_now.is_file() else None)
+                _original = (_info.get("sha256")
+                             if _info.get("existed") else None)
+                if _current != _original:
+                    raise OSError(
+                        f"source changed during promote ({rel}); "
+                        "intervening edit kept")
+                promoted_rels.append(rel)
                 dst = self.source / rel
                 if content is None:
                     if dst.exists():
@@ -1669,27 +2708,83 @@ class RepairPipeline:
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     tmp = _unique_tmp(dst)
                     _write_exact(tmp, content)
+                    # mkstemp is 0600: promoting through it
+                    # stripped exec/read mode from scripts.
+                    tmp.chmod(
+                        stat.S_IMODE(dst.stat().st_mode)
+                        if dst.is_file() else 0o644)
                     _replace(tmp, dst)
                     if _sha_file(dst) != _sha(
                             content.encode("utf-8")):
                         raise OSError(f"verify failed for {rel}")
+            # Post-promote exactness: every promoted file must
+            # still hold the proven bytes, the stop switches
+            # must still be clear, and the audit chain must
+            # still verify, before "promoted" is claimed.
+            if self._killed():
+                raise InterruptedError("kill switch during promote")
+            if self._paused():
+                raise InterruptedError("paused during promote")
+            for rel, content in proposal.files.items():
+                dst = self.source / rel
+                if content is None:
+                    if dst.exists():
+                        raise OSError(
+                            f"promoted delete reappeared ({rel})")
+                elif not dst.is_file() or _sha_file(dst) != _sha(
+                        content.encode("utf-8")):
+                    raise OSError(
+                        f"promoted file changed before claim "
+                        f"({rel}); intervening edit kept")
+            try:
+                _audit_ok = self.audit.verify() is True
+            except Exception:  # noqa: BLE001
+                _audit_ok = False
+            if not _audit_ok:
+                raise OSError(
+                    "audit chain broken during promote; "
+                    "promotion not claimed")
         except (OSError, InterruptedError) as exc:
-            rolled = self.rollback(repair_id)
-            self.audit.record(
-                "promote_failed", repair_id=repair_id,
-                error=_exc_note(exc),
-                rolled_back=rolled)
-            status = "killed" if isinstance(exc, InterruptedError) \
-                else "failed_rolled_back"
+            rolled = self._rollback_locked(
+                repair_id, only=promoted_rels)
+            try:
+                self.audit.record(
+                    "promote_failed", repair_id=repair_id,
+                    error=_exc_note(exc),
+                    rolled_back=rolled)
+            except Exception as audit_exc:  # noqa: BLE001
+                logger.warning(
+                    "promote_failed audit failed (%s)",
+                    type(audit_exc).__name__)
+            status = ("paused" if isinstance(exc, InterruptedError)
+                      and "paused" in str(exc)
+                      else "killed" if isinstance(
+                          exc, InterruptedError)
+                      else "failed_rolled_back")
             return RepairOutcome(
                 status,
                 f"promotion failed ({_exc_note(exc)}); "
                 f"rollback "
                 f"{'succeeded' if rolled else 'INCOMPLETE'}", **base)
         self.audit.record("promoted", repair_id=repair_id,
-                          files=sorted(proposal.files))
+                          files=sorted(proposal.files),
+                          patch_hash=proposal.patch_hash)
+        try:
+            _audit_ok = self.audit.verify() is True
+        except Exception:  # noqa: BLE001
+            _audit_ok = False
+        if not _audit_ok:
+            rolled = self._rollback_locked(
+                repair_id, only=promoted_rels)
+            return RepairOutcome(
+                "failed_rolled_back",
+                "audit chain broken at promotion claim; "
+                f"rollback {'succeeded' if rolled else 'INCOMPLETE'}",
+                **base)
         shutil.rmtree(copy_root, ignore_errors=True)
+        _tests = base.get("tests") or {}
         return RepairOutcome(
             "promoted",
-            "patch passed targeted+golden tests and was promoted; "
+            f"patch passed {_tests.get('passed', 0)} test(s) in "
+            f"{_tests.get('targets', [])} and was promoted; "
             f"rollback snapshot {repair_id} retained", **base)

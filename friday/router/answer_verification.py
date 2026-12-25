@@ -235,7 +235,7 @@ def solve_finance(text: str) -> Optional[Solution]:
         save_pct = parse_number(pct_match.group(1)
                                 or pct_match.group(2))
     expenses: List[Tuple[str, Decimal]] = []
-    for clause in re.split(r"[,;\n.]", text):
+    for clause in re.split(r"[,;\n]|\.(?=\s|$)", text):
         clause_low = clause.lower()
         if re.search(r"\b(income|salary|save|saving|savings|"
                      r"budget|left|buffer|percent)\b", clause_low) \
@@ -499,6 +499,9 @@ def solve_arithmetic(text: str) -> Optional[Solution]:
                       low.strip(" ?"))
     if len(_chain) >= 2 and _tail:
         result = parse_number(_tail.group(1))
+        if result is None or any(
+                parse_number(p) is None for p in _chain):
+            return None
         for pct_s in reversed(_chain):
             result = parse_number(pct_s) * result / Decimal(100)
         rendered = " of ".join(
@@ -509,7 +512,9 @@ def solve_arithmetic(text: str) -> Optional[Solution]:
                         labels={"result": ("result", "equals", "=")})
     _frac = re.search(r"(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)"
                       r"\s+of\s+(" + _NUM + r")", low)
-    if _frac and parse_number(_frac.group(2)):
+    if _frac and parse_number(_frac.group(2)) \
+            and parse_number(_frac.group(1)) is not None \
+            and parse_number(_frac.group(3)) is not None:
         result = (parse_number(_frac.group(1))
                   / parse_number(_frac.group(2))
                   * parse_number(_frac.group(3)))
@@ -532,6 +537,8 @@ def solve_arithmetic(text: str) -> Optional[Solution]:
         return Solution("arithmetic", {"result": result}, ["result"],
                         "Computed: " + rendered,
                         labels={"result": ("result", "equals", "=")})
+    if re.search(r"\b0[xXbBoO][0-9a-fA-F]+|\d[eE][+-]?\d", text):
+        return None  # hex/binary/scientific literals are not decimal
     expr = re.sub(r"(?i)\bminus\b", "-", text)
     expr = re.sub(r"(?i)\bplus\b", "+", expr)
     expr = re.sub(r"(?i)\btimes\b", "*", expr)
@@ -544,7 +551,13 @@ def solve_arithmetic(text: str) -> Optional[Solution]:
     # inner fragment as the whole expression fabricates truth.
     _before = expr[:m.start()].rstrip()
     _after = expr[m.end():].lstrip()
-    if _before.endswith("(") or _after.startswith((")", "^", "**")):
+    if _before.endswith(("(", "^", "%", "!", "*", "/")) \
+            or _after.startswith((")", "^", "**", "%", "!")):
+        return None
+    # A fragment glued to a larger literal (1e3 + 2, 0x10 + 2)
+    # is not the whole expression either.
+    if m.start() > 0 and (expr[m.start() - 1].isalnum()
+                          or expr[m.start() - 1] in "._"):
         return None
     tokens = re.findall(r"-?\d[\d,]*(?:\.\d+)?|[+\-*/x]", m.group(0))
     # A leading '-' belongs to the first number only.

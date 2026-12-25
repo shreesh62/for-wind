@@ -168,7 +168,7 @@ def _clean_wiring_key(key: str) -> str:
         return key
     import hashlib
     return "id-sha256:" + hashlib.sha256(
-        key.encode("utf-8")).hexdigest()[:32]
+        key.encode("utf-8", "surrogatepass")).hexdigest()[:32]
 
 
 def _clean_wiring_value(value: Any) -> Any:
@@ -244,13 +244,27 @@ def capability_registry(profile: Any = None,
         # value is not ready.
         "memory": "memory_ready" not in wiring
         or wiring.get("memory_ready") is True,
-        "schedule": wiring.get("schedule_ready") is True
-        or toggles.get("proactive_scheduled") is True,
-        "voice": wiring.get("voice_ready") is True,
+        # Toggle on alone is not a scheduler: when wiring
+        # reports schedule_ready it decides; only a caller
+        # with no wiring at all falls back to the toggle.
+        "schedule": _toggle_ready("proactive_scheduled") and (
+            wiring.get("schedule_ready") is True
+            if "schedule_ready" in wiring
+            else toggles.get("proactive_scheduled") is True),
+        # Models installed is not listening: voice also needs
+        # the explicit voice_listening opt-in toggle.
+        "voice": wiring.get("voice_ready") is True
+        and _toggle_ready("voice_listening"),
         "models": bool(keyed),
-        "escalation": wiring.get("escalation_lane") is True or
-        wiring.get("escalation_lane") in (
-            "cli", "gui", "background", "sanctioned CLI handoff"),
+        # A lane label is not a lane: when wiring reports
+        # escalation_ready (setting on + a vendor CLI actually
+        # present) it decides over the descriptive label.
+        "escalation": wiring.get("escalation_ready") is True
+        if "escalation_ready" in wiring else (
+            wiring.get("escalation_lane") is True or
+            wiring.get("escalation_lane") in (
+                "cli", "gui", "background",
+                "sanctioned CLI handoff")),
         "self_repair": wiring.get("repair") is True,
         "background": surface_attached,
         "cloud_queue": wiring.get("cloud_configured") is True,
@@ -345,8 +359,15 @@ def _answer(intent, name, user, profile, memory, providers,
                 "your laptop like a human when a task needs it. "
                 f"Right now: {reg['honest_state']}.")
     if intent == "capabilities":
-        lines = [f"I can: {c['can']} (needs: {c['needs']})"
-                 for c in CAPABILITIES]
+        # Ready state is part of the claim: listing every
+        # capability as "I can" while its toggle/surface/model
+        # is absent fabricates readiness.
+        lines = []
+        for c in reg["capabilities"]:
+            state = "ready" if c.get("ready") is True \
+                else "not ready yet"
+            lines.append(
+                f"[{state}] {c['can']} (needs: {c['needs']})")
         return "\n".join(lines)
     if intent == "limits":
         return "\n".join("- " + item for item in LIMITS)

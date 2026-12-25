@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 import unicodedata
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
@@ -173,6 +174,7 @@ class PermissionManager:
         self.policy: SafetyPolicy = policy if isinstance(
             policy, SafetyPolicy) else SafetyPolicy.default()
         self._kernel: Any = None
+        self._attach_lock = threading.Lock()
         self.last_error = ""
 
     def evaluate(self, request: PermissionRequest) -> PermissionVerdict:
@@ -273,6 +275,17 @@ class PermissionManager:
 
     # --- kernel wiring (Ch 52 — kernel-driven; never raises into the tick loop) ---
     def attach(self, kernel: Any) -> bool:
+        # Serialised: two concurrent attaches to different
+        # kernels both passed the unattached check and both
+        # subscribed, double-judging while verdicts emitted to
+        # only the last-stored kernel.
+        lock = getattr(self, "_attach_lock", None)
+        if lock is None:
+            lock = self._attach_lock = threading.Lock()
+        with lock:
+            return self._attach_locked(kernel)
+
+    def _attach_locked(self, kernel: Any) -> bool:
         """Subscribe to ``action.requested`` so every action is judged (Req 1.5).
 
         Returns False (and stays unattached) when the kernel cannot

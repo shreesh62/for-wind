@@ -82,7 +82,9 @@ class WindowsOperator:
             payment: bool = False, elevated_target: bool = False,
             foreground_before: Optional[int] = None,
             foreground_after: Optional[Callable[[], int]] = None,
-            background_only: bool = False
+            background_only: bool = False,
+            cursor_before=None,
+            cursor_after: Optional[Callable] = None
             ) -> WindowsTaskResult:
         if not isinstance(goal, str) or not goal.strip() \
                 or len(goal) > 20000:
@@ -169,6 +171,7 @@ class WindowsOperator:
                 evidence="no callable attempts; nothing run")
         result: LadderResult = walk_ladder(
             wrapped,
+            human_lane=getattr(route, "human_lane", None),
             should_stop=lambda: getattr(
                 self.kill_switch, "tripped", True) is not False)
         result_ok = getattr(result, "ok", None) is True
@@ -197,12 +200,53 @@ class WindowsOperator:
             # Announced and serialised, but the foreground WAS
             # used: report disturbance honestly, never claim zero.
             disturbed = True
-        elif foreground_before is None or foreground_after is None:
-            # No snapshot source: cannot claim zero disturbance.
+        elif foreground_before is None or foreground_after is None \
+                or cursor_before is None or cursor_after is None:
+            # Background proof is cursor AND foreground.  A
+            # present proof that shows movement is a proven
+            # disturbance even if the other proof is missing;
+            # otherwise zero disturbance is unproven.
+            _proven_disturbed = False
+            try:
+                if foreground_before is not None and \
+                        foreground_after is not None:
+                    _fa = foreground_after()
+                    _proven_disturbed = isinstance(_fa, int) \
+                        and not isinstance(_fa, bool) \
+                        and _fa > 0 and isinstance(
+                            foreground_before, int) \
+                        and foreground_before > 0 \
+                        and _fa != foreground_before
+                if not _proven_disturbed and \
+                        cursor_before is not None and \
+                        cursor_after is not None:
+                    def _cur(v):
+                        if not isinstance(v, (list, tuple)) \
+                                or len(v) != 2 or any(
+                                    isinstance(x, bool) or not
+                                    isinstance(x, int)
+                                    or abs(x) > 100000 for x in v):
+                            raise TypeError("cursor unknown")
+                        return (v[0], v[1])
+                    _proven_disturbed = _cur(cursor_after()) \
+                        != _cur(cursor_before)
+            except Exception:  # noqa: BLE001 - unverified below
+                _proven_disturbed = False
+            if _proven_disturbed:
+                return WindowsTaskResult(
+                    goal, False, route=route,
+                    evidence="background lane disturbed "
+                             "foreground/cursor: bug, "
+                             "result rejected",
+                    attempts=result_attempts,
+                    human_lane=result_lane,
+                    foreground_disturbed=True)
+            _missing = ("foreground" if foreground_before is None
+                        or foreground_after is None else "cursor")
             return WindowsTaskResult(
                 goal, False, route=route,
                 evidence="background disturbance unverified: no "
-                "foreground snapshot source attached; result not "
+                f"{_missing} snapshot source attached; result not "
                 "trusted as background-safe",
                 attempts=result_attempts,
                 human_lane=result_lane,
@@ -218,12 +262,22 @@ class WindowsOperator:
                     # 0/negative = no/unknown foreground window:
                     # unknown never reads as undisturbed.
                     raise TypeError("foreground snapshot unknown")
-                disturbed = _after != foreground_before
+                def _cursor(value):
+                    if not isinstance(value, (list, tuple)) \
+                            or len(value) != 2 or any(
+                                isinstance(v, bool) or not
+                                isinstance(v, int)
+                                or abs(v) > 100000 for v in value):
+                        raise TypeError("cursor snapshot unknown")
+                    return (value[0], value[1])
+                disturbed = _after != foreground_before or \
+                    _cursor(cursor_after()) != _cursor(cursor_before)
             except Exception as exc:
                 return WindowsTaskResult(
                     goal, False, route=route,
                     evidence="background disturbance unverified: "
-                    f"foreground snapshot failed ({exc_note(exc)}) "
+                    f"foreground/cursor snapshot failed "
+                    f"({exc_note(exc)}) "
                     "after the task; "
                     "result not trusted as background-safe",
                     attempts=result_attempts,
@@ -235,8 +289,8 @@ class WindowsOperator:
             route=route,
             evidence=(result_evidence if foreground_used
                       or not disturbed else
-                      "background lane disturbed foreground: bug, "
-                      "result rejected"),
+                      "background lane disturbed foreground/cursor: "
+                      "bug, result rejected"),
             attempts=result_attempts,
             human_lane=result_lane,
             foreground_disturbed=disturbed)

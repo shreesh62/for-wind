@@ -17,14 +17,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import math
 
-def _is_finite(value) -> bool:
-    """math.isfinite without OverflowError on huge ints."""
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import is_finite as _is_finite
 
 import os
 import re
@@ -141,6 +135,8 @@ _MAX_DELETE_PER_SWEEP = 1000
 
 def retention_enabled(environ=None) -> bool:
     env = os.environ if environ is None else environ
+    if not hasattr(env, "get"):
+        return True
     value = str(env.get("JARVIS_EVIDENCE_RETENTION", "")
                 ).strip().lower()
     # Unknown values keep retention on (bounded store); only an
@@ -350,6 +346,10 @@ class ScreenshotResult:
     # of the current moment however non-blank it is.
     stale_duplicate: bool = False
     error: str = ""
+    # What was actually captured: "full_screen",
+    # "monitor:<n>", "region:x,y,w,h" or "browser_page".
+    # Evidence must never claim a narrower scope than taken.
+    scope: str = "full_screen"
 
     @property
     def is_real(self) -> bool:
@@ -366,12 +366,43 @@ class ScreenshotResult:
             and isinstance(self.sha256, str) \
             and len(self.sha256) == 64 \
             and all(c in "0123456789abcdef" for c in self.sha256) \
-            and self.stale_duplicate is False
+            and self.stale_duplicate is False \
+            and self.captured_at <= time.time() + 300 \
+            and _valid_scope(self.scope)
+
+
+def _valid_scope(scope) -> bool:
+    if scope in ("full_screen", "browser_page"):
+        return True
+    if not isinstance(scope, str):
+        return False
+    m = re.fullmatch(r"monitor:(\d{1,2})", scope)
+    if m:
+        return 1 <= int(m.group(1)) <= 64
+    m = re.fullmatch(r"region:(-?\d+),(-?\d+),(\d+),(\d+)", scope)
+    if m:
+        return _valid_region(tuple(int(g) for g in m.groups()))
+    return False
+
+
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _is_png_file(path) -> bool:
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(8) == _PNG_MAGIC
+    except OSError:
+        return False
 
 
 def file_sha256(path) -> str:
     """Content hash of a capture file, "" when unreadable."""
     try:
+        import stat as _stat
+        st = os.stat(path)
+        if not _stat.S_ISREG(st.st_mode) or st.st_size > 50_000_000:
+            return ""
         digest = hashlib.sha256()
         with open(path, "rb") as fh:
             for chunk in iter(lambda: fh.read(65536), b""):
@@ -408,32 +439,78 @@ def is_stale_duplicate(digest: str, previous) -> bool:
     return False
 
 
+def _valid_region(region):
+    return isinstance(region, (list, tuple)) and len(region) == 4 \
+        and all(isinstance(v, int) and not isinstance(v, bool)
+                for v in region) \
+        and -100000 <= region[0] <= 100000 \
+        and -100000 <= region[1] <= 100000 \
+        and 1 <= region[2] <= 16384 and 1 <= region[3] <= 16384
+
+
 def capture_screenshot(label: str = "", screen_capture=None,
-                       previous_digests=()) -> ScreenshotResult:
-    """Capture the screen to a timestamped file and return proof.
+                       previous_digests=(), region=None,
+                       monitor: int = 0) -> ScreenshotResult:
+    """Capture a scoped screenshot to a file and return proof.
 
-    Args:
-        label: short label included in the filename (e.g. "after_navigate").
-        screen_capture: optional ScreenCapture instance (for injection/tests).
-
-    Returns:
-        ScreenshotResult with the saved path and byte size (0 if it failed).
+    Scope is explicit: ``region=(x,y,w,h)`` captures only that
+    desktop region, ``monitor=n`` only that monitor; the
+    default is the full virtual screen and is labelled
+    scope="full_screen" so it is never passed off as a
+    window/page capture.  An invalid scope refuses instead
+    of capturing some other area.
     """
     path = None
     label = label[:100] if isinstance(label, str) else ""
+    from friday.secrets_text import contains_secret as _cs
+    if _cs(label):
+        label = "[redacted]"
+    if region is not None and not _valid_region(region):
+        return ScreenshotResult(
+            captured=False, label=label, scope="invalid",
+            error="capture region invalid; nothing captured")
+    if isinstance(monitor, bool) or not isinstance(monitor, int) \
+            or not 0 <= monitor <= 64:
+        return ScreenshotResult(
+            captured=False, label=label, scope="invalid",
+            error="capture monitor invalid; nothing captured")
+    if region is not None and monitor != 0:
+        return ScreenshotResult(
+            captured=False, label=label, scope="invalid",
+            error="region+monitor scope ambiguous; "
+                  "nothing captured")
+    scope = (f"region:{region[0]},{region[1]},"
+             f"{region[2]},{region[3]}" if region is not None
+             else f"monitor:{monitor}" if monitor else
+             "full_screen")
     try:
         if screen_capture is None:
             from friday.perception.screen import ScreenCapture
             screen_capture = ScreenCapture()
 
-        shot = screen_capture.grab()
+        try:
+            shot = screen_capture.grab(
+                monitor=monitor,
+                region=tuple(region) if region else None)
+        except TypeError:
+            # Legacy fake with grab() only: a scoped request
+            # must not silently become a full-screen grab.
+            if region is not None or monitor:
+                return ScreenshotResult(
+                    captured=False, label=label, scope=scope,
+                    error="capture backend cannot scope; "
+                          "nothing captured")
+            shot = screen_capture.grab()
         if shot is None:
             return ScreenshotResult(
-                captured=False, label=label,
+                captured=False, label=label, scope=scope,
                 error=str(getattr(screen_capture, "last_error", "")
                           or "screen capture returned no frame")[:300])
 
-        safe_label = "".join(c for c in label if c.isalnum() or c in ("_", "-"))[:40]
+        from friday.secrets_text import contains_secret
+        safe_label = "".join(
+            c for c in label if c.isalnum() or c in ("_", "-")
+        )[:40] if not contains_secret(label) else "page" if not contains_secret(label) else "screen"
         # Unguessable name: timestamp-only names let another
         # local process predict/plant the next evidence file.
         fname = (f"{int(time.time()*1000)}_{secrets.token_hex(8)}_"
@@ -459,13 +536,20 @@ def capture_screenshot(label: str = "", screen_capture=None,
         if size > 50_000_000:
             path.unlink(missing_ok=True)
             return ScreenshotResult(
-                captured=False, label=label,
+                captured=False, label=label, scope=scope,
                 error="capture exceeded evidence size cap")
         if size == 0:
             path.unlink(missing_ok=True)
             return ScreenshotResult(
-                captured=False, label=label,
+                captured=False, label=label, scope=scope,
                 error="capture produced an empty file")
+        if not _is_png_file(path):
+            # Bytes that are not a PNG are not screenshot
+            # evidence, however the backend labelled them.
+            path.unlink(missing_ok=True)
+            return ScreenshotResult(
+                captured=False, label=label, scope=scope,
+                error="capture is not a PNG image")
         digest = file_sha256(path)
         result = ScreenshotResult(
             path=str(path), size=size, captured=size > 0,
@@ -476,6 +560,7 @@ def capture_screenshot(label: str = "", screen_capture=None,
             error=chmod_error or (
                 "" if digest else
                 "capture hash unreadable; unverified"),
+            scope=scope,
         )
         _run_retention_quietly(protect=path)
         return result
@@ -489,8 +574,94 @@ def capture_screenshot(label: str = "", screen_capture=None,
                     "partial screenshot may remain at %s",
                     type(unlink_exc).__name__, path)
         return ScreenshotResult(
-            captured=False, label=label,
+            captured=False, label=label, scope=scope,
             error=f"capture failed: {type(exc).__name__}")
+
+
+def capture_browser_screenshot(browser, label: str = "",
+                               previous_digests=()
+                               ) -> ScreenshotResult:
+    """Page-scoped screenshot evidence from a browser controller.
+
+    Uses the controller's own page capture (viewport only),
+    never a full-desktop grab: other windows/apps on screen
+    are not evidence for this page and must not leak into it.
+    No usable browser capture is an honest failure, not a
+    silent full-screen substitute.
+    """
+    label = label[:100] if isinstance(label, str) else ""
+    from friday.secrets_text import contains_secret as _cs
+    if _cs(label):
+        label = "[redacted]"
+    if browser is None or getattr(browser, "available", False) \
+            is not True or not callable(
+                getattr(browser, "screenshot_image", None)):
+        return ScreenshotResult(
+            captured=False, label=label, scope="browser_page",
+            error="browser page capture unavailable; "
+                  "no full-screen substitute taken")
+    try:
+        shot = browser.screenshot_image()
+    except Exception as exc:  # noqa: BLE001
+        return ScreenshotResult(
+            captured=False, label=label, scope="browser_page",
+            error=f"browser page capture failed: "
+                  f"{type(exc).__name__}")
+    image = getattr(shot, "image", None)
+    save = getattr(image, "save", None) or getattr(
+        shot, "save", None)
+    if shot is None or not callable(save):
+        return ScreenshotResult(
+            captured=False, label=label, scope="browser_page",
+            error="browser page capture returned no image")
+    path = None
+    try:
+        from friday.secrets_text import contains_secret
+        safe_label = "".join(
+            c for c in label if c.isalnum() or c in ("_", "-")
+        )[:40] if not contains_secret(label) else "page"
+        fname = (f"{int(time.time()*1000)}_"
+                 f"{secrets.token_hex(8)}_"
+                 f"{safe_label or 'page'}.png")
+        claimed = _evidence_dir() / fname
+        fd = os.open(claimed, os.O_WRONLY | os.O_CREAT
+                     | os.O_EXCL, 0o600)
+        os.close(fd)
+        path = claimed
+        save(str(path))
+        chmod_error = ""
+        try:
+            os.chmod(path, 0o600)
+        except OSError as exc:
+            chmod_error = f"chmod failed: {type(exc).__name__}"
+        size = path.stat().st_size if path.exists() else 0
+        if size == 0 or size > 50_000_000 or not _is_png_file(path):
+            path.unlink(missing_ok=True)
+            return ScreenshotResult(
+                captured=False, label=label, scope="browser_page",
+                error="browser page capture empty/oversized")
+        digest = file_sha256(path)
+        result = ScreenshotResult(
+            path=str(path), size=size, captured=True,
+            label=label, sha256=digest,
+            captured_at=time.time(),
+            stale_duplicate=is_stale_duplicate(
+                digest, previous_digests),
+            error=chmod_error or ("" if digest else
+            "capture hash unreadable; unverified"),
+            scope="browser_page")
+        _run_retention_quietly(protect=path)
+        return result
+    except Exception as exc:  # noqa: BLE001
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return ScreenshotResult(
+            captured=False, label=label, scope="browser_page",
+            error=f"browser page capture failed: "
+                  f"{type(exc).__name__}")
 
 
 def is_blocked_page(page_text: str, url: str = "", title: str = "") -> bool:
@@ -540,6 +711,13 @@ def blocked_reason(page_text: str, url: str = "", title: str = "") -> str:
         # Malformed URL is not a clean page.
         return "malformed URL; treating as blocked"
     for seg in segments:
-        if seg in _BLOCK_URL_SEGMENTS:
-            return f"verification/captcha wall detected ('/{seg}')"
+        # Encoded separators, matrix params, page extensions
+        # and trailing dots still name the same wall segment:
+        # /foo%2fcaptcha, /captcha;jsessionid, /verify.html.
+        for part in re.split(r"[/\\]", seg):
+            part = part.split(";", 1)[0].rstrip(".")
+            part = re.sub(r"\.(?:html?|php|aspx?|jsp)$", "", part)
+            if part in _BLOCK_URL_SEGMENTS:
+                return ("verification/captcha wall detected "
+                        f"('/{part}')")
     return ""

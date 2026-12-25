@@ -32,7 +32,7 @@ KNOWN_FOLDERS = ("Desktop", "Documents", "Downloads", "Pictures",
 
 def known_folder(name: str, *, home: Optional[Path] = None) -> Path:
     if not isinstance(name, str) or name not in KNOWN_FOLDERS:
-        shown = name[:40] if isinstance(name, str) \
+        shown = _redact(name[:200])[:40] if isinstance(name, str) \
             else type(name).__name__
         raise KeyError(f"unknown known folder: {shown!r}")
     if home is not None and (not isinstance(home, (str, Path))
@@ -195,7 +195,10 @@ class FileOperator:
                         AttributeError):
                     # One corrupt line must not crash construction
                     # or lose the rest of the undo history.
-                    self.quarantined_journal_lines.append(line[:4096])
+                    # Quarantined lines are re-persisted:
+                    # never carry a secret in them raw.
+                    self.quarantined_journal_lines.append(
+                        _redact(line[:4096])[:4096])
                     del self.quarantined_journal_lines[:-100]
                     continue
                 self.journal.append(entry)
@@ -250,6 +253,24 @@ class FileOperator:
                 "destination is a symlink; refusing to write "
                 "through it on overwrite")
         if (destination.exists() or destination.is_symlink()) \
+                and overwrite is True:
+            # Overwrite is same-kind only: move/copy of a
+            # file onto a directory lands INSIDE it (or
+            # merges trees), then hash verification fails
+            # after the source is already gone/merged.
+            src_dir = source.is_dir() and not source.is_symlink()
+            dst_dir = destination.is_dir() \
+                and not destination.is_symlink()
+            if src_dir != dst_dir:
+                raise SurfaceUnavailable(
+                    "destination kind differs from source; "
+                    "refusing overwrite")
+            if src_dir and dst_dir and any(
+                    destination.iterdir()):
+                raise SurfaceUnavailable(
+                    "destination directory is not empty; "
+                    "refusing to merge trees on overwrite")
+        if (destination.exists() or destination.is_symlink()) \
                 and overwrite is not True:
             raise SurfaceUnavailable(
                 f"destination already exists: {destination}; "
@@ -283,12 +304,49 @@ class FileOperator:
                         "explicitly")
         fp = tree_fingerprint(source)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if source.is_dir() and not source.is_symlink():
+        if overwrite is not True:
+            # Exclusive creation (files25): a destination
+            # appearing after _check_destination is preserved,
+            # not overwritten by copy2/copytree, and a partial
+            # copy cleans up only what it created.
+            from friday.human.file_mutation import (
+                FileMutationError, _cleanup_created,
+                _copy_file_exclusive, _identity)
+            try:
+                if source.is_dir() and not source.is_symlink():
+                    try:
+                        destination.mkdir()
+                    except FileExistsError as exc:
+                        raise SurfaceUnavailable(
+                            "destination appeared during copy; "
+                            "refusing to overwrite it") from exc
+                    created = _identity(destination)
+                    try:
+                        shutil.copytree(
+                            source, destination,
+                            dirs_exist_ok=True)
+                    except (OSError, shutil.Error) as exc:
+                        _cleanup_created(destination, created)
+                        raise SurfaceUnavailable(
+                            "folder copy failed; partial "
+                            "destination removed") from exc
+                else:
+                    _copy_file_exclusive(source, destination, fp)
+            except FileMutationError as exc:
+                # exc_note, not str(exc): typed + redacted +
+                # never empty (strexc13 sole-diagnostic rule).
+                raise SurfaceUnavailable(exc_note(exc)) from exc
+        elif source.is_dir() and not source.is_symlink():
             shutil.copytree(source, destination,
-                            dirs_exist_ok=overwrite is True)
+                            dirs_exist_ok=True)
         else:
             shutil.copy2(source, destination)
         if tree_fingerprint(destination) != fp:
+            if overwrite is not True:
+                from friday.human.file_mutation import (
+                    _cleanup_created, _identity)
+                _cleanup_created(
+                    destination, _identity(destination))
             raise SurfaceUnavailable(
                 "copy hash mismatch; destination does not match "
                 "source, not done")
@@ -302,7 +360,52 @@ class FileOperator:
         self._check_destination(source, destination, overwrite)
         fp = tree_fingerprint(source)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(source), str(destination))
+        if overwrite is not True:
+            # Never replace a destination that appeared after
+            # the check (files25); cross-device falls back to
+            # exclusive copy + verify + source removal.
+            import errno as _errno
+            from friday.human.file_mutation import (
+                FileMutationError, _cleanup_created,
+                _copy_file_exclusive, _identity,
+                _rename_noreplace)
+            try:
+                _rename_noreplace(source, destination)
+            except FileExistsError as exc:
+                raise SurfaceUnavailable(
+                    "destination appeared during move; "
+                    "refusing to overwrite it") from exc
+            except OSError as exc:
+                if exc.errno != _errno.EXDEV:
+                    raise SurfaceUnavailable(
+                        f"move failed: {exc_note(exc)}") from exc
+                try:
+                    if source.is_dir() and \
+                            not source.is_symlink():
+                        destination.mkdir()
+                        created = _identity(destination)
+                        try:
+                            shutil.copytree(
+                                source, destination,
+                                dirs_exist_ok=True)
+                        except (OSError, shutil.Error):
+                            _cleanup_created(destination, created)
+                            raise
+                        if tree_fingerprint(destination) != fp:
+                            _cleanup_created(destination, created)
+                            raise SurfaceUnavailable(
+                                "cross-device move destination "
+                                "differs; source kept")
+                        shutil.rmtree(source)
+                    else:
+                        _copy_file_exclusive(
+                            source, destination, fp)
+                        source.unlink()
+                except FileMutationError as exc2:
+                    raise SurfaceUnavailable(
+                        exc_note(exc2)) from exc2
+        else:
+            shutil.move(str(source), str(destination))
         if source.exists() or source.is_symlink() \
                 or tree_fingerprint(destination) != fp:
             raise SurfaceUnavailable(
@@ -577,17 +680,53 @@ def launch(target: str, *, runner=None,
 SETTINGS_PAGES: Dict[str, str] = {
     "wifi": "ms-settings:network-wifi",
     "bluetooth": "ms-settings:bluetooth",
+    "airplane": "ms-settings:network-airplanemode",
+    "colors": "ms-settings:personalization-colors",
     "display": "ms-settings:display",
     "sound": "ms-settings:sound",
     "apps": "ms-settings:appsfeatures",
     "privacy": "ms-settings:privacy",
     "update": "ms-settings:windowsupdate",
+    "notifications": "ms-settings:notifications",
+    "network": "ms-settings:network",
+    "hotspot": "ms-settings:network-mobilehotspot",
+    "camera": "ms-settings:privacy-webcam",
+    "microphone": "ms-settings:privacy-microphone",
+    "location": "ms-settings:privacy-location",
+    "defaultapps": "ms-settings:defaultapps",
+    "startup": "ms-settings:startupapps",
+    "power": "ms-settings:powersleep",
+    "accessibility": "ms-settings:easeofaccess",
+    "language": "ms-settings:regionlanguage",
+    "dateandtime": "ms-settings:dateandtime",
+    "accounts": "ms-settings:emailandaccounts",
+    "storage": "ms-settings:storagesense",
+    "battery": "ms-settings:batterysaver",
+    "mouse": "ms-settings:mousetouchpad",
+    "keyboard": "ms-settings:typing",
+    "printers": "ms-settings:printers",
+    "fonts": "ms-settings:fonts",
+    "personalization": "ms-settings:personalization",
+    "gaming": "ms-settings:gaming-gamebar",
+    "about": "ms-settings:about",
+    "clipboard": "ms-settings:clipboard",
+    # Round3 exact pages (crazy136).
+    "signinoptions": "ms-settings:signinoptions",
+    "lockscreen": "ms-settings:personalization-lock",
+    "themes": "ms-settings:themes",
+    "taskbar": "ms-settings:taskbar",
+    "start": "ms-settings:personalization-start",
+    "search": "ms-settings:search",
+    "backup": "ms-settings:backup",
+    "recovery": "ms-settings:recovery",
+    "activation": "ms-settings:activation",
+    "troubleshoot": "ms-settings:troubleshoot",
 }
 
 
 def settings_uri(page: str) -> str:
     if not isinstance(page, str) or page not in SETTINGS_PAGES:
-        shown = page[:40] if isinstance(page, str) \
+        shown = _redact(page[:200])[:40] if isinstance(page, str) \
             else type(page).__name__
         raise KeyError(f"unknown settings page: {shown!r}")
     return SETTINGS_PAGES[page]

@@ -6,11 +6,20 @@ escalation ledger and cloud payloads share the same policy.
 """
 from __future__ import annotations
 
+import hashlib
 import re
+import threading
 from typing import Any
 
 # label + value forms: password is X, otp: 123456, api key = ...
 _LABEL = (r"(?:passwords?|passwds?|pwd|passcode|pin|otp|one[- ]time code|पासवर्ड|"
+          # Translated labels (crazy129): Hindi/Marathi OTP and
+          # secret/verification-code names carry the same value
+          # as their English forms; a Devanagari label must not
+          # be a redaction bypass in logs/spoken/memory.
+          r"ओटीपी|गुप्त\s*कोड|गुप्तशब्द|सत्यापन\s*कोड|"
+          r"पडताळणी\s*कोड|सुरक्षा\s*कोड|रिकवरी\s*कोड|"
+          r"बैकअप\s*कोड|"
           # "secret key <value>": the label is the
           # two-word noun; matching bare "secret" masked the
           # word "key" and left the value visible in redact().
@@ -53,7 +62,8 @@ _LABEL = (r"(?:passwords?|passwds?|pwd|passcode|pin|otp|one[- ]time code|पा�
           # carry a value exactly like "api key: ...".  Benign
           # following words (token count/limit, session expired,
           # cookie policy) are filtered by _BENIGN_VALUES.
-          r"tokens?|sessions?(?:[ _-]?id)?|cookies?|credentials?)")
+          r"tokens?|session[ _-]?cookies?|sessions?(?:[ _-]?id)?|"
+          r"cookies?|credentials?)")
 # The label must start a word of its own: a label buried in a
 # longer identifier ("mytoken: ...") is part of that name.
 _SECRET_VALUE = re.compile(
@@ -144,6 +154,9 @@ _BENIGN_VALUES = {
     # "password wala option kahan hai", "password option
     # kholo" ask about the setting, they disclose nothing.
     "option", "options", "button", "tab", "link", "menu",
+    # "password guide padho" / "recovery code guide" name a
+    # document about the label, not a disclosed value.
+    "guide", "tutorial", "help", "manual", "documentation",
     # "passwords list dikhao" names a list to show, not a value.
     "list", "lists", "dikhao", "show",
     "icon", "section", "setting", "toggle", "checkbox",
@@ -159,13 +172,14 @@ _BENIGN_VALUES = {
     # "2fa enabled", "totp disabled", "mfa on/off" state
     # whether the factor exists, not its value.
     "enabled", "disabled", "on", "off", "active",
-    "inactive", "configured"}
+    "inactive"}
 # Bare credential shapes regardless of label.
 _BARE = [
-    re.compile(r"\b(?:sk|nvapi|gh[pousr]|github_pat|xox[baprs]|glpat|dop_v1|pypi|npm|hf|whsec|rk_live|sk_live|xai|pplx|r8)[-_][A-Za-z0-9_\-]{8,}\b"),
+    re.compile(r"\b(?:sk|nvapi|gh[pousr]|github_pat|xox[baprs]|glpat|dop_v1|pypi|npm|hf|whsec|rk_live|sk_live|xai|pplx|r8|gsk)[-_][A-Za-z0-9_\-]{8,}\b"),
     re.compile(r"\bSG\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b"),
     re.compile(r"\bya29\.[A-Za-z0-9_\-]{8,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bdapi[0-9a-fA-F]{32}\b"),  # Databricks PAT
     re.compile(r"\bAIza[A-Za-z0-9_\-]{20,}\b"),
     # JWT: three base64url segments, header starts eyJ.
     re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}"
@@ -222,6 +236,89 @@ _BARE = [
 ]
 _PEM_BLOCK = next(p for p in _BARE if "PRIVATE KEY" in p.pattern
                   and ".*?" in p.pattern)
+# Literal prefilter gates (speed28): every lane below
+# requires a label/shape literal, so absence of all of a
+# lane's literals is exactly "this lane cannot match" and
+# its regex never scans the text.  Presence only ever
+# falls through to the unchanged pattern -- a gate can
+# skip work, never a verdict.  Long clean text otherwise
+# paid ~7ms per contains_secret/redact across ~35 scans.
+# crazy104: one compiled alternation scan per gate tuple
+# instead of a Python `in` per literal (~120 checks per
+# short label across the lanes).  any(lit in low) is
+# exactly a search for the escaped alternation; presence
+# still only falls through to the unchanged lane.
+_GATE_RES: dict = {}
+
+
+def _gate_re(literals):
+    pattern = _GATE_RES.get(literals)
+    if pattern is None:
+        pattern = re.compile(
+            "|".join(re.escape(lit) for lit in literals))
+        if len(_GATE_RES) < 64:
+            _GATE_RES[literals] = pattern
+    return pattern
+
+
+def _any_literal(low: str, literals) -> bool:
+    if not literals:
+        return False
+    return _gate_re(literals).search(low) is not None
+
+
+# One gate tuple per _BARE pattern, same order; a missing
+# entry (pattern added without a gate) fails open.
+_BARE_GATES = (
+    ("sk-", "sk_", "nvapi", "ghp-", "ghp_", "gho-", "gho_",
+     "ghu-", "ghu_", "ghs-", "ghs_", "ghr-", "ghr_",
+     "github_pat", "xox", "glpat", "dop_v1", "pypi", "npm",
+     "hf-", "hf_", "whsec", "rk_live", "sk_live", "xai",
+     "pplx", "r8-", "r8_", "gsk"),
+    ("sg.",), ("ya29.",), ("akia",), ("dapi",), ("aiza",),
+    ("eyj",), ("://",), ("-----begin",), ("-----begin",),
+    ("bearer",), ("basic",), ("=",), ("authorization:",),
+    ("accountkey", "sharedaccess", "sslpassword", "sslkey",
+     "accesskey", "privatekey", "clientsecret",
+     "connectionstring"),
+    ("secret_key_base", "secret-key-base", "secretkeybase",
+     "pgpassword", "mysql_pwd", "mysql-pwd", "mysqlpwd"),
+    ("curl",), ("sshpass",), ("connect.sid=",), ("cookie",),
+    ("<digit>",),
+)
+
+
+def _bare_gate_open(gate, low) -> bool:
+    # low is None for non-ASCII text (literal gates are
+    # ASCII-only; IGNORECASE folds like long-s must not
+    # close a gate): fail open, scan every pattern.
+    if gate is None or low is None:
+        return True
+    if "<digit>" in gate:
+        if not low.isascii() or _DIGIT_RE.search(low):
+            return True
+        gate = tuple(lit for lit in gate if lit != "<digit>")
+        if not gate:
+            return False
+    return _gate_re(gate).search(low) is not None
+
+
+_DIGIT_RE = re.compile(r"[0-9]")
+# Every _LABEL alternative contains one of these.
+_LABEL_GATE = (
+    "pass", "pwd", "pin", "otp", "one-time", "one time",
+    "\u092a\u093e\u0938\u0935\u0930\u094d\u0921",
+    "secret", "security", "api", "access", "auth",
+    "bearer", "private", "seed", "mnemonic", "recovery",
+    "code", "totp", "2fa", "mfa", "card", "peeche",
+    "pichhe", "back", "atm", "backup", "cvv", "cvc",
+    "token", "session", "cookie", "credential",
+    "ओटीपी", "गुप्त", "सत्यापन", "पडताळणी", "सुरक्षा",
+    "रिकवरी", "बैकअप")
+_PHRASE_GATE = ("seed", "mnemonic", "recovery", "pass",
+                "secret", "security", "backup")
+_SPACED_GATE = ("otp", "pin", "cvv", "cvc", "passcode",
+                "one-time", "one time", "code")
 _LABEL_ONLY = re.compile(
     r"(?<![A-Za-z0-9])" + _LABEL + r"(?![A-Za-z0-9])",
     re.IGNORECASE)
@@ -391,6 +488,10 @@ _REVERSE_POSSESSIVE = {
 
 
 def _reverse_spans(text: str):
+    if not _any_literal(text.lower(), (
+            "key", "password", "passwd", "passcode",
+            "passphrase", "otp", "pin", "token", "secret")):
+        return []
     spans = []
     for m in _REVERSE_SECRET.finditer(text):
         val = m.group("val").strip(".,;")
@@ -444,11 +545,13 @@ def _reverse_spans(text: str):
 
 def _key_label_spans(text: str):
     spans = []
-    for bare, pattern in ((False, _KEY_LABEL_VALUE),
-                          (True, _KEY_LABEL_BARE)):
-        for m in pattern.finditer(text):
-            if _key_value_is_secret(m, bare=bare):
-                spans.append((m.start("val"), m.end("val")))
+    if "key" in text.lower():
+        for bare, pattern in ((False, _KEY_LABEL_VALUE),
+                              (True, _KEY_LABEL_BARE)):
+            for m in pattern.finditer(text):
+                if _key_value_is_secret(m, bare=bare):
+                    spans.append((m.start("val"),
+                                  m.end("val")))
     spans.extend(_reverse_spans(text))
     return spans
 # Labels whose value is a numeric code by definition: glued
@@ -478,7 +581,7 @@ def _match_is_benign(m: re.Match) -> bool:
     sep, val = m.group("sep"), m.group("val")
     # "password length: 12": the value token carries the
     # colon that belongs to the metadata noun after it.
-    clean = val.lower().strip(",.;:")
+    clean = val.lower().strip(",.;:)]}>")
     if m.start("val") == m.end("label"):
         # Label and value glued into one word ("label123",
         # "secretary", "cookie123", "session2026") name a
@@ -655,6 +758,9 @@ def _match_is_benign(m: re.Match) -> bool:
 _PHRASE_SECRET = re.compile(
     r"(?<![A-Za-z0-9])(?P<label>seed phrase|mnemonic(?: phrase)?|"
     r"recovery phrase|passphrase|pass[ _-]?phrase|"
+    # Recovery/backup codes are multi-group values too:
+    # "recovery codes are ABCD EFGH" masked only ABCD.
+    r"(?:recovery|backup) codes?|"
     r"(?:secret|security)[ _-]?answer)"
     r"\s*(?:is|hai|are|है|हैं|:|=|-)?\s*['\"]?"
     r"(?P<val>[^\s'\".,;!?]{3,}(?:\s+[^\s'\".,;!?]+)*)",
@@ -663,6 +769,8 @@ _PHRASE_BENIGN = {
     "policy", "field", "fields", "manager", "reset", "page",
     "screen", "box", "input", "required", "forgot", "change",
     "settings", "status", "expired", "invalid", "the", "a",
+    "important", "missing", "needed", "saved",
+    "guide", "tutorial", "help", "manual", "documentation",
     "my", "your", "is", "hai", "है", "हैं"}
 
 
@@ -720,6 +828,14 @@ _GLUED_BENIGN_SUFFIX = (
 
 
 def _glued_password_match(text: str):
+    # Literal gate (speed round): the pattern requires a
+    # password/passwd/passphrase label, but its optional
+    # possessive prefix backtracks quadratically over a long
+    # unspaced token when no label exists (~0.6s on 5k chars).
+    low = text.lower()
+    if "password" not in low and "passwd" not in low \
+            and "passphrase" not in low:
+        return None
     for m in _GLUED_PASSWORD.finditer(text):
         val = m.group("val").lower()
         if val in _GLUED_BENIGN_SUFFIX or val.startswith(
@@ -757,7 +873,12 @@ _OTHER_CODE_LABEL = (
     r"atm\s+pin|pin|otp|passcode|one[- ]time "
     r"(?:code|password)|(?:auth|authentication|"
     r"verification|login|sign[- ]?in|access|2fa|"
-    r"two[- ]?factor|recovery|secret)[ _-]?code")
+    r"two[- ]?factor|recovery|secret)[ _-]?code|"
+    # Bare "code <6 digits>" is an OTP shape (crazy129:
+    # zero-width-split "code 482<zwsp>910" normalised to it);
+    # the 6-digit floor + postal guard in the span scanner
+    # keep years and pin codes ordinary.
+    r"code")
 _DIGIT_WORD = (
     r"zero|one|two|three|four|five|six|seven|eight|nine|"
     r"shunya|sifar|ek|do|teen|tin|chaar|char|paanch|panch|"
@@ -797,6 +918,13 @@ _CARD_LABEL_RE = re.compile(
 
 def _labelled_code_spans(text: str):
     """(value_start, value_end) for each labelled code."""
+    if not _any_literal(text.lower(), (
+            "cvv", "cvc", "card", "security", "peeche",
+            "pichhe", "back", "atm", "pin", "otp",
+            "passcode", "one-time", "one time", "auth",
+            "verification", "login", "sign", "access",
+            "2fa", "factor", "recovery", "secret", "code")):
+        return []
     spans = []
     for m in _LABELLED_CODE.finditer(text):
         label = m.group("label").lower()
@@ -809,6 +937,11 @@ def _labelled_code_spans(text: str):
         count = len(val) if val.isdigit() \
             else len(words) + len(digits)
         minimum = 3 if _CARD_LABEL_RE.match(label) else 4
+        if label == "code":
+            minimum = 6
+            before = text[:m.start("label")].rstrip().lower()
+            if before.endswith(("pin", "postal", "zip", "area")):
+                continue  # postal/area code, not a credential
         if count < minimum:
             continue
         between = text[m.end("label"):m.start("val")].lower()
@@ -860,6 +993,9 @@ _FORWARD_STATE = {
 
 
 def _forward_frame_spans(text: str):
+    if not _any_literal(text.lower(), (
+            "pass", "secret", "security")):
+        return []
     spans = []
     for m in _STATE_PHRASE.finditer(text):
         rest = [w.lower().strip(",.;")
@@ -905,6 +1041,10 @@ _NEAR_CRED = re.compile(
 
 
 def _near_cred_spans(text: str):
+    if not _any_literal(text.lower(), (
+            "password", "passwd", "passcode", "otp", "pin",
+            "token", "secret", "cvv", "cvc")):
+        return []
     return [(m.start("val"), m.end("val"))
             for m in _NEAR_CRED.finditer(text)]
 
@@ -920,6 +1060,8 @@ _QUOTED_LABEL_VALUE = re.compile(
 
 
 def _quoted_label_spans(text: str):
+    if "'" not in text and '"' not in text:
+        return []
     spans = []
     for m in _QUOTED_LABEL_VALUE.finditer(text):
         first = m.group("val").split()[0].lower().strip(",.;")
@@ -956,6 +1098,11 @@ _GLUED_METADATA_SEGMENTS = {
 
 
 def _glued_label_value_spans(text: str):
+    if not _any_literal(text.lower(), (
+            "password", "passwd", "secret", "token", "otp",
+            "pin", "cvv", "cvc", "api", "access", "auth",
+            "private", "session")):
+        return []
     spans = []
     for m in _GLUED_LABEL_VALUE.finditer(text):
         segments = [seg for seg in re.split(
@@ -999,19 +1146,30 @@ _ASSIGN_LABELS = (
 _ASSIGN_TAILS = {
     "", "value", "hash", "key", "code", "id", "header", "s",
     "data", "text", "string", "material"}
+# Precompiled (crazy104): _compound_secret_key/_is_secret_key
+# run per dict key on payload scans; literal re.* calls
+# thrashed the re cache beside the parser's pattern set.
+_CAMEL_LOWER_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_CAMEL_UPPER_RE = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])")
+_SEGMENT_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_CODE_SEGMENT_RE = re.compile(r"(?:pin|otp|cvv|cvc|sid|totp)\d*")
+_KEY_CLEAN_RE = re.compile(r"[^a-z0-9_]")
+_UNDERSCORE_RUN_RE = re.compile(r"_+")
+_STEM_DIGITS_RE = re.compile(r"_?\d+$")
 
 
 def _compound_secret_key(key: str) -> bool:
-    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key)
-    spaced = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", spaced)
-    segments = [seg for seg in re.split(
-        r"[^a-z0-9]+", spaced.lower()) if seg]
+    key = fold_key_name(key) if isinstance(key, str) else ""
+    spaced = _CAMEL_LOWER_RE.sub("_", key)
+    spaced = _CAMEL_UPPER_RE.sub("_", spaced)
+    segments = [seg for seg in _SEGMENT_SPLIT_RE.split(
+        spaced.lower()) if seg]
     if not segments:
         return False
     if len(segments) > 1 and segments[-1] in _ASSIGN_METADATA:
         return False
-    if any(re.fullmatch(r"(?:pin|otp|cvv|cvc|sid|totp)\d*",
-                        seg) for seg in segments):
+    if any(_CODE_SEGMENT_RE.fullmatch(seg)
+           for seg in segments):
         return True
     compact = "".join(segments)
     if compact in ("auth", "bearer", "jwt", "signature", "sig"):
@@ -1027,6 +1185,8 @@ def _compound_secret_key(key: str) -> bool:
 
 
 def _assignment_spans(text: str):
+    if ":" not in text and "=" not in text:
+        return []
     spans = []
     for m in _ASSIGN_VALUE.finditer(text):
         key = m.group("key")
@@ -1100,6 +1260,15 @@ def _assignment_spans(text: str):
 _UNICODE_SUSPECT_RE = re.compile(
     r"[\u00ad\u200b-\u200f\u2060\ufeff\uff01-\uff5e"
     r"\u0370-\u03ff\u0400-\u04ff]")
+_DIGIT_OR_AT_RE = re.compile(r"[0-9@]")
+
+
+def _unicode_suspect(s: str) -> bool:
+    # Every suspect range is non-ASCII (speed28): the C
+    # isascii scan rejects ordinary text without running
+    # the range-class regex over every character.
+    return not s.isascii() and bool(
+        _UNICODE_SUSPECT_RE.search(s))
 _CONFUSABLES = {
     0x0430: "a", 0x0435: "e", 0x043E: "o", 0x0440: "p",
     0x0441: "c", 0x0445: "x", 0x0443: "y", 0x0456: "i",
@@ -1127,27 +1296,299 @@ def _normalised_for_scan(text: str) -> str:
             _CONFUSABLES)
 
 
-def _contains_secret_raw(text: Any) -> bool:
+def fold_key_name(key: Any) -> str:
+    """Secret-key name judged as it renders: fullwidth,
+    zero-width and Cyrillic/Greek homoglyph spellings of
+    "password" are the same credential name in every lane
+    (redact_obj, audit, logs, escalation, deliberation).
+    Non-str keys fold to ""."""
+    if not isinstance(key, str):
+        return ""
+    return _normalised_for_scan(key.strip())
+
+
+# Exfil-lane shapes (crazy49): the same secret leaving through a
+# filename, a URL query, or a log line under an encoding or a
+# spelling the label lanes do not own -- letter-spaced labels,
+# value-before-label filenames, "your code is N", a bare "pass:"
+# assignment, and base64 blobs whose decoded form is a secret.
+# Letter-spaced means at least one space between letters; the
+# plain spelling is owned by the label lanes, and requiring a
+# space keeps this lane from re-judging ordinary prose.
+_SPACED_LABEL_REAL = re.compile(
+    r"(?i)(?<![A-Za-z])(?:p a s s w o r d|o t p|p i n|"
+    r"t o k e n|a p i k e y|s e c r e t)"
+    r"\s*(?:is|hai|:|=|-)\s*(?P<val>[^\s'\"]{3,})")
+_PASS_ASSIGN = re.compile(
+    r"(?i)(?<![A-Za-z0-9])pass\s*[:=]\s*"
+    r"(?P<val>(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])"
+    r"[A-Za-z0-9!@#$%^&*._-]{6,})")
+_VALUE_BEFORE_LABEL = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?P<val>[A-Za-z0-9]{4,})"
+    r"[-_](?:password|passwd|passcode|otp|pin|cvv|cvc|"
+    r"secret|token)(?=[-_.]|$|\s)")
+_YOUR_CODE = re.compile(
+    r"(?i)\b(?:your|my|the|mera|meri|tumhara|aapka|authenticator|"
+    r"google authenticator)\s+code\s*(?:is|hai|:|=|-)?\s*"
+    r"(?P<val>\d{4,8})(?!\d)")
+# crazy80 shapes: leet/split labels, split values, letter-spaced
+# values, dotted codes. A value split across a space is still
+# one secret leaving; redacting only the first chunk leaks rest.
+_LEET_LABEL = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:passw0rd|p@ssword|pass\s+word|"
+    r"passw[o0]rd|api\s+key|secret\s+key)"
+    r"\s*(?:is|hai|:|=|-)\s*(?P<val>[^\s'\"]{3,})")
+_SPLIT_VALUE = re.compile(
+    r"(?i)\b(?:password|passwd|api[_-]?key|token|secret|"
+    r"passcode)\s*(?:is|hai|:|=)\s*"
+    r"(?P<val>[A-Za-z0-9][A-Za-z0-9._-]{1,})"
+    r"[ \t]+(?P<cont>[A-Za-z0-9][A-Za-z0-9._-]{3,})")
+_SPACED_VALUE = re.compile(
+    r"(?i)(?<![A-Za-z])(?:p a s s w o r d|o t p|t o k e n|"
+    # Plain label, letter-spaced value: "password is
+    # h u n t e r ..." states the value one letter at a time.
+    r"s e c r e t|password|passwd|token|secret|api\s+key)"
+    r"\s*(?:is|hai|:|=|-)\s*"
+    r"(?P<val>(?:[A-Za-z0-9] ){3,}[A-Za-z0-9])")
+_DOTTED_CODE = re.compile(
+    r"(?i)\b(?:code|otp|pin)\s*(?:is|hai|:|=)?\s*"
+    r"(?P<val>\d{3}\.\d{3})(?!\d)")
+# Suffix-labelled code: the value comes first ("482910 is
+# your verification code", "482910 your otp hai") -- the
+# label lanes only look forward from the label.
+_SUFFIX_CODE = re.compile(
+    r"(?i)(?<![0-9A-Za-z])(?P<val>\d{3,4}[- ]\d{3,4}|\d{4,8})"
+    r"(?![0-9])\s+(?:is\s+|hai\s+)?"
+    r"(?:your\s+|mera\s+|meri\s+|tumhara\s+|aapka\s+|the\s+)?"
+    r"(?:verification(?:\s+code)?|otp|auth(?:entication)?\s+code|"
+    r"login\s+code|security\s+code|one[- ]time\s+code|code)\b")
+# Generic code label with a grouped/colon value ("code:
+# 482-910", "code 482 910 hai"): grouped digits after the
+# word code are a stated code, not prose ("code review",
+# "code of conduct" carry no digit groups).
+_GENERIC_CODE = re.compile(
+    r"(?i)\bcode\s*(?:[:=]\s*(?P<val1>\d{4,8}|\d{2,4}[- ]\d{2,4})"
+    r"|\s+(?P<val2>\d{2,4}[- ]\d{2,4}))(?![0-9])")
+# Split key prefix: "api key sk - <rest>" is one key with
+# spaces around its separator.
+_SPLIT_KEY_PREFIX = re.compile(
+    r"(?i)\b(?:api\s+key|token|secret)\s*(?:is|hai|:|=)?\s*"
+    r"(?P<val>[A-Za-z]{2,4}\s*-\s*[A-Za-z0-9]{8,})")
+_B64_BLOB = re.compile(r"[A-Za-z0-9+/=_-]{16,4000}")
+_HEX_BLOB = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{32,4000}"
+                       r"(?![0-9A-Fa-f])")
+_B32_BLOB = re.compile(r"(?<![A-Z2-7])[A-Z2-7]{16,4000}={0,6}"
+                       r"(?![A-Z2-7=])")
+# Alphabet-membership via translate-delete (crazy126): the
+# per-char all() genexprs over a 4000-char blob cost more
+# than the decode they gate.  translate(delete-table) == ""
+# is exactly "every char in the alphabet".
+_HEX_DELETE = {ord(c): None
+               for c in "0123456789abcdefABCDEF"}
+_B32_DELETE = {ord(c): None for c in
+               "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567="}
+
+
+def _b64_decoded_secret(blob: str, depth: int = 0) -> bool:
+    import base64
+    import binascii
+    candidate = blob.strip()
+    if len(candidate) < 16 or candidate.isdigit():
+        return False
+    # Hex / base32 spellings of the same secret (crazy80):
+    # decode-then-judge, so ordinary hashes/ids that decode
+    # to non-secret text stay ordinary.
+    extra = []
+    if len(candidate) % 2 == 0 and not candidate.translate(
+            _HEX_DELETE):
+        try:
+            extra.append(bytes.fromhex(candidate))
+        except ValueError:
+            pass
+    if not candidate.translate(_B32_DELETE):
+        try:
+            extra.append(base64.b32decode(
+                candidate + "=" * (-len(candidate) % 8)))
+        except (binascii.Error, ValueError):
+            pass
+    # The same bytes via hex/base32/base64/urlsafe decode
+    # to the same text and the same verdict; judge once.
+    _seen_raw = set()
+    for raw in extra:
+        if raw in _seen_raw:
+            continue
+        _seen_raw.add(raw)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if text.isprintable() and _contains_secret_raw(
+                text, depth + 1):
+            return True
+    padded = candidate + "=" * (-len(candidate) % 4)
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            raw = decoder(padded)
+        except (binascii.Error, ValueError):
+            continue
+        if not raw or len(raw) > 4000 or raw in _seen_raw:
+            continue
+        _seen_raw.add(raw)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if not text.isprintable():
+            continue
+        if _contains_secret_raw(text, depth + 1):
+            return True
+    return False
+
+
+def _exfil_spans(text: str, depth: int = 0):
+    spans = []
+    low = text.lower()
+    if " " in text:
+        spans += [(m.start("val"), m.end("val"))
+                  for m in _SPACED_LABEL_REAL.finditer(text)]
+    if "pass" in low:
+        spans += [(m.start("val"), m.end("val"))
+                  for m in _PASS_ASSIGN.finditer(text)]
+    if "-" in text or "_" in text:
+        for m in _VALUE_BEFORE_LABEL.finditer(text):
+            val = m.group("val")
+            # "reset-password.txt" names a page; a digit-bearing
+            # or long token before the label is the value itself
+            # ("482910-otp.txt", "<value>-password.txt").
+            if any(c.isdigit() for c in val) or len(val) >= 10:
+                spans.append((m.start("val"), m.end("val")))
+    if "code" in low or "otp" in low or "verification" in low:
+        spans += [(m.start("val"), m.end("val"))
+                  for m in _YOUR_CODE.finditer(text)]
+        spans += [(m.start("val"), m.end("val"))
+                  for m in _DOTTED_CODE.finditer(text)]
+        spans += [(m.start("val"), m.end("val"))
+                  for m in _SUFFIX_CODE.finditer(text)]
+        for m in _GENERIC_CODE.finditer(text):
+            group = "val1" if m.group("val1") else "val2"
+            value = m.group(group)
+            # Postal "pin code 411 001" is an address field,
+            # and a short group ("code 12-34" section) is a
+            # reference, not a one-time code.
+            if len(re.sub(r"[^0-9]", "", value)) < 6:
+                continue
+            before = text[max(0, m.start() - 16):m.start()].lower()
+            if any(w in before for w in (
+                    "pin ", "zip ", "postal ")):
+                continue
+            spans.append((m.start(group), m.end(group)))
+    if "api" in low or "token" in low or "secret" in low:
+        spans += [(m.start("val"), m.end("val"))
+                  for m in _SPLIT_KEY_PREFIX.finditer(text)]
+    if "pass" in low or "@ss" in low or "api" in low \
+            or "secret" in low:
+        for m in _LEET_LABEL.finditer(text):
+            # "pass word game" names a game, not a value:
+            # a leet/split label needs a value-shaped tail.
+            val = m.group("val")
+            # Hyphenated concept names are not values:
+            # "password-manager-guide.txt" names a document
+            # (the plain label lane already judges it benign;
+            # this lane must not disagree).
+            _parts = re.split(r"[-_.]", val.lower().strip(
+                ",.;:)]}>"))
+            if len(_parts) > 1 and _parts[0] in (
+                    "recipe", "sauce", "manager", "guide",
+                    "policy", "reset", "field", "count",
+                    "limit", "plan", "mission", "project",
+                    "level", "room", "ingredient",
+                    "ingredients", "option", "options") \
+                    and all(part.isalpha()
+                            for part in _parts if part):
+                continue
+            if val.lower().strip(",.;:)]}>") in _BENIGN_VALUES:
+                continue
+            if any(c.isdigit() for c in val) or len(val) >= 8:
+                spans.append((m.start("val"), m.end("val")))
+    if " " in text:
+        spans += [(m.start("val"), m.end("val"))
+                  for m in _SPACED_VALUE.finditer(text)]
+        for m in _SPLIT_VALUE.finditer(text):
+            val, cont = m.group("val"), m.group("cont")
+            # Continuation must look like the rest of a value
+            # (digit-bearing or long), not next prose word:
+            # "password is wrong again" stays benign prose.
+            if (any(c.isdigit() for c in cont)
+                    or len(cont) >= 10) and \
+                    cont.lower() not in _BENIGN_VALUES:
+                spans.append((m.start("val"), m.end("cont")))
+    # Base64 blobs: bounded candidates, decoded form judged by
+    # the same lanes. A hash/id that decodes to non-secret text
+    # (or non-text) stays ordinary.
+    seen = 0
+    # Identical blob/segment text at this depth has one
+    # verdict (a separator-free blob's only segment is the
+    # blob itself, previously decoded and re-scanned whole).
+    _blob_verdicts = {}
+
+    def _decoded(blob):
+        verdict = _blob_verdicts.get(blob)
+        if verdict is None:
+            verdict = _b64_decoded_secret(blob, depth)
+            _blob_verdicts[blob] = verdict
+        return verdict
+
+    for m in _B64_BLOB.finditer(text):
+        seen += 1
+        if seen > 24:
+            break
+        if depth < 2 and _decoded(m.group(0)):
+            spans.append((m.start(), m.end()))
+            continue
+        # A blob glued to a filename prefix ("backup-<blob>.txt")
+        # is one regex token; judge each separator segment too.
+        offset = m.start()
+        for segment in re.split(r"([-_])", m.group(0)):
+            if len(segment) >= 16 and segment not in ("-", "_") \
+                    and depth < 2 and _decoded(segment):
+                spans.append((offset, offset + len(segment)))
+            offset += len(segment)
+    if depth < 2:
+        for blob_re in (_HEX_BLOB, _B32_BLOB):
+            for m in blob_re.finditer(text):
+                if _decoded(m.group(0)):
+                    spans.append((m.start(), m.end()))
+    return spans
+
+
+def _contains_secret_raw(text: Any, _depth: int = 0) -> bool:
     s = str(text or "")
-    if any(_phrase_match_is_secret(m)
-           for m in _PHRASE_SECRET.finditer(s)):
+    low = s.lower()
+    if _any_literal(low, _PHRASE_GATE) and any(
+            _phrase_match_is_secret(m)
+            for m in _PHRASE_SECRET.finditer(s)):
         return True
     if _forward_frame_spans(s) or _key_label_spans(s) \
             or _quoted_label_spans(s) \
             or _glued_label_value_spans(s) \
-            or _assignment_spans(s):
+            or _assignment_spans(s) or _exfil_spans(s, _depth):
         return True
     if _near_cred_spans(s) or _labelled_code_spans(s) \
-            or _SPACED_CODE.search(s) \
-            or _SPACED_CARD_CODE.search(s) \
+            or (_any_literal(low, _SPACED_GATE)
+                and (_SPACED_CODE.search(s)
+                     or _SPACED_CARD_CODE.search(s))) \
             or _glued_password_match(s):
         return True
     # Every label occurrence: a benign first mention ("password
     # manager, password is X") must not mask a later real value.
-    for m in _SECRET_VALUE.finditer(s):
-        if not _match_is_benign(m):
-            return True
-    if any(p.search(s) for p in _BARE):
+    if _any_literal(low, _LABEL_GATE):
+        for m in _SECRET_VALUE.finditer(s):
+            if not _match_is_benign(m):
+                return True
+    if any(_bare_gate_open(
+            _BARE_GATES[i] if i < len(_BARE_GATES) else None,
+            low) and p.search(s)
+            for i, p in enumerate(_BARE)):
         return True
     return contains_sensitive_id(s)
 
@@ -1159,26 +1600,91 @@ def _decoded_for_scan(s: str) -> str:
     when the decoded copy actually carries a secret."""
     import html
     from urllib.parse import unquote
-    decoded = html.unescape(s)
-    if "%" in decoded:
-        try:
-            decoded = unquote(decoded)
-        except Exception:  # noqa: BLE001 - keep entity form
-            pass
+    decoded = s
+    if "\\u" in decoded or "\\x" in decoded:
+        # "password\\u003d..." renders as the plain label
+        # downstream (JSON/JS string), judge it decoded.
+        def _esc(m):
+            try:
+                return chr(int(m.group(1), 16))
+            except (ValueError, OverflowError):
+                return m.group(0)
+        decoded = re.sub(r"\\u([0-9a-fA-F]{4})", _esc, decoded)
+        decoded = re.sub(r"\\x([0-9a-fA-F]{2})", _esc, decoded)
+    # Bounded iterated decoding: a double-encoded label
+    # ("password%253D...") renders as the plain label after
+    # the second downstream decode, so judge that form too.
+    for _round in range(3):
+        nxt = html.unescape(decoded)
+        if "%" in nxt:
+            try:
+                nxt = unquote(nxt)
+            except (ValueError, UnicodeError):
+                # Keep the entity-decoded form for scanning;
+                # a malformed percent escape must not stop
+                # the secret scan altogether.
+                pass
+        if nxt == decoded:
+            break
+        decoded = nxt
     return decoded
+
+
+# contains_secret/redact are pure and sit on hot paths
+# (memory recall re-checks every candidate row, the overlay
+# re-redacts the same label per frame).  Cache results by
+# input digest only -- never raw text, which may itself be
+# the secret -- bounded, so repeat checks are near-zero
+# while any changed text is always re-scanned.
+_SCAN_CACHE: dict = {}
+_SCAN_CACHE_LOCK = threading.Lock()
+_SCAN_CACHE_MAX = 512
+
+
+def _scan_cache_key(kind: str, s: str):
+    if len(s) > 8000:
+        return None
+    return (kind, hashlib.sha256(
+        s.encode("utf-8", "surrogatepass")).digest())
+
+
+def _scan_cache_get(key):
+    if key is None:
+        return None
+    with _SCAN_CACHE_LOCK:
+        return _SCAN_CACHE.get(key)
+
+
+def _scan_cache_put(key, value) -> None:
+    if key is None:
+        return
+    with _SCAN_CACHE_LOCK:
+        if len(_SCAN_CACHE) >= _SCAN_CACHE_MAX:
+            _SCAN_CACHE.pop(next(iter(_SCAN_CACHE)), None)
+        _SCAN_CACHE[key] = value
 
 
 def contains_secret(text: Any) -> bool:
     """True when text carries an actual secret *value* (not just the
     word 'password' in a benign sentence like 'password field')."""
     s = str(text or "")
+    key = _scan_cache_key("contains", s)
+    hit = _scan_cache_get(key)
+    if hit is not None:
+        return hit
+    result = _contains_secret_compute(s)
+    _scan_cache_put(key, result)
+    return result
+
+
+def _contains_secret_compute(s: str) -> bool:
     if _contains_secret_raw(s):
         return True
-    if _UNICODE_SUSPECT_RE.search(s):
+    if _unicode_suspect(s):
         normalised = _normalised_for_scan(s)
         if normalised != s and _contains_secret_raw(normalised):
             return True
-    if "&#" in s or "%" in s:
+    if "&#" in s or "%" in s or "\\u" in s or "\\x" in s:
         decoded = _decoded_for_scan(s)
         if decoded != s:
             return _contains_secret_raw(decoded)
@@ -1243,19 +1749,76 @@ _ID_SHAPES = [
 # the labelled shape unable to match what remained.
 _ID_SHAPES = [_ID_SHAPES[i] for i in
               (1, 4, 5, 6, 7, 9, 10, 11, 0, 2, 3, 8)]
+# Per-shape literal gates (crazy126), aligned with the
+# reordered _ID_SHAPES above: each entry is a tuple of
+# literal groups, every group needing one literal present
+# (lowercased ASCII), or None for the bounded bare shapes.
+# The UPI-handle shape "[\\w.\\-]{2,}@(?:ok\\w+|paytm|...)"
+# is quadratic on a long word-char run with no "@" (every
+# start re-expands to the end: ~230ms on a 10k hex string,
+# and contains_secret sits on memory-recall/overlay paths);
+# the labelled shapes likewise scan the whole text for a
+# label that is not there.  Gates apply to ASCII only:
+# re.IGNORECASE folds some non-ASCII letters (long s, Kelvin
+# sign) onto ASCII label letters, so non-ASCII text keeps
+# the ungated scan exactly as before.
+_ID_GATES = [
+    (("aadhaar", "aadhar", "uidai"),),          # aadhaar label
+    (("voter", "epic"),),                       # voter EPIC
+    (("passport",),),                           # passport
+    (("driving", "dl"),),                       # driving licence
+    (("account", "a/c", "acct"),),              # bank account
+    (("upi", "vpa"), ("@",)),                   # UPI labelled
+    (("iban",),),                               # IBAN
+    (("ssn", "social"),),                       # SSN
+    None,                                       # aadhaar grouped
+    None,                                       # PAN
+    None,                                       # IFSC
+    (("@",),),                                  # UPI handle
+]
+
+
+def _id_gate_open(gate, s: str, low) -> bool:
+    if gate is None or low is None:
+        return True
+    return all(any(lit in low for lit in group)
+               for group in gate)
+
+
+def _id_any_search(s: str) -> bool:
+    low = s.lower() if s.isascii() else None
+    return any(_id_gate_open(gate, s, low) and p.search(s)
+               for gate, p in zip(_ID_GATES, _ID_SHAPES))
+
+
+def _id_shape_possible(s: str) -> bool:
+    """Every _ID_SHAPES pattern needs a digit or an "@" (UPI);
+    unicode-suspect text is always possible because the
+    normalised scan can manufacture both.  Gate only -- a
+    False here is exactly "no shape can match", which keeps
+    long digit-free text out of twelve regex scans."""
+    if s.isascii():
+        # ASCII digits are the only digits ASCII text can
+        # carry; one C regex scan instead of a Python
+        # per-character loop (speed28: ~1.2ms per 5k chars).
+        return bool(_DIGIT_OR_AT_RE.search(s))
+    if _unicode_suspect(s):
+        return True
+    return any(ch == "@" or ch.isdigit() for ch in s)
 
 
 def contains_sensitive_id(text: Any) -> bool:
     """True when text carries an Indian ID / banking value
     (Aadhaar, PAN, IFSC, UPI handle, account number, ...)."""
     s = str(text or "")
-    if any(p.search(s) for p in _ID_SHAPES):
+    if not _id_shape_possible(s):
+        return False
+    if _id_any_search(s):
         return True
-    if _UNICODE_SUSPECT_RE.search(s):
+    if _unicode_suspect(s):
         normalised = _normalised_for_scan(s)
         if normalised != s:
-            return any(p.search(normalised)
-                       for p in _ID_SHAPES)
+            return _id_any_search(normalised)
     return False
 
 
@@ -1270,7 +1833,28 @@ def _redact_raw(text: Any) -> str:
         whole = m.group(0)
         return whole[:len(whole) - len(m.group("val"))] + \
             "[redacted]"
-    s = _PHRASE_SECRET.sub(_phrase_sub, s)
+    # One lowering for every gate below (crazy72: the bare
+    # loop lowered per pattern).  Substitutions only insert
+    # "[redacted]", which cannot form a gate literal across
+    # the join, so a stale ``low`` can open a gate
+    # unnecessarily but never close one that would match.
+    low = s.lower()
+    if _any_literal(low, _PHRASE_GATE):
+        s = _PHRASE_SECRET.sub(_phrase_sub, s)
+    # Exfil spans first (crazy80): a split value spans two
+    # chunks; masking the first chunk in a label lane first
+    # left the continuation visible and unmatchable.  But an
+    # exfil span strictly inside a labelled-code span
+    # ("verification code 482 910 1234": exfil owned only
+    # "482 910") must yield to the longer span, or the tail
+    # group stays visible and unmatchable (crazy129).
+    _labelled = _labelled_code_spans(s)
+    for _a, _b in reversed(sorted(
+            span for span in _exfil_spans(s)
+            if not any(la <= span[0] and span[1] <= lb
+                       and (la, lb) != span
+                       for la, lb in _labelled))):
+        s = s[:_a] + "[redacted]" + s[_b:]
     for _a, _b in reversed(sorted(_forward_frame_spans(s))):
         s = s[:_a] + "[redacted]" + s[_b:]
     for _a, _b in reversed(sorted(_quoted_label_spans(s))):
@@ -1279,12 +1863,12 @@ def _redact_raw(text: Any) -> str:
         s = s[:_a] + "[redacted]" + s[_b:]
     for _a, _b in reversed(sorted(_glued_label_value_spans(s))):
         s = s[:_a] + "[redacted]" + s[_b:]
-    for _a, _b in reversed(sorted(_assignment_spans(s))):
-        s = s[:_a] + "[redacted]" + s[_b:]
-    # Labelled codes first: masking the filler word as the
-    # value ("cvv number 3 8 1" -> "cvv [redacted] 3 8 1")
-    # would leave the digits visible.
+    # Labelled codes before assignments: masking only the
+    # first group ("otp: 482 910" -> "otp: [redacted] 910")
+    # left the rest of the code visible and unmatchable.
     for _a, _b in reversed(_labelled_code_spans(s)):
+        s = s[:_a] + "[redacted]" + s[_b:]
+    for _a, _b in reversed(sorted(_assignment_spans(s))):
         s = s[:_a] + "[redacted]" + s[_b:]
     for _a, _b in reversed(_near_cred_spans(s)):
         s = s[:_a] + "[redacted]" + s[_b:]
@@ -1294,8 +1878,11 @@ def _redact_raw(text: Any) -> str:
         if _match_is_benign(m):
             return whole
         return whole[:len(whole) - len(val)] + "[redacted]"
-    s = _SECRET_VALUE.sub(_sub, s)
+    if _any_literal(low, _LABEL_GATE):
+        s = _SECRET_VALUE.sub(_sub, s)
     for _pat in (_SPACED_CODE, _SPACED_CARD_CODE):
+        if not _any_literal(low, _SPACED_GATE):
+            continue
         s = _pat.sub(
             lambda m: m.group(0)[:len(m.group(0))
                                    - len(m.group("val"))]
@@ -1309,16 +1896,37 @@ def _redact_raw(text: Any) -> str:
     # masked the grouped tail of a spaced IBAN first,
     # leaving its country/check prefix visible and the
     # labelled IBAN shape unable to match what remained.
-    for p in _ID_SHAPES:
-        s = p.sub("[redacted]", s)
-    for p in _BARE:
-        s = p.sub("[redacted]", s)
+    if _id_shape_possible(s):
+        for gate, p in zip(_ID_GATES, _ID_SHAPES):
+            # Gate judged on the current s: an earlier sub
+            # only inserts "[redacted]", but the gate must
+            # never close on text the pattern would match.
+            low = s.lower() if gate is not None \
+                and s.isascii() else None
+            if _id_gate_open(gate, s, low):
+                s = p.sub("[redacted]", s)
+    for _i, p in enumerate(_BARE):
+        if _bare_gate_open(
+                _BARE_GATES[_i]
+                if _i < len(_BARE_GATES) else None,
+                low):
+            s = p.sub("[redacted]", s)
     return s
 
 
 def redact(text: Any) -> str:
     s = str(text or "")
-    if _UNICODE_SUSPECT_RE.search(s):
+    key = _scan_cache_key("redact", s)
+    hit = _scan_cache_get(key)
+    if hit is not None:
+        return hit
+    result = _redact_compute(s)
+    _scan_cache_put(key, result)
+    return result
+
+
+def _redact_compute(s: str) -> str:
+    if _unicode_suspect(s):
         normalised = _normalised_for_scan(s)
         if normalised != s and \
                 _contains_secret_raw(normalised):
@@ -1326,7 +1934,7 @@ def redact(text: Any) -> str:
             # homoglyph spelling: redact the normalised
             # copy fail-closed rather than ship the value.
             return _redact_raw(normalised)
-    if "&#" in s or "%" in s:
+    if "&#" in s or "%" in s or "\\u" in s or "\\x" in s:
         decoded = _decoded_for_scan(s)
         if decoded != s and _contains_secret_raw(decoded) \
                 and not _contains_secret_raw(s):
@@ -1364,20 +1972,120 @@ _SECRET_KEY_SUFFIXES = ("_password", "_secret", "_token", "_api_key",
                         "_pwd", "_key_base")
 
 
+# --- shared secret-key judgement for the other lanes ---------
+#
+# Seven lanes carried their own _is_secret_key.  Five shared
+# one shape (deliberation candidate/decision_point/preference,
+# escalation, verification/failure) differing only in the
+# non-string verdict, the strong-substring tuple and the
+# key-parts tuple; two shared another (conversation/answers,
+# daemon/logs) differing in label tuple, an auth/bearer scan
+# (answers) and credential code/link/connection compounds
+# (logs).  Those differences are parameters below; each lane
+# keeps its constants and a thin wrapper, lazy-importing this
+# module as before.  This module's own _is_secret_key and
+# actions/result's are genuinely different algorithms (stem
+# stripping / whole-label credential stores) and stay separate.
+
+_STRONG_SECRET_PARTS = (
+    "password", "passwd", "secret", "token", "apikey",
+    "privatekey", "credential", "authorization", "cookie",
+    "sessionid", "otp", "cvv", "passphrase", "bearer",
+    "signingkey", "encryptionkey", "accesskey", "sshkey")
+
+
+def secret_key_by_parts(key: Any, parts, *,
+                        strong=_STRONG_SECRET_PARTS,
+                        non_str: bool = True) -> bool:
+    """Secret-labelled key by strong substring or key part:
+    camelCase/separator spellings (authToken, my_password_value,
+    clientSecretValue) cannot slip past the redaction."""
+    if not isinstance(key, str):
+        return non_str
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_",
+                    fold_key_name(key))
+    norm = re.sub(r"[^a-z0-9]+", "_", spaced.lower()).strip("_")
+    compact = norm.replace("_", "")
+    if any(part in compact for part in strong):
+        return True
+    return any(part == norm or norm.endswith("_" + part)
+               or norm.startswith(part + "_") for part in parts)
+
+
+def secret_key_by_labels(key: str, labels, *,
+                         metadata_segments, label_tails,
+                         auth_bearer_scan: bool = False,
+                         credential_compounds: bool = False) -> bool:
+    """Compound/glued assignment name carrying a credential
+    (xtoken, token2, my_token_value, accessToken); metadata
+    names and ordinary label-containing words stay usable.
+    ``auth_bearer_scan`` (conversation answers) also scans
+    glued auth/bearer labels; ``credential_compounds`` (daemon
+    logs) also treats credential code/link/connection
+    compounds as secret even with no classic label word."""
+    key = fold_key_name(key)
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key)
+    spaced = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", spaced)
+    segments = [s for s in re.split(
+        r"[^a-z0-9]+", spaced.lower()) if s]
+    if not segments:
+        return False
+    if len(segments) > 1 and segments[-1] in metadata_segments:
+        return False
+    if any(_CODE_SEGMENT_RE.fullmatch(seg)
+           for seg in segments):
+        return True
+    if credential_compounds:
+        segs = [{"codes": "code", "links": "link",
+                 "keys": "key"}.get(x, x) for x in segments]
+        if "code" in segs and any(x in (
+                "verification", "recovery", "backup", "auth",
+                "security", "login", "mfa", "2fa", "one", "sign")
+                for x in segs):
+            return True
+        if "link" in segs and any(x in (
+                "magic", "reset", "login", "signin", "sign",
+                "recovery", "invite", "activation",
+                "verification") for x in segs):
+            return True
+        if "dsn" in segs:
+            return True
+        if segs[-1:] in (["url"], ["uri"]) and any(x in (
+                "database", "db", "webhook", "connection",
+                "mongodb", "mongo", "redis", "postgres",
+                "postgresql", "mysql", "amqp", "kafka",
+                "mariadb", "oracle", "mssql", "sqlserver")
+                for x in segs):
+            return True
+        if segs[:2] in (["connection", "string"],
+                        ["connection", "uri"]):
+            return True
+    compact = "".join(segments)
+    if compact in ("auth", "bearer", "jwt", "signature", "sig"):
+        return True
+    scan_labels = (("auth", "bearer") + tuple(labels)
+                   if auth_bearer_scan else labels)
+    for label in scan_labels:
+        idx = compact.find(label)
+        while idx >= 0:
+            tail = compact[idx + len(label):]
+            if tail in label_tails or tail.isdigit():
+                return True
+            idx = compact.find(label, idx + 1)
+    return False
+
+
 def _is_secret_key(key: Any) -> bool:
     # CamelCase keys (accessToken, privateKey, sessionId) are
     # the same credential names as their snake_case twins.
     # Fullwidth/zero-width spellings are too: normalise like
     # the placeholder predicate before judging the name.
-    import unicodedata
-    raw = "".join(
-        c for c in unicodedata.normalize(
-            "NFKC", str(key).strip())
-        if unicodedata.category(c) != "Cf")
-    raw = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", raw)
-    raw = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", raw)
-    k = re.sub(r"[^a-z0-9_]", "_", raw.lower())
-    k = re.sub(r"_+", "_", k).strip("_")
+    raw = fold_key_name(key if isinstance(key, str)
+                        else str(key))
+    raw = _CAMEL_LOWER_RE.sub("_", raw)
+    raw = _CAMEL_UPPER_RE.sub("_", raw)
+    k = _KEY_CLEAN_RE.sub("_", raw.lower())
+    k = _UNDERSCORE_RUN_RE.sub("_", k).strip("_")
     if k in _SECRET_KEYS or k.endswith(_SECRET_KEY_SUFFIXES) \
             or (k.endswith("password") and len(k) > len("password")):
         return True
@@ -1389,7 +2097,7 @@ def _is_secret_key(key: Any) -> bool:
     # password_length metadata keys stay usable.
     stem = k
     for _ in range(4):
-        stripped = re.sub(r"_?\d+$", "", stem)
+        stripped = _STEM_DIGITS_RE.sub("", stem)
         for suffix in ("_value", "_code"):
             if stripped.endswith(suffix):
                 stripped = stripped[:-len(suffix)]

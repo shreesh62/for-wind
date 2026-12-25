@@ -32,6 +32,32 @@ _SKIP_DIRS = {"models", "repair-work", "repair", "downloads",
 
 logger = logging.getLogger(__name__)
 
+# Scan caps: a profile folder stuffed with files (or a hostile
+# symlink farm) must not make boot/doctor materialise an
+# unbounded directory listing or integrity-check hundreds of
+# databases. Truncation is logged, never silent.
+_MAX_SCAN_ENTRIES = 4096
+_MAX_DB_CANDIDATES = 512
+_MAX_ARTIFACT_DIRS = 256
+_INTEGRITY_DEADLINE_S = 5.0
+
+
+def _scandir_capped(path, cap: int = _MAX_SCAN_ENTRIES):
+    """Yield at most ``cap`` DirEntries, closing the iterator.
+    Materialising list(os.scandir(huge_dir)) at boot is the
+    unbounded scan this replaces."""
+    count = 0
+    with os.scandir(path) as it:
+        for entry in it:
+            count += 1
+            if count > cap:
+                logger.warning(
+                    "sqlite scan truncated at %d entries in %s; "
+                    "later entries not checked", cap,
+                    Path(path).name)
+                return
+            yield entry
+
 # Operational failures (another process holds the DB, the
 # folder is read-only, the disk is full) say nothing about
 # corruption. Quarantining on them moves a healthy store out
@@ -102,6 +128,15 @@ def quarantine_if_corrupt(path) -> Optional[str]:
                 "file:" + quote(str(path)) + "?mode=ro",
                 uri=True)
             try:
+                # integrity_check(1) still walks the whole DB:
+                # a huge store must not stall boot unboundedly.
+                # Past the deadline the check aborts as
+                # interrupted = inconclusive, never corrupt.
+                deadline = time.monotonic() \
+                    + _INTEGRITY_DEADLINE_S
+                conn.set_progress_handler(
+                    lambda: 1 if time.monotonic() > deadline
+                    else 0, 1000)
                 row = conn.execute(
                     "PRAGMA integrity_check(1)").fetchone()
                 bad = not row or row[0] != "ok"
@@ -200,6 +235,187 @@ def _init_failed(result) -> bool:
     return _result_failed(result)
 
 
+_LEADING_NOISE = None  # compiled lazily in _first_keyword
+
+
+def _first_keyword(sql) -> str:
+    """First SQL keyword, skipping whitespace/comments/parens.
+    Non-string input (a programming error sqlite will report)
+    yields "" so the statement passes through untouched."""
+    global _LEADING_NOISE
+    if not isinstance(sql, str):
+        return ""
+    if _LEADING_NOISE is None:
+        import re
+        _LEADING_NOISE = re.compile(
+            r"\A(?:\s+|--[^\n]*(?:\n|\Z)|/\*.*?\*/|\()+",
+            re.DOTALL)
+    text = _LEADING_NOISE.sub("", sql, count=1)
+    word = []
+    for ch in text:
+        if ch.isalpha() or ch == "_":
+            word.append(ch)
+        else:
+            break
+    return "".join(word).upper()
+
+
+def _split_script(script: str):
+    """Split an executescript body into single statements.
+
+    ``sqlite3.complete_statement`` knows about string literals
+    and CREATE TRIGGER ... BEGIN ... END bodies, so checking it
+    at every semicolon splits exactly where SQLite would."""
+    out = []
+    buf = ""
+    for ch in script:
+        buf += ch
+        if ch == ";" and sqlite3.complete_statement(buf):
+            if _first_keyword(buf):
+                out.append(buf)
+            buf = ""
+    if _first_keyword(buf):
+        out.append(buf)
+    return out
+
+
+class _InitConnection:
+    """Connection proxy used only while a store's init runs.
+
+    Fresh-profile startup was fsync-bound: under the legacy
+    isolation level every CREATE TABLE/INDEX in an init script
+    autocommits (one fsync per statement, ~10 stores), and
+    ``executescript`` implicitly commits any open transaction
+    before running, so callers could not batch schema creation
+    themselves.  This proxy lazily opens ONE transaction at
+    the first write/DDL statement and routes executescript
+    statement-by-statement into it, so a whole schema lands in
+    a single commit.  Durability is unchanged: synchronous
+    stays whatever the init sets (FULL unless the store itself
+    chose NORMAL, e.g. the quota ledger), and the single
+    commit fsyncs exactly as the last autocommit did.  A crash
+    or exception mid-init rolls the partial schema back
+    instead of leaving a half-migrated store for the next boot
+    to trip over; init is idempotent, so the next boot simply
+    re-runs it.
+
+    Statements that cannot run inside a transaction keep
+    working: PRAGMA journal_mode/foreign_keys and VACUUM/
+    ATTACH/DETACH first commit any open init transaction
+    (journal_mode is otherwise a silent no-op inside one,
+    which would quietly drop WAL).  Reads and table_info
+    pragmas never open the transaction, so a corrupt file is
+    still detected by the init's first read/write exactly as
+    before.  Everything else delegates to the real connection,
+    which is what open_resilient returns.
+    """
+
+    __slots__ = ("_conn",)
+
+    def __init__(self, conn):
+        object.__setattr__(self, "_conn", conn)
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_conn"),
+                       name)
+
+    def __setattr__(self, name, value):
+        if name in ("row_factory", "text_factory",
+                    "isolation_level"):
+            setattr(object.__getattribute__(self, "_conn"),
+                    name, value)
+        else:
+            object.__setattr__(self, name, value)
+
+    def _begin(self):
+        conn = object.__getattribute__(self, "_conn")
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+
+    def _commit_open(self):
+        conn = object.__getattribute__(self, "_conn")
+        if conn.in_transaction:
+            conn.commit()
+
+    def execute(self, sql, parameters=()):
+        conn = object.__getattribute__(self, "_conn")
+        head = _first_keyword(sql)
+        if head == "PRAGMA":
+            # journal_mode/foreign_keys are no-ops inside a
+            # transaction; commit first so they really apply.
+            body = sql.upper() if isinstance(sql, str) else ""
+            if conn.in_transaction and (
+                    "JOURNAL_MODE" in body
+                    or "FOREIGN_KEYS" in body):
+                self._commit_open()
+            return conn.execute(sql, parameters)
+        if head in ("SELECT", "EXPLAIN", "VALUES", "BEGIN",
+                    "COMMIT", "END", "ROLLBACK", "SAVEPOINT",
+                    "RELEASE"):
+            return conn.execute(sql, parameters)
+        if head == "WITH":
+            # WITH ... SELECT is a read; WITH ... INSERT/UPDATE/
+            # DELETE is a write and must join the transaction.
+            body = sql.upper() if isinstance(sql, str) else ""
+            if not any(f" {kw} " in f" {body} " for kw in
+                       ("INSERT", "UPDATE", "DELETE", "REPLACE")):
+                return conn.execute(sql, parameters)
+        if head in ("VACUUM", "ATTACH", "DETACH"):
+            self._commit_open()
+            return conn.execute(sql, parameters)
+        if head:
+            self._begin()
+        return conn.execute(sql, parameters)
+
+    def executemany(self, sql, seq_of_parameters):
+        conn = object.__getattribute__(self, "_conn")
+        if _first_keyword(sql) not in ("SELECT", "PRAGMA", ""):
+            self._begin()
+        return conn.executemany(sql, seq_of_parameters)
+
+    def executescript(self, script):
+        conn = object.__getattribute__(self, "_conn")
+        cursor = None
+        for statement in _split_script(script):
+            cursor = self.execute(statement)
+        return cursor if cursor is not None else conn.cursor()
+
+    def commit(self):
+        self._commit_open()
+
+    def rollback(self):
+        conn = object.__getattribute__(self, "_conn")
+        if conn.in_transaction:
+            conn.rollback()
+
+
+def _run_init(conn, init):
+    """Run a store init batched (see _InitConnection), then
+    commit whatever it left open and restore the legacy
+    isolation level the store's runtime code expects.  On any
+    failure the partial init rolls back before propagating."""
+    conn.isolation_level = None
+    try:
+        result = init(_InitConnection(conn))
+        if _init_failed(result):
+            if conn.in_transaction:
+                conn.rollback()
+            return result
+        if conn.in_transaction:
+            conn.commit()
+        return result
+    except BaseException:
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        except sqlite3.Error as rollback_exc:
+            logger.warning("sqlite init rollback failed (%s)",
+                           type(rollback_exc).__name__)
+        raise
+    finally:
+        conn.isolation_level = ""
+
+
 def open_resilient(path, init):
     """Connect + init(path) a SQLite store, never raising
     DatabaseError for a corrupt/unmovable file.
@@ -240,7 +456,7 @@ def open_resilient(path, init):
         try:
             conn = sqlite3.connect(str(candidate),
                                    check_same_thread=False)
-            if _init_failed(init(conn)):
+            if _init_failed(_run_init(conn, init)):
                 # Unknown cause: operational handling preserves
                 # the original store and degrades honestly.
                 raise sqlite3.OperationalError(
@@ -296,23 +512,30 @@ def open_resilient(path, init):
                 if len(candidates) > 3:
                     break
     conn = sqlite3.connect(":memory:", check_same_thread=False)
-    init(conn)
+    _run_init(conn, init)
     return conn, quarantined or "unmovable", Path(":memory:")
 
 
 def _profile_db_candidates(root: Path) -> List[Path]:
     """Profile stores live at the profile root or one level down
     (memory/memory.db). Two bounded levels, never a recursive
-    walk into model/worktree trees."""
+    walk into model/worktree trees. Entry and candidate counts
+    are capped: a stuffed profile dir cannot stall boot."""
     out: List[Path] = []
     try:
-        entries = list(os.scandir(root))
+        entries = list(_scandir_capped(root))
     except OSError as exc:
         logger.warning("sqlite profile scan failed (%s); "
                        "corrupt stores may be missed",
                        type(exc).__name__)
         return out
     for entry in entries:
+        if len(out) >= _MAX_DB_CANDIDATES:
+            logger.warning(
+                "sqlite profile scan truncated at %d candidate "
+                "databases; later stores not checked",
+                _MAX_DB_CANDIDATES)
+            break
         try:
             # Never follow symlinks out of the profile: a linked
             # dir/file is not a profile store we may quarantine.
@@ -323,7 +546,9 @@ def _profile_db_candidates(root: Path) -> List[Path]:
             elif entry.is_dir(follow_symlinks=False) and \
                     entry.name.lower() not in _SKIP_DIRS \
                     and not entry.name.startswith("."):
-                for sub in os.scandir(entry.path):
+                for sub in _scandir_capped(entry.path):
+                    if len(out) >= _MAX_DB_CANDIDATES:
+                        break
                     if sub.is_file(follow_symlinks=False) and \
                             sub.name.lower().endswith(".db") \
                             and ".corrupt-" not in sub.name:
@@ -367,18 +592,19 @@ def quarantine_artifacts(root, *, limit: int = 20) -> List[str]:
     found: List[str] = []
     dirs = [root]
     try:
-        for entry in list(os.scandir(root))[:4096]:
+        for entry in _scandir_capped(root):
             if entry.is_dir(follow_symlinks=False) and \
                     entry.name.lower() not in _SKIP_DIRS \
                     and not entry.name.startswith("."):
-                dirs.append(Path(entry.path))
+                if len(dirs) <= _MAX_ARTIFACT_DIRS:
+                    dirs.append(Path(entry.path))
     except OSError as exc:
         logger.warning("sqlite artifact scan failed (%s)",
                        type(exc).__name__)
         return found
     for folder in dirs:
         try:
-            entries = list(os.scandir(folder))
+            entries = list(_scandir_capped(folder))
         except OSError as exc:
             logger.warning("sqlite artifact scan failed (%s)",
                            type(exc).__name__)

@@ -71,6 +71,12 @@ class MatrixEntry:
     surfaces: tuple = ()          # probe names, cheapest first
     consequential: bool = False   # exact approval / standing rule
     human_lane: Optional[HumanLaneReason] = None
+    # Honest wiring: True only where an official-route attempt
+    # is actually wired (panel _windows_attempts: desktop
+    # routine / screenshot / volume-status).  Stub rows route
+    # GUI/human, never claim an official route that does not
+    # exist yet.
+    official_wired: bool = False
 
 
 # The 24 human tasks from windows-native.md section 4.
@@ -88,8 +94,8 @@ MATRIX: List[MatrixEntry] = [
                 ("chrome_cdp", "uia")),
     MatrixEntry("open_app_file_folder", TaskClass.OS, "system_control",
                 "ShellExecute / protocol URI / known-folder + select",
-                "Start search, Explorer double-click",
-                "Window exists, UIA title", ("com_shell", "win32", "uia")),
+                "Start search, profile file manager (RustyFiles when preferred) double-click",
+                "Window exists, UIA title", ("com_shell", "win32", "uia"), official_wired=True),
     MatrixEntry("arrange_windows", TaskClass.OS, "system_control",
                 "Win32 window APIs", "Win+Arrow shortcuts, drag",
                 "Window rect read-back", ("win32", "uia")),
@@ -98,11 +104,11 @@ MATRIX: List[MatrixEntry] = [
                 "Task View GUI", "Window-on-current check",
                 ("win32", "sendinput")),
     MatrixEntry("file_ops", TaskClass.OS, "files",
-                "IFileOperation with undo journal", "Explorer GUI",
+                "Journaled file ops (hash-verified, recycle bin)", "Profile file manager GUI (RustyFiles when preferred)",
                 "Hash/existence + recycle entry", ("com_shell", "uia")),
     MatrixEntry("find_files", TaskClass.OS, "files",
                 "Windows Search index COM / own profile index",
-                "Explorer search GUI", "Result paths verified on disk",
+                "Profile file manager search GUI (RustyFiles when preferred)", "Result paths verified on disk",
                 ("com_shell", "powershell_cim")),
     MatrixEntry("change_setting", TaskClass.OS, "system_control",
                 "Documented API/CIM/registry-with-backup",
@@ -110,10 +116,11 @@ MATRIX: List[MatrixEntry] = [
                 ("powershell_cim", "registry", "uia")),
     MatrixEntry("wifi_bluetooth", TaskClass.OS, "system_control",
                 "WinRT WiFi/Radios", "Settings GUI",
-                "Connection state read", ("gsmtc", "powershell_cim", "uia")),
+                "Connection state read",
+                ("winrt_radios", "powershell_cim", "uia")),
     MatrixEntry("volume", TaskClass.OS, "system_control",
                 "WASAPI endpoint (pycaw)", "Taskbar volume GUI, media keys",
-                "Endpoint volume read-back", ("wasapi", "sendinput")),
+                "Endpoint volume read-back", ("wasapi", "sendinput"), official_wired=True),
     MatrixEntry("media_control", TaskClass.OS, "system_control",
                 "GSMTC media session", "Spotify app/web GUI",
                 "Playback status + metadata", ("gsmtc", "uia")),
@@ -136,9 +143,9 @@ MATRIX: List[MatrixEntry] = [
                 "Session state event", ("win32", "uia"),
                 consequential=True),
     MatrixEntry("screenshot_read", TaskClass.OS, "system_control",
-                "WGC/DXGI capture -> OCR/vision; UIA/DOM tree first",
+                "BitBlt/PrintWindow capture -> OCR/vision; UIA/DOM tree first",
                 "Snipping Tool GUI (rarely)", "Image + extracted text",
-                ("uia", "capture_wgc", "capture_dxgi")),
+                ("uia", "capture_wgc", "capture_dxgi"), official_wired=True),
     MatrixEntry("type_indic", TaskClass.OS, "system_control",
                 "Unicode injection / clipboard paste",
                 "IME layout switch + type", "Exact codepoints read back",
@@ -155,8 +162,8 @@ MATRIX: List[MatrixEntry] = [
                 "Task Manager / Event Viewer GUI",
                 "Event ids + metrics", ("powershell_cim", "uia")),
     MatrixEntry("backup_profile", TaskClass.OS, "files",
-                "Profile folder copy + age-encrypted export",
-                "Panel export button", "Restore drill",
+                "Secret-free profile backup archive (secret-stripped profile.toml, hash manifest) + restore into a fresh profile",
+                "Panel backup/restore", "Restore drill",
                 ("com_shell",)),
     MatrixEntry("credentials", TaskClass.OS, "browser",
                 "Credential Manager via keyring/DPAPI broker inject",
@@ -193,6 +200,11 @@ _HINTS = (
     ("code_change", ("code", "script", "bug", "github", "repo")),
     ("backup_profile", ("backup", "export profile")),
     ("type_indic", ("hindi", "marathi", "devanagari")),
+    ("notify_approve", ("pending approvals", "approvals",
+                        "approval", "notification",
+                        "notify approve")),
+    ("credentials", ("credentials", "credential",
+                     "saved password", "password manager")),
     ("open_app_file_folder", ("open", "launch", "start")),
 )
 
@@ -204,6 +216,8 @@ def classify_goal(goal: str) -> Optional[MatrixEntry]:
         # classification would present a partial goal as whole.
         return None
     text = goal.lower()
+    if re.match(r"\s*(?:do not|don't|dont|never|no)\b", text):
+        return None  # a prohibition is not a task to route
     for task, hints in _HINTS:
         for hint in hints:
             hint = hint.strip()
@@ -335,17 +349,37 @@ class WindowsPlanner:
                 entry, "ask", Rung.OFFICIAL_API,
                 "consequential action needs approval or standing rule",
                 entry.evidence)
+        potential_lane = None
+        if isinstance(entry.human_lane, HumanLaneReason):
+            potential_lane = HumanLane(
+                entry.human_lane,
+                "Human step may be needed to finish: "
+                + entry.human_lane.value.replace("_", " "),
+                prepared=f"routed: {entry.official_route}")
         best = self.registry.best_rung(list(entry.surfaces))
-        if best is not None:
+        if best is not None and entry.official_wired is True:
             return RouteDecision(
                 entry, "official", best.rung,
                 f"{best.name} available: {entry.official_route}",
-                entry.evidence, surface=best.name, notify=notify)
+                entry.evidence, surface=best.name, notify=notify,
+                human_lane=potential_lane)
+        if best is not None:
+            # Stub row: surface exists but no official attempt
+            # is wired for this task yet.  Route GUI/human and
+            # say so; never claim the unwired official route.
+            return RouteDecision(
+                entry, "gui", Rung.UI_TREE,
+                f"official route not wired yet for "
+                f"{entry.task} ({entry.official_route}); "
+                f"GUI route: {entry.gui_route}",
+                entry.evidence, surface=best.name, notify=notify,
+                human_lane=potential_lane)
         # No probed surface: GUI route is still a route, not a refusal.
         return RouteDecision(
             entry, "gui", Rung.UI_TREE,
             f"official surfaces unavailable here; GUI route: "
-            f"{entry.gui_route}", entry.evidence, notify=notify)
+            f"{entry.gui_route}", entry.evidence, notify=notify,
+            human_lane=potential_lane)
 
 
 @dataclass
@@ -452,7 +486,8 @@ def walk_ladder(attempts: Dict[Rung, Callable[[], str]],
 
 
 _PAYMENT_RE = re.compile(
-    r"\b(pay|payment|checkout|buy now|place order|purchase|"
+    r"\b(pay(?!\s+(?:close\s+|full\s+|careful\s+)?attention)|"
+    r"payment|checkout|buy now|place order|purchase|"
     r"transfer money|send money|paytm|upi payment|card payment)\b",
     re.I)
 

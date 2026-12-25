@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -73,104 +74,11 @@ _MAX_EPOCH = 4102444800.0
 _STATES = ("active", "watch", "canary", "shadow", "retired")
 
 
-
-def _canon(value) -> str:
-    """Canonical verdict/key spelling: fullwidth, zero-width,
-    camelCase and separator variants are one identity."""
-    if not isinstance(value, str):
-        return ""
-    import re as _re
-    import unicodedata as _ud
-    text = "".join(ch for ch in _ud.normalize("NFKC", value)
-                   if _ud.category(ch) != "Cf")
-    text = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
-    return _re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
-
-
-def _claim_ok(value) -> bool:
-    return value is True or (isinstance(value, int)
-                             and not isinstance(value, bool)
-                             and value == 1) or _canon(value) in (
-                                 "true", "yes", "on", "1", "ok",
-                                 "success", "done", "verified",
-                                 "completed", "passed", "finished",
-                                 "complete")
-
-
-def _flag_set(value) -> bool:
-    if value is None or value is False:
-        return False
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value != 0
-    if isinstance(value, str):
-        return _canon(value) not in (
-            "", "false", "no", "off", "0", "none", "error_free",
-            "no_error", "not_failed", "failure_free")
-    return True
-
-
-_FAILURE_STATUSES = frozenset({
-    "failed", "failure", "error", "denied", "killed",
-    "cancelled", "canceled", "partial", "incomplete", "unknown",
-    "timeout", "timed_out", "refused", "landed_unknown",
-    "needs_approval", "queued", "blocked", "paused",
-    "human_lane", "waiting", "not_completed", "not_done",
-    "pending", "running", "skipped", "unverified",
-    "not_started", "in_progress", "needs_choice", "incomplete",
-    "needs_choice", "awaiting_approval", "approval_needed"})
-
-
-def _record_failure(record) -> bool:
-    """Explicit failure evidence in a verdict record, under any
-    canonical key/status spelling. Benign error_free/error_code=0
-    and author/verification_status fields stay clean."""
-    if not isinstance(record, dict):
-        return True
-    for key, value in list(record.items())[:256]:
-        name = _canon(key)
-        if name in ("error", "errors", "failed", "is_failed", "has_failed",
-                    "truncated", "is_truncated", "landed_unknown",
-                    "needs_approval", "refusal", "refused",
-                    "blocked", "cancelled", "canceled"):
-            if _flag_set(value):
-                return True
-        elif name in ("error_code", "status_code", "http_status",
-                      "code"):
-            if isinstance(value, bool) or value is None:
-                if value is not None:
-                    return True
-            elif isinstance(value, (int, float)):
-                if value not in (0, 200, 201, 202, 204) and not (
-                        name == "code" and value == 0):
-                    # error_code=0 is benign; a bare code is only
-                    # failure evidence when it is an HTTP error.
-                    if name != "code" or value >= 400:
-                        return True
-            elif _canon(value) not in ("", "0", "ok", "success",
-                                       "none", "error_free"):
-                return True
-        elif name == "status":
-            if value is not None and not isinstance(value, str):
-                if isinstance(value, (int, float)) and not isinstance(
-                        value, bool):
-                    if value >= 400:
-                        return True
-                else:
-                    return True
-            elif _canon(value) in _FAILURE_STATUSES:
-                return True
-        elif name in ("ok", "success", "done", "verified",
-                      "completed", "passed", "finished",
-                      "complete", "is_done", "is_complete",
-                      "is_success", "succeeded"):
-            if not _claim_ok(value):
-                return True
-        elif name in ("finish_reason", "finishreason"):
-            if _canon(value) in ("length", "content_filter",
-                                 "error", "max_tokens", "refusal",
-                                 "incomplete", "failed"):
-                return True
-    return False
+from friday.verdict import FAILURE_STATUSES as _FAILURE_STATUSES  # noqa: F401  re-exported
+from friday.verdict import canon as _canon
+from friday.verdict import claim_ok as _claim_ok  # noqa: F401  re-exported
+from friday.verdict import flag_set as _flag_set  # noqa: F401  re-exported
+from friday.verdict import record_failure as _record_failure  # noqa: F401  re-exported
 
 def _finite(value: Any) -> Optional[float]:
     """Finite float or None. Only real numbers count: bools
@@ -436,8 +344,45 @@ def classify_error(status: int, headers: Optional[Dict[str, str]] = None,
         # quirk; breaker + fallback, never strip-and-retry.
         return ErrorClass("degraded", "breaker_and_fallback",
                           sunset_at=sunset, successor=successor)
+    if status == 400 and any(
+            phrase in _canon(detail_text) for phrase in (
+                "context_length", "maximum_context",
+                "too_many_tokens", "token_limit",
+                "prompt_is_too_long", "input_too_long")):
+        # Request-shaped, not a param quirk and not an
+        # outage: fall back (a larger-context model may fit)
+        # without strip-retrying the same oversized prompt
+        # or counting it against the breaker's health.
+        return ErrorClass("context_too_long",
+                          "breaker_and_fallback",
+                          sunset_at=sunset, successor=successor)
     if status == 400:
         return ErrorClass("quirk", "strip_param_once",
+                          sunset_at=sunset, successor=successor)
+    if status == 408:
+        return ErrorClass("timeout", "breaker_and_fallback",
+                          sunset_at=sunset, successor=successor)
+    if status == 402:
+        # Payment required / credits exhausted: this route
+        # cannot serve on the free lane. Quarantine the model
+        # (retrying every request burns nothing but time and
+        # hides the honest unavailable), never key-invalid.
+        return ErrorClass("not_served", "quarantine_and_probe",
+                          sunset_at=sunset, successor=successor)
+    if status == 403 and any(
+            phrase in _canon(detail_text) for phrase in (
+                "entitled", "entitlement", "model_not_available",
+                "model_not_served", "no_access_to_model",
+                "model_access", "not_available_for_this_account",
+                "not_available_on_your_plan", "your_plan",
+                "subscription", "upgrade_your", "for_this_model",
+                "access_to_this_model", "insufficient_credits",
+                "insufficient_quota", "quota_exceeded",
+                "quota_exhausted", "billing")):
+        # Per-model entitlement 403: the key may serve other
+        # models fine. Quarantine this model, do not disable
+        # the route as key-invalid until key replacement.
+        return ErrorClass("not_served", "quarantine_and_probe",
                           sunset_at=sunset, successor=successor)
     if status in (401, 403):
         return ErrorClass("key_invalid", "disable_until_key_change",
@@ -751,6 +696,7 @@ class Lifecycle:
     """
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self.chains: Dict[Role, List[ChainEntry]] = {
             role: [] for role in Role}
         self.rollback: Dict[Role, Optional[ChainEntry]] = {
@@ -1195,76 +1141,101 @@ class Lifecycle:
                          index_plan: bool = False) -> CanaryResult:
         provider_id = _clean_id(provider) or ""
         model_id = _clean_id(model) or ""
-        entry = self._entry(role, provider_id, model_id) \
-            if provider_id and model_id else None
-        if not provider_id or not model_id or role not in self.chains:
-            return CanaryResult(provider_id, model_id, role,
-                                0, 0, False, 0.0, 0.0)
-        if entry is not None and self._blocked_reason(entry):
-            # Never spend runner calls (quota) canarying a
-            # removed/free-lost/retired model back to life.
-            self.notify(
-                f"Canary of {model_id} held: it is "
-                f"{self._blocked_reason(entry).replace('_', ' ')} "
-                f"on {provider_id}.")
-            return CanaryResult(provider_id, model_id, role,
-                                0, 0, False, 0.0, 0.0)
-        if (provider_id, model_id) in self._unavailable:
-            self.notify(
-                f"Canary of {model_id} held: it left the "
-                f"{provider_id} catalogue or lost its free mark.")
-            return CanaryResult(provider_id, model_id, role,
-                                0, 0, False, 0.0, 0.0)
+        with self._lock:
+            entry = self._entry(role, provider_id, model_id) \
+                if provider_id and model_id else None
+            if not provider_id or not model_id or role not in self.chains:
+                return CanaryResult(provider_id, model_id, role,
+                                    0, 0, False, 0.0, 0.0)
+            if entry is not None and self._blocked_reason(entry):
+                # Never spend runner calls (quota) canarying a
+                # removed/free-lost/retired model back to life.
+                self.notify(
+                    f"Canary of {model_id} held: it is "
+                    f"{self._blocked_reason(entry).replace('_', ' ')} "
+                    f"on {provider_id}.")
+                return CanaryResult(provider_id, model_id, role,
+                                    0, 0, False, 0.0, 0.0)
+            if (provider_id, model_id) in self._unavailable:
+                self.notify(
+                    f"Canary of {model_id} held: it left the "
+                    f"{provider_id} catalogue or lost its free mark.")
+                return CanaryResult(provider_id, model_id, role,
+                                    0, 0, False, 0.0, 0.0)
         result = run_canary(provider_id, model_id, role, runner)
-        if entry is None:
-            if len(self.chains[role]) >= _MAX_CHAIN_ENTRIES:
+        with self._lock:
+            # The runner ran unlocked: a 410/catalogue removal
+            # may have landed meanwhile. Re-check before any
+            # state change so a passing canary cannot resurrect
+            # a retired/removed/free-lost model into shadow.
+            current = self._entry(role, provider_id, model_id)
+            if (provider_id, model_id) in self._unavailable or (
+                    current is not None
+                    and self._blocked_reason(current)):
+                reason = self._unavailable.get(
+                    (provider_id, model_id)) or \
+                    self._blocked_reason(current)
+                self.notify(
+                    f"Canary of {model_id} held: it is "
+                    f"{reason.replace('_', ' ')} on {provider_id}.")
                 return result
-            entry = ChainEntry(provider_id, model_id, "canary")
-            self.chains[role].append(entry)
-        entry.quality = result.score
-        was_active = entry.state == "active"
-        # Invalid tolerance/active_score fails closed to a
-        # perfect-score bar, never to "anything passes".
-        tolerance_value = _finite(tolerance)
-        score_value = _finite(active_score) \
-            if active_score is not None else None
-        if active_score is not None and (
-                score_value is None
-                or not 0.0 <= score_value <= 1.0
-                or tolerance_value is None
-                or not 0.0 <= tolerance_value <= 1.0):
-            bar = 1.0
-        elif score_value is not None:
-            bar = score_value - (tolerance_value or 0.0)
-        else:
-            bar = 1.0
-        if role is Role.EMBEDDINGS and index_plan is not True:
-            # Never silent-swap embeddings: side-by-side index first.
-            if not was_active:
-                entry.state = "canary"
-            self.notify(
-                f"Embeddings candidate {model_id} canaried "
-                f"{result.passed}/{result.total}; promotion held "
-                "until a side-by-side index plan exists.")
+            if entry is not None and current is None:
+                # Chain was replaced while canarying and this
+                # model is no longer in it: do not re-append it.
+                return result
+            if entry is not None and current is not entry:
+                # Chain was replaced while canarying; the
+                # evidence belongs to the old entry object.
+                entry = current
+            if entry is None:
+                if len(self.chains[role]) >= _MAX_CHAIN_ENTRIES:
+                    return result
+                entry = ChainEntry(provider_id, model_id, "canary")
+                self.chains[role].append(entry)
+            entry.quality = result.score
+            was_active = entry.state == "active"
+            # Invalid tolerance/active_score fails closed to a
+            # perfect-score bar, never to "anything passes".
+            tolerance_value = _finite(tolerance)
+            score_value = _finite(active_score) \
+                if active_score is not None else None
+            if active_score is not None and (
+                    score_value is None
+                    or not 0.0 <= score_value <= 1.0
+                    or tolerance_value is None
+                    or not 0.0 <= tolerance_value <= 1.0):
+                bar = 1.0
+            elif score_value is not None:
+                bar = score_value - (tolerance_value or 0.0)
+            else:
+                bar = 1.0
+            if role is Role.EMBEDDINGS and index_plan is not True:
+                # Never silent-swap embeddings: side-by-side index first.
+                if not was_active:
+                    entry.state = "canary"
+                self.notify(
+                    f"Embeddings candidate {model_id} canaried "
+                    f"{result.passed}/{result.total}; promotion held "
+                    "until a side-by-side index plan exists.")
+                return result
+            if result.ok and result.score >= bar:
+                if not was_active:
+                    entry.state = "shadow"
+                self.notify(
+                    f"{model_id} passed {role.value} canary "
+                    f"{result.passed}/{result.total}; "
+                    + ("staying active." if was_active else
+                       "shadowing low-stakes calls before "
+                       "promotion."))
+            else:
+                # A failed canary of the active model puts it on
+                # watch (visible, still the fallback), it does not
+                # silently vacate the active slot.
+                entry.state = "watch" if was_active else "canary"
+                self.notify(
+                    f"{model_id} failed {role.value} canary "
+                    f"{result.passed}/{result.total}; not promoted.")
             return result
-        if result.ok and result.score >= bar:
-            if not was_active:
-                entry.state = "shadow"
-            self.notify(
-                f"{model_id} passed {role.value} canary "
-                f"{result.passed}/{result.total}; "
-                + ("staying active." if was_active else
-                   "shadowing low-stakes calls before "
-                   "promotion."))
-        else:
-            # A failed canary of the active model puts it on
-            # watch (visible, still the fallback), it does not
-            # silently vacate the active slot.
-            entry.state = "watch" if was_active else "canary"
-            self.notify(
-                f"{model_id} failed {role.value} canary "
-                f"{result.passed}/{result.total}; not promoted.")
-        return result
 
     def record_shadow(self, role: Role, provider: str, model: str,
                       agreed: bool) -> None:
@@ -1272,6 +1243,11 @@ class Lifecycle:
         model_id = _clean_id(model)
         if role not in self.chains or provider_id is None \
                 or model_id is None:
+            return
+        if (provider_id, model_id) in self._unavailable:
+            return  # no shadow evidence for a held model
+        entry = self._entry(role, provider_id, model_id)
+        if entry is not None and self._blocked_reason(entry):
             return
         key = (role, provider_id, model_id)
         if key not in self._shadow \
@@ -1381,3 +1357,54 @@ class Lifecycle:
             "free_catalogues": {k: len(v) for k, v
                                 in self.free_catalogues.items()},
         }
+
+    # -- locked snapshots for routing/service readers ----------
+    def chain_snapshot(self, role: Role) -> List[ChainEntry]:
+        with self._lock:
+            return list(self.chains.get(role, []))
+
+    def catalogue_snapshot(self, provider: str):
+        """(is_baseline, previous_ids, free_ids) copies."""
+        with self._lock:
+            return (provider not in self.catalogues,
+                    list(self.catalogues.get(provider, [])),
+                    list(self.free_catalogues.get(provider, [])))
+
+    def clear_pins(self) -> None:
+        with self._lock:
+            for chain in self.chains.values():
+                for entry in chain:
+                    entry.pinned = False
+
+    def unpin_local(self, role: Role) -> None:
+        with self._lock:
+            for entry in self.chains.get(role, []):
+                if entry.pinned and entry.provider.startswith(
+                        "local-"):
+                    entry.pinned = False
+
+    def unpin_stale_local(self, role: Role, wanted: str) -> None:
+        with self._lock:
+            for entry in self.chains.get(role, []):
+                if entry.pinned and entry.provider.startswith(
+                        "local-") and entry.model != wanted:
+                    entry.pinned = False
+
+    # Every public state transition above runs under _lock:
+    # routing reads chains while catalogue/canary/promote
+    # mutate them on other threads. canary_candidate is the
+    # exception (its runner callback must not hold the lock);
+    # it locks its pre/post sections itself.
+    for _locked_name in (
+            "blocked_reason", "set_chain", "active", "pin",
+            "notify", "on_catalogue", "on_sunset", "on_retired",
+            "record_shadow", "shadow_agreement", "promote",
+            "rollback_role", "status"):
+        _locked_orig = locals()[_locked_name]
+
+        def _locked_wrap(self, *args, _orig=_locked_orig, **kwargs):
+            with self._lock:
+                return _orig(self, *args, **kwargs)
+
+        locals()[_locked_name] = _locked_wrap
+    del _locked_name, _locked_orig, _locked_wrap

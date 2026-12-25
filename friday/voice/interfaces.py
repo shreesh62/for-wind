@@ -36,6 +36,8 @@ import wave
 from pathlib import Path
 from typing import Iterable, Optional, Protocol, runtime_checkable
 
+from friday.verdict import strict_number as _strict_number
+
 PINS = {
     "livekit-wakeword": "2.1.2",
     "silero-vad": "v6.3 (ONNX, 64-sample context + 512 window)",
@@ -47,17 +49,6 @@ PINS = {
     "dropped": ["piper (GPL)", "pvporcupine", "edge-tts",
                 "chatterbox (demoted)"],
 }
-
-
-def _strict_number(value):
-    """Real int/float only: bool/"0.5"/None are corrupt, not numbers."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        number = float(value)
-    except OverflowError:
-        return None
-    return number if math.isfinite(number) else None
 
 
 def _finite_clamp(value, lo: float, hi: float,
@@ -824,7 +815,59 @@ _ABBREV = [(r"\bpls\b", "please"), (r"\bplz\b", "please"),
            (r"\bidk\b", "I do not know"), (r"\bapprox\.(?=\s|$)|\bapprox\b", "approximately"),
            (r"\bvs\.(?=\s|$)|\bvs\b", "versus"), (r"\be\.g\.(?=\s|$)|\be\.g\b", "for example"),
            (r"\bi\.e\.(?=\s|$)|\bi\.e\b", "that is"), (r"\bmr\.(?=\s|$)|\bmr\b", "mister"),
-           (r"\bdr\.(?=\s|$)|\bdr\b", "doctor"), (r"\bst\.(?=\s|$)|\bst\b", "saint")]
+           (r"\bdr\.(?=\s|$)|\bdr\b", "doctor"), (r"\bst\.(?=\s|$)|\bst\b", "saint"),
+           (r"\betc\.(?=\s|$)|\betc\b", "et cetera"),
+           (r"\bet al\.(?=\s|$)|\bet al\b", "and others"),
+           (r"\bviz\.(?=\s|$)|\bviz\b", "namely"),
+           (r"\bprof\.(?=\s|$)|\bprof\b", "professor"),
+           (r"\bdept\.(?=\s|$)|\bdept\b", "department"),
+           (r"\bgovt\.(?=\s|$)|\bgovt\b", "government"),
+           (r"\buniv\.(?=\s|$)|\buniv\b", "university"),
+           (r"\bassn\.(?=\s|$)|\bassn\b", "association"),
+           (r"\bfig\.(?=\s*\d)", "figure"),
+           (r"\bno\.(?=\s*\d)", "number"),
+           (r"\brd\.(?=\s|,|$)", "road"),
+           (r"\bave\.(?=\s|,|$)", "avenue"),
+           (r"\bblvd\.(?=\s|,|$)", "boulevard"),
+           (r"\binc\.(?=\s|,|$)", "incorporated"),
+           (r"\bltd\.(?=\s|,|$)", "limited"),
+           (r"\bco\.(?=\s|$)", "company"),
+           (r"\bsr\.(?=\s|$)", "senior"), (r"\bjr\.(?=\s|$)", "junior"),
+           (r"\bjan\.(?=\s*\d)|\bjan\b(?=\s+\d)", "january"),
+           (r"\bfeb\.(?=\s*\d)|\bfeb\b(?=\s+\d)", "february"),
+           (r"\bmar\.(?=\s*\d)|\bmar\b(?=\s+\d)", "march"),
+           (r"\bapr\.(?=\s*\d)|\bapr\b(?=\s+\d)", "april"),
+           (r"\bjun\.(?=\s*\d)|\bjun\b(?=\s+\d)", "june"),
+           (r"\bjul\.(?=\s*\d)|\bjul\b(?=\s+\d)", "july"),
+           (r"\baug\.(?=\s*\d)|\baug\b(?=\s+\d)", "august"),
+           (r"\bsept?\.(?=\s*\d)|\bsept?\b(?=\s+\d)", "september"),
+           (r"\boct\.(?=\s*\d)|\boct\b(?=\s+\d)", "october"),
+           (r"\bnov\.(?=\s*\d)|\bnov\b(?=\s+\d)", "november"),
+           (r"\bdec\.(?=\s*\d)|\bdec\b(?=\s+\d)", "december"),
+           # units said as words, attached to a number or spaced
+           (r"(?<=\d)\s*kg\b|\bkg\b", " kilograms"),
+           (r"(?<=\d)\s*mg\b|\bmg\b", " milligrams"),
+           (r"(?<=\d)\s*ml\b|\bml\b", " millilitres"),
+           (r"(?<=\d)\s*l\b", " litres"),
+           (r"(?<=\d)\s*km\b|\bkm\b", " kilometres"),
+           (r"(?<=\d)\s*cm\b|\bcm\b", " centimetres"),
+           (r"(?<=\d)\s*mm\b|\bmm\b", " millimetres"),
+           (r"(?<=\d)\s*ft\b|\bft\b", " feet"),
+           (r"(?<=\d)\s*lbs?\b|\blbs\b", " pounds"),
+           (r"(?<=\d)\s*hrs?\b|\bhrs\b", " hours"),
+           (r"(?<=\d)\s*mins?\b", " minutes"),
+           (r"(?<=\d)\s*secs?\b", " seconds"),
+           (r"(?<=\d)\s*gb\b|\bgb\b", " gigabytes"),
+           (r"(?<=\d)\s*mb\b|\bmb\b", " megabytes"),
+           (r"(?<=\d)\s*kb\b|\bkb\b", " kilobytes"),
+           (r"(?<=\d)\s*ghz\b|\bghz\b", " gigahertz"),
+           (r"(?<=\d)\s*mhz\b|\bmhz\b", " megahertz"),
+           (r"(?<=\d)\s*kw\b|\bkw\b", " kilowatts"),
+           # Single-letter units only after a digit, so the
+           # preposition "in" / a bare "m" stays a word.
+           (r"(?<=\d)\s*in\b", " inches"),
+           (r"(?<=\d)\s*g\b", " grams"),
+           (r"(?<=\d)\s*m\b", " metres")]
 
 
 def verbalize_for_speech(text: str, *, max_chars: int = 600) -> str:
@@ -846,7 +889,12 @@ def verbalize_for_speech(text: str, *, max_chars: int = 600) -> str:
         return ""
     # Bounded work + secrets never spoken: redact before any
     # rendering (password/api-key/otp values, labelled or not).
-    t = redact_bounded(text[:20000], limit=20000)
+    # Devanagari digits are the same numbers: normalise before
+    # redaction so a labelled code in those digits still redacts,
+    # and dates/times below read them like ASCII digits.
+    t = text[:20000].translate(
+        {0x0966 + i: str(i) for i in range(10)})
+    t = redact_bounded(t, limit=20000)
     t = re.sub(r"```.*?```", " ", t, flags=re.S)
     import html as _html
     t = _html.unescape(t)
@@ -855,6 +903,36 @@ def verbalize_for_speech(text: str, *, max_chars: int = 600) -> str:
     # first redaction could not see ("password&#58; x",
     # "pass<b>word</b>: x"): redact the rendered form too.
     t = redact_bounded(t, limit=20000)
+    # Dates/times read as dates/times, before digit-run redaction
+    # or fraction/kebab rules can shred them. Day-first (India).
+    t = re.sub(r"\b(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})"
+               r"(?::\d{2})?(?:[+-]\d{2}:?\d{2}|Z)?\b",
+               r"\3 \2 \1 at \4 \5", t)
+    t = re.sub(r"\b(\d{4})[/.](\d{1,2})[/.](\d{1,2})\b",
+               r"\3 \2 \1", t)
+    t = re.sub(r"\b(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})\b",
+               lambda m: (f"{m.group(1)} {m.group(2)} {m.group(3)}"
+                          if int(m.group(1)) <= 31
+                          and int(m.group(2)) <= 12
+                          else m.group(0)), t)
+    t = re.sub(r"\b(\d{1,2}):(\d{2}):(\d{2})\b", r"\1 \2 \3", t)
+    t = re.sub(r"\b(\d{1,2}):(\d{2})\s*([aApP])[mM]\b",
+               lambda m: f"{m.group(1)} {m.group(2)} "
+                         f"{m.group(3).lower()}m", t)
+    # Long lists/tables are summarised, not enumerated endlessly:
+    # keep the first few entries and say how many more there are.
+    _lines = t.splitlines()
+    _item = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\S")
+    _row = re.compile(r"^\s*\|.*\|\s*$")
+    for _pat, _keep in ((_item, 5), (_row, 6)):
+        _idx = [i for i, ln in enumerate(_lines) if _pat.match(ln)
+                and not re.match(r"^\s*\|[\s:|-]+\|\s*$", ln)]
+        if len(_idx) > _keep + 1:
+            _drop = set(_idx[_keep:])
+            _lines = [ln for i, ln in enumerate(_lines)
+                      if i not in _drop]
+            _lines.append(f"and {len(_drop)} more items.")
+    t = "\n".join(_lines)
     # Opaque identifiers are not narration.
     t = re.sub(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"
                r"-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
@@ -901,7 +979,8 @@ def verbalize_for_speech(text: str, *, max_chars: int = 600) -> str:
     t = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", t)
     t = re.sub(r"(?m)^\s*[-*+]\s+", "", t)
     t = re.sub(r"(?m)^\s*\d+[.)]\s+", "", t)
-    t = re.sub(r"[*_~]{1,3}([^*_~]+)[*_~]{1,3}", r"\1", t)
+    t = re.sub(r"[*~]{1,3}([^*~]+)[*~]{1,3}", r"\1", t)
+    t = re.sub(r"(?<!\w)_{1,3}([^_]+)_{1,3}(?!\w)", r"\1", t)
     # ISO dates read as dates, not three bare numbers (before
     # kebab-identifier splitting would shred them)
     t = re.sub(r"\b(\d{4})-(\d{2})-(\d{2})\b",
@@ -913,6 +992,9 @@ def verbalize_for_speech(text: str, *, max_chars: int = 600) -> str:
                lambda m: re.sub(r"(?<=[a-z])(?=[A-Z])", " ", m.group(0)).lower(), t)
     t = re.sub(r"\b[A-Z]{2,}(?=[A-Z][a-z])",
                lambda m: m.group(0).lower() + " ", t)
+    t = re.sub(r"\b(?:[A-Z][a-z]+){2,}\b",
+               lambda m: re.sub(r"(?<=[a-z])(?=[A-Z])", " ",
+                                m.group(0)).lower(), t)
     # units a human says as words, never symbol names
     t = re.sub(r"°\s*C\b", " degrees celsius", t)
     t = re.sub(r"°\s*F\b", " degrees fahrenheit", t)
@@ -922,13 +1004,46 @@ def verbalize_for_speech(text: str, *, max_chars: int = 600) -> str:
                    ("kmph", "kilometres per hour"),
                    ("mph", "miles per hour")):
         t = re.sub(rf"\b{_u}\b", _w, t)
-    # thousands separators are not spoken
-    t = re.sub(r"(?<=\d),(?=\d{3}\b)", "", t)
+    # thousands separators are not spoken (western 4,250 and
+    # Indian 1,50,000 / 1,00,00,000 grouping alike)
+    t = re.sub(r"\b\d{1,3}(?:,\d{2,3})+\b",
+               lambda m: m.group(0).replace(",", ""), t)
+    # Indian exact-amount notation "999/-" is just 999,
+    # never "999 or" (crazy123).
+    t = re.sub(r"(\d)\s*/-", r"\1", t)
     # currency / percent / ranges / fractions / decimals / time
-    t = t.replace("₹", " rupees ").replace("$", " dollars ")
+    t = (t.replace("₹", " rupees ").replace("$", " dollars ")
+         .replace("€", " euros ").replace("£", " pounds ")
+         .replace("¥", " yen "))
+    for _code, _word in (("INR", "rupees"), ("USD", "dollars"),
+                         ("EUR", "euros"), ("GBP", "pounds"),
+                         ("JPY", "yen"), ("AED", "dirhams")):
+        t = re.sub(rf"\b{_code}\s*(?=\d)", _word + " ", t)
     t = re.sub(r"\brs\.?\s*(?=\d)", "rupees ", t, flags=re.I)
+    # decimals/versions said with "point", never a bare dot
+    t = re.sub(r"(?<=\d)\.(?=\d)", " point ", t)
+    # operators/symbols as words, before generic symbol stripping
+    for _sym, _word in (("±", " plus or minus "), ("≥", " greater than or equal to "),
+                        ("≤", " less than or equal to "),
+                        ("≠", " not equal to "), ("∞", " infinity "),
+                        ("π", " pi "), ("√", " square root of "),
+                        (">=", " greater than or equal to "),
+                        ("<=", " less than or equal to "),
+                        ("!=", " not equal to "), ("==", " equals "),
+                        ("&&", " and "), ("||", " or "),
+                        ("→", " to "), ("←", " from "),
+                        ("½", " 1 out of 2 "), ("¼", " 1 out of 4 "),
+                        ("¾", " 3 out of 4 "), ("⅓", " 1 out of 3 "),
+                        ("⅔", " 2 out of 3 "), ("⅛", " 1 out of 8 ")):
+        t = t.replace(_sym, _word)
+    t = re.sub(r"(\d)\s*\^\s*(\d)", r"\1 to the power \2", t)
+    t = re.sub(r"(\d)\s*%\s*(?=\d)", r"\1 mod ", t)
+    # a leading minus is part of the number, never dropped
+    t = re.sub(r"(?<![\w\d])-\s*(\d)", r"minus \1", t)
     t = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"\1 percent", t)
     t = re.sub(r"\b(\d+)\s*/\s*(\d+)\b", r"\1 out of \2", t)
+    # vulgar fractions arrive NFKC-decomposed (1⁄2) from redaction
+    t = re.sub(r"(\d)\u2044(\d)", r"\1 out of \2", t)
     t = re.sub(r"\b(\d+)\s*[-–—]\s*(\d+)\b", r"\1 to \2", t)
     t = re.sub(r"\b(\d+):(\d{2})\b", r"\1 \2", t)
     # symbols as a human would say them, never their names
@@ -944,6 +1059,7 @@ def verbalize_for_speech(text: str, *, max_chars: int = 600) -> str:
     t = re.sub(r"[\[\]{}()<>\"'“”‘’]", " ", t)
     # emoji / pictographs / repeated punctuation
     t = re.sub(r"[\U0001F000-\U0001FAFF☀-➿]", " ", t)
+    t = re.sub(r"[\u200d\ufe0f\u20e3©®™•◦▪↑↓✓✗★♥]", " ", t)
     t = re.sub(r"([.!?,])\1+", r"\1", t)
     for pat, r in _ABBREV:
         t = re.sub(pat, r, t, flags=re.I)
@@ -953,7 +1069,10 @@ def verbalize_for_speech(text: str, *, max_chars: int = 600) -> str:
     t = " ".join(t.split()).strip(" ,")
     t = re.sub(r"\s+([,.!?])", r"\1", t)
     if len(t) > max_chars:
-        cut = t[:max_chars]
+        # Truncated speech says so and offers the rest; the
+        # offer lives inside the cap, never beyond it.
+        offer = " Want the rest?" if max_chars >= 80 else ""
+        cut = t[:max_chars - len(offer)]
         end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
         if end > min(120, max_chars // 2):
             t = cut[:end + 1]
@@ -961,7 +1080,7 @@ def verbalize_for_speech(text: str, *, max_chars: int = 600) -> str:
             t = cut.rsplit(" ", 1)[0].rstrip(" ,") + "."
         else:
             t = cut
-        t = t[:max_chars]
+        t = (t + offer)[:max_chars]
     return t
 
 

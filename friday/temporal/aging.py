@@ -18,28 +18,13 @@ hard freshness window.
 
 from __future__ import annotations
 
-import math
 
-def _is_finite(value) -> bool:
-    """math.isfinite without OverflowError on huge ints."""
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import is_finite as _is_finite
+from friday.verdict import strict_number as _strict
 
-from typing import Any, List, Optional
+from typing import Any, List
 
 _FUTURE_SKEW_SECONDS = 60.0
-
-
-def _strict(value: Any) -> Optional[float]:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        number = float(value)
-    except OverflowError:  # huge int is corrupt, not a crash
-        return None
-    return number if _is_finite(number) else None
 
 
 class KnowledgeAging:

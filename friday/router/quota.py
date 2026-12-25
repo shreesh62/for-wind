@@ -20,10 +20,10 @@ lifecycle engine. All time is injectable for tests.
 from __future__ import annotations
 
 import logging
-import math
 import sqlite3
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -40,104 +40,13 @@ except ImportError:  # pragma: no cover - py<3.9, not supported
     ZoneInfo = None  # type: ignore
 
 
+from friday.verdict import FAILURE_STATUSES as _FAILURE_STATUSES  # noqa: F401  re-exported
+from friday.verdict import canon as _canon
+from friday.verdict import claim_ok as _claim_ok  # noqa: F401  re-exported
+from friday.verdict import flag_set as _flag_set  # noqa: F401  re-exported
+from friday.verdict import record_failure as _record_failure  # noqa: F401  re-exported
+from friday.verdict import is_finite_number as _is_finite_number
 
-def _canon(value) -> str:
-    """Canonical verdict/key spelling: fullwidth, zero-width,
-    camelCase and separator variants are one identity."""
-    if not isinstance(value, str):
-        return ""
-    import re as _re
-    import unicodedata as _ud
-    text = "".join(ch for ch in _ud.normalize("NFKC", value)
-                   if _ud.category(ch) != "Cf")
-    text = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
-    return _re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
-
-
-def _claim_ok(value) -> bool:
-    return value is True or (isinstance(value, int)
-                             and not isinstance(value, bool)
-                             and value == 1) or _canon(value) in (
-                                 "true", "yes", "on", "1", "ok",
-                                 "success", "done", "verified",
-                                 "completed", "passed", "finished",
-                                 "complete")
-
-
-def _flag_set(value) -> bool:
-    if value is None or value is False:
-        return False
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value != 0
-    if isinstance(value, str):
-        return _canon(value) not in (
-            "", "false", "no", "off", "0", "none", "error_free",
-            "no_error", "not_failed", "failure_free")
-    return True
-
-
-_FAILURE_STATUSES = frozenset({
-    "failed", "failure", "error", "denied", "killed",
-    "cancelled", "canceled", "partial", "incomplete", "unknown",
-    "timeout", "timed_out", "refused", "landed_unknown",
-    "needs_approval", "queued", "blocked", "paused",
-    "human_lane", "waiting", "not_completed", "not_done",
-    "pending", "running", "skipped", "unverified",
-    "not_started", "in_progress", "needs_choice", "incomplete",
-    "needs_choice", "awaiting_approval", "approval_needed"})
-
-
-def _record_failure(record) -> bool:
-    """Explicit failure evidence in a verdict record, under any
-    canonical key/status spelling. Benign error_free/error_code=0
-    and author/verification_status fields stay clean."""
-    if not isinstance(record, dict):
-        return True
-    for key, value in list(record.items())[:256]:
-        name = _canon(key)
-        if name in ("error", "errors", "failed", "is_failed", "has_failed",
-                    "truncated", "is_truncated", "landed_unknown",
-                    "needs_approval", "refusal", "refused",
-                    "blocked", "cancelled", "canceled"):
-            if _flag_set(value):
-                return True
-        elif name in ("error_code", "status_code", "http_status",
-                      "code"):
-            if isinstance(value, bool) or value is None:
-                if value is not None:
-                    return True
-            elif isinstance(value, (int, float)):
-                if value not in (0, 200, 201, 202, 204) and not (
-                        name == "code" and value == 0):
-                    # error_code=0 is benign; a bare code is only
-                    # failure evidence when it is an HTTP error.
-                    if name != "code" or value >= 400:
-                        return True
-            elif _canon(value) not in ("", "0", "ok", "success",
-                                       "none", "error_free"):
-                return True
-        elif name == "status":
-            if value is not None and not isinstance(value, str):
-                if isinstance(value, (int, float)) and not isinstance(
-                        value, bool):
-                    if value >= 400:
-                        return True
-                else:
-                    return True
-            elif _canon(value) in _FAILURE_STATUSES:
-                return True
-        elif name in ("ok", "success", "done", "verified",
-                      "completed", "passed", "finished",
-                      "complete", "is_done", "is_complete",
-                      "is_success", "succeeded"):
-            if not _claim_ok(value):
-                return True
-        elif name in ("finish_reason", "finishreason"):
-            if _canon(value) in ("length", "content_filter",
-                                 "error", "max_tokens", "refusal",
-                                 "incomplete", "failed"):
-                return True
-    return False
 
 def _tz(name: str):
     if ZoneInfo is None or not name or name == "UTC":
@@ -155,15 +64,6 @@ def _tz(name: str):
             f"{type(exc).__name__}; using UTC")
         logger.warning("%s", _last_tz_error)
         return timezone.utc
-
-
-def _is_finite_number(value) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(float(value))
-    except OverflowError:
-        return False
 
 
 def _finite_now(now) -> float:
@@ -214,7 +114,14 @@ class QuotaLedger:
             path = base / "router.db"
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        # In-flight reservations live in SQLite, not memory:
+        # headroom() alone is check-then-record, and an
+        # in-memory reservation is invisible to a second
+        # process (panel + daemon) sharing this profile, so
+        # both could reserve the last free slot. A reservation
+        # holds the slot from attempt start until the attempt
+        # records (or is abandoned/stale).
         self.quarantined = None
         self._conn = self._open()
 
@@ -255,6 +162,13 @@ class QuotaLedger:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_router_usage_model"
             " ON router_usage(provider, model, day)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS router_reservations ("
+            " token TEXT PRIMARY KEY, provider TEXT, model TEXT,"
+            " day TEXT, ts REAL, est_tokens INTEGER, neurons REAL)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_router_reservations"
+            " ON router_reservations(provider, ts)")
         conn.commit()
 
     def record(self, spec: ProviderSpec, model_id: str, role: Role,
@@ -361,6 +275,125 @@ class QuotaLedger:
                       + tout / 1000.0 * model.neurons_per_1k_out)
         return total
 
+    def _reserved_totals(self, spec, model_id, now) -> dict:
+        totals = {"provider_day": 0, "provider_minute": 0,
+                  "model_day": 0, "model_minute": 0,
+                  "tokens_minute": 0, "model_tokens_day": 0,
+                  "neurons": 0.0}
+        day = day_key(spec.quota.reset_tz, now)
+        provider = spec.id if isinstance(spec.id, str) else ""
+        wanted_model = model_id[:256] \
+            if isinstance(model_id, str) else ""
+        with self._lock:
+            # Attempts are deadline-bounded (<=600s); a
+            # reservation older than an hour was abandoned by
+            # a crashed caller/process and must not hold quota
+            # forever. Corrupt rows are pruned, never counted
+            # as fresh allowance or as a permanent hold.
+            was_in_txn = self._conn.in_transaction
+            self._conn.execute(
+                "DELETE FROM router_reservations WHERE "
+                "typeof(ts) NOT IN ('integer','real') OR ts<=? "
+                "OR ts>?",
+                # A future-dated row (corrupt clock/state) is
+                # not an in-flight attempt: left alone it
+                # would hold quota until its fake date.
+                (now - 3600.0, now + 3600.0))
+            rows = self._conn.execute(
+                "SELECT model, day, ts, est_tokens, neurons "
+                "FROM router_reservations WHERE provider=?",
+                (provider,)).fetchall()
+            if not was_in_txn and self._conn.in_transaction:
+                # Standalone headroom must not leave the prune
+                # transaction (and its write lock) open for the
+                # next process to trip over.
+                self._conn.commit()
+        for model, row_day, ts, est_tokens, neurons in rows:
+            if not _is_finite_number(ts) or float(ts) <= now - 3600.0:
+                continue
+            est = _clean_count(est_tokens, cap=10 ** 9)
+            neuron_value = float(neurons) \
+                if _is_finite_number(neurons) and neurons > 0 else 0.0
+            if row_day == day:
+                totals["provider_day"] += 1
+                totals["neurons"] += neuron_value
+                if model == wanted_model:
+                    totals["model_day"] += 1
+                    totals["model_tokens_day"] += est
+            if float(ts) > now - 60.0:
+                totals["provider_minute"] += 1
+                totals["tokens_minute"] += est
+                if model == wanted_model:
+                    totals["model_minute"] += 1
+        return totals
+
+    def reserve(self, spec: ProviderSpec, role: Role,
+                *, est_tokens: int = 0, model_id: str = "",
+                now: Optional[float] = None) -> Optional[str]:
+        """Atomically claim one in-flight slot, or None.
+
+        BEGIN IMMEDIATE serialises the check+insert across
+        processes sharing this ledger file, so two processes
+        cannot both reserve the last slot. The caller releases
+        with release_reservation() after record() (or when the
+        attempt never ran)."""
+        now = _finite_now(now)
+        with self._lock:
+            began = False
+            try:
+                if not self._conn.in_transaction:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    began = True
+                allowed, _why = self.headroom(
+                    spec, role, est_tokens=est_tokens,
+                    model_id=model_id, now=now)
+                if allowed is not True:
+                    if began:
+                        self._conn.rollback()
+                    return None
+                model = spec.model(model_id) if model_id else None
+                neurons = 0.0
+                if model is not None:
+                    try:
+                        neurons = (
+                            max(int(est_tokens), 500) / 1000.0
+                            * float(model.neurons_per_1k_in)
+                            + 300 / 1000.0
+                            * float(model.neurons_per_1k_out))
+                    except (TypeError, ValueError, OverflowError):
+                        neurons = 0.0
+                    if not _is_finite_number(neurons) or neurons < 0:
+                        neurons = 0.0
+                token = uuid.uuid4().hex
+                self._conn.execute(
+                    "INSERT INTO router_reservations VALUES "
+                    "(?,?,?,?,?,?,?)",
+                    (token,
+                     spec.id if isinstance(spec.id, str) else "",
+                     model_id[:256]
+                     if isinstance(model_id, str) else "",
+                     day_key(spec.quota.reset_tz, now), now,
+                     max(0, min(int(est_tokens), 10 ** 9))
+                     if isinstance(est_tokens, (int, float))
+                     and not isinstance(est_tokens, bool)
+                     and _is_finite_number(est_tokens) else 0,
+                     neurons))
+                self._conn.commit()
+                return token
+            except Exception:
+                if began and self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
+
+    def release_reservation(self, token) -> None:
+        if not isinstance(token, str) or not token:
+            return
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM router_reservations WHERE token=?",
+                (token[:128],))
+            self._conn.commit()
+
     def headroom(self, spec: ProviderSpec, role: Role,
                  *, est_tokens: int = 0, model_id: str = "",
                  now: Optional[float] = None) -> Tuple[bool, str]:
@@ -393,14 +426,16 @@ class QuotaLedger:
                         or not _is_finite_number(rate) or rate < 0:
                     return False, \
                         "invalid neuron rate config; held"
+        reserved = self._reserved_totals(spec, model_id, now)
         if model is not None:
             if model.rpd is not None and \
                     self.used_today_model(spec, model_id, now) \
-                    >= model.rpd:
+                    + reserved["model_day"] >= model.rpd:
                 return False, (f"per-model daily quota "
                                f"{model.rpd} spent for {model_id}")
             if model.tokens_per_day is not None and \
                     self.tokens_today_model(spec, model_id, now) \
+                    + reserved["model_tokens_day"] \
                     + max(est_tokens, 1) > model.tokens_per_day:
                 return False, "per-model daily token quota spent"
             if model.rpm is not None:
@@ -410,26 +445,31 @@ class QuotaLedger:
                         " router_usage WHERE provider=? AND model=?"
                         " AND ts>?",
                         (spec.id, model_id[:256] if isinstance(model_id, str) else "", now - 60.0)).fetchone()
-                if int(row[0]) >= model.rpm:
+                if int(row[0]) + reserved["model_minute"] \
+                        >= model.rpm:
                     return False, f"per-model rpm {model.rpm} reached"
         if q.neurons_per_day is not None and model is not None:
             est_neurons = (max(est_tokens, 500) / 1000.0
                            * model.neurons_per_1k_in
                            + 300 / 1000.0 * model.neurons_per_1k_out)
-            if self.neurons_used_today(spec, now) + est_neurons \
+            if self.neurons_used_today(spec, now) \
+                    + reserved["neurons"] + est_neurons \
                     > q.neurons_per_day:
                 return False, (f"Cloudflare Neuron budget "
                                f"{q.neurons_per_day}/day would be "
                                "exceeded")
         if q.rpm is not None and \
-                self.used_last_minute(spec, now) >= q.rpm:
+                self.used_last_minute(spec, now) \
+                + reserved["provider_minute"] >= q.rpm:
             return False, f"rpm limit {q.rpm} reached"
         if q.tpm is not None and \
                 self.tokens_last_minute(spec, now) \
+                + reserved["tokens_minute"] \
                 + max(est_tokens, 1) > q.tpm:
             return False, f"tpm limit {q.tpm} would be exceeded"
         if q.rpd is not None:
-            used = self.used_today(spec, now)
+            used = self.used_today(spec, now) \
+                + reserved["provider_day"]
             if used >= q.rpd:
                 return False, (
                     f"daily quota {q.rpd} spent; resets "
@@ -503,8 +543,19 @@ class Health:
     samples: int = 0
     last_error_kind: str = ""
     updated_at: float = 0.0
+    _lock: threading.RLock = field(
+        default_factory=threading.RLock, repr=False, compare=False)
 
     def observe(self, *, ok: bool, latency_s: float,
+                tool_valid: bool = True, error_kind: str = "",
+                now: Optional[float] = None,
+                alpha: float = 0.3) -> None:
+        with self._lock:
+            self._observe_locked(
+                ok=ok, latency_s=latency_s, tool_valid=tool_valid,
+                error_kind=error_kind, now=now, alpha=alpha)
+
+    def _observe_locked(self, *, ok: bool, latency_s: float,
                 tool_valid: bool = True, error_kind: str = "",
                 now: Optional[float] = None, alpha: float = 0.3) -> None:
         now = _finite_now(now)
@@ -597,8 +648,14 @@ class Breaker:
     disabled_reason: str = ""    # key_invalid | retired | rate_limited
     disabled_until: float = 0.0  # 0 = until explicitly reset
     _half_open_probe_taken: bool = field(default=False, repr=False)
+    _lock: threading.RLock = field(
+        default_factory=threading.RLock, repr=False, compare=False)
 
     def allows(self, now: Optional[float] = None) -> Tuple[bool, str]:
+        with self._lock:
+            return self._allows_locked(now)
+
+    def _allows_locked(self, now: Optional[float] = None) -> Tuple[bool, str]:
         now = _finite_now(now)
         self._sanitize(now)
         if self.disabled_reason:
@@ -628,6 +685,10 @@ class Breaker:
         return True, "closed"
 
     def peek(self, now: Optional[float] = None) -> Tuple[bool, str]:
+        with self._lock:
+            return self._peek_locked(now)
+
+    def _peek_locked(self, now: Optional[float] = None) -> Tuple[bool, str]:
         """Non-consuming allows() for routing decisions: a decision
         must not burn the single half-open probe slot."""
         now = _finite_now(now)
@@ -692,11 +753,27 @@ class Breaker:
             self._half_open_probe_taken is True
 
     def release_probe(self) -> None:
+        with self._lock:
+            self._release_probe_locked()
+
+    def _release_probe_locked(self) -> None:
         """Attempt never ran (semaphore/deadline): free the single
         half-open probe instead of bricking the model forever."""
         self._half_open_probe_taken = False
 
     def on_success(self) -> None:
+        with self._lock:
+            self._on_success_locked()
+
+    def _on_success_locked(self) -> None:
+        if self.disabled_reason:
+            # A success from a request already in flight when
+            # the route was disabled (retired / key_invalid /
+            # 429 / not_served) must not resurrect it: allows()
+            # clears the disablement only after cooldown (or
+            # reset for permanent), and only that earned
+            # half-open probe's success closes the breaker.
+            return
         self.state = "closed"
         self.consecutive_failures = 0
         self.cooldown_s = 60.0
@@ -707,6 +784,13 @@ class Breaker:
     def on_failure(self, error_kind: str,
                    *, retry_after_s: Optional[float] = None,
                    now: Optional[float] = None) -> None:
+        with self._lock:
+            self._on_failure_locked(
+                error_kind, retry_after_s=retry_after_s, now=now)
+
+    def _on_failure_locked(self, error_kind: str,
+                           *, retry_after_s: Optional[float] = None,
+                           now: Optional[float] = None) -> None:
         now = _finite_now(now)
         self._sanitize()
         self._half_open_probe_taken = False
@@ -737,7 +821,15 @@ class Breaker:
             self.state = "open"
             self.opened_at = now
             return
-        if error_kind in ("not_served",
+        if error_kind in ("provider_refusal", "incomplete",
+                          "malformed_structured",
+                          "context_too_long"):
+            # Policy refusal / length truncation / shape
+            # breakage is not an outage: fall back for this
+            # request, but do not count toward opening the
+            # circuit or disable the route.
+            return
+        if error_kind in ("not_served", "silent_reroute",
                           "privacy_policy_unavailable"):
             # 404 quarantine (incl. OpenRouter data-policy 404:
             # route around it for an hour, never strip the deny)
@@ -757,6 +849,10 @@ class Breaker:
                                   else 60.0)
 
     def reset(self) -> None:
+        with self._lock:
+            self._reset_locked()
+
+    def _reset_locked(self) -> None:
         """Key replaced / user retry: clear disablement."""
         self.__init__()  # type: ignore[misc]
 
@@ -780,7 +876,7 @@ class HealthStore:
     yesterday's latency must not win forever."""
 
     def __init__(self, state_path=None) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._health: Dict[Tuple[str, str], Health] = {}
         self._breakers: Dict[Tuple[str, str], Breaker] = {}
         self._state_path = Path(state_path) if state_path else None
@@ -902,16 +998,20 @@ class HealthStore:
             and _canon(error_kind) not in (
                 "none", "error_free", "no_error", "not_failed",
                 "failure_free", "ok", "success"))
-        self.health(provider, model).observe(
-            ok=ok, latency_s=latency_s, tool_valid=tool_valid,
-            error_kind=error_kind, now=now)
-        breaker = self.breaker(provider, model)
-        if ok:
-            breaker.on_success()
-        else:
-            breaker.on_failure(error_kind or "error",
-                               retry_after_s=retry_after_s, now=now)
-        self._persist_breakers()
+        # Health + breaker + persist are one observation: a
+        # concurrent observe must not interleave half of it.
+        with self._lock:
+            self.health(provider, model).observe(
+                ok=ok, latency_s=latency_s, tool_valid=tool_valid,
+                error_kind=error_kind, now=now)
+            breaker = self.breaker(provider, model)
+            if ok:
+                breaker.on_success()
+            else:
+                breaker.on_failure(
+                    error_kind or "error",
+                    retry_after_s=retry_after_s, now=now)
+            self._persist_breakers()
 
     def reset_provider(self, provider: str) -> None:
         """Key changed: 401 disablement clears for that provider."""
@@ -920,15 +1020,22 @@ class HealthStore:
                 if p == self._key(provider, "")[0] and \
                         breaker.disabled_reason == "key_invalid":
                     breaker.reset()
-        self._persist_breakers()
+            self._persist_breakers()
 
     def view(self) -> dict:
+        # Snapshot under the lock without health()/breaker()
+        # recreating (or evicting) entries being viewed.
         with self._lock:
             keys = sorted(set(self._health) | set(self._breakers))
-        out = {}
-        for provider, model in keys:
-            out[f"{provider}/{model}"] = {
-                "health": self.health(provider, model).to_dict(),
-                "breaker": self.breaker(provider, model).to_dict(),
-            }
-        return out
+            return {
+                f"{provider}/{model}": {
+                    "health": self._health[
+                        (provider, model)].to_dict()
+                    if (provider, model) in self._health
+                    else Health().to_dict(),
+                    "breaker": self._breakers[
+                        (provider, model)].to_dict()
+                    if (provider, model) in self._breakers
+                    else Breaker().to_dict(),
+                }
+                for provider, model in keys}

@@ -20,14 +20,8 @@ anywhere — a "timeout" is a timeout regardless of which app produced it.
 
 from __future__ import annotations
 
-import math
 
-def _is_finite(value) -> bool:
-    """math.isfinite without OverflowError on huge ints."""
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import is_finite as _is_finite
 
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
@@ -131,9 +125,12 @@ def _classify_with_confidence(category: Optional[str]) -> Tuple[FailureDomain, f
     Total function: any input yields a domain. Exact map hit ⇒ high confidence,
     substring signal ⇒ medium, otherwise ``UNKNOWN`` at low confidence.
     """
-    if not category or not str(category).strip():
+    try:
+        if not isinstance(category, str) or not category.strip():
+            return FailureDomain.UNKNOWN, 0.3
+    except Exception:
         return FailureDomain.UNKNOWN, 0.3
-    key = str(category).strip().lower()[:200]
+    key = category.strip().lower()[:200]
     exact = _EXACT_CATEGORY_MAP.get(key)
     if exact is not None:
         return exact, 0.9
@@ -318,22 +315,13 @@ _SECRET_KEY_PARTS = ("password", "passwd", "secret", "token", "api_key",
 
 
 def _is_secret_key(key: Any) -> bool:
-    if not isinstance(key, str):
-        return True
-    # Normalise camelCase / separators so authToken,
-    # my_password_value and clientSecretValue cannot slip a
-    # plain secret past the credential-key redaction.
-    import re as _re
-    spaced = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key.strip())
-    norm = _re.sub(r"[^a-z0-9]+", "_", spaced.lower()).strip("_")
-    compact = norm.replace("_", "")
-    strong = ("password", "passwd", "secret", "token", "apikey",
-              "privatekey", "credential", "authorization", "cookie",
-              "sessionid", "otp", "cvv")
-    if any(part in compact for part in strong):
-        return True
-    return any(part == norm or norm.endswith("_" + part)
-               or norm.startswith(part + "_") for part in _SECRET_KEY_PARTS)
+    from friday.secrets_text import secret_key_by_parts
+    return secret_key_by_parts(
+        key, _SECRET_KEY_PARTS,
+        strong=("password", "passwd", "secret", "token",
+                "apikey", "privatekey", "credential",
+                "authorization", "cookie", "sessionid", "otp",
+                "cvv"))
 
 
 def _severity_from_status(status_val: Any) -> Severity:

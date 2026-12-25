@@ -435,26 +435,131 @@ def _elements(obs) -> list:
     return list(elements)[:1000]
 
 
+def _field_attr(e, name: str) -> str:
+    attrs = getattr(e, "attrs", None)
+    value = attrs.get(name) if isinstance(attrs, dict) else None
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
+def _field_usable(e) -> bool:
+    """Disabled/readonly fields never receive a credential:
+    typing into one either fails silently or lands the secret
+    in a field the user cannot see or clear."""
+    if getattr(e, "enabled", True) is False:
+        return False
+    attrs = getattr(e, "attrs", None)
+    if isinstance(attrs, dict):
+        for name in ("disabled", "readonly", "aria-disabled"):
+            if name in attrs and attrs[name] not in (
+                    False, None, "false"):
+                return False
+    return True
+
+
+def _field_identity(e) -> str:
+    parts = [_elabel(e)]
+    for name in ("autocomplete", "name", "id", "placeholder",
+                 "aria-label"):
+        parts.append(_field_attr(e, name))
+    return _normalise_page_text(" ".join(parts))
+
+
 def _password_field(obs: Observation) -> Optional[Element]:
-    for e in _elements(obs):
-        if _etype(e) == "password":
+    """The current-password field, or None. A new/confirm/
+    one-time-code field is the wrong field: injecting the
+    saved password there can set it as a new password or burn
+    a 2FA attempt. A page carrying new/confirm fields is a
+    set/change-password form, not a sign-in form, so no field
+    on it receives the credential."""
+    candidates = [e for e in _elements(obs)
+                  if _etype(e) == "password" and _field_usable(e)]
+    if not candidates:
+        return None
+    wrong = ("new password", "new-password", "confirm",
+             "repeat password", "re-enter", "reenter",
+             "one-time", "one time", "verification code",
+             "security code", "authenticator", "otp", "totp",
+             # Recovery/backup codes and API keys are other
+             # secrets' fields, never the password's (crazy106).
+             "recovery code", "backup code", "api key",
+             "api-key", "secret key", "access token",
+             # Qualified passwords are other credentials
+             # (crazy129): the account password typed into a
+             # Wi-Fi/app/router field leaks it to that form,
+             # and a visibility toggle is not a field at all.
+             "wi-fi password", "wifi password", "app password",
+             "router password", "device password",
+             "visibility", "show password")
+    plain = []
+    for e in candidates:
+        identity = _field_identity(e)
+        if any(marker in identity for marker in wrong):
+            if any(marker in identity for marker in (
+                    "confirm", "repeat password")):
+                # Confirm/repeat means a set/change-password
+                # form: submitting it is never a sign-in.
+                # A lone new-password field beside an explicit
+                # current-password field (split login/signup
+                # page) only excludes itself.
+                return None
+            continue
+        plain.append(e)
+    if not plain:
+        return None
+    for e in plain:
+        if "current-password" in _field_identity(e) or \
+                "current password" in _field_identity(e):
             return e
-    return None
+    return plain[0]
 
 
 def _username_field(obs: Observation) -> Optional[Element]:
-    for e in _elements(obs):
-        if _etype(e) in ("email", "text", "tel", "") and \
-                _erole(e) in ("input", "textbox", ""):
-            label = _elabel(e).lower()
-            if any(w in label for w in ("email", "username", "user name",
-                                        "phone", "mobile", "login",
-                                        "account")):
-                return e
+    """The account-identifier field. Search/newsletter/coupon
+    boxes also say "account"/"email"; typing the username into
+    one leaks it to the wrong form and starves the real login."""
+    excluded = ("search", "newsletter", "subscribe",
+                "subscription", "coupon", "promo", "referral",
+                "invite", "gift", "discount",
+                # Qualified emails are not the account
+                # identifier (crazy129).
+                "recovery email", "recovery e-mail",
+                "for receipts", "receipt email",
+                "billing email", "notification email",
+                "alternate email", "alternative email")
+    scored = []
+    for index, e in enumerate(_elements(obs)):
+        if _etype(e) not in ("email", "text", "tel", "") or \
+                _erole(e) not in ("input", "textbox", "") or \
+                not _field_usable(e):
+            continue
+        label = _normalise_page_text(_elabel(e))
+        identity = _field_identity(e)
+        if any(word in identity for word in excluded):
+            continue
+        score = None
+        for rank, words in enumerate((
+                ("username", "user name", "login id",
+                 "account id", "customer id"),
+                ("email", "e-mail"),
+                ("phone", "mobile"),
+                ("login", "account"))):
+            if any(w in label for w in words):
+                score = rank
+                break
+        if score is None and _etype(e) == "email":
+            score = 1
+        if score is not None:
+            scored.append((score, index, e))
+    if scored:
+        scored.sort(key=lambda item: (item[0], item[1]))
+        return scored[0][2]
     pw = _password_field(obs)
     for e in _elements(obs):
         if e is not pw and _etype(e) in ("email", "text") \
-                and _erole(e) in ("input", "textbox"):
+                and _erole(e) in ("input", "textbox") \
+                and _field_usable(e) and not any(
+                    word in _field_identity(e)
+                    for word in excluded):
             return e
     return None
 
@@ -467,10 +572,14 @@ def _clickable(obs: Observation) -> List[Element]:
 
 def _button(obs: Observation, words: Sequence[str]) -> Optional[Element]:
     clickable = _clickable(obs)
+    # Exact identity across every word first: a substring hit
+    # ("Log in with Google") must not beat an exact label
+    # ("Sign in") later in the word list.
     for word in words:
         for e in clickable:
             if _normalise_page_text(_elabel(e)).strip() == word:
                 return e
+    for word in words:
         for e in clickable:
             if word in _normalise_page_text(_elabel(e)).strip():
                 return e

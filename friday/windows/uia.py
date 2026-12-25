@@ -10,6 +10,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
+from friday.errors import SurfaceUnavailable
+
+__all__ = ["SurfaceUnavailable", "UiaElement", "PATTERNS",
+           "BOUND_PATTERNS", "UNBOUND_PATTERNS",
+           "MUTATING_PATTERNS", "pattern_status"]
+
 
 PATTERNS = ("Invoke", "Value", "Toggle", "Selection", "ExpandCollapse",
             "RangeValue", "Scroll", "Text", "Grid", "Window",
@@ -29,10 +35,6 @@ def pattern_status() -> dict:
             "detail": "Text/Grid/Transform recognised, no binding; "
                       "Window requires the announced foreground "
                       "lane; password Value is refused by design"}
-
-
-class SurfaceUnavailable(RuntimeError):
-    pass
 
 
 @dataclass

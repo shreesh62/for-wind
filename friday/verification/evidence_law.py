@@ -241,8 +241,24 @@ class EvidenceArtifact:
             # A source must be a concrete URL that was actually opened/read —
             # never a bare host, a description, or a placeholder.
             return _looks_like_url(detail)
-        # NAVIGATION / DELIVERY_CONFIRMATION: non-empty, non-placeholder detail.
-        return bool(detail) and not looks_like_placeholder(detail)
+        # NAVIGATION / DELIVERY_CONFIRMATION: non-empty,
+        # non-placeholder, and not an explicit negative:
+        # "not sent" / "failed to open" is evidence of the
+        # opposite outcome, never proof it happened.
+        if not detail or looks_like_placeholder(detail):
+            return False
+        low = " " + re.sub(r"[^a-z0-9]+", " ",
+                           detail.lower()).strip() + " "
+        if any(marker in low for marker in (
+                " not sent ", " not delivered ", " not opened ",
+                " not navigated ", " failed ", " failure ",
+                " error ", " undelivered ", " unsent ",
+                " no confirmation ", " unconfirmed ",
+                " not confirmed ", " blocked ", " denied ",
+                " timeout ", " timed out ", " cancelled ",
+                " canceled ", " unknown ", " unverified ")):
+            return False
+        return True
 
 
 @dataclass
@@ -363,8 +379,15 @@ def classify_requirement(description: str) -> RequirementKind:
                 if _ud.category(ch) != "Cf")
 
     # Delivery — highest scrutiny (real side effect + confirmation)
-    if any(kw in d for kw in ["deliver", "email", "send", "sent", "message",
-                              "recipient", "share with"]):
+    if any(kw in d for kw in ["deliver", "email", "send", "sent",
+                              "recipient", "share with", "pay ",
+                              "payment", "checkout", "purchase",
+                              "transfer money", "post ", "publish",
+                              "delete", "wipe", "uninstall"]) \
+            or re.search(r"\bmessage\b", d):
+        # Consequential commits (pay/post/delete) need a
+        # delivery-grade confirmation, never any-artifact
+        # GENERIC activity.
         return RequirementKind.DELIVER
 
     # Gather / research — must come from real sources, NOT generation
@@ -374,8 +397,9 @@ def classify_requirement(description: str) -> RequirementKind:
         return RequirementKind.GATHER
 
     # File / document artifact
-    if any(kw in d for kw in ["file", "document", "save", "saved", ".docx",
-                              ".txt", ".md", ".pdf", "stored to disk"]):
+    if any(kw in d for kw in ["document", "save", "saved", ".docx",
+                              ".txt", ".md", ".pdf", "stored to disk"]) \
+            or re.search(r"\bfiles?\b", d):
         return RequirementKind.FILE
 
     # Produce / synthesize content

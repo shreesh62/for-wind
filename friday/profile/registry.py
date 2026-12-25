@@ -15,6 +15,13 @@ from typing import Any, Dict, List, Optional
 
 _TYPES = {"bool", "int", "float", "str", "choice"}
 
+
+def _is_finite_bound(value) -> bool:
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, TypeError, ValueError):
+        return False
+
 # Settings that used to be registered but duplicated a real, more
 # specific mechanism. They are no longer offered in the UI; saved
 # values are migrated (see migrate_settings) instead of breaking
@@ -141,13 +148,27 @@ class SettingSpec:
                 raise ValueError(
                     f"{self.key}: longer than {self.MAX_STR_CHARS} chars")
         elif self.type == "choice":
+            if not isinstance(self.choices, list) or not (
+                    1 <= len(self.choices) <= 128):
+                # Mutated choices ("ab") must not validate
+                # through as character choices.
+                raise ValueError(f"{self.key}: invalid choice")
             # Exact type match: 1 must not satisfy a True choice
             # (bool/int equality) or vice versa.
-            if self.choices is not None and not any(
+            if not any(
                     type(value) is type(c) and value == c
                     for c in self.choices):
                 raise ValueError(f"{self.key}: invalid choice")
         if self.type in ("int", "float"):
+            for _bound in (self.minimum, self.maximum):
+                if _bound is not None and (
+                        isinstance(_bound, bool)
+                        or not isinstance(_bound, (int, float))
+                        or not _is_finite_bound(_bound)):
+                    # A mutated NaN bound defeats every
+                    # comparison and would pass any value.
+                    raise ValueError(
+                        f"{self.key}: bound must be finite")
             if self.minimum is not None and value < self.minimum:
                 raise ValueError(f"{self.key}: below minimum {self.minimum}")
             if self.maximum is not None and value > self.maximum:
@@ -322,7 +343,15 @@ class SettingsRegistry:
                 raise ValueError(
                     f"{key} is a secret; it belongs in the credential "
                     "broker / OS keychain, not the profile")
-            resolved[key] = spec.validate(value)
+            value = spec.validate(value)
+            if key == "terminal.protected_roots":
+                # Path-list setting: canonicalise strictly so
+                # a relative/ambiguous root never resolves as
+                # if it protected something (crazy119).
+                from friday.protected_roots import (
+                    validate_protected_roots_setting)
+                value = validate_protected_roots_setting(value)
+            resolved[key] = value
         return resolved
 
     def json_schema(self) -> Dict[str, Any]:
@@ -356,6 +385,14 @@ def core_registry() -> SettingsRegistry:
                     "tasks; empty = operating system default"),
         SettingSpec("ui.orb_always_visible", "bool", True,
                     "Show the avatar orb while JARVIS is running"),
+        SettingSpec("shell.autostart", "bool", False,
+                    "Start the JARVIS shell at logon "
+                    "(per-user autostart, synced by the shell "
+                    "when it runs; off by default)"),
+        SettingSpec("shell.update_check", "bool", False,
+                    "Check for a signed JARVIS update when the "
+                    "panel opens and ask before installing "
+                    "(never installs silently; off by default)"),
         SettingSpec("memory.learn_preferences", "bool", True,
                     "Learn preferences from how you work (visible and "
                     "editable in the Memory screen)"),
@@ -539,6 +576,10 @@ def core_registry() -> SettingsRegistry:
                     "real profile; empty = auto-connect. An "
                     "endpoint that does not match the selected "
                     "profile is refused"),
+        SettingSpec("browser.adopt_existing_tab", "bool", False,
+                    "Let JARVIS work in a Chrome tab you already "
+                    "have open instead of opening its own tab; "
+                    "off = your focused tab is never overwritten"),
         SettingSpec("browser.extension_lane", "bool", False,
                     "Report the browser extension lane as "
                     "enabled in surface status"),
@@ -551,6 +592,14 @@ def core_registry() -> SettingsRegistry:
         SettingSpec("terminal.root", "str", "",
                     "Folder terminal commands start in and file "
                     "tasks may use; empty = profile folder"),
+        SettingSpec("terminal.protected_roots", "str", "",
+                    "Extra canonical folders destructive git "
+                    "and file delete/move/rename must never "
+                    "touch, even approved, separated by ';' "
+                    "(absolute paths; the JARVIS install "
+                    "folder is always protected; empty = "
+                    "install folder only). Profile import "
+                    "never sets terminal.* keys"),
         SettingSpec("router.allow_personal_providers", "str", "",
                     "Comma-separated provider ids allowed to "
                     "receive personal data despite being "

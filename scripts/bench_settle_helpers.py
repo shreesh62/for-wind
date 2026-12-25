@@ -17,9 +17,10 @@ from __future__ import annotations
 import asyncio
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
-sys.path.insert(0, ".")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from friday.dom_settle import settle_page  # noqa: E402
 from friday.motor.settle import (  # noqa: E402

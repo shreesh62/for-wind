@@ -32,7 +32,12 @@ This module closes that window for every fetch it performs:
    regardless of what the server sends.
 
 Residuals, honestly: this pinning covers fetches made through this
-module (web search + page gather). Navigation inside the user's
+module -- web search + page gather, provider transports (sync +
+SSE streaming via pinned_stream), model downloads, loopback
+catalogue/embedder probes (localhost is pinned to 127.0.0.1
+without a DNS lookup, so a poisoned hosts entry cannot steer
+"local" traffic off-box), the cloud queue, and the CDP version
+probe. Navigation inside the user's
 real Chrome cannot be pinned from here -- Chrome resolves DNS
 itself -- so browser opens keep the literal-host guard
 (``friday.human.surfaces.ssrf_refusal``) and a hostname rebinding
@@ -63,9 +68,10 @@ from friday.exc_note import exc_note
 
 __all__ = [
     "FetchError", "SSRFRefusal", "FetchResult", "pinned_fetch",
+    "pinned_stream", "StreamResult",
     "resolve_validated", 
     "resolved_private_refusal", "literal_ssrf_refusal",
-    "DEFAULT_MAX_BYTES", "MAX_REDIRECTS", "capped_read",
+    "DEFAULT_MAX_BYTES", "MAX_REDIRECTS",
 ]
 
 logger = logging.getLogger(__name__)
@@ -79,10 +85,9 @@ _BLOCKED_HOST_SUFFIXES = (".local", ".internal", ".home.arpa",
                           ".corp", ".intranet", ".private",
                           ".localdomain")
 _BLOCKED_HOSTS = ("metadata.google.internal", "metadata",
-                  "metadata.google.com")
-# Headers never forwarded across a redirect to a different host.
-_SENSITIVE_HEADERS = ("authorization", "cookie",
-                      "proxy-authorization")
+                  "metadata.google.com", "instance-data",
+                  "instance-data.internal",
+                  "instance-data-compute")
 _SENSITIVE_HEADER_TOKENS = frozenset({
     "authorization", "auth", "cookie", "token", "secret",
     "password", "passwd", "credential", "credentials",
@@ -295,11 +300,19 @@ def _ip_refusal(ip, *, allow_loopback: bool) -> Optional[str]:
     if isinstance(judged, ipaddress.IPv6Address) and judged in \
             ipaddress.ip_network("fec0::/10"):
         return f"site-local address {ip}"
-    if isinstance(judged, ipaddress.IPv6Address) and (
-            judged in ipaddress.ip_network("5f00::/16")
-            or judged in ipaddress.ip_network("3fff::/20")):
-        # SRv6 SIDs and documentation space: ipaddress judges
-        # both "global" by spelling, neither is a public host.
+    if judged.is_multicast:
+        # ipaddress judges some multicast scopes "global";
+        # a multicast group is never a fetch target.
+        return f"multicast address {ip}"
+    if isinstance(judged, ipaddress.IPv6Address) and any(
+            judged in ipaddress.ip_network(net) for net in (
+                "5f00::/16", "3fff::/20", "64:ff9b:1::/48",
+                "100::/64", "2001:2::/48", "2001:10::/28",
+                "2001:20::/28")):
+        # SRv6 SIDs, documentation, local-use NAT64,
+        # discard-only, benchmarking and ORCHID space:
+        # ipaddress judges some "global" by spelling, none
+        # is a public host (crazy129).
         return f"special-use address {ip}"
     if judged.is_global:
         return None
@@ -384,6 +397,17 @@ def _host_labels_ok(host: str) -> bool:
     return True
 
 
+def _mixed_script_host(host: str) -> bool:
+    """Latin+confusable-script label (homoglyph spoof), judged
+    exactly as the browser-target lane judges it."""
+    try:
+        from friday.actions.url_resolve import (
+            _mixed_script_spoof)
+        return _mixed_script_spoof(host)
+    except Exception:  # noqa: BLE001 - unprovable is refused
+        return True
+
+
 def resolve_validated(host: str, port: int, *,
                       resolver: Optional[Callable] = None,
                       allow_loopback: bool = False
@@ -413,6 +437,9 @@ def resolve_validated(host: str, port: int, *,
     if ":" not in host and _literal_ip(host) is None \
             and not _host_labels_ok(host):
         raise SSRFRefusal("URL host invalid")
+    if ":" not in host and _mixed_script_host(host):
+        raise SSRFRefusal(
+            "refusing mixed-script homoglyph host (SSRF guard)")
     if host in _BLOCKED_HOSTS or host.endswith(
             _BLOCKED_HOST_SUFFIXES):
         raise SSRFRefusal(
@@ -506,6 +533,9 @@ def literal_ssrf_refusal(url: str) -> Optional[str]:
         # The literal check must not read a malformed-label host
         # clean that resolve_validated would refuse.
         return "refusing malformed host labels (SSRF guard)"
+    if ":" not in host and _mixed_script_host(host):
+        return ("refusing mixed-script homoglyph host "
+                "(SSRF guard)")
     return None
 
 
@@ -761,36 +791,6 @@ def read_capped_stream(chunks, *, encoding: str = "identity",
     return decoder.finish(), decoder.truncated
 
 
-def capped_read(stream, cap: int) -> bytes:
-    """Chunked read of a file-like HTTP body under a hard cap.
-
-    For the remaining API fetch sites (provider/router/queue
-    responses) that do not go through pinned_fetch: memory stays
-    bounded at ``cap`` and reading stops as soon as it is hit.
-    Returns the capped prefix; JSON callers then fail parse on a
-    truncated body instead of buffering an unbounded one.
-    """
-    if isinstance(cap, bool) or not isinstance(cap, int) \
-            or not 0 < cap <= 100_000_000:
-        raise ValueError("cap must be a bounded positive int")
-    out = bytearray()
-    while len(out) < cap:
-        want = min(_CHUNK, cap - len(out))
-        try:
-            chunk = stream.read(want)
-        except Exception as exc:  # noqa: BLE001 - typed failure
-            raise FetchError(
-                f"body read failed: {exc_note(exc)}") from exc
-        if not isinstance(chunk, (bytes, bytearray)):
-            raise FetchError("body chunk is not bytes")
-        if not chunk:
-            break
-        # Pinned semantics: a stream returning more than asked
-        # is sliced to the cap (the allocation already happened
-        # inside the stream; the returned body stays bounded).
-        out += chunk[:cap - len(out)]
-    return bytes(out)
-
 
 # ------------------------------------------------------------------ #
 # Pinned fetch
@@ -802,11 +802,17 @@ def _host_header(host: str, port: int, scheme: str) -> str:
     return shown if port == default else f"{shown}:{port}"
 
 
-def _single_hop(method: str, url: str, headers: Dict[str, str],
-                body: Optional[bytes], *, timeout: float,
-                max_bytes: int, allow_loopback: bool,
-                resolver, socket_factory, ssl_context_factory,
-                deadline: float) -> FetchResult:
+def _open_hop(method: str, url: str, headers: Dict[str, str],
+              body: Optional[bytes], *, timeout: float,
+              allow_loopback: bool,
+              resolver, socket_factory, ssl_context_factory,
+              deadline: float):
+    """Resolve+validate+pin one hop and return the live response.
+
+    Returns (sock, resp, resp_headers, header_truncated, ip);
+    the caller owns sock and must close it. Connect-phase
+    failures try the next validated IP; once the request may
+    have landed, failure is raised, never retried elsewhere."""
     parsed = _validate_url(url)
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").lower().rstrip(".")
@@ -903,39 +909,10 @@ def _single_hop(method: str, url: str, headers: Dict[str, str],
                     header_truncated = True
                 resp_headers[key] = v[:8192]
 
-            def wire_chunks(resp=resp):
-                while True:
-                    if time.monotonic() > deadline:
-                        raise FetchError(
-                            "fetch deadline exceeded "
-                            "(slow body)")
-                    chunk = resp.read(_CHUNK)
-                    if not chunk:
-                        return
-                    yield chunk
-
-            data, truncated = read_capped_stream(
-                wire_chunks(),
-                encoding=resp_headers.get("content-encoding",
-                                          "identity"),
-                cap=max_bytes)
-            remaining = getattr(resp, "length", None)
-            if not truncated and method != "HEAD" and isinstance(
-                    remaining, int) and not isinstance(
-                    remaining, bool) and remaining > 0:
-                # Content-Length promised more wire bytes than
-                # arrived before close: a partial body must
-                # never present as complete (chunked already
-                # raises IncompleteRead; length-framed did not).
-                raise FetchError(
-                    "response body ended early "
-                    f"({remaining} bytes missing); refusing "
-                    "partial body as complete")
-            return FetchResult(
-                status=resp.status, headers=resp_headers,
-                body=data, final_url=url,
-                truncated=truncated or header_truncated,
-                pinned_ip=ip)
+            opened = (sock, resp, resp_headers,
+                      header_truncated, ip)
+            sock = None  # ownership passes to the caller
+            return opened
         except SSRFRefusal:
             raise
         except Exception as exc:
@@ -959,29 +936,72 @@ def _single_hop(method: str, url: str, headers: Dict[str, str],
         f"connect to {host[:100]} failed: {exc_note(last_error)}")
 
 
-def pinned_fetch(method: str, url: str, *,
-                 headers: Optional[Dict[str, str]] = None,
-                 data: Optional[dict] = None,
-                 params: Optional[dict] = None,
-                 body: Optional[bytes] = None,
-                 timeout: float = 10.0,
-                 max_bytes: int = DEFAULT_MAX_BYTES,
-                 allow_loopback: bool = False,
-                 resolver: Optional[Callable] = None,
-                 socket_factory: Optional[Callable] = None,
-                 ssl_context_factory: Optional[Callable] = None,
-                 max_redirects: int = MAX_REDIRECTS
-                 ) -> FetchResult:
-    """Fetch ``url`` with resolve+validate+pin on every hop.
+def _single_hop(method: str, url: str, headers: Dict[str, str],
+                body: Optional[bytes], *, timeout: float,
+                max_bytes: int, allow_loopback: bool,
+                resolver, socket_factory, ssl_context_factory,
+                deadline: float) -> FetchResult:
+    sock, resp, resp_headers, header_truncated, ip = _open_hop(
+        method, url, headers, body, timeout=timeout,
+        allow_loopback=allow_loopback, resolver=resolver,
+        socket_factory=socket_factory,
+        ssl_context_factory=ssl_context_factory, deadline=deadline)
+    try:
+        def wire_chunks():
+            while True:
+                if time.monotonic() > deadline:
+                    raise FetchError(
+                        "fetch deadline exceeded (slow body)")
+                chunk = resp.read(_CHUNK)
+                if not chunk:
+                    return
+                yield chunk
 
-    ``data`` is form-encoded (POST), ``params`` query-encoded.
-    Raises SSRFRefusal before connecting to a refused target and
-    FetchError on transport failure; callers degrade gracefully.
-    """
+        data, truncated = read_capped_stream(
+            wire_chunks(),
+            encoding=resp_headers.get("content-encoding",
+                                      "identity"),
+            cap=max_bytes)
+        remaining = getattr(resp, "length", None)
+        if not truncated and method != "HEAD" and isinstance(
+                remaining, int) and not isinstance(
+                remaining, bool) and remaining > 0:
+            # Content-Length promised more wire bytes than
+            # arrived before close: a partial body must never
+            # present as complete (chunked already raises
+            # IncompleteRead; length-framed did not).
+            raise FetchError(
+                "response body ended early "
+                f"({remaining} bytes missing); refusing "
+                "partial body as complete")
+        return FetchResult(
+            status=resp.status, headers=resp_headers,
+            body=data, final_url=url,
+            truncated=truncated or header_truncated,
+            pinned_ip=ip)
+    finally:
+        try:
+            sock.close()
+        except Exception as exc:  # noqa: BLE001 - cleanup
+            logger.warning("socket close failed: %s",
+                           exc_note(exc))
+
+
+def _prepare_request(method, url, *, headers, data, params, body,
+                     timeout, max_redirects, allow_loopback,
+                     max_bytes=None):
+    """Shared request validation for pinned_fetch/pinned_stream.
+
+    Returns (method, url, send_headers, body, timeout,
+    allow_loopback). Raises ValueError on malformed input --
+    nothing is sent for a request this guard cannot reason
+    about."""
     if not isinstance(url, str):
         raise ValueError("url must be a string")
-    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) \
-            or not 0 < max_bytes <= 100_000_000:
+    if max_bytes is not None and (
+            isinstance(max_bytes, bool)
+            or not isinstance(max_bytes, int)
+            or not 0 < max_bytes <= 100_000_000):
         raise ValueError("max_bytes must be a bounded positive int")
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
             or (isinstance(timeout, float)
@@ -1062,6 +1082,71 @@ def pinned_fetch(method: str, url: str, *,
             raise ValueError("body must be bounded bytes")
         send_headers.setdefault(
             "Content-Type", "application/x-www-form-urlencoded")
+    return (method, url, send_headers, body, timeout,
+            allow_loopback)
+
+
+def _redirect_next(current_url, current_method, current_body,
+                   send_headers, status, location):
+    """Validate one redirect hop; return the next request shape.
+
+    https->http downgrades are refused, a body is never replayed
+    to a different origin, and credential-shaped headers are
+    stripped cross-origin."""
+    if isinstance(location, str) and len(location) > 8192:
+        raise FetchError("oversized redirect location; refusing")
+    location = location.strip() if isinstance(location, str) else ""
+    next_url = urljoin(current_url, location)
+    next_parsed = _validate_url(next_url)
+    if urlparse(current_url).scheme == "https" and \
+            next_parsed.scheme.lower() == "http":
+        raise SSRFRefusal(
+            "refusing https->http redirect downgrade")
+    _cur = urlparse(current_url)
+    if ((next_parsed.hostname or "").lower(),
+            next_parsed.port, next_parsed.scheme.lower()) != \
+            ((_cur.hostname or "").lower(), _cur.port,
+             _cur.scheme.lower()):
+        if current_body:
+            raise FetchError(
+                "refusing cross-host redirect with a request body")
+        send_headers = {
+            k: v for k, v in send_headers.items()
+            if not _is_sensitive_header(k)}
+    if status == 303 or (status in (301, 302)
+                          and current_method == "POST"):
+        current_method = "GET"
+        current_body = None
+        send_headers = {
+            k: v for k, v in send_headers.items()
+            if k.lower() not in ("content-length", "content-type")}
+    return next_url, current_method, current_body, send_headers
+
+
+def pinned_fetch(method: str, url: str, *,
+                 headers: Optional[Dict[str, str]] = None,
+                 data: Optional[dict] = None,
+                 params: Optional[dict] = None,
+                 body: Optional[bytes] = None,
+                 timeout: float = 10.0,
+                 max_bytes: int = DEFAULT_MAX_BYTES,
+                 allow_loopback: bool = False,
+                 resolver: Optional[Callable] = None,
+                 socket_factory: Optional[Callable] = None,
+                 ssl_context_factory: Optional[Callable] = None,
+                 max_redirects: int = MAX_REDIRECTS
+                 ) -> FetchResult:
+    """Fetch ``url`` with resolve+validate+pin on every hop.
+
+    ``data`` is form-encoded (POST), ``params`` query-encoded.
+    Raises SSRFRefusal before connecting to a refused target and
+    FetchError on transport failure; callers degrade gracefully.
+    """
+    (method, url, send_headers, body, timeout,
+     allow_loopback) = _prepare_request(
+        method, url, headers=headers, data=data, params=params,
+        body=body, timeout=timeout, max_redirects=max_redirects,
+        allow_loopback=allow_loopback, max_bytes=max_bytes)
     deadline = time.monotonic() + max(timeout, 0.1) * (
         max_redirects + 1)
     current_url = url
@@ -1079,44 +1164,208 @@ def pinned_fetch(method: str, url: str, *,
             result.final_url = current_url
             return result
         location = result.headers.get("location", "")
-        if isinstance(location, str) and len(location) > 8192:
-            raise FetchError("oversized redirect location; refusing")
-        location = location.strip() if isinstance(
-            location, str) else ""
-        if not location:
+        if not (isinstance(location, str) and location.strip()):
             result.final_url = current_url
             return result
         if hop >= max_redirects:
             raise FetchError(
                 f"too many redirects (>{max_redirects})")
-        next_url = urljoin(current_url, location)
-        next_parsed = _validate_url(next_url)
-        if urlparse(current_url).scheme == "https" and \
-                next_parsed.scheme.lower() == "http":
-            raise SSRFRefusal(
-                "refusing https->http redirect downgrade")
-        _cur = urlparse(current_url)
-        if ((next_parsed.hostname or "").lower(),
-                next_parsed.port, next_parsed.scheme.lower()) != \
-                ((_cur.hostname or "").lower(), _cur.port,
-                 _cur.scheme.lower()):
-            if current_body:
-                # A 307/308 (or non-POST 301/302) would replay
-                # the request body -- form credentials included --
-                # to a different origin. Refuse, never forward.
-                raise FetchError(
-                    "refusing cross-host redirect with a request body")
-            send_headers = {
-                k: v for k, v in send_headers.items()
-                if not _is_sensitive_header(k)}
-        if result.status == 303 or (
-                result.status in (301, 302)
-                and current_method == "POST"):
-            current_method = "GET"
-            current_body = None
-            send_headers = {
-                k: v for k, v in send_headers.items()
-                if k.lower() not in ("content-length",
-                                     "content-type")}
-        current_url = next_url
+        (current_url, current_method, current_body,
+         send_headers) = _redirect_next(
+            current_url, current_method, current_body,
+            send_headers, result.status, location)
     raise FetchError("redirect loop")  # pragma: no cover
+
+
+@dataclass
+class StreamResult:
+    """Live pinned response: status/headers plus a chunk iterator.
+
+    ``chunks`` yields decoded body bytes incrementally under a
+    hard wire+decoded cap; exceeding the cap raises FetchError
+    mid-iteration rather than presenting a truncated body as
+    complete. Valid only inside the pinned_stream context."""
+
+    status: int
+    headers: Dict[str, str] = field(default_factory=dict, repr=False)
+    chunks: object = field(default=None, repr=False)
+    final_url: str = field(default="", repr=False)
+    pinned_ip: str = ""
+    header_truncated: bool = False
+
+
+class _PinnedStream:
+    def __init__(self, method, url, *, headers=None, data=None,
+                 params=None, body=None, timeout=10.0,
+                 max_bytes=DEFAULT_MAX_BYTES, allow_loopback=False,
+                 resolver=None, socket_factory=None,
+                 ssl_context_factory=None,
+                 max_redirects=MAX_REDIRECTS, chunk_bytes=65536,
+                 deadline_s=None):
+        if isinstance(max_bytes, bool) or not isinstance(
+                max_bytes, int) \
+                or not 0 < max_bytes <= 4_000_000_000:
+            raise ValueError(
+                "max_bytes must be a bounded positive int")
+        if isinstance(chunk_bytes, bool) or not isinstance(
+                chunk_bytes, int) \
+                or not 1024 <= chunk_bytes <= 1_048_576:
+            raise ValueError("chunk_bytes must be bounded")
+        if deadline_s is not None and (
+                isinstance(deadline_s, bool)
+                or not isinstance(deadline_s, (int, float))
+                or not math.isfinite(float(deadline_s))
+                or not 0 < float(deadline_s) <= 86400):
+            raise ValueError("deadline_s must be finite and bounded")
+        (self._method, self._url, self._headers, self._body,
+         self._timeout, self._allow_loopback) = _prepare_request(
+            method, url, headers=headers, data=data, params=params,
+            body=body, timeout=timeout, max_redirects=max_redirects,
+            allow_loopback=allow_loopback)
+        self._max_bytes = max_bytes
+        self._resolver = resolver
+        self._socket_factory = socket_factory
+        self._ssl_context_factory = ssl_context_factory
+        self._max_redirects = max_redirects
+        self._chunk_bytes = chunk_bytes
+        self._deadline_s = deadline_s
+        self._sock = None
+
+    def __enter__(self) -> StreamResult:
+        # Per-recv timeout always applies (socket timeout); a
+        # total deadline only when the caller asks for one, so a
+        # large consented download is bounded by its byte cap and
+        # cancel checks, not an arbitrary wall clock.
+        deadline = time.monotonic() + (
+            float(self._deadline_s) if self._deadline_s is not None
+            else max(self._timeout, 0.1)
+            * (self._max_redirects + 1) + 86400)
+        current_url, current_method = self._url, self._method
+        current_body, send_headers = self._body, self._headers
+        for hop in range(self._max_redirects + 1):
+            sock, resp, resp_headers, header_truncated, ip = \
+                _open_hop(
+                    current_method, current_url, send_headers,
+                    current_body, timeout=self._timeout,
+                    allow_loopback=self._allow_loopback,
+                    resolver=self._resolver,
+                    socket_factory=self._socket_factory,
+                    ssl_context_factory=self._ssl_context_factory,
+                    deadline=deadline)
+            location = resp_headers.get("location", "")
+            if resp.status in _REDIRECT_STATUSES and isinstance(
+                    location, str) and location.strip() \
+                    and hop < self._max_redirects:
+                try:
+                    (current_url, current_method, current_body,
+                     send_headers) = _redirect_next(
+                        current_url, current_method, current_body,
+                        send_headers, resp.status, location)
+                finally:
+                    # Redirect body is never read: Connection:
+                    # close means closing discards it safely.
+                    try:
+                        sock.close()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "socket close failed: %s",
+                            exc_note(exc))
+                continue
+            # max_redirects=0 returns the redirect response itself
+            # (status/headers) so no-redirect lanes can report the
+            # 3xx instead of following it off the pinned host.
+            self._sock = sock
+            return StreamResult(
+                status=resp.status, headers=resp_headers,
+                chunks=self._chunks(resp, resp_headers, deadline,
+                                    current_method),
+                final_url=current_url, pinned_ip=ip,
+                header_truncated=header_truncated)
+        raise FetchError("redirect loop")  # pragma: no cover
+
+    def _chunks(self, resp, resp_headers, deadline, method):
+        encoding = resp_headers.get("content-encoding", "identity")
+        if not isinstance(encoding, str):
+            raise FetchError("content-encoding is not a string")
+        enc = encoding.strip().lower()[:50]
+        if enc in ("", "identity"):
+            decoder = None
+        elif enc in ("gzip", "x-gzip"):
+            decoder = zlib.decompressobj(31)
+        elif enc == "deflate":
+            decoder = zlib.decompressobj()
+        else:
+            raise FetchError(
+                f"unsupported content-encoding {enc!r}; refusing")
+        wire = decoded = 0
+        while True:
+            if time.monotonic() > deadline:
+                raise FetchError("fetch deadline exceeded (slow body)")
+            read1 = getattr(resp, "read1", None)
+            chunk = read1(self._chunk_bytes) if callable(read1) \
+                else resp.read(self._chunk_bytes)
+            if not chunk:
+                break
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise FetchError("body chunk is not bytes")
+            wire += len(chunk)
+            if wire > self._max_bytes:
+                raise FetchError(
+                    "response body exceeded byte cap; refusing "
+                    "truncated body as complete")
+            if decoder is None:
+                decoded += len(chunk)
+                yield bytes(chunk)
+                continue
+            data = bytes(chunk)
+            while data:
+                room = self._max_bytes - decoded
+                if room <= 0:
+                    raise FetchError(
+                        "decoded body exceeded byte cap; refusing")
+                try:
+                    piece = decoder.decompress(
+                        data, min(room, self._chunk_bytes))
+                except zlib.error as exc:
+                    raise FetchError(
+                        f"corrupt compressed body: {exc_note(exc)}"
+                    ) from exc
+                data = decoder.unconsumed_tail
+                if piece:
+                    decoded += len(piece)
+                    yield piece
+                elif not data:
+                    break
+        if decoder is not None and getattr(decoder, "eof", None) \
+                is not True:
+            raise FetchError(
+                "compressed body ended early; refusing partial "
+                "body as complete")
+        remaining = getattr(resp, "length", None)
+        if method != "HEAD" and isinstance(remaining, int) \
+                and not isinstance(remaining, bool) \
+                and remaining > 0:
+            raise FetchError(
+                "response body ended early "
+                f"({remaining} bytes missing); refusing partial "
+                "body as complete")
+
+    def __exit__(self, *exc) -> bool:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except Exception as close_exc:  # noqa: BLE001
+                logger.warning("socket close failed: %s",
+                               exc_note(close_exc))
+            self._sock = None
+        return False
+
+
+def pinned_stream(method: str, url: str, **kwargs) -> _PinnedStream:
+    """Streaming pinned fetch for SSE/download lanes.
+
+    Same resolve+validate+pin per redirect hop as pinned_fetch,
+    but the body is yielded incrementally under ``max_bytes``
+    (wire and decoded) instead of buffered. Use as a context
+    manager; the chunk iterator is only valid inside it."""
+    return _PinnedStream(method, url, **kwargs)

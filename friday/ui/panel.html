@@ -234,7 +234,7 @@
       aria-label="Jarvis status orb">Jarvis status orb. The current state is shown in text beside it.</canvas>
     <div>
       <h1 id="title">Jarvis</h1>
-      <p class="sub"><span id="state">idle</span> · <span id="who"></span></p>
+      <p class="sub"><span id="state">unknown</span> · <span id="who"></span></p>
     </div>
   </header>
   <div id="degraded" role="alert"></div>
@@ -424,6 +424,8 @@
       <input id="jobGoal" aria-label="Goal, e.g. open gmail" placeholder="Goal, e.g. open gmail">
       <input id="jobToggle" aria-label="Toggle" placeholder="Toggle" value="browser">
       <input id="jobDaily" aria-label="Daily time HH:MM" placeholder="Daily time HH:MM">
+      <input id="jobMonth" aria-label="Yearly month 1-12 (with day and daily time)" placeholder="Yearly month 1-12 (with day and daily time)" inputmode="numeric">
+      <input id="jobMonthDay" aria-label="Yearly day of month 1-31" placeholder="Yearly day of month 1-31" inputmode="numeric">
       <input id="jobInMinutes" aria-label="Or run once in N minutes" placeholder="Or run once in N minutes" inputmode="numeric">
       <button id="jobCreate" class="ghost">Create job</button>
     </div>
@@ -464,8 +466,14 @@
     <div class="row">
       <input id="importFile" aria-label="Filename" placeholder="Filename" value="export.json">
       <button id="importPreview" class="ghost">Preview import</button>
+      <button id="importRun" class="ghost">Import with consent</button>
+      <button id="importCandidates" class="ghost">Review import candidates</button>
     </div>
+    <p class="muted">Preview writes nothing. Import creates
+      candidates for review; nothing enters long-term memory
+      until you approve a candidate below.</p>
     <div id="importOut" class="muted"></div>
+    <ul class="plain muted" id="importCandidatesList"></ul>
   </section>
 
   <section aria-labelledby="opsH">
@@ -520,6 +528,26 @@
       aria-label="Paste exported profile to import"
       placeholder="Paste exported profile to import"></textarea>
     <button id="profileImport" class="ghost">Import profile</button>
+    <p class="muted">A full backup is the whole profile (memory,
+      routines, settings) as one zip. Secrets, credentials, browser
+      and runtime state are never included, so a restored profile
+      needs its keys re-entered. Restore always creates a new
+      profile, never overwrites one, and does not change the active
+      profile; standing rules and other authority in the archive are
+      stripped, and the result says exactly what was removed.</p>
+    <div class="row">
+      <button id="profileBackup" class="ghost">Download full backup</button>
+      <label for="profileRestoreFile">Backup file</label>
+      <input id="profileRestoreFile" type="file"
+             accept=".zip,application/zip">
+      <label for="profileRestoreCollision">If that profile exists</label>
+      <select id="profileRestoreCollision">
+        <option value="refuse">Refuse restore</option>
+        <option value="rename">Restore as a copy</option>
+      </select>
+      <button id="profileRestore" class="ghost">Restore backup</button>
+    </div>
+    <div id="profileBackupOut" class="muted" role="status"></div>
   </section>
 </main>
 
@@ -595,6 +623,12 @@ const RENDER_CAPS = {progressTasks: 20, progressSteps: 30,
   summaryRows: 100, choices: 100, joinedNames: 20, jsonChars: 20000,
   evidenceChars: 500, textChars: 1000, goalChars: 300};
 const _renderCache = new WeakMap();
+// Exact server total beside a bounded page: a cap note must
+// use it, not the returned page length, or a truncated
+// history reads as the whole store. Corrupt/smaller totals
+// fall back to what was actually returned.
+const serverTotal = (v, fallback) =>
+  Number.isInteger(v) && v >= fallback ? v : fallback;
 function capNote(shown, total, noun) {
   return total > shown
     ? `<p class="muted">Showing ${num(shown)} of ${num(total)} ${esc(noun)}.</p>`
@@ -615,6 +649,31 @@ function capJoin(list, max) {
   const items = arr(list);
   return items.slice(0, max).join(", ")
     + (items.length > max ? `, +${items.length - max} more` : "");
+}
+function jobWhen(j) {
+  /* Schedule detail for a job row: kind alone hides which
+     date a yearly/monthly/weekly job fires on. Only strict
+     in-range integers render; anything else stays kind-only
+     rather than inventing a date. */
+  const intIn = (v, lo, hi) => Number.isInteger(v)
+    && v >= lo && v <= hi ? v : null;
+  const time = typeof j.daily_time === "string" && j.daily_time
+    ? " " + j.daily_time : "";
+  const tz = typeof j.tz_name === "string" && j.tz_name
+    ? " " + clipText(j.tz_name, 64) : "";
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  const month = intIn(j.month, 1, 12);
+  const monthDay = intIn(j.month_day, 1, 31);
+  const weekday = intIn(j.weekday, 0, 6);
+  if (j.kind === "yearly" && month && monthDay)
+    return `yearly · ${monthDay} ${months[month - 1]}${time}${tz}`;
+  if (j.kind === "monthly" && monthDay)
+    return `monthly · day ${monthDay}${time}${tz}`;
+  if (j.kind === "weekly" && weekday !== null)
+    return `weekly · ${days[weekday]}${time}${tz}`;
+  return clipText(j.kind, 64) + time + tz;
 }
 /* --- keyboard/focus discipline ---
    A rebuilt list must never drop focus to <body> (the next Tab
@@ -823,6 +882,16 @@ async function api(path, opts = {}) {
   if (!r.ok) {
     let detail = "";
     try { detail = (await r.json()).detail || ""; } catch (e) {}
+    // Structured detail (validation list, typed dict) carries
+    // the real reason in msg/message: surface it, never
+    // "[object Object]".
+    if (Array.isArray(detail))
+      detail = detail.map(d => d && typeof d === "object"
+        ? (d.msg || d.message || "") : String(d ?? ""))
+        .filter(Boolean).join("; ");
+    else if (detail && typeof detail === "object")
+      detail = detail.message || detail.detail || "";
+    if (typeof detail !== "string") detail = "";
     const err = new Error(detail || (path + " -> " + r.status));
     err.status = r.status;
     throw err;
@@ -838,7 +907,7 @@ async function api(path, opts = {}) {
     throw err;
   }
 }
-let profile = null, orbState = "idle", orbVisible = true;
+let profile = null, orbState = "unknown", orbVisible = true;
 let _seenApprovals = null, _seenNotifications = null;
 
 /* --- polling discipline: one shared helper for every poll ---
@@ -928,7 +997,8 @@ const COLORS = {idle:["#7c6cff","#39d0ff"], listening:["#2ee6a8","#39d0ff"],
   thinking:["#7c6cff","#ff6ce0"], acting:["#39d0ff","#2ee6a8"],
   waiting:["#ffb454","#ff6473"], error:["#ff6473","#ffb454"],
   offline:["#556","#334"], background_busy:["#39d0ff","#7c6cff"],
-  paused:["#ffb454","#7c6cff"], unknown:["#888","#555"]};
+  paused:["#ffb454","#7c6cff"], unknown:["#888","#555"],
+  killed:["#3d0a0a","#ff5b5b"]};
 let orbRaf = null, orbTimer = null;
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 function stopOrbLoop() {
@@ -950,7 +1020,7 @@ function paintOrb(t) {
   const [a, b] = own(COLORS, orbState, COLORS.unknown);
   const speed = own({idle:.001, listening:.004, thinking:.006, acting:.005,
                  waiting:.002, error:.008, offline:0,
-                 background_busy:.003, paused:0, unknown:0},
+                 background_busy:.003, paused:0, unknown:0, killed:0},
                 orbState, 0);
   const pulse = reducedMotion.matches ? 1
     : 1 + Math.sin(t * speed * 6.28) * (orbState === "idle" ? .04 : .1);
@@ -989,12 +1059,38 @@ document.addEventListener("visibilitychange", () => {
 });
 scheduleOrb();
 
+const ORB_STATES = new Set(["idle", "listening", "thinking",
+  "acting", "waiting", "error", "offline", "background_busy",
+  "paused", "unknown", "killed"]);
 function setState(s) {
-  if (typeof s !== "string" || !s) s = "unknown";
+  // Corrupt/arbitrary states are unknown, never displayed as if
+  // they were a real orb state.
+  if (typeof s !== "string" || !ORB_STATES.has(s)) s = "unknown";
   const changed = s !== orbState;
-  orbState = s; setText($("state"), s);
-  $("orb").setAttribute("aria-label", "Jarvis status: " + s);
+  orbState = s;
+  const label = s === "background_busy" ? "background busy"
+    : s === "killed" ? "kill switch tripped" : s;
+  setText($("state"), label);
+  $("orb").setAttribute("aria-label", "Jarvis status: " + label);
   if (changed) kickOrb();
+}
+function setOrbFromProgress(s) {
+  // Progress is one lane; the aggregate orb (kill/unknown/
+  // approvals) outranks it. A progress snapshot must never mask
+  // error/unknown/offline, and acting/idle must not overwrite a
+  // waiting-for-approval orb. background_busy stays itself.
+  if (typeof s !== "string" || !ORB_STATES.has(s)) return;
+  if (["error", "unknown", "offline", "killed"].includes(orbState)) return;
+  if (orbState === "waiting" && s !== "waiting"
+      && s !== "error") return;
+  // Listening (voice lane) and paused (aggregate lane) are
+  // not progress states: an idle/thinking progress poll must
+  // not flicker them away between aggregate orb polls.
+  if (orbState === "listening"
+      && (s === "idle" || s === "thinking")) return;
+  if (orbState === "paused"
+      && (s === "idle" || s === "thinking")) return;
+  setState(s);
 }
 function log(msg) { setText($("log"), msg); }
 $("skipLink").addEventListener("click", e => {
@@ -1061,13 +1157,20 @@ async function refresh() {
     profile.toggles.slice(0, RENDER_CAPS.toggles).map(t =>
       `<li class="toggle"><span>${esc(t.label)}
          <span class="muted">level ${esc(t.level)}/3</span></span>
+       <select data-toggle-level="${esc(t.key)}"
+         aria-label="${esc(t.label)} autonomy level">
+         ${[["0","Off"],["1","Ask"],["2","Notify"],["3","Free"]]
+           .map(([v,n]) => `<option value="${v}"${
+             String(t.level)===v?" selected":""}>${n}</option>`)
+           .join("")}
+       </select>
        <span class="switch ${t.enabled?"on":""}" data-toggle="${esc(t.key)}"
          role="switch" tabindex="0"
          aria-label="${esc(t.label)}, level ${esc(t.level)} of 3"
          aria-checked="${!!t.enabled}"></span></li>`).join("")
     + capNoteLi(Math.min(profile.toggles.length, RENDER_CAPS.toggles),
         profile.toggles.length, "toggles"),
-    () => $("toggles").querySelectorAll("[data-toggle]").forEach(el => {
+    () => { $("toggles").querySelectorAll("[data-toggle]").forEach(el => {
       let busy = false;
       el.onclick = async () => {
         if (busy) return; busy = true;
@@ -1086,7 +1189,21 @@ async function refresh() {
         } finally { busy = false; }
       };
       el.onkeydown = _switchKeydown(() => el.click());
-    }));
+    }); $("toggles").querySelectorAll("[data-toggle-level]")
+      .forEach(el => {
+        el.onchange = async () => {
+          try {
+            await api("/api/panel/toggles/"
+              + encodeURIComponent(el.dataset.toggleLevel),
+              {method:"POST", body: JSON.stringify(
+                {level: Number(el.value)})});
+            await refresh().catch(() => {});
+          } catch (e) {
+            announce("Toggle level not saved: " + e.message, true);
+            await refresh().catch(() => {});
+          }
+        };
+      }); });
   try {
     let {setup} = await api("/api/panel/setup", {timeoutMs: 15000});
     if (stale()) return;
@@ -1128,12 +1245,12 @@ async function refresh() {
       ? "1 approval waiting for your decision."
       : approvals.length + " approvals waiting for your decision.");
   _seenApprovals = new Set(approvalIds);
-  if (approvals.length) setState("waiting");
+  if (approvals.length) setOrbFromProgress("waiting");
   // Approvals are never capped or clipped: every pending approval
   // stays visible and actionable, however many there are.
   setHTML($("approvals"), approvals.map(a =>
     `<li class="approval"><span><b>${esc(a.action)}</b>
-       <span class="muted">${esc(a.detail || a.toggle)}${a.amount != null && a.amount !== "" ? " · amount " + esc(a.amount) : ""}</span></span>
+       <span class="muted">${esc(a.toggle)}${a.detail ? " · " + esc(a.detail) : ""}${a.amount != null && a.amount !== "" ? " · amount " + esc(a.amount) : ""}${a.binding ? "<br>Exact binding: " + esc(a.binding) : "<br>No exact binding recorded"}${num(a.expires_at, null) > 0 ? "<br>Expires " + esc(new Date(a.expires_at * 1000).toLocaleString()) : "<br>Expiry unknown"}</span></span>
      <span class="row">
        <button data-decide="once" data-id="${esc(a.id)}"
          aria-label="Approve once: ${esc(a.action)}">Approve once</button>
@@ -1154,9 +1271,21 @@ async function refresh() {
           .filter(b => b.dataset.id === el.dataset.id);
         siblings.forEach(b => { b.disabled = true; });
         try {
-          await api("/api/panel/approvals/"
+          const r = await api("/api/panel/approvals/"
             + encodeURIComponent(el.dataset.id) + "/decide",
             {method:"POST", body: JSON.stringify({decision: el.dataset.decide})});
+          // 200 can still be a refusal (ok:false, or a nested
+          // terminal/repair refusal): say the real reason
+          // instead of looking like the click worked.
+          const refused = [r, r && r.terminal_result,
+            r && r.repair_result].find(
+              x => x && typeof x === "object" && x.ok === false);
+          if (refused) {
+            siblings.forEach(b => { b.disabled = false; });
+            const why = "Approval not completed: "
+              + (refused.detail || "the server refused it");
+            log(why); announce(why, true);
+          }
           await refresh().catch(() => {});
         } catch (e) {
           siblings.forEach(b => { b.disabled = false; });
@@ -1172,8 +1301,9 @@ async function refresh() {
       + esc(e.message) + "</li>");
   }
   try {
-  const {jobs} = await api("/api/panel/jobs",
+  const jobsPage = await api("/api/panel/jobs",
     {timeoutMs: 15000});
+  const {jobs} = jobsPage;
   if (stale()) return;
   const jobList = arr(jobs).filter(
     j => j && typeof j === "object");
@@ -1181,12 +1311,13 @@ async function refresh() {
     ? jobList.slice(0, RENDER_CAPS.jobs).map(j =>
         `<li class="toggle"><span>${esc(clipText(j.goal,
             RENDER_CAPS.goalChars))}
-           <span class="muted">${esc(clipText(j.kind, 64))}${typeof j.daily_time === "string" && j.daily_time ? " " + esc(j.daily_time) : ""} · ${esc(clipText(j.status, 64) || "unknown")}</span></span>
+           <span class="muted">${esc(jobWhen(j))} · ${esc(clipText(j.status, 64) || "unknown")}</span></span>
          ${j.status === "active" ? `<button class="ghost" data-cancel-job="${esc(j.id)}"
            aria-label="Cancel job: ${esc(clipText(j.goal, RENDER_CAPS.goalChars))}">Cancel</button>` : ""}</li>`
         ).join("")
       + capNoteLi(Math.min(jobList.length, RENDER_CAPS.jobs),
-          jobList.length, "scheduled jobs")
+          serverTotal(jobsPage.total, jobList.length),
+          "scheduled jobs")
     : "<li>No scheduled jobs yet.</li>",
     () => $("jobs").querySelectorAll("[data-cancel-job]").forEach(el =>
       el.onclick = once(async () => {
@@ -1207,8 +1338,9 @@ async function refresh() {
       + esc(e.message) + "</li>");
   }
   try {
-  const {notifications} = await api(
+  const notifPage = await api(
     "/api/panel/notifications", {timeoutMs: 15000});
+  const {notifications} = notifPage;
   if (stale()) return;
   const notificationList = arr(notifications);
   const unread = notificationList.filter(n => n && !isTrue(n.read));
@@ -1229,7 +1361,8 @@ async function refresh() {
            aria-label="Done: ${esc(clipText(n.title, RENDER_CAPS.goalChars))}">Done</button></li>`
         ).join("")
       + capNoteLi(Math.min(unread.length, RENDER_CAPS.notifications),
-          unread.length, "notifications")
+          serverTotal(notifPage.unread_total, unread.length),
+          "unread notifications")
     : '<li class="muted">No notifications.</li>',
     () => $("notifications").querySelectorAll("[data-read]").forEach(el =>
       el.onclick = once(async () => {
@@ -1304,8 +1437,22 @@ async function refreshSettings() {
           body: JSON.stringify({settings: {[key]: value}})});
         r.values = r.values || {};
         setOrbVisible(r.values["ui.orb_always_visible"]);
+        // Server may clamp/coerce: say what actually
+        // applied, not what was typed. A component that
+        // failed live-apply is named, never "applied".
+        const appliedErrors = r.applied && r.applied.errors
+          && typeof r.applied.errors === "object"
+          ? Object.keys(r.applied.errors) : [];
         $("settingsMsg").textContent =
-          "Saved and applied: " + key;
+          (r.values[key] === value
+            ? "Saved and applied: " + key
+            : "Saved " + key + ", applied as " +
+              JSON.stringify(r.values[key]) +
+              " (adjusted by the server)")
+          + (appliedErrors.length
+            ? "; live apply failed for " +
+              appliedErrors.join(", ") +
+              " (saved; restart may be needed)" : "");
         if (key.startsWith("browser.chrome_profile") ||
             key === "browser.allow_dedicated_fallback")
           refreshChromeProfiles();
@@ -1317,7 +1464,20 @@ async function refreshSettings() {
         return false;
       }
     };
-    setHTML(box, view.settings.slice(0, RENDER_CAPS.settings).map(s => {
+    // Corrupt saved values shown at their default and
+    // migration notes are server truth: render them, never
+    // present the default as the saved value silently.
+    const invalidNotes = view.invalid
+      && typeof view.invalid === "object"
+      ? Object.keys(view.invalid).map(k =>
+          `<li class="toggle"><span class="err">Saved ` +
+          `${esc(k)} is invalid (${esc(view.invalid[k])}); ` +
+          `showing its default until you save it.</span></li>`)
+      : [];
+    const migrationNotes = arr(view.migration_notes).map(n =>
+      `<li class="toggle"><span>${esc(n)}</span></li>`);
+    setHTML(box, invalidNotes.join("") + migrationNotes.join("")
+      + view.settings.slice(0, RENDER_CAPS.settings).map(s => {
       const label = `<span>${esc(s.description)}<br>
         <span class="muted">${esc(s.key)}</span></span>`;
       let control = "";
@@ -1564,23 +1724,34 @@ let _memSeq = 0;
 $("memsearch").onclick = async () => {
   const seq = ++_memSeq;
   const q = $("memq").value.trim();
-  let items0 = [];
+  let items0 = [], memTotal = null, memTruncated = false;
   try {
   if (q) {
     const r = await api("/api/panel/memory?q=" + encodeURIComponent(q),
       {timeoutMs: 15000});
     items0 = arr(r.results);
+    memTruncated = r.truncated === true;
   } else {
+    memTotal = 0;
     for (const kind of ["fact", "event", "preference"]) {
       const r = await api("/api/panel/memory?kind=" + kind,
         {timeoutMs: 15000});
-      items0 = items0.concat(arr(r.items));
+      const page = arr(r.items);
+      items0 = items0.concat(page);
+      // Exact per-kind total, not the bounded page length.
+      memTotal += serverTotal(r.total, page.length);
+      if (r.truncated === true) memTruncated = true;
     }
   }
   if (seq !== _memSeq) return; // a newer search superseded this
   const items = items0;
-  announce(items.length === 1 ? "1 memory item found."
-    : items.length + " memory items found.");
+  const foundTotal = memTotal == null ? items.length
+    : Math.max(memTotal, items.length);
+  announce(memTruncated && memTotal == null
+    ? "Showing the first " + items.length
+      + " memory matches; more may match that search."
+    : foundTotal === 1 ? "1 memory item found."
+    : foundTotal + " memory items found.");
   setHTML($("memory"), items.length
     ? items.slice(0, RENDER_CAPS.memory).map(i =>
         `<li class="toggle"><span>${esc(clipText(i.text,
@@ -1592,7 +1763,7 @@ $("memsearch").onclick = async () => {
            aria-label="Forget memory: ${esc(clipText(i.text, RENDER_CAPS.goalChars))}">Forget</button></span></li>`
         ).join("")
       + capNoteLi(Math.min(items.length, RENDER_CAPS.memory),
-          items.length, "memory items")
+          foundTotal, "memory items")
     : (q ? "<li>No memory matches that search.</li>"
          : "<li>Nothing remembered yet.</li>"),
     () => {
@@ -1640,20 +1811,79 @@ $("send").onclick = async () => {
   try {
     const r = await api("/api/panel/command",
       {method:"POST", body: JSON.stringify({text})});
+    if (!r || typeof r !== "object")
+      throw new Error("command response was not an object; "
+        + "outcome unknown");
     $("cmd").value = "";
-    if (r.path === "answer") {
-      $("answer").textContent = r.answer;
-      log("Answered directly (no laptop action needed).");
+    // Every lane carries its real outcome in status + answer:
+    // a selector clarify/confirm (path "conversation", task
+    // null) is a question the user must see and answer here,
+    // paused/killed/denied are not "queued", and an unknown
+    // shape is unknown, never a fabricated queued task.
+    const status = typeof r.status === "string" ? r.status : "";
+    const answer = typeof r.answer === "string" ? r.answer : "";
+    if (answer) $("answer").textContent = answer;
+    if (["clarify", "clarify_unknown", "confirm"].includes(status)) {
+      if (!answer) $("answer").textContent =
+        "Jarvis needs more information, but sent no question.";
+      log("Jarvis is waiting for your answer — reply in the box above.");
+      setState("waiting");
+      $("cmd").focus();
+    } else if (status === "paused") {
+      log("Paused — nothing was run.");
+      setState("paused");
+    } else if (status === "killed") {
+      log("Kill switch is tripped — nothing was run.");
+      setState("killed");
+    } else if (["waiting_approval", "needs_approval",
+                "captcha_human_lane"].includes(status)) {
+      log("Waiting for you — see approvals / the human lane.");
+      setState("waiting");
+    } else if (["unverified", "partial", "needs_surface"]
+        .includes(status)) {
+      log("Finished, but not verified: " + status);
+      setState("waiting");
+    } else if (["denied", "error", "failed", "unknown", "refused",
+                "secret_refused", "chromium_refused", "no_model",
+                "cancelled"].includes(status)) {
+      if (!answer) $("answer").textContent =
+        (typeof r.detail === "string" && r.detail)
+        || "That did not work.";
+      log("Not done: " + status);
+      setState("error");
+    } else if (r.path === "answer"
+        || ["done", "ok", "answered", "health", "question",
+            "negated_noop", "emergency", "scam_warning",
+            "research", "idle", "pending"].includes(status)) {
+      log(r.path === "answer"
+        ? "Answered directly (no laptop action needed)."
+        : "Done" + (r.routine ? ": " + r.routine : "") + ".");
       setState("idle");
+    } else if (status === "queued" || (r.task
+        && typeof r.task === "object")) {
+      log("Operator task queued"
+        + (r.task && r.task.id ? ": " + r.task.id : "") + ".");
+      setState("thinking");
+    } else if (r.path === "fast" || r.path === "desktop") {
+      log((r.path === "fast" ? "Fast path: " : "Desktop: ")
+        + (r.routine || status || "started"));
+      setState("acting");
     } else {
-      log(r.path === "fast" ? "Fast path: " + r.routine
-                            : "Operator task queued: " + r.task.id);
-      setState(r.path === "fast" ? "acting" : "thinking");
+      if (!answer) $("answer").textContent =
+        "Jarvis replied in a shape the panel does not "
+        + "recognise; the outcome is unknown.";
+      log("Outcome unknown" + (status ? ": " + status : "") + ".");
+      setState("unknown");
+    }
+    {
+      // Refresh once shortly after, whatever the lane, so
+      // approvals/progress reflect the server's real state.
       if (commandRefreshTimer != null)
         clearTimeout(commandRefreshTimer);
       commandRefreshTimer = setTimeout(() => {
         commandRefreshTimer = null;
-        setState("idle");
+        // No timer-fabricated idle: refresh/orb poll reports the
+        // real state; until then thinking/acting stays honest.
         if (document.hidden) { // one refresh on return, not a burst
           if (!commandRefreshPending) {
             commandRefreshPending = true;
@@ -1663,7 +1893,12 @@ $("send").onclick = async () => {
         } else refresh().catch(() => {});
       }, 1500);
     }
-  } catch (e) { setState("error"); log(e.message || String(e)); }
+  } catch (e) {
+    // A kill-blocked command is killed, not a generic error.
+    setState(e.status === 409 && /kill switch/i.test(e.message || "")
+      ? "killed" : "error");
+    log(e.message || String(e));
+  }
   finally {
     sending = false; $("send").disabled = false;
     // Enter in #cmd keeps focus there; activating the button
@@ -2516,8 +2751,9 @@ async function refreshOps() {
       w.wiring && w.wiring.kill_tripped === true ? "KILLED"
       : w.wiring && w.wiring.kill_tripped === false ? ""
       : "Kill switch state unknown");
-    let {tasks} = await api("/api/panel/tasks", {timeoutMs: 15000});
-    tasks = arr(tasks);
+    const tasksPage = await api("/api/panel/tasks",
+      {timeoutMs: 15000});
+    let tasks = arr(tasksPage.tasks);
     setHTML($("tasks"), tasks.length
       ? tasks.slice(0, RENDER_CAPS.tasks).map(x =>
           `<li>${esc(clipText(x.goal, RENDER_CAPS.goalChars))}: `
@@ -2525,7 +2761,7 @@ async function refreshOps() {
           + `${esc(clipText(x.result, RENDER_CAPS.textChars))}</li>`
           ).join("")
         + capNoteLi(Math.min(tasks.length, RENDER_CAPS.tasks),
-            tasks.length, "tasks")
+            serverTotal(tasksPage.total, tasks.length), "tasks")
       : "<li>No tasks yet.</li>");
     const creds = await api("/api/panel/credentials",
       {timeoutMs: 15000});
@@ -2538,6 +2774,8 @@ async function refreshOps() {
        ${num(h.locked_seconds, null) > 0 ? "· locked " + Math.ceil(num(h.locked_seconds)) + "s" : ""}</span>
        <button class="ghost" data-signin="${esc(h.service)}" data-user="${esc(h.username)}"
          aria-label="Sign in to ${esc(h.service)} as ${esc(h.username)}">Sign in</button>
+       <button class="ghost" data-signout="${esc(h.service)}" data-user="${esc(h.username)}"
+         aria-label="Sign out of ${esc(h.service)} as ${esc(h.username)}">Sign out</button>
        <button class="ghost" data-rotate-cred="${esc(h.id)}"
          aria-label="Rotate credential for ${esc(h.label || h.service)} / ${esc(h.username)}">Rotate</button>
        <button class="ghost" data-del-cred="${esc(h.id)}"
@@ -2588,6 +2826,26 @@ async function refreshOps() {
           $("signinOut").textContent = "Sign-in failed: " + e.message;
         }
         opsPoller.kick(); }));
+    $("credentials").querySelectorAll("[data-signout]").forEach(el =>
+      el.onclick = once(async () => {
+        if (!confirm("Sign out of " + el.dataset.signout
+            + " in your real Chrome?")) return;
+        $("signinOut").textContent =
+          "Signing out of " + el.dataset.signout + "…";
+        try {
+          const r = await api("/api/panel/signout", {method:"POST",
+            body: JSON.stringify({service: el.dataset.signout,
+              username: el.dataset.user})});
+          // Status first: needs_surface/refused must not read
+          // as a completed sign-out.
+          $("signinOut").textContent = "Sign out "
+            + el.dataset.signout + ": " + (r.status || "unknown")
+            + (r.detail ? " — " + r.detail : "");
+        } catch (e) {
+          $("signinOut").textContent =
+            "Sign-out failed: " + e.message;
+        }
+        opsPoller.kick(); }));
     });
     const v = await api("/api/panel/voice", {timeoutMs: 15000});
     setHTML($("voiceOut"), voiceSummary(
@@ -2616,19 +2874,63 @@ async function refreshOps() {
     return true;
   } catch (e) { return false; } // poller backs off; stale stays stale
 }
-$("killBtn").onclick = once(async () => { try { await api("/api/panel/kill", {method:"POST"}); $("killState").textContent = "KILLED"; } catch (e) { announce("Kill switch failed: " + e.message, true); } opsPoller.kick(); });
-$("killReset").onclick = once(async () => { try { await api("/api/panel/kill/reset", {method:"POST"}); $("killState").textContent = "Kill switch reset."; } catch (e) { announce("Kill switch reset failed: " + e.message, true); } opsPoller.kick(); });
+$("killBtn").onclick = once(async () => {
+  try {
+    const r = await api("/api/panel/kill", {method:"POST"});
+    // killed:true is verified server-side; cleanup may still
+    // be pending or have errors, and that must not read clean.
+    $("killState").textContent = r.killed === true
+      ? "KILLED" + (r.durable === false
+          ? " (not saved; a restart would clear it)"
+          : "") + (r.cleanup_pending === true
+          ? " (cleanup still pending)"
+          : arr(r.cleanup_errors).length
+            ? " (cleanup errors: "
+              + capJoin(arr(r.cleanup_errors),
+                  RENDER_CAPS.joinedNames) + ")"
+            : "")
+      : "Kill switch state unknown";
+    if (r.killed === true) setState("killed");
+  } catch (e) {
+    $("killState").textContent =
+      "Kill switch state unknown: " + e.message;
+    announce("Kill switch failed: " + e.message, true);
+  }
+  opsPoller.kick(); });
+$("killReset").onclick = once(async () => {
+  try {
+    const r = await api("/api/panel/kill/reset", {method:"POST"});
+    $("killState").textContent = r.killed === false
+      ? "Kill switch reset."
+      : "Kill switch state unknown";
+  } catch (e) {
+    $("killState").textContent =
+      "Kill switch not reset: " + e.message;
+    announce("Kill switch reset failed: " + e.message, true);
+  }
+  opsPoller.kick(); });
 $("jobCreate").onclick = once(async () => {
   // A once job needs run_at; without it the API rightly 422s and
   // the click used to fail silently. Default: run in 1 minute.
   const mins = parseFloat($("jobInMinutes").value);
   const daily = $("jobDaily").value.trim();
+  // Month + day + daily time = yearly (server validates the
+  // date itself, e.g. Feb 30 is a 422 shown below, never a
+  // silent daily job). Partial yearly input also goes to the
+  // server as yearly so its error names what is missing.
+  const monthRaw = $("jobMonth").value.trim();
+  const monthDayRaw = $("jobMonthDay").value.trim();
+  const yearly = !!(monthRaw || monthDayRaw);
+  const intOrNull = raw => /^\d+$/.test(raw)
+    ? parseInt(raw, 10) : null;
   try {
     await api("/api/panel/jobs", {method:"POST", body: JSON.stringify({
       goal: $("jobGoal").value, toggle: $("jobToggle").value || "browser",
-      kind: daily ? "daily" : "once",
+      kind: yearly ? "yearly" : daily ? "daily" : "once",
       daily_time: daily || "",
-      run_at: daily ? null
+      month: yearly ? intOrNull(monthRaw) : null,
+      month_day: yearly ? intOrNull(monthDayRaw) : null,
+      run_at: yearly || daily ? null
         : Date.now() / 1000 + (Number.isFinite(mins) && mins > 0
             ? mins : 1) * 60})});
     log("Job created.");
@@ -2673,6 +2975,95 @@ $("importPreview").onclick = () => runInto($("importOut"), "Import preview",
   async () => (await api("/api/panel/memory-import/preview", {method:"POST",
     body: JSON.stringify({content_text: $("importText").value,
       filename: $("importFile").value})})).preview);
+$("importRun").onclick = once(async () => {
+  if (!confirm("Import this export? It creates candidates for "
+      + "your review; nothing enters long-term memory until "
+      + "you approve a candidate.")) return;
+  try {
+    const r = await api("/api/panel/memory-import/import",
+      {method:"POST", body: JSON.stringify({
+        content_text: $("importText").value,
+        filename: $("importFile").value, consent: true})});
+    const imp = r.import && typeof r.import === "object"
+      ? r.import : r;
+    const status = typeof imp.status === "string"
+      ? imp.status : "unknown";
+    const cands = arr(r.candidates);
+    showOutput($("importOut"),
+      "Import status: " + status
+      + (imp.detail ? "\n" + imp.detail : "")
+      + "\nImported conversations: " + num(imp.imported)
+      + " · duplicates: " + num(imp.duplicates)
+      + " · excluded: " + num(imp.excluded)
+      + "\nCandidates awaiting your review: " + cands.length
+      + (cands.length
+          ? " — use \"Review import candidates\"." : ""));
+    announce("Memory import finished with status " + status + ".",
+      !["ok", "partial"].includes(status));
+  } catch (e) {
+    showOutput($("importOut"), "Import failed: " + e.message);
+    announce("Memory import failed: " + e.message, true);
+  } });
+let _importCandSeq = 0;
+async function refreshImportCandidates() {
+  const box = $("importCandidatesList");
+  const seq = ++_importCandSeq;
+  try {
+    const r = await api("/api/panel/memory-import/candidates",
+      {timeoutMs: 15000});
+    if (seq !== _importCandSeq) return; // stale refresh loses
+    const pending = arr(r.candidates).filter(c => c
+      && typeof c === "object"
+      && ["candidate", "contested"].includes(c.status));
+    setHTML(box, pending.length
+      ? pending.slice(0, RENDER_CAPS.memory).map(c =>
+          `<li class="toggle"><span>${esc(clipText(
+              [c.subject, c.predicate, c.value]
+                .filter(x => typeof x === "string" && x).join(" "),
+              RENDER_CAPS.textChars))}
+             <span class="muted">${esc(c.status)} · ${esc(clipText(
+               c.provenance, RENDER_CAPS.goalChars))}</span></span>
+           <span class="row">
+             <button class="ghost" data-cand-approve="${esc(c.id)}"
+               aria-label="Approve candidate: ${esc(clipText(c.value, RENDER_CAPS.goalChars))}">Approve</button>
+             <button class="ghost" data-cand-reject="${esc(c.id)}"
+               aria-label="Reject candidate: ${esc(clipText(c.value, RENDER_CAPS.goalChars))}">Reject</button>
+           </span></li>`).join("")
+        + capNoteLi(Math.min(pending.length, RENDER_CAPS.memory),
+            pending.length, "import candidates")
+      : "<li>No import candidates waiting for review.</li>",
+      () => {
+        for (const [attr, decision] of
+            [["data-cand-approve", "approve"],
+             ["data-cand-reject", "reject"]])
+          box.querySelectorAll("[" + attr + "]").forEach(el =>
+            el.onclick = once(async () => {
+              el.disabled = true;
+              try {
+                const out = await api(
+                  "/api/panel/memory-import/candidates/"
+                  + encodeURIComponent(el.getAttribute(attr))
+                  + "/review",
+                  {method:"POST",
+                   body: JSON.stringify({decision})});
+                announce("Candidate " + decision + ": "
+                  + (out.status || "unknown") + ".",
+                  out.status === "not_found");
+              } catch (e) {
+                el.disabled = false;
+                announce("Candidate not " + decision + "d: "
+                  + e.message, true);
+              }
+              refreshImportCandidates();
+            }));
+      });
+  } catch (e) {
+    if (seq !== _importCandSeq) return;
+    setHTML(box, '<li class="err">Import candidates unavailable: '
+      + esc(e.message) + "</li>");
+  }
+}
+$("importCandidates").onclick = () => refreshImportCandidates();
 $("escRun").onclick = () => runInto($("opsOut"), "Escalation",
   async () => { const r = await api("/api/panel/escalation/run",
     {method:"POST", body: JSON.stringify({goal: $("escGoal").value})});
@@ -2736,8 +3127,11 @@ function renderDownload(job) {
   }
   const running = job.status === "running" || job.status === "cancelling";
   const pctRaw = num(job.percent, null);
+  // Bytes-complete is not done (checksum/install remain):
+  // never display 100 until the job status itself is done.
   const pct = pctRaw == null ? null
-    : Math.max(0, Math.min(100, pctRaw));
+    : Math.max(0, Math.min(job.status === "done" ? 100 : 99,
+        pctRaw));
   if (_downloadStatus !== null && _downloadStatus !== job.status
       && !running) {
     const failed = ["error", "checksum_failed", "disk_full",
@@ -2751,7 +3145,7 @@ function renderDownload(job) {
   _downloadStatus = job.status;
   const head = running
     ? (pct == null ? "Downloading voice models… "
-        : `Downloading voice models: ${pct}% `) +
+        : `Downloading voice models: ${Math.round(pct)}% `) +
       `(${fmtBytes(job.bytes_downloaded)} of ${fmtBytes(job.total_bytes)})` +
       (num(job.bytes_per_second, null) > 0
         ? ` at ${fmtBytes(job.bytes_per_second)}/s` : "") +
@@ -2764,7 +3158,11 @@ function renderDownload(job) {
     `<li><b>${esc(m.id)}</b><span>${esc(
       Object.prototype.hasOwnProperty.call(DOWNLOAD_LABELS, m.status)
         ? DOWNLOAD_LABELS[m.status] : m.status)}` +
-    (num(m.percent, null) == null ? " · " : ` · ${num(m.percent)}% `) +
+    (num(m.percent, null) == null ? " · "
+      : ` · ${Math.max(0, Math.min(
+          m.status === "installed"
+            || m.status === "already_present" ? 100 : 99,
+          Math.round(num(m.percent))))}% `) +
     `(${fmtBytes(m.bytes_downloaded)} of ${fmtBytes(m.total_bytes)})` +
     (m.detail && m.status !== "installed" &&
      m.status !== "already_present" && m.status !== "downloading"
@@ -2969,23 +3367,160 @@ $("voiceSave").onclick = () => runInto($("voiceOut"), "Save voice",
 $("profileExport").onclick = once(async () => {
   try {
     const r = await api("/api/panel/profiles/export");
+    if (typeof r.content !== "string" || !r.content)
+      throw new Error("export response had no profile content");
     $("profileImportText").value = r.content;
     $("profileImportText").focus(); $("profileImportText").select();
-    announce("Profile exported into the import box.");
+    announce("Profile exported into the import box. "
+      + (r.note || ""));
   } catch (e) { announce("Profile export failed: " + e.message, true); } });
 $("profileImport").onclick = once(async () => {
   try {
-    await api("/api/panel/profiles/import", {method:"POST",
+    const r = await api("/api/panel/profiles/import", {method:"POST",
       body: JSON.stringify({content: $("profileImportText").value})});
-    announce("Profile imported.");
+    const stripped = arr(r.stripped_authority);
+    announce("Profile imported"
+      + (r.imported ? ": " + r.imported : "") + ". "
+      + (stripped.length
+          ? "Authority stripped on import: "
+            + capJoin(stripped, RENDER_CAPS.joinedNames) + "."
+          : "No authority had to be stripped."));
   } catch (e) { announce("Profile import failed: " + e.message, true); }
   opsPoller.kick(); });
 $("profileSwitch").onclick = once(async () => {
   try {
-    await api("/api/panel/profiles/switch", {method:"POST",
+    const r = await api("/api/panel/profiles/switch", {method:"POST",
       body: JSON.stringify({name: $("profileSwitchName").value})});
-    announce("Profile switched.");
+    // The pointer moved; the running panel still serves the old
+    // profile until restart, so never claim a live switch.
+    announce("Active profile set to " + (r.active || "the chosen one")
+      + ". " + (r.detail || "Restart JARVIS to load it fully."));
   } catch (e) { announce("Profile switch failed: " + e.message, true); }
+  opsPoller.kick(); });
+/* --- full profile backup download / restore upload ---
+   The archive travels base64 in JSON (32 MiB transport cap on
+   download). Every result field the API reports is shown:
+   exclusions and warnings on backup, stripped authority on
+   restore. A collision (409) and an invalid archive (422) are
+   refusals where nothing was restored, and say so; the file
+   stays selected so "Restore as a copy" is one more click. */
+const _BACKUP_B64_MAX = 45000000; // server field cap, chars
+let _backupUrl = null;
+window.addEventListener("pagehide", () => {
+  if (_backupUrl) URL.revokeObjectURL(_backupUrl);
+  _backupUrl = null;
+});
+function _b64ToBytes(b64) {
+  const bin = atob(b64); // throws on malformed base64
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+function _bytesToB64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 32768)
+    bin += String.fromCharCode.apply(null,
+      bytes.subarray(i, i + 32768));
+  return btoa(bin);
+}
+function _backupNoteList(title, items, render) {
+  const list = arr(items);
+  if (!list.length) return "";
+  const shown = list.slice(0, RENDER_CAPS.summaryRows);
+  return `<p>${esc(title)} (${list.length}):</p><ul class="plain">`
+    + shown.map(item => `<li>${esc(render(item))}</li>`).join("")
+    + "</ul>"
+    + capNote(shown.length, list.length, "entries");
+}
+$("profileBackup").onclick = once(async () => {
+  const out = $("profileBackupOut");
+  setText(out, "Preparing backup…");
+  try {
+    const r = await api("/api/panel/profiles/backup");
+    if (typeof r.content_base64 !== "string" || !r.content_base64)
+      throw new Error("backup response had no archive");
+    const bytes = _b64ToBytes(r.content_base64);
+    // Never trust a server filename as a path: basename only,
+    // zip suffix only, fixed fallback.
+    let name = String(r.filename || "").split(/[\\/]/).pop() || "";
+    if (!/^[A-Za-z0-9._-]+\.zip$/.test(name))
+      name = "jarvis-profile-backup.zip";
+    // No revoke timer (panel timer accounting): the previous
+    // backup URL is revoked on the next download, and the
+    // current one on pagehide.
+    if (_backupUrl) URL.revokeObjectURL(_backupUrl);
+    _backupUrl = URL.createObjectURL(
+      new Blob([bytes], {type: "application/zip"}));
+    const a = document.createElement("a");
+    a.href = _backupUrl; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setHTML(out, `<p>Backup downloaded: ${esc(name)} for `
+      + `${esc(r.profile_name || "current profile")} · `
+      + `${num(r.files)} file(s) · ${fmtBytes(r.bytes)} of profile `
+      + `data. ${esc(r.note || "")}</p>`
+      + _backupNoteList("Excluded from the backup", r.excluded,
+          x => x && typeof x === "object"
+            ? clipText(x.path, RENDER_CAPS.goalChars) + " — "
+              + clipText(x.reason, RENDER_CAPS.goalChars)
+            : clipText(x, RENDER_CAPS.goalChars))
+      + _backupNoteList("Warnings", r.warnings,
+          x => clipText(x, RENDER_CAPS.textChars)));
+    announce("Profile backup downloaded.");
+  } catch (e) {
+    setHTML(out, `<p class="err">Backup not downloaded: `
+      + `${esc(e.message)}</p>`);
+    announce("Profile backup failed: " + e.message, true);
+  } });
+$("profileRestore").onclick = once(async () => {
+  const out = $("profileBackupOut");
+  const file = $("profileRestoreFile").files
+    && $("profileRestoreFile").files[0];
+  if (!file) {
+    setHTML(out, '<p class="err">Choose a backup zip first; '
+      + 'nothing was restored.</p>');
+    $("profileRestoreFile").focus();
+    return;
+  }
+  // Base64 inflates by 4/3; refuse before reading a file the
+  // panel transport cannot carry, with the real limit named.
+  if (file.size > Math.floor(_BACKUP_B64_MAX / 4) * 3) {
+    setHTML(out, '<p class="err">That archive is too large for '
+      + 'panel restore (about 32 MiB max); nothing was '
+      + 'restored.</p>');
+    announce("Backup archive too large for panel restore.", true);
+    return;
+  }
+  setText(out, "Restoring backup…");
+  try {
+    const content = _bytesToB64(await file.arrayBuffer());
+    const r = await api("/api/panel/profiles/restore",
+      {method: "POST", body: JSON.stringify({
+        content_base64: content,
+        on_collision: $("profileRestoreCollision").value})});
+    const stripped = arr(r.stripped_authority);
+    setHTML(out, `<p>Restored ${esc(r.profile_name || "profile")} `
+      + `into new profile folder ${esc(r.folder || "unknown")} · `
+      + `${num(r.files)} file(s) · ${fmtBytes(r.bytes)}. `
+      + `${esc(r.note || "Active profile unchanged.")}</p>`
+      + (stripped.length
+          ? _backupNoteList("Authority stripped on restore",
+              stripped, x => clipText(x, RENDER_CAPS.textChars))
+          : "<p>No authority had to be stripped.</p>"));
+    announce("Profile restored as a new profile. "
+      + "Active profile unchanged.");
+  } catch (e) {
+    const why = e.status === 409
+      ? "That profile already exists, so nothing was restored. "
+        + "Choose \"Restore as a copy\" and press Restore again "
+        + "to keep both. (" + e.message + ")"
+      : e.status === 422
+        ? "The archive was refused as invalid, so nothing was "
+          + "restored: " + e.message
+        : "Restore failed; nothing was restored: " + e.message;
+    setHTML(out, `<p class="err">${esc(why)}</p>`);
+    announce(why, true);
+  }
   opsPoller.kick(); });
 
 /* --- task progress + virtual cursor settings --- */
@@ -3081,16 +3616,24 @@ function renderProgress(snap) {
     const stepsTotal = num(t.steps_total, null);
     const stepsDone = stepsTotal == null ? num(t.steps_done)
       : Math.max(0, Math.min(stepsTotal, num(t.steps_done)));
+    // Width derives from verified steps, not a possibly
+    // inconsistent fraction, and never reads 100 before the
+    // task itself is done (all steps done + still verifying
+    // is not a finished task).
+    const barPct = stepsTotal != null && stepsTotal > 0
+      ? Math.min(t.state === "done" ? 100 : 99,
+          Math.round(100 * stepsDone / stepsTotal))
+      : 0;
     const bar = frac != null && stepsTotal != null && stepsTotal > 0
         && num(t.steps_done, null) != null
       ? `<div class="bar" role="progressbar" aria-valuemin="0"
            aria-valuemax="${stepsTotal}"
            aria-valuenow="${stepsDone}"
-           aria-valuetext="${stepsDone} of ${stepsTotal} steps done"
+           aria-valuetext="${stepsDone} of ${stepsTotal} steps complete"
            aria-label="Progress for ${esc(clipText(t.goal, RENDER_CAPS.goalChars))}">
-           <i style="width:${Math.max(0, Math.min(100, Math.round(frac * 100)))}%"></i></div>
+           <i style="width:${barPct}%"></i></div>
          <div class="meta">${stepsDone}/${stepsTotal} steps
-           verified</div>`
+           complete</div>`
       : ["running","verifying","retrying","repairing","planning"]
           .includes(t.state)
         ? `<div class="bar indeterminate" role="progressbar"
@@ -3127,7 +3670,9 @@ function renderProgress(snap) {
     </article>`;
   }).join("")
     + capNote(Math.min(snap.tasks.length, RENDER_CAPS.progressTasks),
-        snap.tasks.length, "tasks"),
+        Number.isInteger(snap.total)
+          && snap.total >= snap.tasks.length
+          ? snap.total : snap.tasks.length, "tasks"),
   () => {
     for (const [attr, verb] of [["data-cancel","cancel"],
         ["data-pause","pause"], ["data-resume","resume"]]) {
@@ -3135,9 +3680,20 @@ function renderProgress(snap) {
         el.onclick = once(async () => {
           el.disabled = true;
           try {
-            await api("/api/panel/progress/"
+            const r = await api("/api/panel/progress/"
               + encodeURIComponent(el.getAttribute(attr))
               + "/" + verb, {method: "POST"});
+            // 200 with *_requested/resumed false is a refusal
+            // (task already terminal, pause not honourable):
+            // say so instead of silently re-enabling.
+            const ok = verb === "cancel" ? r.cancel_requested
+              : verb === "pause" ? r.pause_requested : r.resumed;
+            if (ok !== true) {
+              el.disabled = false;
+              announce("Could not " + verb + " task: the server "
+                + "did not accept it (it may already have "
+                + "finished).", true);
+            }
           } catch (e) {
             el.disabled = false;
             announce("Could not " + verb + " task: " + e.message, true);
@@ -3146,8 +3702,7 @@ function renderProgress(snap) {
         }));
     }
   });
-  if (snap.orb_state) setState(snap.orb_state === "background_busy"
-    ? "acting" : snap.orb_state);
+  if (snap.orb_state) setOrbFromProgress(snap.orb_state);
 }
 async function refreshProgress() {
   try {
@@ -3176,7 +3731,16 @@ async function refreshOverlay(keepStatus) {
       "Cursor overlay status unavailable: " + e.message;
   }
 }
-async function saveOverlay() {
+let _overlaySaveChain = Promise.resolve();
+const saveOverlay = () => {
+  // Whole-form PUTs serialise: rapid checkbox flips must
+  // not let a stale form land after (and overwrite) a
+  // newer flip. Each queued save re-reads the checkboxes.
+  _overlaySaveChain = _overlaySaveChain
+    .catch(() => {}).then(saveOverlayNow);
+  return _overlaySaveChain;
+};
+async function saveOverlayNow() {
   let failed = false;
   try {
     await api("/api/panel/overlay/settings", {method: "PUT",

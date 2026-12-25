@@ -36,109 +36,20 @@ from friday.router.adapter import ChatResult
 from friday.router.lifecycle import Lifecycle, classify_error
 from friday.router.providers import (ModelSpec, ProviderRegistry,
                                      ProviderSpec, Role, ROLE_BUDGETS,
-                                     Sensitivity, parse_bool)
+                                     Sensitivity, is_free_model_id,
+                                     model_id_is_groq, parse_bool,
+                                     provider_identity_has)
 from friday.router.quota import HealthStore, QuotaLedger
 from friday.router.vault import KeyVault
 
 
+from friday.verdict import FAILURE_STATUSES as _FAILURE_STATUSES  # noqa: F401  re-exported
+from friday.verdict import canon as _canon
+from friday.verdict import claim_ok as _claim_ok  # noqa: F401  re-exported
+from friday.verdict import flag_set as _flag_set  # noqa: F401  re-exported
+from friday.verdict import record_failure as _record_failure  # noqa: F401  re-exported
+from friday.verdict import is_finite_number as _is_finite_number
 
-def _canon(value) -> str:
-    """Canonical verdict/key spelling: fullwidth, zero-width,
-    camelCase and separator variants are one identity."""
-    if not isinstance(value, str):
-        return ""
-    import re as _re
-    import unicodedata as _ud
-    text = "".join(ch for ch in _ud.normalize("NFKC", value)
-                   if _ud.category(ch) != "Cf")
-    text = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
-    return _re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
-
-
-def _claim_ok(value) -> bool:
-    return value is True or (isinstance(value, int)
-                             and not isinstance(value, bool)
-                             and value == 1) or _canon(value) in (
-                                 "true", "yes", "on", "1", "ok",
-                                 "success", "done", "verified",
-                                 "completed", "passed", "finished",
-                                 "complete")
-
-
-def _flag_set(value) -> bool:
-    if value is None or value is False:
-        return False
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value != 0
-    if isinstance(value, str):
-        return _canon(value) not in (
-            "", "false", "no", "off", "0", "none", "error_free",
-            "no_error", "not_failed", "failure_free")
-    return True
-
-
-_FAILURE_STATUSES = frozenset({
-    "failed", "failure", "error", "denied", "killed",
-    "cancelled", "canceled", "partial", "incomplete", "unknown",
-    "timeout", "timed_out", "refused", "landed_unknown",
-    "needs_approval", "queued", "blocked", "paused",
-    "human_lane", "waiting", "not_completed", "not_done",
-    "pending", "running", "skipped", "unverified",
-    "not_started", "in_progress", "needs_choice", "incomplete",
-    "needs_choice", "awaiting_approval", "approval_needed"})
-
-
-def _record_failure(record) -> bool:
-    """Explicit failure evidence in a verdict record, under any
-    canonical key/status spelling. Benign error_free/error_code=0
-    and author/verification_status fields stay clean."""
-    if not isinstance(record, dict):
-        return True
-    for key, value in list(record.items())[:256]:
-        name = _canon(key)
-        if name in ("error", "errors", "failed", "is_failed", "has_failed",
-                    "truncated", "is_truncated", "landed_unknown",
-                    "needs_approval", "refusal", "refused",
-                    "blocked", "cancelled", "canceled"):
-            if _flag_set(value):
-                return True
-        elif name in ("error_code", "status_code", "http_status",
-                      "code"):
-            if isinstance(value, bool) or value is None:
-                if value is not None:
-                    return True
-            elif isinstance(value, (int, float)):
-                if value not in (0, 200, 201, 202, 204) and not (
-                        name == "code" and value == 0):
-                    # error_code=0 is benign; a bare code is only
-                    # failure evidence when it is an HTTP error.
-                    if name != "code" or value >= 400:
-                        return True
-            elif _canon(value) not in ("", "0", "ok", "success",
-                                       "none", "error_free"):
-                return True
-        elif name == "status":
-            if value is not None and not isinstance(value, str):
-                if isinstance(value, (int, float)) and not isinstance(
-                        value, bool):
-                    if value >= 400:
-                        return True
-                else:
-                    return True
-            elif _canon(value) in _FAILURE_STATUSES:
-                return True
-        elif name in ("ok", "success", "done", "verified",
-                      "completed", "passed", "finished",
-                      "complete", "is_done", "is_complete",
-                      "is_success", "succeeded"):
-            if not _claim_ok(value):
-                return True
-        elif name in ("finish_reason", "finishreason"):
-            if _canon(value) in ("length", "content_filter",
-                                 "error", "max_tokens", "refusal",
-                                 "incomplete", "failed"):
-                return True
-    return False
 
 def _redacted(value: Any, cap: int) -> str:
     """Redact a wider window than shown, then truncate: a
@@ -321,15 +232,6 @@ _LOCAL_PLACEHOLDER_MODELS = frozenset({"local", "local-embed"})
 _MAX_DEADLINE_S = 600.0
 
 
-def _is_finite_number(value) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(float(value))
-    except OverflowError:
-        return False
-
-
 def _finite(value: Any, default: float) -> float:
     """Finite float or the supplied safe default (bool is not
     a measurement)."""
@@ -461,6 +363,242 @@ def _health_latency(health: Any) -> float:
         getattr(health, "latency_ewma_s", None), 1e6))
 
 
+def _messages_contain_secret(messages, tools=None) -> bool:
+    """Secret-shaped payload scan at the routing choke point.
+
+    Sensitivity is caller-tagged; a caller that tags PUBLIC
+    while the prompt carries a key/password value must not
+    send it to a cloud provider. Checker failure is not
+    clean. Benign mentions ("how do I change my password")
+    are not secret values and keep routing."""
+    texts = []
+
+    def collect(value, depth=0):
+        if depth > 6 or len(texts) > 4096:
+            return
+        if isinstance(value, str):
+            texts.append(value)
+        elif isinstance(value, dict):
+            # Keys cross the wire too: a secret used as a dict
+            # key in a message/tool is still sent to provider.
+            for key, item in list(value.items())[:256]:
+                collect(key, depth + 1)
+                collect(item, depth + 1)
+        elif isinstance(value, (list, tuple)):
+            for item in list(value)[:256]:
+                collect(item, depth + 1)
+
+    collect(messages)
+    collect(tools)
+    if len(texts) > 1:
+        # A secret split across messages/tool fields is one
+        # payload to the provider; scan the join too.
+        texts.append("\n".join(texts)[:200000])
+    try:
+        from friday.secrets_text import contains_secret
+
+        def _hit(text):
+            if contains_secret(text):
+                return True
+            # A secret spelled out with spaces between its
+            # characters ("s k - o r - ...") is still the
+            # secret crossing the wire; the model can read it
+            # back together. Scan despaced forms too: whole
+            # text, spaces around punctuation removed, and
+            # runs of short tokens joined (a prose prefix must
+            # not glue onto the secret and hide its shape).
+            if len(text) <= 20000:
+                import re as _re
+
+                def _collapse(match):
+                    # Separator run between single characters:
+                    # a multi-char run carrying a hyphen was
+                    # the secret's own hyphen spelled out
+                    # ("s.k.-.o.r", "s-k---o-r"); a lone
+                    # separator was just spelling.
+                    sep = match.group(2)
+                    return match.group(1) + (
+                        "-" if "-" in sep and len(sep) > 1
+                        else "")
+
+                def _transforms(value):
+                    yield "".join(value.split())
+                    yield _re.sub(r"\s*([\-/_.])\s*", r"\1",
+                                  value)
+                    yield _re.sub(
+                        r"(?<![A-Za-z0-9])([A-Za-z0-9])"
+                        r"([.\-_ \t]+)"
+                        r"(?=[A-Za-z0-9](?![A-Za-z0-9]))",
+                        _collapse, value)
+                    yield _re.sub(r"(?<=\w)\.(?=\w)", "", value)
+                    yield _re.sub(r"[.\s]+(?=-)|(?<=-)[.\s]+",
+                                  "", value)
+                    run = []
+                    for token in value.split():
+                        if len(token) <= 2:
+                            run.append(token)
+                        else:
+                            if len(run) >= 2:
+                                yield "".join(run)
+                                yield "".join(run) + token
+                            run = []
+                    if len(run) >= 2:
+                        yield "".join(run)
+
+                # Closure over transforms: "s k -or-v1-..."
+                # needs the short run joined AND the space
+                # before the hyphen removed, in sequence.
+                seen = {text}
+                frontier = [text]
+                for _round in range(3):
+                    nxt = []
+                    for value in frontier:
+                        for variant in _transforms(value):
+                            if variant not in seen:
+                                seen.add(variant)
+                                nxt.append(variant)
+                                if contains_secret(variant):
+                                    return True
+                    frontier = nxt[:64]
+                    if not frontier:
+                        break
+            return False
+
+        for text in texts:
+            if len(text) <= 60000:
+                if _hit(text):
+                    return True
+            else:
+                # Overlapping chunks: a secret split by a
+                # chunk boundary is still a secret.
+                for start in range(0, len(text), 50000):
+                    if _hit(text[start:start + 60000]):
+                        return True
+    except Exception:
+        return True
+    return False
+
+
+def _messages_contain_personal(messages, tools=None) -> bool:
+    """Strong-PII scan at the routing choke point.
+
+    The wiring/answer layers own personal classification
+    (possessive/stored-fact shapes, memory attachment); a
+    direct router caller tagging PUBLIC while the prompt
+    carries an unambiguous identifier -- phone, email, UPI
+    handle, card/Aadhaar shape -- must still not reach a
+    public-only (training) provider. Deliberately narrower
+    than contains_personal_content: benign how-tos ("how do
+    I change my password") and long public documents to
+    summarise keep routing, as pinned. System instructions
+    are not user data and are skipped. Tool definitions cross
+    the wire too: a strong identifier embedded in a tool
+    description/example is sent to the provider exactly like
+    message content, so tools scan as well."""
+    texts = []
+
+    def collect(value, depth=0):
+        if depth > 6 or len(texts) > 4096:
+            return
+        if isinstance(value, str):
+            texts.append(value)
+        elif isinstance(value, dict):
+            for key, item in list(value.items())[:256]:
+                collect(key, depth + 1)
+                collect(item, depth + 1)
+        elif isinstance(value, (list, tuple)):
+            for item in list(value)[:256]:
+                collect(item, depth + 1)
+
+    if isinstance(messages, (list, tuple)):
+        for message in list(messages)[:1000]:
+            if isinstance(message, dict) and \
+                    message.get("role") in ("system", "developer"):
+                continue
+            collect(message)
+    else:
+        collect(messages)
+    collect(tools)
+    import re as _re
+    # Bounded quantifiers only: an unbounded [\w.+-]+@ scan
+    # over a 500k single-token prompt is quadratic.
+    pii = _re.compile(
+        r"[\w.+-]{1,64}@[\w-]{1,63}\.[\w.-]{1,63}"   # email
+        r"|[\w.+-]{1,64}\s*[\[(]\s*at\s*[\])]\s*"
+        r"[\w-]{1,63}\s*[\[(]\s*dot\s*[\])]\s*[\w-]{2,63}"
+        r"|\b(?:\+?91[\s-]?|0)?[6-9]\d{9}\b"  # Indian mobile
+        r"|\b(?:\+?91[\s-]?|0)?[6-9]\d{4}[\s-]\d{5}\b"
+        r"|\b\d{4}[\s-]\d{4}[\s-]\d{4}(?:[\s-]\d{4})?\b"
+        r"|\b[\w.+-]{1,64}@(?:ok|paytm|ybl|upi|axl|ibl|sbi|"
+        r"hdfc|icici)[\w.-]{0,32}\b"          # UPI handle
+        r"|\b(?:date of birth|dob|born on)\b[^.\n]{0,24}\d"
+        r"|\bmy (?:home )?address is\b"
+        r"|\[personal context\]",
+        _re.IGNORECASE)
+    return any(
+        ("@" in text or any(ch.isdigit() for ch in text)
+         or "[personal" in text.lower()
+         or "address is" in text.lower()
+         or "[at]" in text.lower() or "(at)" in text.lower())
+        and pii.search(text)
+        for text in texts)
+
+
+def _upgrade_for_secret(request, messages, tools=None):
+    clean, invalid = _sanitize_request(request)
+    if invalid or clean.sensitivity is Sensitivity.SECRET:
+        return request
+    if _messages_contain_secret(messages, tools):
+        return replace(clean, sensitivity=Sensitivity.SECRET)
+    if clean.sensitivity is Sensitivity.PUBLIC and \
+            _messages_contain_personal(messages, tools):
+        return replace(clean, sensitivity=Sensitivity.PERSONAL)
+    return request
+
+
+def _estimate_payload_tokens(messages, tools=None) -> int:
+    """Conservative token estimate of what will actually be
+    sent. The caller's est_context_tokens is a hint (default
+    4096); a 200k-char prompt routed on that hint to an 8k
+    model is silent provider-side truncation, not a fit.
+    ASCII ~4 chars/token, non-ASCII ~1 char/token (Indic/CJK
+    tokenise far denser than English)."""
+    chars = 0
+    non_ascii = 0
+    seen = [0]
+
+    def collect(value, depth=0):
+        nonlocal chars, non_ascii
+        if depth > 8 or seen[0] > 8192:
+            return
+        seen[0] += 1
+        if isinstance(value, str):
+            chars += len(value)
+            non_ascii += sum(1 for ch in value if ord(ch) > 127)
+        elif isinstance(value, dict):
+            for key, item in list(value.items())[:256]:
+                collect(key, depth + 1)
+                collect(item, depth + 1)
+        elif isinstance(value, (list, tuple)):
+            for item in list(value)[:256]:
+                collect(item, depth + 1)
+
+    collect(messages)
+    collect(tools)
+    ascii_chars = max(0, chars - non_ascii)
+    return ascii_chars // 4 + non_ascii + 16
+
+
+def _with_actual_context(request, messages, tools=None):
+    clean, invalid = _sanitize_request(request)
+    if invalid:
+        return request
+    actual = _estimate_payload_tokens(messages, tools)
+    if actual > clean.est_context_tokens:
+        return replace(clean, est_context_tokens=actual)
+    return request
+
+
 class ModelRouter:
     def __init__(self, registry: ProviderRegistry, vault: KeyVault,
                  ledger: QuotaLedger, health: HealthStore,
@@ -548,8 +686,7 @@ class ModelRouter:
                     or (pin_provider == "local"
                         and spec_id.startswith("local-")))
 
-        if pin_provider == "groq" or \
-                pin_provider.startswith("groq/"):
+        if provider_identity_has("groq", pin_provider):
             decision.rejected.append({
                 "provider": pin_provider, "model": pin_model or "*",
                 "reason": "pinned provider refused: groq is not "
@@ -636,9 +773,10 @@ class ModelRouter:
                 continue
             if pin_model:
                 if ("free_suffix_models" in spec.quirks
-                        or spec.id == "openrouter") and not (
-                        pin_model.endswith(":free")
-                        and len(pin_model) > len(":free")):
+                        or provider_identity_has(
+                            "openrouter", spec.id, spec.name,
+                            spec.base_url)) and not \
+                        is_free_model_id(pin_model):
                     decision.rejected.append({
                         "provider": spec.id, "model": pin_model,
                         "reason": "pinned model refused: "
@@ -690,6 +828,35 @@ class ModelRouter:
                                   "placeholder is not routable "
                                   "until the presence probe "
                                   "finds a server"})
+                    continue
+                # Catalogue mutants never become candidates:
+                # a groq model, a paid id on a free-suffix
+                # provider, or a non-deny model on a deny
+                # provider is refused at decision time, not
+                # discovered after quota was reserved.
+                if model_id_is_groq(model.id):
+                    decision.rejected.append({
+                        "provider": spec.id, "model": model.id,
+                        "reason": "groq model refused"})
+                    continue
+                _or_identity = provider_identity_has(
+                    "openrouter", spec.id, spec.name,
+                    spec.base_url)
+                if ("free_suffix_models" in spec.quirks
+                        or _or_identity) and not \
+                        is_free_model_id(model.id):
+                    decision.rejected.append({
+                        "provider": spec.id, "model": model.id,
+                        "reason": "non-free model refused "
+                                  "(:free guard)"})
+                    continue
+                if ("data_collection_deny" in spec.quirks
+                        or _or_identity) and \
+                        model.deny_compatible is not True:
+                    decision.rejected.append({
+                        "provider": spec.id, "model": model.id,
+                        "reason": "model not deny-compatible; "
+                                  "data_collection=deny kept"})
                     continue
                 reject = self._capability_reject(
                     spec, model, request)
@@ -797,8 +964,14 @@ class ModelRouter:
         decision.decision_ms = (time.perf_counter() - started) * 1000
         return decision
 
+    def _chain_snapshot(self, role: Role) -> list:
+        snapshot = getattr(self.lifecycle, "chain_snapshot", None)
+        if callable(snapshot):
+            return list(snapshot(role))
+        return list(self.lifecycle.chains.get(role, []))
+
     def _pins(self, role: Role) -> set:
-        return {e.key() for e in self.lifecycle.chains.get(role, [])
+        return {e.key() for e in self._chain_snapshot(role)
                 if e.pinned is True
                 and not self._lifecycle_blocked(
                     role, e.provider, e.model)}
@@ -826,7 +999,7 @@ class ModelRouter:
                 else "lifecycle signal unavailable"
         if any(e.key() == (provider, model)
                and e.state == "retired"
-               for e in self.lifecycle.chains.get(role, [])):
+               for e in self._chain_snapshot(role)):
             return "retired"
         return ""
 
@@ -975,15 +1148,19 @@ class ModelRouter:
                     f"{len(decision.rejected)} candidates rejected "
                     "(see rejected list); add a key, wait for quota "
                     "reset, or use a local model")
-            if request.pinned_provider or request.pinned_model:
-                # A pin failure must say why the pin was refused
-                # (privacy / :free / catalogue / no key), not
-                # just that routing found nothing.
-                reasons = "; ".join(
-                    f"{r['provider']}/{r['model']}: {r['reason']}"
-                    for r in decision.rejected[:3])
-                if reasons:
-                    text += f"; pinned route rejected: {reasons}"
+            # Say why candidates were refused (context /
+            # privacy / quota / pin), not just that routing
+            # found nothing: "add a key" is the wrong fix for
+            # an over-context prompt.
+            reasons = "; ".join(
+                f"{r['provider']}/{r['model']}: {r['reason']}"
+                for r in decision.rejected[:3]
+                if isinstance(r, dict) and r.get("reason"))
+            if reasons:
+                label = "pinned route rejected" if (
+                    request.pinned_provider
+                    or request.pinned_model) else "rejected"
+                text += f"; {label}: {reasons}"
             return text
         text = (f"{request.role.value}/{request.sensitivity.value} "
                 f"-> {decision.primary.provider}/"
@@ -1058,6 +1235,8 @@ class ModelRouter:
                     detail="computed deterministically; no model "
                            "arithmetic trusted",
                     verified=True)
+        request = _with_actual_context(request, messages, tools)
+        request = _upgrade_for_secret(request, messages, tools)
         decision = self.route(request, now=now)
         if decision.bypass:
             return ExecuteResult(
@@ -1171,6 +1350,8 @@ class ModelRouter:
                 return
         # Streaming sends no tools array: tool-only models are
         # ineligible here whatever the caller flagged.
+        request = _with_actual_context(request, messages)
+        request = _upgrade_for_secret(request, messages)
         decision = self.route(
             replace(request, needs_tools=False), now=now)
         if decision.primary is None:
@@ -1200,6 +1381,13 @@ class ModelRouter:
                 breaker.release_probe()
                 last = "provider concurrency cap reached"
                 continue
+            quota_token, quota_refused = self._reserve_quota(
+                spec, candidate, request, now)
+            if quota_refused:
+                semaphore.release()
+                breaker.release_probe()
+                last = "quota reservation refused"
+                continue
             started = time.monotonic()
             yielded = []
             yielded_chars = 0
@@ -1215,6 +1403,11 @@ class ModelRouter:
                     if time.monotonic() > budget_end:
                         raise RuntimeError(
                             "role deadline exhausted mid-stream")
+                    from friday.router.adapter import \
+                        _clean_answer_text
+                    delta = _clean_answer_text(delta)
+                    if not delta:
+                        continue
                     yielded_chars += len(delta)
                     if yielded_chars > 1_000_000:
                         raise RuntimeError(
@@ -1229,19 +1422,29 @@ class ModelRouter:
                         spec, candidate, request, exc,
                         latency_s=time.monotonic() - started,
                         now=now)
+                    self._release_quota(quota_token)
                     raise
                 last = self._record_stream_failure(
                     spec, candidate, request, exc,
                     latency_s=time.monotonic() - started, now=now)
+                self._release_quota(quota_token)
                 continue
             finally:
                 semaphore.release()
+                # Consumer abandonment (GeneratorExit at a
+                # yield) and bookkeeping failures land here
+                # too: the reservation and half-open probe
+                # must never leak until the stale prune.
+                # Release is idempotent (token delete).
+                self._release_quota(quota_token)
+                breaker.release_probe()
             if not yielded or not "".join(yielded).strip():
                 last = self._record_stream_failure(
                     spec, candidate, request,
                     RuntimeError("empty stream"),
                     latency_s=time.monotonic() - started, now=now,
                     empty=True)
+                self._release_quota(quota_token)
                 continue
             # Landed stream: bookkeeping failure must not
             # turn success into a caller retry/duplicate.
@@ -1255,6 +1458,7 @@ class ModelRouter:
                     latency_s=time.monotonic() - started, now=now)
             except Exception as exc:  # noqa: BLE001
                 self.last_bookkeeping_error = type(exc).__name__
+            self._release_quota(quota_token)
             if question and request.role in (
                     Role.EXECUTOR, Role.PLANNER, Role.ANSWER):
                 from friday.router.answer_verification import (
@@ -1422,6 +1626,30 @@ class ModelRouter:
                        if failures else "")),
             corrected=bool(failures))
 
+    def _reserve_quota(self, spec, candidate, request, now):
+        # (token, refused): token None + refused False means the
+        # ledger has no reservation support (test doubles).
+        reserve = getattr(self.ledger, "reserve", None)
+        if not callable(reserve):
+            return None, False
+        try:
+            token = reserve(
+                spec, request.role,
+                est_tokens=request.est_context_tokens,
+                model_id=candidate.model, now=now)
+        except Exception as exc:  # noqa: BLE001
+            self.last_bookkeeping_error = type(exc).__name__
+            return None, True
+        return token, token is None
+
+    def _release_quota(self, token) -> None:
+        release = getattr(self.ledger, "release_reservation", None)
+        if token is not None and callable(release):
+            try:
+                release(token)
+            except Exception as exc:  # noqa: BLE001
+                self.last_bookkeeping_error = type(exc).__name__
+
     def _attempt(self, candidate: Candidate, request: RouteRequest,
                  messages: List[dict], *, tools, tool_choice,
                  structured, now,
@@ -1452,6 +1680,16 @@ class ModelRouter:
             return ChatResult(ok=False, status=0,
                               error_kind="deadline",
                               detail="role deadline exhausted waiting")
+        quota_token, quota_refused = self._reserve_quota(
+            spec, candidate, request, now)
+        if quota_refused:
+            semaphore.release()
+            breaker.release_probe()
+            return ChatResult(ok=False, status=0,
+                              error_kind="quota",
+                              detail="quota reservation refused: "
+                                     "concurrent attempts hold "
+                                     "the remaining quota")
         try:
             adapter = self.vault.adapter(spec.id)
             reasoning = "high" if request.hard else None
@@ -1472,8 +1710,55 @@ class ModelRouter:
             result = ChatResult(
                 ok=False, status=0,
                 detail=f"transport exception {type(exc).__name__}")
+        except BaseException:
+            # Cancel/interrupt is not a transport failure to
+            # swallow, but it must not leak the quota
+            # reservation or the half-open probe either.
+            self._release_quota(quota_token)
+            breaker.release_probe()
+            raise
         finally:
             semaphore.release()
+        # Router choke-point revalidation (adapter output is
+        # not trusted shape): unoffered/named-mismatch tool
+        # calls and non-object structured output fail the
+        # attempt so routing falls back, never executes.
+        if isinstance(result, ChatResult) and result.ok:
+            from friday.router.adapter import tool_calls_allowed
+            if result.tool_calls and not tool_calls_allowed(
+                    result.tool_calls, tools, tool_choice):
+                result.ok = False
+                result.tool_json_valid = False
+                result.error_kind = "malformed_tool_call"
+                result.detail = ("tool call for a tool that "
+                                 "was not offered")
+            elif structured and result.text.strip() \
+                    and not result.tool_calls:
+                from friday.router.adapter import (
+                    _json_depth_ok, parse_strict_json)
+                try:
+                    shape = parse_strict_json(result.text.strip())
+                except (ValueError, TypeError, RecursionError):
+                    shape = None
+                if isinstance(shape, dict) \
+                        and not _json_depth_ok(shape):
+                    shape = None
+                if not isinstance(shape, dict):
+                    result.ok = False
+                    result.error_kind = "malformed_structured"
+                    result.detail = ("structured output was "
+                                     "not a JSON object")
+        try:
+            return self._finish_attempt(
+                spec, candidate, request, result, quota_token,
+                breaker, now)
+        finally:
+            # classify/sanitize/bookkeeping failure must not
+            # leak the reservation either (idempotent).
+            self._release_quota(quota_token)
+
+    def _finish_attempt(self, spec, candidate, request, result,
+                        quota_token, breaker, now) -> ChatResult:
         result = _sanitize_chat_result(result)
         # Deadline honesty: a slow success past deadline counts as a
         # miss for health purposes but is still returned if usable.
@@ -1482,17 +1767,46 @@ class ModelRouter:
             detail=result.detail,
             empty=(result.status == 200 and not result.ok),
             tool_valid=result.tool_json_valid, now=now)
-        result.error_kind = error.kind
+        # A 200 carrying refusal/truncation/reroute/malformed
+        # evidence has a precise adapter kind; classifying by
+        # status alone overwrote it with "ok"/"empty" and the
+        # breaker then counted a policy refusal as an outage.
+        _adapter_kind = result.error_kind \
+            if isinstance(result.error_kind, str) else ""
+        if result.status == 200 and not result.ok \
+                and _adapter_kind in (
+                    "provider_refusal", "incomplete",
+                    "silent_reroute", "provider_error",
+                    "malformed_tool_call", "malformed_structured",
+                    "malformed_response", "oversized_response"):
+            from friday.router.lifecycle import ErrorClass
+            error = ErrorClass(_adapter_kind,
+                               "breaker_and_fallback")
+        result.error_kind = error.kind if not result.ok else ""
         # Bookkeeping must never lose a landed result: an
         # exception here propagated to the caller, who could
         # retry and duplicate the provider call (quota burn).
         try:
+            # Every request that left counts (strip-retry = 2):
+            # earlier requests are failed attempts, tokens are
+            # recorded once on the final result.
+            requests_made = result.requests_made \
+                if isinstance(getattr(result, "requests_made", 1),
+                              int) \
+                and not isinstance(result.requests_made, bool) \
+                else 1
+            for _ in range(max(0, min(requests_made, 8) - 1)):
+                self.ledger.record(
+                    spec, candidate.model, request.role,
+                    ok=False, now=now)
             self.ledger.record(spec, candidate.model, request.role,
                                ok=result.ok,
                                tokens_in=result.tokens_in,
                                tokens_out=result.tokens_out, now=now)
         except Exception as exc:  # noqa: BLE001
             self.last_bookkeeping_error = type(exc).__name__
+        finally:
+            self._release_quota(quota_token)
         try:
             self.health.observe(
                 spec.id, candidate.model, ok=result.ok,
@@ -1553,7 +1867,8 @@ def _sanitize_chat_result(result: Any) -> ChatResult:
                   and isinstance(call.get("name"), str)
                   and call["name"].strip()
                   and isinstance(call.get("arguments"), dict)]
-    result.text = text[:1000000]
+    from friday.router.adapter import _clean_answer_text
+    result.text = _clean_answer_text(text[:1000000])
     result.tool_calls = tool_calls
     if isinstance(result.status, bool) \
             or not isinstance(result.status, int):
@@ -1584,6 +1899,10 @@ def _sanitize_chat_result(result: Any) -> ChatResult:
     from friday.router.adapter import redact as _redact_detail
     result.detail = _redact_detail(result.detail[:20000])[:2000]
     result.tool_json_valid = result.tool_json_valid is True
+    requests_made = getattr(result, "requests_made", 1)
+    result.requests_made = max(1, min(requests_made, 8)) \
+        if isinstance(requests_made, int) \
+        and not isinstance(requests_made, bool) else 1
     return result
 
 

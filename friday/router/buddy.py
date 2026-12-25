@@ -416,7 +416,8 @@ class WindowsQoS:
                             r"unavailable|denied|timeout|timed out|"
                             r"skipped|refused|blocked|incomplete|"
                             r"pending|cancelled|canceled|killed|"
-                            r"not[-_ ]?(?:applied|completed|done)|"
+                            r"not[-_ ]?(?:yet[-_ ]?)?(?:applied|completed|done)|"
+                            r"with[-_ ]?warnings?|"
                             r"in[-_ ]?progress|needs[-_ ]?approval|"
                             r"landed[-_ ]?unknown)\b", benign)):
                     return False, detail or (

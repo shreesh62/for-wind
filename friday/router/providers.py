@@ -49,103 +49,81 @@ _TEMPLATE_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
 MAX_TEMPLATE_VALUE_CHARS = 64
 
 
-def _canon(value) -> str:
-    """Canonical verdict/key spelling: fullwidth, zero-width,
-    camelCase and separator variants are one identity."""
-    if not isinstance(value, str):
-        return ""
-    import re as _re
-    import unicodedata as _ud
-    text = "".join(ch for ch in _ud.normalize("NFKC", value)
-                   if _ud.category(ch) != "Cf")
-    text = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
-    return _re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+from friday.verdict import FAILURE_STATUSES as _FAILURE_STATUSES  # noqa: F401  re-exported
+from friday.verdict import canon as _canon
+from friday.verdict import claim_ok as _claim_ok  # noqa: F401  re-exported
+from friday.verdict import flag_set as _flag_set  # noqa: F401  re-exported
+from friday.verdict import record_failure as _record_failure  # noqa: F401  re-exported
 
 
-def _claim_ok(value) -> bool:
-    return value is True or (isinstance(value, int)
-                             and not isinstance(value, bool)
-                             and value == 1) or _canon(value) in (
-                                 "true", "yes", "on", "1", "ok",
-                                 "success", "done", "verified",
-                                 "completed", "passed", "finished",
-                                 "complete")
+def _identity_text(*values) -> str:
+    """Compact canonical identity over id/name/URL parts.
+
+    A proxy base URL carries the upstream identity in its path
+    (``https://proxy.example/groq/v1``, percent-encoded or
+    not): identity rules follow the decoded path as well as
+    the host, so a proxy cannot rebrand a refused or
+    hard-blocked provider as a generic endpoint."""
+    from urllib.parse import unquote, urlparse as _urlparse
+    parts = []
+    for value in values:
+        if not isinstance(value, str) or not value:
+            continue
+        text = value
+        if "://" in text:
+            parsed = _urlparse(text)
+            text = f"{parsed.hostname or ''} {parsed.path or ''}"
+        for _ in range(3):
+            decoded = unquote(text)
+            if decoded == text:
+                break
+            text = decoded
+        parts.append(text)
+    return _canon(" ".join(parts)).replace("_", "")
 
 
-def _flag_set(value) -> bool:
-    if value is None or value is False:
+def provider_identity_has(token: str, *values) -> bool:
+    return token in _identity_text(*values)
+
+
+def model_id_is_groq(model_id) -> bool:
+    """Groq in any model-id segment/spelling is Groq, whoever
+    hosts the endpoint (catalogue ids are untrusted)."""
+    return isinstance(model_id, str) and \
+        "groq" in _identity_text(model_id)
+
+
+def is_free_model_id(model_id) -> bool:
+    """Exact ``vendor/model:free`` shape, nothing else.
+
+    A bare endswith check admits ``model::free``,
+    ``model:free:free`` and ``vendor/:free`` -- variant
+    spellings the free catalogue never issued. One colon,
+    a non-empty model path with no empty segment, and the
+    literal lowercase ``:free`` suffix are the whole rule."""
+    if not isinstance(model_id, str) \
+            or not model_id.endswith(":free") \
+            or model_id.count(":") != 1:
         return False
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value != 0
-    if isinstance(value, str):
-        return _canon(value) not in (
-            "", "false", "no", "off", "0", "none", "error_free",
-            "no_error", "not_failed", "failure_free")
-    return True
+    prefix = model_id[:-len(":free")]
+    if not prefix or prefix.startswith("/") \
+            or prefix.endswith("/") or "//" in prefix \
+            or "%" in prefix:
+        return False
+    # Dot-edged segments (``model.:free``, ``.model:free``)
+    # and format/control characters are spellings the free
+    # catalogue never issued, same class as ``::free``. The
+    # charset is an allowlist: backslash, query/fragment,
+    # ``@``/``~``/``+`` variant spellings are not catalogue
+    # ids either, however a proxy might normalise them.
+    if any(not (ch.isascii() and (ch.isalnum()
+                                  or ch in "._-/"))
+           for ch in prefix):
+        return False
+    return all(segment and not segment.startswith(".")
+               and not segment.endswith(".")
+               for segment in prefix.split("/"))
 
-
-_FAILURE_STATUSES = frozenset({
-    "failed", "failure", "error", "denied", "killed",
-    "cancelled", "canceled", "partial", "incomplete", "unknown",
-    "timeout", "timed_out", "refused", "landed_unknown",
-    "needs_approval", "queued", "blocked", "paused",
-    "human_lane", "waiting", "not_completed", "not_done",
-    "pending", "running", "skipped", "unverified",
-    "not_started", "in_progress", "needs_choice", "incomplete",
-    "needs_choice", "awaiting_approval", "approval_needed"})
-
-
-def _record_failure(record) -> bool:
-    """Explicit failure evidence in a verdict record, under any
-    canonical key/status spelling. Benign error_free/error_code=0
-    and author/verification_status fields stay clean."""
-    if not isinstance(record, dict):
-        return True
-    for key, value in list(record.items())[:256]:
-        name = _canon(key)
-        if name in ("error", "errors", "failed", "is_failed", "has_failed",
-                    "truncated", "is_truncated", "landed_unknown",
-                    "needs_approval", "refusal", "refused",
-                    "blocked", "cancelled", "canceled"):
-            if _flag_set(value):
-                return True
-        elif name in ("error_code", "status_code", "http_status",
-                      "code"):
-            if isinstance(value, bool) or value is None:
-                if value is not None:
-                    return True
-            elif isinstance(value, (int, float)):
-                if value not in (0, 200, 201, 202, 204) and not (
-                        name == "code" and value == 0):
-                    # error_code=0 is benign; a bare code is only
-                    # failure evidence when it is an HTTP error.
-                    if name != "code" or value >= 400:
-                        return True
-            elif _canon(value) not in ("", "0", "ok", "success",
-                                       "none", "error_free"):
-                return True
-        elif name == "status":
-            if value is not None and not isinstance(value, str):
-                if isinstance(value, (int, float)) and not isinstance(
-                        value, bool):
-                    if value >= 400:
-                        return True
-                else:
-                    return True
-            elif _canon(value) in _FAILURE_STATUSES:
-                return True
-        elif name in ("ok", "success", "done", "verified",
-                      "completed", "passed", "finished",
-                      "complete", "is_done", "is_complete",
-                      "is_success", "succeeded"):
-            if not _claim_ok(value):
-                return True
-        elif name in ("finish_reason", "finishreason"):
-            if _canon(value) in ("length", "content_filter",
-                                 "error", "max_tokens", "refusal",
-                                 "incomplete", "failed"):
-                return True
-    return False
 
 class ProviderConfigError(ValueError):
     """Typed provider-configuration refusal.
@@ -1243,9 +1221,14 @@ class ProviderRegistry:
             if not isinstance(p, ProviderSpec) \
                     or not isinstance(p.id, str):
                 continue
-            if p.id.strip().lower() == "groq" \
-                    or p.id.strip().lower().startswith(
-                        ("groq-", "groq_")):
+            _host = (urlparse(p.base_url).hostname or "") \
+                .lower().rstrip(".") \
+                if isinstance(p.base_url, str) else ""
+            if provider_identity_has(
+                    "groq", p.id, getattr(p, "name", ""),
+                    p.base_url if isinstance(p.base_url, str)
+                    else "") or _host == "groq.com" \
+                    or _host.endswith(".groq.com"):
                 continue  # removed provider: ignore legacy config
             if p.id in self._providers:
                 # A duplicate id must never silently replace an
@@ -1309,7 +1292,11 @@ class ProviderRegistry:
         if not isinstance(raw_id, str):
             raise ValueError("bad provider id")
         pid = raw_id.strip().lower()
-        if pid == "groq" or pid.startswith(("groq-", "groq_")):
+        if provider_identity_has(
+                "groq", pid, str(cfg.get("name", "")),
+                cfg.get("base_url", "")
+                if isinstance(cfg.get("base_url", ""), str)
+                else ""):
             raise ValueError("groq is not a JARVIS provider")
         if not _PROVIDER_ID_RE.match(pid) or pid == "local" \
                 or pid.startswith("local-"):
@@ -1331,10 +1318,14 @@ class ProviderRegistry:
         if privacy is PrivacyClass.LOCAL \
                 and host not in _LOOPBACK_HOSTS:
             privacy = PrivacyClass.PUBLIC_ONLY
-        if host == "nvidia.com" or host.endswith(".nvidia.com"):
+        if host == "nvidia.com" or host.endswith(".nvidia.com") \
+                or provider_identity_has(
+                    "nvidia", pid, str(cfg.get("name", "")),
+                    str(cfg.get("base_url", ""))):
             # Personal data never goes to NVIDIA, whatever the
             # custom entry is called or classified as. The
-            # root host counts too, not only subdomains.
+            # root host counts too, not only subdomains, and a
+            # proxy path/name claiming NVIDIA is NVIDIA.
             privacy = PrivacyClass.PUBLIC_ONLY
             trains = True
         if trains and privacy is PrivacyClass.PERSONAL_OK:
@@ -1354,7 +1345,10 @@ class ProviderRegistry:
         quirks = list(dict.fromkeys(
             q.strip()[:64] for q in quirks_raw))
         if host == "openrouter.ai" \
-                or host.endswith(".openrouter.ai"):
+                or host.endswith(".openrouter.ai") \
+                or provider_identity_has(
+                    "openrouter", pid, str(cfg.get("name", "")),
+                    str(cfg.get("base_url", ""))):
             # OpenRouter under any custom name keeps the hard
             # rules: :free models only, data_collection=deny
             # fail-closed, public-only by default.
@@ -1389,6 +1383,8 @@ class ProviderRegistry:
                            for ch in raw_mid.strip()):
                 raise ValueError("bad model id")
             mid = raw_mid.strip()
+            if model_id_is_groq(mid):
+                raise ValueError("groq is not a JARVIS provider")
             if mid in seen_models:
                 raise ValueError(f"duplicate model id: {mid!r}")
             seen_models.add(mid)
@@ -1486,11 +1482,35 @@ class ProviderRegistry:
                 spec, models=())
             return True
         seen, unique = set(), []
+        # Auto-update must not smuggle a refused/paid route
+        # into the registry: catalogue ids are untrusted, so
+        # malformed, Groq and (for OpenRouter/free-suffix
+        # providers) non-:free ids refuse the whole replace,
+        # leaving the previous catalogue intact.
+        _identity = _identity_text(
+            spec.id, spec.name,
+            spec.base_url if isinstance(spec.base_url, str)
+            else "")
+        _host = (urlparse(spec.base_url).hostname or "") \
+            .lower().rstrip(".") \
+            if isinstance(spec.base_url, str) else ""
+        _free_only = ("openrouter" in _identity
+                      or _host == "openrouter.ai"
+                      or _host.endswith(".openrouter.ai")
+                      or "free_suffix_models" in (
+                          spec.quirks if isinstance(
+                              spec.quirks, (tuple, list)) else ()))
         for model in list(models):
             if not isinstance(model, ModelSpec) \
                     or not isinstance(model.id, str) \
                     or not model.id.strip() \
-                    or len(model.id) > 256:
+                    or len(model.id) > 256 \
+                    or any(c.isspace() or ord(c) < 0x20
+                           or ord(c) == 0x7f for c in model.id):
+                return False
+            if model_id_is_groq(model.id):
+                return False
+            if _free_only and not is_free_model_id(model.id):
                 return False
             if model.id in seen:
                 continue
@@ -1604,8 +1624,14 @@ class ProviderRegistry:
         only an unmistakable true (bool True, 1, "true"/"yes"/
         "on"/"1") counts -- the string "false" from a form or
         TOML round-trip must never allow personal data."""
-        if provider_id in PERSONAL_HARD_BLOCK:
+        if provider_id in PERSONAL_HARD_BLOCK or \
+                provider_identity_has("nvidia", provider_id):
             return False  # P0 hard block, toggle removed
+        _spec = self._providers.get(provider_id) \
+            if isinstance(provider_id, str) else None
+        if _spec is not None and provider_identity_has(
+                "nvidia", _spec.id, _spec.name, _spec.base_url):
+            return False
         _wanted = _canon(f"router.allow_personal_{provider_id}")
         _toggle = next(
             (v for k, v in self.settings.items()
@@ -1655,20 +1681,28 @@ class ProviderRegistry:
                             field_name="trains_on_data")
         # Host-bound hard blocks, not id spelling (C-C9).
         try:
-            host = (urlparse(self.base_url(provider_id)).hostname
+            _resolved_url = self.base_url(provider_id)
+            host = (urlparse(_resolved_url).hostname
                     or "").lower().rstrip(".")
         except Exception:
             # Unknown host is not a safe host for any class:
             # base_url() raising can be the key-exfiltration
             # guard itself.
             return False
+        if provider_identity_has(
+                "groq", spec.id, spec.name, _resolved_url) \
+                or host == "groq.com" \
+                or host.endswith(".groq.com"):
+            return False  # refused provider, every class
         if sensitivity is Sensitivity.SECRET:
             return host in _LOOPBACK_HOSTS
         if sensitivity is Sensitivity.PUBLIC:
             return True
         # personal from here on.
         if host == "nvidia.com" or host.endswith(".nvidia.com") \
-                or provider_id in PERSONAL_HARD_BLOCK:
+                or provider_id in PERSONAL_HARD_BLOCK \
+                or provider_identity_has(
+                    "nvidia", spec.id, spec.name, _resolved_url):
             return False  # never NVIDIA, no toggle unlocks it
         if privacy is PrivacyClass.LOCAL:
             # "Local" classification only counts on loopback;

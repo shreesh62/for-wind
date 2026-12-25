@@ -111,6 +111,16 @@ class WindowInfoLite:
     # enumerator could read it; () when unknown.  Cursor anchoring
     # uses it to point at the window that actually opened.
     rect: tuple = ()
+    # Window-state read-back (crazy99): exact state for the
+    # window_state judges.  Booleans are facts only when the
+    # enumerator read them; responding/fullscreen stay None
+    # (unknown) when unreadable instead of claiming healthy.
+    maximized: bool = False
+    cloaked: bool = False
+    topmost: object = False         # True | False | None unknown
+    responding: object = None       # True | False | None
+    fullscreen: object = None       # True | False | None
+    owner_hwnd: object = 0          # int; None = unreadable
 
     @property
     def app_process(self) -> str:
@@ -861,9 +871,52 @@ def resolve_app(raw: str, *,
         + "; check the name or install it first")
 
 
+def preferred_file_manager(preferred_apps) -> str:
+    """Profile's chosen file manager name, or "".
+
+    Accepts {"file_manager": X}, {"apps.file_manager": X} or a
+    bare string.  Generic/explicit Explorer names are the
+    default, not a preference, and return "".
+    """
+    value = None
+    if isinstance(preferred_apps, dict):
+        value = preferred_apps.get("file_manager") or \
+            preferred_apps.get("apps.file_manager")
+    elif isinstance(preferred_apps, str):
+        value = preferred_apps
+    if not isinstance(value, str) or not value.strip() \
+            or len(value) > 200:
+        return ""
+    name = value.strip()
+    # A profile value is a program NAME, never a path or a
+    # command line (files25): "../../evil" was accepted and
+    # spawned, "RustyFiles.exe" produced the identity
+    # rustyfiles.exe.exe that no window ever matches, and
+    # "explorer.exe" escaped the default-manager check.
+    if any(c in name for c in '/\\:;|<>\"`$%^*?=') or \
+            ".." in name or any(
+                ord(c) < 0x20 or ord(c) == 0x7F for c in name):
+        return ""
+    if name.lower().endswith(".exe"):
+        name = name[:-4].strip()
+    if not name or name.endswith("."):
+        return ""
+    if _norm(name) in ("explorer", "file explorer",
+                       "windows explorer", "file manager",
+                       "my file manager", "this pc"):
+        return ""
+    return name
+
+
 def resolve_folder(raw: str, *,
-                   home: Optional[Path] = None) -> Optional[LaunchSpec]:
-    """Known-folder name -> folder launch spec, or None."""
+                   home: Optional[Path] = None,
+                   preferred_apps=None) -> Optional[LaunchSpec]:
+    """Known-folder name -> folder launch spec, or None.
+
+    With a profile-preferred file manager (e.g. RustyFiles)
+    the spec's process/title identity is that manager, never
+    a hardcoded Explorer identity the proof then hunts for.
+    """
     key = _norm(raw)
     for suffix in (" folder", " directory"):
         if key.endswith(suffix):
@@ -879,6 +932,17 @@ def resolve_folder(raw: str, *,
     else:
         path = Path(os.path.expanduser("~"))
     display = folder or "Home"
+    manager = preferred_file_manager(preferred_apps)
+    if manager:
+        key = canonical_app_name(manager)
+        known = _KNOWN.get(key)
+        exe = (known.exe if known and known.exe else
+               key.replace(" ", "") + ".exe")
+        return LaunchSpec(
+            display, str(path), "folder", (exe.lower(),),
+            (display.lower(), manager.lower()),
+            f"known folder via profile file manager {manager}",
+            str(path))
     return LaunchSpec(display, str(path), "folder",
                       ("explorer.exe",),
                       (display.lower(), "file explorer"),
@@ -1145,7 +1209,14 @@ def list_windows_ctypes(
                     int(hwnd), title, int(pid.value), process,
                     foreground=bool(hwnd == foreground),
                     minimized=user32.IsIconic(hwnd) == 1,
-                    rect=rect)
+                    rect=rect,
+                    maximized=user32.IsZoomed(hwnd) == 1,
+                    cloaked=_is_cloaked_ctypes(hwnd),
+                    topmost=_is_topmost_ctypes(user32, hwnd),
+                    responding=_is_responding_ctypes(
+                        user32, hwnd),
+                    owner_hwnd=_owner_hwnd_ctypes(
+                        user32, hwnd))
                 if win.is_frame_host:
                     child_pid, child_process = _frame_child(
                         user32, kernel32, hwnd, int(pid.value))
@@ -1188,6 +1259,160 @@ def list_windows_ctypes(
         if errors is not None:
             errors.append(LAST_WINDOW_LIST_ERROR)
         log.warning("%s", LAST_WINDOW_LIST_ERROR)
+        return []
+
+
+def _is_cloaked_ctypes(hwnd) -> bool:
+    """DWMWA_CLOAKED: window on another virtual desktop.
+    Unknown reads cloaked (fail-closed, matching
+    real_backends._is_cloaked): a window we cannot prove is
+    on this desktop is never clicked/verified here."""
+    try:
+        import ctypes
+        value = ctypes.c_int(0)
+        result = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            hwnd, 14, ctypes.byref(value), ctypes.sizeof(value))
+        if result not in (0, None):
+            return True
+        return value.value != 0
+    except Exception:
+        return True
+
+
+def _is_topmost_ctypes(user32, hwnd):
+    """True/False, or None when unreadable: unknown topmost
+    must not claim the normal band (occlusion judges treat
+    None as not-proven-topmost, z-order still applies)."""
+    try:
+        # GWL_EXSTYLE = -20, WS_EX_TOPMOST = 0x8.  64-bit
+        # handles need GetWindowLongPtrW where present.
+        getter = getattr(user32, "GetWindowLongPtrW", None) \
+            or user32.GetWindowLongW
+        return bool(int(getter(hwnd, -20)) & 0x8)
+    except Exception:
+        return None
+
+
+def _is_responding_ctypes(user32, hwnd):
+    try:
+        # IsHungAppWindow: True only for a proven hung window.
+        return user32.IsHungAppWindow(hwnd) != 1
+    except Exception:
+        return None
+
+
+def _owner_hwnd_ctypes(user32, hwnd):
+    """Owner hwnd, 0 for proven ownerless, None unreadable:
+    an owned dialog must not claim top-level on a failed read."""
+    try:
+        owner = user32.GetWindow(hwnd, 4)  # GW_OWNER
+        return int(owner) if owner else 0
+    except Exception:
+        return None
+
+
+LAST_MONITOR_LIST_ERROR = ""
+
+
+def list_monitors_ctypes(errors=None):
+    """Monitors via user32 EnumDisplayMonitors (no pywin32).
+
+    Returns judge-shaped dicts: xywh ``rect``/``work_area``
+    (taskbar excluded), ``dpi``, ``primary``, ``name``.
+    [] off Windows or on failure, with the reason in
+    ``errors``/LAST_MONITOR_LIST_ERROR: no monitors means
+    placement is unverified, never assumed primary."""
+    global LAST_MONITOR_LIST_ERROR
+    if sys.platform != "win32":
+        LAST_MONITOR_LIST_ERROR = (
+            "monitor enumeration unavailable off Windows")
+        if errors is not None:
+            errors.append(LAST_MONITOR_LIST_ERROR)
+        return []
+    dropped = []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+
+        class _Rect(ctypes.Structure):
+            _fields_ = [("l", ctypes.c_long),
+                        ("t", ctypes.c_long),
+                        ("r", ctypes.c_long),
+                        ("b", ctypes.c_long)]
+
+        class _MonitorInfo(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD),
+                        ("rcMonitor", _Rect),
+                        ("rcWork", _Rect),
+                        ("dwFlags", wintypes.DWORD),
+                        ("szDevice", wintypes.WCHAR * 32)]
+
+        monitors = []
+
+        @ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HANDLE, wintypes.HDC,
+            ctypes.POINTER(_Rect), wintypes.LPARAM)
+        def _cb(hmon, _dc, _rect, _lparam):
+            try:
+                info = _MonitorInfo()
+                info.cbSize = ctypes.sizeof(_MonitorInfo)
+                if not user32.GetMonitorInfoW(
+                        hmon, ctypes.byref(info)):
+                    dropped.append(
+                        "monitor info unreadable; "
+                        "coordinate space partial")
+                    return True
+                def xywh(r):
+                    return (r.l, r.t, r.r - r.l, r.b - r.t)
+                dpi = None
+                try:
+                    dpi_x = wintypes.UINT(0)
+                    dpi_y = wintypes.UINT(0)
+                    # MDT_EFFECTIVE_DPI = 0
+                    if ctypes.windll.shcore.GetDpiForMonitor(
+                            hmon, 0, ctypes.byref(dpi_x),
+                            ctypes.byref(dpi_y)) == 0 \
+                            and dpi_x.value:
+                        dpi = int(dpi_x.value)
+                except Exception:
+                    dpi = None
+                if len(monitors) >= 64:
+                    dropped.append(
+                        "monitor enumeration truncated; "
+                        "coordinate space partial")
+                    return False
+                monitors.append({
+                    "name": str(info.szDevice or "")[:80],
+                    "rect": xywh(info.rcMonitor),
+                    "work_area": xywh(info.rcWork),
+                    "dpi": dpi,
+                    # MONITORINFOF_PRIMARY = 1
+                    "primary": bool(info.dwFlags & 1),
+                })
+            except Exception as exc:
+                dropped.append(
+                    "monitor dropped from enumeration: "
+                    + _exc_note(exc))
+            return True
+
+        if not user32.EnumDisplayMonitors(None, None, _cb, 0):
+            dropped.append(
+                "EnumDisplayMonitors refused; list partial")
+        LAST_MONITOR_LIST_ERROR = "; ".join(dropped)
+        if errors is not None:
+            errors.extend(dropped)
+        if dropped:
+            log.warning("monitor enumeration partial: %s",
+                        LAST_MONITOR_LIST_ERROR)
+        return monitors
+    except Exception as exc:
+        LAST_MONITOR_LIST_ERROR = (
+            "monitor enumeration failed: " + _exc_note(exc))
+        if errors is not None:
+            errors.append(LAST_MONITOR_LIST_ERROR)
+        log.warning("%s", LAST_MONITOR_LIST_ERROR)
         return []
 
 

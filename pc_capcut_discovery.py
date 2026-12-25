@@ -309,6 +309,11 @@ def walk_tree(win, max_nodes: int, max_depth: int) -> dict:
                 truncated = True
             continue
         children = _safe(ctrl.children, []) or []
+        # A huge child list must not blow the stack before the
+        # node cap is ever checked.
+        if len(children) > max_nodes:
+            truncated = True
+            children = children[:max_nodes]
         for i in range(len(children) - 1, -1, -1):
             stack.append((children[i], f"{path}.{i}", depth + 1))
     flat_count = _safe(lambda: len(win.descendants()))
@@ -621,8 +626,15 @@ def main() -> int:
         print("This discovery script must run on Shreesh's Windows "
               "PC (UIA). Use --self-test on the VM.")
         return 2
-    if args.max_nodes < 100 or args.max_depth < 1:
-        print("USAGE ERROR: --max-nodes >= 100, --max-depth >= 1")
+    if not 100 <= args.max_nodes <= 100000 or \
+            not 1 <= args.max_depth <= 200:
+        print("USAGE ERROR: --max-nodes 100..100000, "
+              "--max-depth 1..200")
+        return 2
+    import math as _math
+    if not _math.isfinite(args.wait) or \
+            not 0 <= args.wait <= 3600:
+        print("USAGE ERROR: --wait must be finite, 0..3600")
         return 2
 
     root = Path(args.root)
@@ -642,6 +654,16 @@ def main() -> int:
     if not plan:
         print("USAGE ERROR: empty stage list")
         return 2
+    # Slug-colliding labels ("Export Dialog" / "export-dialog")
+    # would overwrite each other's stage JSON/screenshots.
+    _seen: dict = {}
+    _deduped = []
+    for _label, _instr in plan:
+        _n = _seen.get(_label, 0) + 1
+        _seen[_label] = _n
+        _deduped.append(
+            (_label if _n == 1 else f"{_label}-{_n}", _instr))
+    plan = _deduped
 
     print("READ-ONLY CapCut discovery. This script sends no clicks, "
           "keys or drags and never imports/exports. Guided stages "
