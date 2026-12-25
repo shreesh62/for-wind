@@ -105,7 +105,7 @@ def test_p1_universal_fused_worldstate(title, proc, n_ui, n_ocr, phash):
     assert len(ws.ui_elements) == n_ui
     assert len(ws.ocr_regions) == n_ocr
     assert ws.screenshot_hash == phash
-    assert ws.active_window is not None and ws.active_window.title == title
+    assert ws.active_window.title == title
 
     # Source-agnostic capture: the same counts result regardless of window
     # identity (no title/app branching).
@@ -123,9 +123,9 @@ def test_p1_universal_fused_worldstate(title, proc, n_ui, n_ocr, phash):
     assert len(ws_other.ocr_regions) == n_ocr
 
     # Rank order (SourcePriority) is UIA > OCR > VISION > PIXEL, independent of window.
-    assert SourcePriority.UIA > SourcePriority.OCR
-    assert SourcePriority.OCR > SourcePriority.VISION
-    assert SourcePriority.VISION > SourcePriority.PIXEL
+    assert (int(SourcePriority.UIA), int(SourcePriority.OCR),
+            int(SourcePriority.VISION),
+            int(SourcePriority.PIXEL)) == (80, 50, 30, 10)
 
 
 @settings(max_examples=100)
@@ -175,8 +175,9 @@ def test_p2_nonempty_worldstate_without_cdp(n_ui, n_ocr, phash):
     assert ws.browser_connected is False
     assert ws.browser_elements == []
     # Yet the desktop stack yields a non-empty snapshot.
-    non_empty = bool(ws.ui_elements) or bool(ws.ocr_regions) or bool(ws.screenshot_hash)
-    assert non_empty
+    assert len(ws.ui_elements) == n_ui
+    assert len(ws.ocr_regions) == n_ocr
+    assert ws.screenshot_hash == phash
 
 
 @settings(max_examples=100)
@@ -198,13 +199,13 @@ def test_p3_source_agnostic_reasoning(word):
         WorldStateBuilder().add_ui_elements([ui]).add_ocr_regions([ocr]).build()
     )
     resolved = resolver.find_element(ws_both, word)
-    assert resolved is not None and resolved.source == PerceptionSource.UIA
+    assert resolved.source == PerceptionSource.UIA
 
     # Same text present ONLY in OCR: resolution still succeeds by attribute match,
     # now returning the OCR World_Object — source-agnostic matching.
     ws_ocr = WorldStateBuilder().add_ocr_regions([OCRRegion(text=word, bbox=_bbox(), confidence=0.9)]).build()
     resolved_ocr = resolver.find_element(ws_ocr, word)
-    assert resolved_ocr is not None and resolved_ocr.source == PerceptionSource.OCR
+    assert resolved_ocr.source == PerceptionSource.OCR
 
 
 class _RegionScreen:

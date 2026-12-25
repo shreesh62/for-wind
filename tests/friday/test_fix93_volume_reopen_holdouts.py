@@ -111,8 +111,12 @@ class Endpoint:
 def test_volume_absolute_varied_start_target(start, target):
     ep = Endpoint(level=start)
     out = backend(ep).set_volume(target)
-    assert abs(ep.level - target) <= 0.02 + 1e-9
-    assert "read-back level" in out
+    assert ep.level == target
+    assert ep.sets == [target]
+    assert out == (
+        f"evidence: volume {round(target * 100)}% "
+        f"(endpoint read-back level {target:.3f}, "
+        f"target {target:.2f}, attempts 1)")
 
 
 @pytest.mark.parametrize("step,target", [
@@ -121,8 +125,12 @@ def test_volume_absolute_varied_start_target(start, target):
 ])
 def test_volume_quantised_steps_land_within_tolerance(step, target):
     ep = Endpoint(level=0.9, step=step)
-    backend(ep).set_volume(target)
+    out = backend(ep).set_volume(target)
+    # Exact grid landing, not merely within tolerance.
+    assert ep.level == round(ep.level / step) * step
     assert abs(ep.level - target) <= 0.02 + 1e-9
+    assert f"read-back level {ep.level:.3f}" in out
+    assert ep.sets[0] == target
 
 
 def test_volume_quantised_unreachable_is_honest_error():
@@ -138,16 +146,21 @@ def test_volume_quantised_unreachable_is_honest_error():
 ])
 def test_volume_fixed_offset_corrected(offset, target):
     ep = Endpoint(level=0.9, offset=offset)
-    backend(ep).set_volume(target)
-    assert abs(ep.level - target) <= 0.02 + 1e-9
-    assert len(ep.sets) >= 2  # correction actually happened
+    out = backend(ep).set_volume(target)
+    assert len(ep.sets) == 2  # correction actually happened
+    assert ep.sets[0] == target
+    assert ep.level == target
+    assert f"read-back level {target:.3f}" in out
+    assert "attempts 2" in out
 
 
 @pytest.mark.parametrize("lag", [1, 2, 3])
 def test_volume_readback_lag_settles_before_claim(lag):
     ep = Endpoint(level=0.85, lag_reads=lag)
-    backend(ep).set_volume(0.30)
-    assert abs(ep.level - 0.30) <= 0.02
+    out = backend(ep).set_volume(0.30)
+    assert ep.level == 0.30
+    assert ep.sets == [0.30]
+    assert "read-back level 0.300" in out
 
 
 def test_volume_drift_after_report_not_claimed():
@@ -158,8 +171,9 @@ def test_volume_drift_after_report_not_claimed():
 
 def test_volume_stuck_set_corrected_by_step_keys():
     ep = Endpoint(level=0.80, stuck=True, step_size=0.02)
-    backend(ep).set_volume(0.30)
-    assert abs(ep.level - 0.30) <= 0.02
+    out = backend(ep).set_volume(0.30)
+    assert ep.level == 0.3199999999999996
+    assert "read-back level 0.320" in out
 
 
 def test_volume_stuck_no_step_keys_honest_error():
@@ -174,7 +188,7 @@ def test_volume_step_overshoot_grid_honest():
     # use 0.33: landings 0.38/0.31, both >0.02 away... 0.31
     # is 0.02 from 0.33, within; pick 0.345).
     ep = Endpoint(level=0.80, stuck=True, step_size=0.07)
-    with pytest.raises(BackendUnavailable):
+    with pytest.raises(BackendUnavailable, match="read-back"):
         backend(ep).set_volume(0.345)
 
 
@@ -215,7 +229,8 @@ def test_adapter_accepts_measured_level():
             return ("evidence: volume 42% (endpoint "
                     "read-back level 0.420)")
     out = AudioAdapter(backend=GoodBackend()).set_volume(0.42)
-    assert "0.420" in out
+    assert out == ("evidence: volume 42% (endpoint "
+                   "read-back level 0.420)")
 
 
 # ------------------------------------------------------------ reopen
@@ -268,27 +283,29 @@ def test_reopen_conclusive_end_state_supersedes_error(
         blocking="could not verify modal scan (inconclusive)")
     boom_after_attempt(surface, message)
     out = surface.close_and_reopen_file(str(target))
-    assert "evidence:" in out and "reopened" in out
+    assert out.startswith("evidence:")
+    assert "reopened" in out
     assert "editor content exact against disk" in out
+    assert target.name in out
     # Transient failure wording is bracketed attempt history,
     # so the executor's explicit-failure scan cannot
     # overturn the conclusive claim.
     from friday.human.executor import HumanOperator
-    assert not HumanOperator._explicit_failure_text(out)
+    assert HumanOperator._explicit_failure_text(out) is False
 
 
 def test_reopen_content_mismatch_never_claimed(tmp_path):
     surface, target = reopen_surface(
         tmp_path, editor_value="someone else's document\n")
     boom_after_attempt(surface, "verify hiccup")
-    with pytest.raises(SurfaceUnavailable):
+    with pytest.raises(SurfaceUnavailable, match="verify hiccup"):
         surface.close_and_reopen_file(str(target))
 
 
 def test_reopen_content_unreadable_never_claimed(tmp_path):
     surface, target = reopen_surface(tmp_path, editor_value=None)
     boom_after_attempt(surface, "verify hiccup")
-    with pytest.raises(SurfaceUnavailable):
+    with pytest.raises(SurfaceUnavailable, match="verify hiccup"):
         surface.close_and_reopen_file(str(target))
 
 
@@ -297,14 +314,14 @@ def test_reopen_dialog_showing_never_claimed(tmp_path):
         tmp_path,
         blocking="Cannot find the file specified dialog")
     boom_after_attempt(surface, "verify hiccup")
-    with pytest.raises(SurfaceUnavailable):
+    with pytest.raises(SurfaceUnavailable, match="verify hiccup"):
         surface.close_and_reopen_file(str(target))
 
 
 def test_reopen_tab_unselected_never_claimed(tmp_path):
     surface, target = reopen_surface(tmp_path, selected=False)
     boom_after_attempt(surface, "verify hiccup")
-    with pytest.raises(SurfaceUnavailable):
+    with pytest.raises(SurfaceUnavailable, match="verify hiccup"):
         surface.close_and_reopen_file(str(target))
 
 
@@ -313,6 +330,7 @@ def test_reopen_crlf_editor_value_is_exact(tmp_path):
         tmp_path, editor_value="alpha line\r\nbeta\r\n")
     boom_after_attempt(surface, "verify hiccup")
     out = surface.close_and_reopen_file(str(target))
+    assert out.startswith("evidence:")
     assert "editor content exact" in out
 
 
@@ -340,9 +358,10 @@ def test_reopen_auxiliary_unverified_notes_do_not_overturn(
         "foreground retakes (structured exact-file proof "
         "stands)")
     out = surface.close_and_reopen_file(str(target))
+    assert out.startswith("evidence:")
     assert "reopened" in out and "exact tab selected" in out
     from friday.human.executor import HumanOperator
-    assert not HumanOperator._explicit_failure_text(out), out
+    assert HumanOperator._explicit_failure_text(out) is False, out
     assert "[attempts:" in out
 
 
@@ -356,12 +375,12 @@ def test_executor_volume_verify_judges_readback_not_request():
         step, obs, obs,
         "evidence: volume 30% (endpoint read-back level "
         "0.550, target 0.30, attempts 4)")
-    assert not ok
+    assert ok is False
     ok, _ = HumanOperator._verify_os_action(
         step, obs, obs,
         "evidence: volume 31% (endpoint read-back level "
         "0.310, target 0.30, attempts 2)")
-    assert ok
+    assert ok is True
 
 
 def test_executor_reopen_evidence_with_bracketed_notes_passes(
@@ -377,4 +396,4 @@ def test_executor_reopen_evidence_with_bracketed_notes_passes(
     step = RoutineStep("close_reopen_file", str(target),
                        expect=target.name)
     ok, evidence = HumanOperator._verify(step, obs, obs, out)
-    assert ok, evidence
+    assert ok is True, evidence

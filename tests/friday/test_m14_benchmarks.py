@@ -168,7 +168,9 @@ def test_unmeasured_baseline_never_blocks(tmp_path):
     path = tmp_path / "baseline.json"  # does not exist → all unmeasured
     ratchet = CompetenceRatchet(str(path))
     loaded = ratchet.load()
-    assert all(not ds.measured for ds in loaded.values())
+    assert set(loaded) == {"browser", "desktop", "research",
+                           "coding", "long_horizon"}
+    assert all(ds.measured is False for ds in loaded.values())
     # A low score against an unmeasured baseline must NOT block.
     assert ratchet.check({"browser": 0.01}).passed is True
 
@@ -200,4 +202,6 @@ def test_seeded_baseline_is_all_unmeasured():
         / "friday" / "benchmarks" / "capability" / "baseline.json"
     )
     data = json.loads(seeded.read_text(encoding="utf-8"))
+    assert set(data) == {"browser", "desktop", "research",
+                         "coding", "long_horizon"}
     assert all(entry["measured"] is False for entry in data.values())

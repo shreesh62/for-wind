@@ -15,7 +15,6 @@ real resolution, surface, operator and panel code.  Pins:
 """
 from __future__ import annotations
 
-import os
 import time
 from pathlib import Path
 
@@ -492,7 +491,7 @@ def test_media_and_volume_end_to_end(tmp_path):
 
 def test_observe_failure_is_not_500(tmp_path):
     """The T02 traceback path: desktop observe raises."""
-    pc = SimulatedPC(tmp_path)
+    SimulatedPC(tmp_path)
 
     class ExplodingDesktop:
         name = "desktop"

@@ -56,17 +56,17 @@ def test_floor_actions_need_approval_in_free_and_notify_presets(
         preset, toggle, action):
     _profile, g = gate(preset)
     d = g.check(toggle, action)
-    assert not d.allowed, (preset, toggle, action, d)
-    assert d.needs_approval
-    assert not d.notify  # notify-only is not approval
+    assert d.allowed is False, (preset, toggle, action, d)
+    assert d.needs_approval is True
+    assert d.notify is False  # notify-only is not approval
 
 
 def test_payment_floor_intact():
     _profile, g = gate("limitless")
-    assert g.check("shopping_payments", "pay", amount=10).needs_approval
+    assert g.check("shopping_payments", "pay", amount=10).needs_approval is True
     assert g.check("browser", "operator:buy the train ticket") \
-        .needs_approval
-    assert g.check("browser", "operator:checkout now").needs_approval
+        .needs_approval is True
+    assert g.check("browser", "operator:checkout now").needs_approval is True
 
 
 # -- benign neighbours stay free ------------------------------------------
@@ -90,7 +90,7 @@ def test_payment_floor_intact():
 def test_benign_read_open_neighbours_still_allowed(toggle, action):
     _profile, g = gate("balanced")
     d = g.check(toggle, action)
-    assert d.allowed, (toggle, action, d)
+    assert d.allowed is True, (toggle, action, d)
     assert hard_floor_kind(toggle, action) is None
 
 
@@ -100,21 +100,21 @@ def test_dm_draft_lane_is_not_a_send_but_send_form_floors():
     # form of the same routine key floors.
     _profile, g = gate("balanced")
     assert g.check("messaging",
-                   "operator:dm:instagram:someone").allowed
+                   "operator:dm:instagram:someone").allowed is True
     assert g.check("messaging",
-                   "dm:instagram:someone:draft").allowed
+                   "dm:instagram:someone:draft").allowed is True
     assert g.check("messaging",
-                   "dm:instagram:someone:send").needs_approval
+                   "dm:instagram:someone:send").needs_approval is True
 
 
 def test_commit_in_later_clause_still_floors():
     _profile, g = gate("balanced")
     assert g.check(
         "email", "operator:open mail and send the report") \
-        .needs_approval
+        .needs_approval is True
     assert g.check(
         "browser", "operator:open the album to post the photos") \
-        .needs_approval
+        .needs_approval is True
 
 
 # -- standing rules: capped explicit only ---------------------------------
@@ -129,17 +129,17 @@ def test_uncapped_standing_rule_never_clears_floor():
     # Even a rule stored by some other route is ignored uncapped.
     profile.standing_rules.append(
         StandingRule(toggle="email", action_pattern="send_email"))
-    assert g.check("email", "send_email", amount=1).needs_approval
+    assert g.check("email", "send_email", amount=1).needs_approval is True
 
 
 def test_capped_standing_rule_covers_within_cap_only():
     _profile, g = gate("balanced")
     g.approve_once("email", "send_email", always=True, cap=3)
-    assert g.check("email", "send_email", amount=2).allowed
-    assert g.check("email", "send_email", amount=4).needs_approval
-    assert g.check("email", "send_email").needs_approval  # no amount
+    assert g.check("email", "send_email", amount=2).allowed is True
+    assert g.check("email", "send_email", amount=4).needs_approval is True
+    assert g.check("email", "send_email").needs_approval is True  # no amount
     assert g.check("email", "send_email",
-                   amount=float("nan")).needs_approval
+                   amount=float("nan")).needs_approval is True
 
 
 def test_capped_payment_rule_unchanged():
@@ -147,22 +147,22 @@ def test_capped_payment_rule_unchanged():
     with pytest.raises(ValueError):
         g.approve_once("shopping_payments", "pay", always=True)
     g.approve_once("shopping_payments", "pay", always=True, cap=500)
-    assert g.check("shopping_payments", "pay", amount=100).allowed
+    assert g.check("shopping_payments", "pay", amount=100).allowed is True
     assert g.check("shopping_payments", "pay", amount=900) \
-        .needs_approval
+        .needs_approval is True
 
 
 def test_non_floor_standing_rule_still_uncapped():
     _profile, g = gate("balanced")
     g.approve_once("system_control", "change_setting", always=True)
-    assert g.check("system_control", "change_setting").allowed
+    assert g.check("system_control", "change_setting").allowed is True
 
 
 def test_toggle_off_still_denies_floor_action():
     profile, g = gate("limitless")
     profile.set_enabled("messaging", False)
     d = g.check("messaging", "send_message", amount=1)
-    assert not d.allowed and not d.needs_approval
+    assert d.allowed is False and d.needs_approval is False
 
 
 # -- safety classification -------------------------------------------------
@@ -174,14 +174,14 @@ def test_toggle_off_still_denies_floor_action():
 ])
 def test_action_gate_floor_withheld_without_approval(capability):
     d = ActionGate().authorize(capability, "target")
-    assert not d.allowed and d.decision == Decision.CONFIRM
+    assert d.allowed is False and d.decision == Decision.CONFIRM
     # A confident caller cannot notify its way past the floor.
     d = ActionGate().authorize(capability, "target", confidence=0.99)
-    assert not d.allowed and d.decision == Decision.CONFIRM
+    assert d.allowed is False and d.decision == Decision.CONFIRM
     # An approval handler's exact yes releases it.
     d = ActionGate(approval_fn=lambda preview: True).authorize(
         capability, "target")
-    assert d.allowed and d.approved_by == "approval_handler"
+    assert d.allowed is True and d.approved_by == "approval_handler"
 
 
 @pytest.mark.parametrize("capability", [
@@ -191,12 +191,12 @@ def test_action_gate_floor_withheld_without_approval(capability):
 def test_autoconfirm_never_clears_floor(capability, monkeypatch):
     monkeypatch.setenv("FRIDAY_AUTOCONFIRM", "1")
     d = ActionGate().authorize(capability, "target")
-    assert not d.allowed and d.decision == Decision.CONFIRM
+    assert d.allowed is False and d.decision == Decision.CONFIRM
 
 
 def test_action_gate_benign_read_still_allowed():
     d = ActionGate().authorize(ToolCapability.READ_DOM, "page")
-    assert d.allowed
+    assert d.allowed is True
 
 
 # -- legacy lane cannot click/type/send ungated ----------------------------
@@ -212,7 +212,7 @@ def test_desktop_agent_retired_no_model_no_input():
     for goal in ("send hi to the group", "delete the file",
                  "open the site and post the update"):
         result = agent.run(goal)
-        assert not result.achieved
+        assert result.achieved is False
         assert result.steps_taken == 0
         assert result.screenshots == []
         assert "retired" in result.stuck_reason
@@ -252,8 +252,8 @@ def test_operate_website_step_withheld_by_default_gate():
 
     ctx = ExecutionContext(goal="look around")
     out = GoalExecutor()._execute_step(Step(), ctx)
-    assert "WITHHELD" in out
-    assert ctx.withheld
+    assert out.startswith("WITHHELD")
+    assert len(ctx.withheld) == 1
 
 
 # -- operator integration: floor parks, exact approval releases -----------
@@ -305,7 +305,7 @@ def test_operator_send_step_parks_until_exact_approval(tmp_path):
                        pace_seconds=0, sleeper=lambda s: None)
     steps = [RoutineStep("click", "Send", exact=True)]
     result = op.run("send the draft", "messaging", steps)
-    assert not result.ok
+    assert result.ok is False
     assert result.status == "needs_approval"
     assert site.sent == [] and ("click", "Send") not in site.actions
 
@@ -313,7 +313,7 @@ def test_operator_send_step_parks_until_exact_approval(tmp_path):
     # the same steps; the floor is approval, not a ban.
     result = op.run("send the draft", "messaging", steps,
                     preapproved=True)
-    assert result.ok, result.detail
+    assert result.ok is True, result.detail
     assert site.sent == ["draft"]
 
 

@@ -20,7 +20,6 @@ ship an unregistered root .py or any runtime artifact.
 """
 import json
 import subprocess
-from pathlib import Path
 
 from tests.friday.test_overlay62_encoding_holdouts import (
     ROOT, SHIPPED_ROOT, _py_files)

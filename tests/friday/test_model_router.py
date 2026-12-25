@@ -1,7 +1,6 @@
 """Tests for friday.models.router — ModelRouter and routing logic."""
 
 import asyncio
-import time
 import pytest
 
 from friday.models.router import (
@@ -84,20 +83,20 @@ class TestModelRouter:
         provider = MockProvider(name="test")
         router.register_provider(provider)
 
-        assert "test" in router.get_available_providers()
+        assert router.get_available_providers() == ["test"]
 
     def test_basic_routing(self):
         """Router routes to registered provider."""
         router = ModelRouter()
-        provider = MockProvider(name="groq")
+        provider = MockProvider(name="nvidia")
         router.register_provider(provider)
 
         response = self._run(router.complete(
             "Hello", capability=ModelCapability.REASONING
         ))
 
-        assert response.text == "Response from groq"
-        assert response.provider == "groq"
+        assert response.text == "Response from nvidia"
+        assert response.provider == "nvidia"
         assert provider.call_count == 1
 
     def test_failover(self):
@@ -138,7 +137,7 @@ class TestModelRouter:
     def test_explicit_provider_selection(self):
         """Can request a specific provider."""
         router = ModelRouter()
-        router.register_provider(MockProvider(name="groq"))
+        router.register_provider(MockProvider(name="openrouter"))
         router.register_provider(MockProvider(name="nvidia"))
 
         response = self._run(router.complete(
@@ -180,14 +179,14 @@ class TestModelRouter:
     def test_usage_stats(self):
         """Usage stats track requests."""
         router = ModelRouter()
-        router.register_provider(MockProvider(name="groq"))
+        router.register_provider(MockProvider(name="nvidia"))
 
         self._run(router.complete("Hello"))
         self._run(router.complete("World"))
 
         stats = router.get_usage_stats()
         assert stats["total_requests"] == 2
-        assert stats["by_provider"]["groq"] == 2
+        assert stats["by_provider"] == {"nvidia": 2}
 
     def test_get_models_for_capability(self):
         """Can query available models for a capability."""
@@ -203,8 +202,9 @@ class TestModelRouter:
         ))
 
         reasoning_models = router.get_models_for_capability(ModelCapability.REASONING)
-        assert len(reasoning_models) == 1
-        assert reasoning_models[0].model_id == "m1"
+        assert [(m.provider, m.model_id, m.priority)
+                for m in reasoning_models] == [
+            ("multi", "m1", 5)]
 
     def test_selects_highest_priority_model(self):
         """Router selects the highest-priority model for a capability."""

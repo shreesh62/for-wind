@@ -79,7 +79,7 @@ def test_local_only_wins_over_neighbours_safe():
         foreground=True, truncated=True)
     assert vision.calls == []
     assert d.withheld and d.vision_withheld_privacy
-    assert vl.stats["withheld"] >= 1
+    assert vl.stats["withheld"] == 1
 
 
 def test_neighbour_withhold_sets_both_flags():
@@ -89,8 +89,9 @@ def test_neighbour_withhold_sets_both_flags():
     d = vl.verify_before(expect(), [cand()], foreground=True,
                          truncated=True)
     assert vision.calls == []
-    assert d.withheld and d.vision_withheld_privacy
-    assert not d.ok
+    assert d.withheld is True
+    assert d.vision_withheld_privacy is True
+    assert d.ok is False
 
 
 def test_blank_sets_blank_and_reason_codes():
@@ -101,7 +102,7 @@ def test_blank_sets_blank_and_reason_codes():
     d = vl.verify_before(expect(), [cand()], foreground=True,
                          truncated=True)
     assert d.blank and d.reason_codes
-    assert vl.stats["blank"] >= 1
+    assert vl.stats["blank"] == 1
 
 
 def _blank(region):

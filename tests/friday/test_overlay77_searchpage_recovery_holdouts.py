@@ -187,7 +187,8 @@ def test_overlay_hints_only_in_click_scan_close_and_retry():
         audio, QUERY, set())
     assert landed is not None, \
         surface._spotify_search_recovery_note
-    assert state["closed"] >= 1
+    assert landed.title == "Harbor Lights"
+    assert state["closed"] == 1
     assert clicks
 
 
@@ -219,7 +220,8 @@ def test_synthesized_candidate_gate_label_is_element_name():
         QUERY, wait_polls=1, activation="invoke", wide=True)
     assert clicked is not None
     assert seen["label"] == seen["element"]
-    assert seen["label"] != clicked[1]  # not the composite
+    assert seen["label"] == "Harbor Lights"
+    assert clicked[1] != "Harbor Lights"  # not the composite
 
 
 def test_activation_started_nothing_open_page_play_rung():

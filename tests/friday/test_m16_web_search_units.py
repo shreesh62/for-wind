@@ -14,7 +14,6 @@ import inspect
 import os
 from unittest import mock
 
-import pytest
 
 import friday.capabilities.web_search as web_search
 from friday.capabilities.research import ResearchResult, research
@@ -213,7 +212,14 @@ class TestProperty6PageFetchSkip:
         # Search-page evidence (snippets + urls) retained despite page-fetch failures.
         assert ev.has(EvidenceKind.GATHERED_INFO)
         assert ev.has(EvidenceKind.SOURCE_URL)
-        assert result.error == "" or isinstance(result.error, str)
+        assert result.error == (
+            "some result pages could not be read: "
+            "page: HTTP 403; https://praise.example.com/b: "
+            "RuntimeError: transport error")
+        assert result.sources_read == 2
+        assert result.source_urls == [
+            "https://p403.example.com/a",
+            "https://praise.example.com/b"]
 
 
 # --------------------------------------------------------------------------- #

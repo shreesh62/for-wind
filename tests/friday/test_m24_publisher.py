@@ -10,9 +10,9 @@ yields a `recovery.proposed` event on a failed verdict — the dormant loop is A
 
 from __future__ import annotations
 
-from typing import Any, List
+from typing import List
 
-from friday.events.event import Event, make_event
+from friday.events.event import Event
 from friday.kernel.kernel import CognitiveKernel
 from friday.recovery.engine import RecoveryEngine
 from friday.verification.evidence_law import ExecutionEvidence

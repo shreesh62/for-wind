@@ -1,7 +1,6 @@
 """Tests for friday.bridge — integration with existing runtime."""
 
-from unittest.mock import MagicMock, patch
-import pytest
+from unittest.mock import MagicMock
 
 from friday.bridge import FridayBridge, BridgeConfig, BridgeResult
 from friday.router.classifier import ComplexityLevel, RequestMode
@@ -25,8 +24,8 @@ class TestFridayBridge:
 
         assert isinstance(result, BridgeResult)
         assert result.mode == RequestMode.JARVIS
-        assert "Python" in result.response
-        mock_llm.assert_called_once()
+        assert result.response == "Python is great."
+        mock_llm.assert_called_once_with("What is Python?")
 
     def test_action_routes_to_friday(self):
         """Actions go through FRIDAY mode."""
@@ -38,6 +37,14 @@ class TestFridayBridge:
 
         assert result.mode == RequestMode.FRIDAY
         assert result.complexity == ComplexityLevel.SIMPLE_ACTION
+        # Simple open dispatches through SystemActions, not the
+        # legacy automation object; under dry-run nothing
+        # observably changed, so the reply must be the honest
+        # unverified outcome, never the mock's success string.
+        mock_automation.launch_app.assert_not_called()
+        assert "Chrome opened" not in result.response
+        assert result.response.startswith(
+            ("Action needs repair:", "Action failed:"))
 
     def test_wake_word_jarvis_override(self):
         """JARVIS wake word forces assistant mode."""
@@ -47,7 +54,8 @@ class TestFridayBridge:
         result = bridge.process("open chrome", wake_word="jarvis")
 
         assert result.mode == RequestMode.JARVIS
-        mock_llm.assert_called_once()
+        assert result.response == "Sure, let me explain."
+        mock_llm.assert_called_once_with("open chrome")
 
     def test_wake_word_friday_override(self):
         """FRIDAY wake word forces agent mode."""
@@ -56,16 +64,26 @@ class TestFridayBridge:
 
         assert result.mode == RequestMode.FRIDAY
 
-    def test_legacy_fallback(self):
-        """Bridge falls back to legacy LLM when automation unavailable."""
+    def test_no_legacy_llm_fallback_for_actions(self):
+        """Legacy LLM fallback is retired (quarantine).
+
+        An action with no automation path must not be handed
+        to the LLM and reported as handled on the strength of
+        a chat reply: the LLM is never called for the action
+        and the outcome is reported honestly. The old version
+        of this test asserted only handled is True, which
+        passed while no fallback happened at all.
+        """
         mock_llm = MagicMock(return_value="I'll try to help.")
-        config = BridgeConfig(allow_legacy_fallback=True)
+        config = BridgeConfig()
 
         bridge = FridayBridge(llm_callable=mock_llm, config=config)
         result = bridge.process("Open Chrome")
 
-        # Without automation services, should fallback
-        assert result.handled is True
+        mock_llm.assert_not_called()
+        assert "I'll try to help." not in result.response
+        assert result.response.startswith(
+            ("Action needs repair:", "Action failed:"))
 
     def test_classification_metadata(self):
         """Result includes classification metadata."""

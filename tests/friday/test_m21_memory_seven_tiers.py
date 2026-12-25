@@ -28,7 +28,6 @@ from friday.events.event import make_event
 from friday.memory import capability_memory as capability_module
 from friday.memory import preference_memory as preference_module
 from friday.memory.capability_memory import CapabilityMemory, CapabilityRecord
-from friday.memory.controller import build_retrieval_router
 from friday.memory.interfaces import MemoryEntry, MemoryTier
 from friday.memory.preference_memory import PreferenceMemory, PreferenceRecord
 
@@ -268,8 +267,8 @@ def test_p4_bounded_storage_and_uniform_retrieve(tmp_path, max_entries, n, term)
         cm.record_capability(capability=f"cap-{i}", environment=f"env-{i}", confidence=0.5)
         pm.record_preference(key=f"key-{i}", value=f"val-{i}")
 
-    assert cm._store.count() <= max_entries
-    assert pm._store.count() <= max_entries
+    assert cm._store.count() == max_entries
+    assert pm._store.count() == max_entries
 
     # Uniform retrieve: a matching query returns MemoryEntry objects tagged with the tier.
     cm2 = _cm(tmp_path, "retr")

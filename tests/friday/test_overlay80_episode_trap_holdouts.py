@@ -43,7 +43,8 @@ def test_episode_row_never_outranks_exact_track_row():
     exact_play = parse(
         "Play Copper Skyline by Juno Vale", "Button",
         QUERY)[0]
-    assert exact_play > exact_row >= 140
+    assert exact_row == 146
+    assert exact_play == 265
     # Show tail after the artist, with/without long-form
     # duration: demoted below exact rank, fallback only.
     for name in (
@@ -237,7 +238,7 @@ def test_resume_episode_escape_exhausted_pauses_and_errors():
     with pytest.raises(SurfaceUnavailable):
         surface.media_control("play")
     # Bounded escape, wrong episode not left playing.
-    assert audio.actions.count("next") <= 6
+    assert audio.actions.count("next") == 3
     assert audio.media_state.playing is False
 
 

@@ -9,18 +9,14 @@ covering the full Preference Resolution Pipeline.
 from __future__ import annotations
 
 import json
-import math
-import tempfile
-import time
 
 import pytest
-from hypothesis import given, settings, assume, HealthCheck
+from hypothesis import given, settings, HealthCheck
 from hypothesis import strategies as st
 
 from friday.deliberation.decision_point import DecisionPoint
 from friday.deliberation.preference_resolver import PreferenceResolver, attach_preference_resolver, contains_secret_material
 from friday.events.event import make_event
-from friday.kernel.kernel import CognitiveKernel
 from friday.memory.failure_memory import FailureMemory
 from friday.memory.interfaces import MemoryTier
 from friday.memory.preference_memory import PreferenceMemory
@@ -181,7 +177,7 @@ def test_property_1_empty_decision_id_raises(decision_id):
 # Feature: m25-learned-choice, Property 2
 # ---------------------------------------------------------------------------
 
-@settings(max_examples=100, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(
     high_conf=st.floats(min_value=0.8, max_value=1.0, allow_nan=False),
     low_conf=st.floats(min_value=0.0, max_value=0.3, allow_nan=False),
@@ -190,12 +186,21 @@ def test_property_2_precedence_hierarchy(high_conf, low_conf, tmp_path):
     """Property 2: High-confidence exact-context match is selected over low-confidence.
     Validates: Requirements 4.2, 4.3"""
     pref_mem = PreferenceMemory(store_path=str(tmp_path / "p2.json"))
-    # Store high-confidence preference
+    # Competing preferences: the generated confidences are the
+    # stored confidences (previously generated and ignored, and
+    # the assert accepted every possible source).
     pref_mem.record_preference(key="test_decision", value="preferred_option",
-                               description="goal:compile")
+                               description="goal:compile",
+                               confidence=high_conf)
+    pref_mem.record_preference(key="test_decision_alt", value="other",
+                               description="goal:compile",
+                               confidence=low_conf)
     rr = RetrievalRouter()
     rr.register_source("pref", MemoryTier.PREFERENCE, pref_mem)
-    resolver = PreferenceResolver(autonomous_threshold=0.3)
+    # Score = confidence x freshness(~0.5) x context(0.5), so
+    # high_conf scores >= 0.2 and low_conf <= 0.075.
+    resolver = PreferenceResolver(autonomous_threshold=0.1,
+                                  ask_threshold=0.05)
     kernel = FakeKernel()
     resolver.attach(kernel, preference_memory=pref_mem, retrieval_router=rr)
     dp = DecisionPoint(
@@ -208,9 +213,11 @@ def test_property_2_precedence_hierarchy(high_conf, low_conf, tmp_path):
         category="build",
     )
     result = resolver.resolve_sync(dp)
-    # With stored preference and low threshold, should resolve autonomously
     assert result["decision_id"] == "test_decision"
-    assert result["source"] in ("memory", "inferred", "user_required")
+    assert result["chosen_option"] == "preferred_option"
+    assert result["source"] == "memory"
+    assert result["autonomous"] is True
+    assert result["confidence"] > low_conf * 0.25
 
 
 # ---------------------------------------------------------------------------
@@ -250,9 +257,12 @@ def test_property_3_contextual_scope_gating(goal, env, cat, tmp_path):
         category="completely_different_cat_xyz",
     )
     result = resolver.resolve_sync(dp)
-    # With mismatched context and high threshold, should NOT apply autonomously
-    # (falls through to ask or infer)
-    assert result["source"] in ("user_required", "inferred", "memory")
+    # Mismatched context + high threshold: never autonomous,
+    # nothing chosen, the user is asked.
+    assert result["source"] == "user_required"
+    assert result["chosen_option"] == ""
+    assert result["autonomous"] is False
+    assert result["needs_user_input"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -436,10 +446,13 @@ def test_property_9_none_event_no_raise():
     resolver = PreferenceResolver()
     kernel = FakeKernel()
     resolver.attach(kernel)
-    # Passing None or object() should not raise
+    # Passing None or object() should not raise, resolve
+    # nothing, and emit nothing.
     resolver._on_decision_required(None)
     resolver._on_decision_required(object())
     resolver._on_decision_required(42)
+    assert kernel.events == []
+    assert resolver._resolving is False
 
 
 # ---------------------------------------------------------------------------
@@ -541,7 +554,7 @@ def test_scenario_b_same_context_automatic_reuse(
     )
     result = resolver.resolve_sync(dp)
     assert result["autonomous"] is True
-    assert result["source"] in ("memory", "inferred")
+    assert result["source"] == "memory"
     assert result["chosen_option"] == "/home/user/Downloads"
 
 

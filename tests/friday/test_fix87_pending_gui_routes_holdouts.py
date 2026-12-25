@@ -40,27 +40,32 @@ def say(panel, text, session="chat"):
 
 
 # ---------------------------------------------------------- negation
-@pytest.mark.parametrize("text", [
+@pytest.mark.parametrize("text,constraint", [
     # Unseen variants of the read-only list shape: a positive
     # open+report main clause with scoped prohibitions is a task,
     # never a standalone negation.
-    "Open Notes and tell me how many pinned notes I have, "
-    "do not open any note and do not edit anything",
-    "Open WhatsApp and tell me how many unread chats I have, "
-    "do not open any chat and do not send anything",
-    "In Chrome, open Gmail and search for University of "
-    "Cincinnati, tell me the subject of the most recent result, "
-    "do not open, reply to, delete or mark anything",
-    "Open Calendar and tell me the next event, do not accept, "
-    "decline or delete anything",
-    "Check my inbox and tell me the newest sender, do not open, "
-    "archive or reply to anything",
+    ("Open Notes and tell me how many pinned notes I have, "
+     "do not open any note and do not edit anything",
+     "do not open any note and do not edit anything"),
+    ("Open WhatsApp and tell me how many unread chats I have, "
+     "do not open any chat and do not send anything",
+     "do not open any chat and do not send anything"),
+    ("In Chrome, open Gmail and search for University of "
+     "Cincinnati, tell me the subject of the most recent result, "
+     "do not open, reply to, delete or mark anything",
+     "do not open, reply to, delete or mark anything"),
+    ("Open Calendar and tell me the next event, do not accept, "
+     "decline or delete anything",
+     "do not accept, decline or delete anything"),
+    ("Check my inbox and tell me the newest sender, do not open, "
+     "archive or reply to anything",
+     "do not open, archive or reply to anything"),
 ])
-def test_scoped_prohibitions_are_operator_tasks(text):
+def test_scoped_prohibitions_are_operator_tasks(text, constraint):
     p = parse(text)
     assert p.intent == "operator_task", (text, p.intent, p.slots)
-    assert p.slots.get("answer_intent") != "negated_noop"
-    assert p.slots.get("constraints"), text
+    assert p.slots.get("answer_intent") is None, text
+    assert p.slots.get("constraints") == [constraint], text
 
 
 @pytest.mark.parametrize("text", [
@@ -126,7 +131,7 @@ def test_pending_confirm_clear_yes_variant(tmp_path):
     out = say(panel, "ab ye email bhej do admissions ko")
     assert out["status"] == "confirm", out
     out = say(panel, "yes please")
-    assert out["status"] != "confirm", out
+    assert out["status"] == "waiting_approval", out
     assert panel.conversation.pending_view("chat") is None
 
 
@@ -137,7 +142,12 @@ def test_pending_readonly_status_still_preserves(tmp_path):
     out = say(panel, "status batao, kya chal raha hai?")
     assert out["intent"] == "status", out
     assert out.get("pending_preserved") is True
-    assert panel.conversation.pending_view("chat") is not None
+    view = panel.conversation.pending_view("chat")
+    assert view["kind"] == "confirm"
+    assert view["intent"] == "escalation"
+    assert view["question"] == (
+        "hand 'Generate a video of rain' to a big AI via "
+        "its sanctioned CLI (minimal context, no secrets)?")
 
 
 def test_panel_operator_command_supersedes_pending(tmp_path):
@@ -220,8 +230,37 @@ def test_plan_readonly_list_goals(text, needle):
     steps = _steps(plan)
     blob = " ".join(t + " " + x for _a, t, x in steps).lower()
     assert needle in blob, steps
-    if "tell me" in text:
-        assert any(a == "read" for a, _t, _x in steps), steps
+    assert [a for a, _t, _x in steps].count("read") == \
+        (1 if "tell me" in text else 0), steps
+    # Prohibited verbs never become steps.
+    assert not any(a in ("delete", "send", "reply", "mark")
+                   for a, _t, _x in steps), steps
+
+
+@pytest.mark.parametrize("text", [
+    # Unseen prohibition-list fragments: the splitter breaks
+    # these at a comma; the fragment must stay prohibited,
+    # never planned as a positive action or fail the goal.
+    "Open Gmail and tell me the subject, do not send, "
+    "forward or share anything",
+    "Open Instagram and tell me who posted, do not like, "
+    "comment on anything",
+    "Open Gmail, tell me the sender, do not open, close "
+    "anything",
+    "Open WhatsApp and tell me the count, never delete, "
+    "archive or pin anything",
+])
+def test_plan_prohibition_list_fragment_never_executed(text):
+    plan = _plan(text)
+    steps = _steps(plan)
+    assert [a for a, _t, _x in steps].count("read") == 1, steps
+    assert not any(
+        a in ("delete", "send", "forward", "share", "like",
+              "comment", "archive", "pin")
+        or t == "anything" or x == "anything"
+        for a, t, x in steps), steps
+    assert not any(a == "key" and t == "alt+f4"
+                   for a, t, _x in steps), steps
 
 
 def test_plan_file_manager_preferred_find_open():
@@ -257,15 +296,12 @@ def test_plan_media_compound_and_fullscreen():
     plan = _plan("Play the video again, seek to two minutes, "
                  "and set the player volume to about half")
     steps = _steps(plan)
-    assert ("media", "play", "") in [
-        (a, t, x) for a, t, x in steps if a == "media"] or \
-        any(a == "media" and t == "play" for a, t, _x in steps)
-    assert any(a == "media" and t == "seek_to" and x == "120"
-               for a, t, x in steps), steps
-    assert any(a == "volume" and t == "0.50"
-               for a, t, _x in steps), steps
+    assert steps == [("media", "play", ""), ("wait", "0.4", ""),
+                     ("media", "seek_to", "120"),
+                     ("wait", "0.4", ""),
+                     ("volume", "0.50", "")], steps
     plan = _plan("Make the video fullscreen")
-    assert any(a in ("key", "click") for a, _t, _x in _steps(plan))
+    assert _steps(plan) == [("key", "f", "")]
     plan = _plan("Exit fullscreen and pause the video")
     steps = _steps(plan)
     assert ("key", "escape", "") in steps, steps

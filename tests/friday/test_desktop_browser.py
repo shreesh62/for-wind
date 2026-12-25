@@ -91,9 +91,9 @@ class TestNavigate:
         c.start()
         res = c.navigate("https://example.com")
         assert res["ok"] is True and res["mode"] == "desktop"
-        assert ("ctrl", "l") in fake_pyautogui["hotkey"]
-        assert "https://example.com" in fake_pyautogui["typewrite"]
-        assert "enter" in fake_pyautogui["press"]
+        assert fake_pyautogui["hotkey"] == [("ctrl", "t"), ("ctrl", "l")]
+        assert fake_pyautogui["typewrite"] == ["https://example.com"]
+        assert fake_pyautogui["press"] == ["enter"]
         assert c.current_url() == "https://example.com"
 
 
@@ -160,7 +160,13 @@ class TestDesktopFallbackSafety:
         class _Outcome:
             completed = True
             summary = "done"
+            requirements_met = 1
+            requirements_total = 1
             created_files = []
+            # Bridge claims Completed only with verified counts
+            # (0/0 is Partial); a completed fake must carry them.
+            requirements_total = 1
+            requirements_met = 1
 
         class _Operator:
             def __init__(self, **kw):
@@ -219,9 +225,9 @@ class TestSearch:
         c.start()
         res = c.search_web("best laptop")
         assert res["ok"] is True and res["engine"] == "omnibox"
-        assert ("ctrl", "t") in fake_pyautogui["hotkey"]
-        assert "best laptop" in fake_pyautogui["typewrite"]
-        assert "enter" in fake_pyautogui["press"]
+        assert fake_pyautogui["hotkey"] == [("ctrl", "t")]
+        assert fake_pyautogui["typewrite"] == ["best laptop"]
+        assert fake_pyautogui["press"] == ["enter"]
 
 
 class TestKeyboardAndScroll:
@@ -229,13 +235,15 @@ class TestKeyboardAndScroll:
         c = DesktopBrowserController()
         c.start()
         assert c.press("enter")["ok"] is True
-        assert "enter" in fake_pyautogui["press"]
+        assert fake_pyautogui["press"] == ["enter"]
+        assert fake_pyautogui["hotkey"] == []
 
     def test_press_combo_uses_hotkey(self, fake_pyautogui):
         c = DesktopBrowserController()
         c.start()
         assert c.press("ctrl+l")["ok"] is True
-        assert ("ctrl", "l") in fake_pyautogui["hotkey"]
+        assert fake_pyautogui["hotkey"] == [("ctrl", "l")]
+        assert fake_pyautogui["press"] == []
 
     def test_scroll_down_uses_negative_wheel(self, fake_pyautogui):
         c = DesktopBrowserController()
@@ -244,14 +252,14 @@ class TestKeyboardAndScroll:
         c._screen = _FakeScreen()
         res = c.scroll("down", amount=600)
         assert res["ok"] is True
-        assert -600 in fake_pyautogui["scroll"]
+        assert fake_pyautogui["scroll"] == [-600]
 
     def test_type_text_types(self, fake_pyautogui):
         c = DesktopBrowserController()
         c.start()
         res = c.type_text("hello")
         assert res["ok"] is True
-        assert "hello" in fake_pyautogui["typewrite"]
+        assert fake_pyautogui["typewrite"] == ["hello"]
 
 
 class TestIndexOps:
@@ -262,7 +270,8 @@ class TestIndexOps:
         c._screen = _FakeScreen()
         els = [{"index": 0, "text": "Compose", "x": 30, "y": 25}]
         res = c.click_index(0, els)
-        assert res["ok"] is True and (30, 25) in fake_pyautogui["click"]
+        assert res["ok"] is True
+        assert fake_pyautogui["click"] == [(30, 25)]
 
     def test_click_index_unknown_index_errors(self):
         c = DesktopBrowserController()
@@ -276,7 +285,9 @@ class TestIndexOps:
         c._screen = _FakeScreen()
         els = [{"index": 0, "text": "Search", "x": 10, "y": 10}]
         res = c.fill_index(0, "query", els)
-        assert res["ok"] is True and "query" in fake_pyautogui["typewrite"]
+        assert res["ok"] is True
+        assert fake_pyautogui["typewrite"] == ["query"]
+        assert fake_pyautogui["click"] == [(10, 10)]
 
 
 class TestViewportAndUrl:
@@ -285,7 +296,11 @@ class TestViewportAndUrl:
         mod.getActiveWindow = lambda: type("W", (), {"width": 1600, "height": 900})()
         monkeypatch.setitem(sys.modules, "pyautogui", mod)
         vs = DesktopBrowserController().viewport_size()
-        assert vs["width"] == 1600 and vs["height"] == 900
+        assert vs == {"width": 1600, "height": 900, "ok": True,
+                      "partial": True, "estimated": False,
+                      "device_pixel_ratio": 1.0,
+                      "perception_error":
+                          "device_pixel_ratio unknown"}
 
     def test_current_url_defaults_empty(self):
         assert DesktopBrowserController().current_url() == ""

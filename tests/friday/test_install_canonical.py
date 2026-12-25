@@ -18,6 +18,8 @@ def test_no_unpinned_ranges_in_canonical_files():
     for rel in ("requirements.txt", "requirements-windows.txt",
                 "requirements-dev.txt", "requirements-abilities.txt",
                 "constraints.txt"):
+        # An emptied file has no ranges either; require pins.
+        assert _pins(rel), rel
         for line in (ROOT / rel).read_text(encoding="utf-8").splitlines():
             s = line.strip()
             if s and not s.startswith("#"):
@@ -35,7 +37,9 @@ def test_no_cuda_torch_legacy_stack():
 
 def test_dev_is_test_only_and_312_is_alias():
     dev = _pins("requirements-dev.txt")
-    assert not (set(dev) & set(_pins("requirements.txt")))
+    core = _pins("requirements.txt")
+    assert dev and core
+    assert not (set(dev) & set(core))
     assert "-r requirements.txt" in \
         (ROOT / "requirements-312.txt").read_text(encoding="utf-8")
 
@@ -44,6 +48,7 @@ def test_constraints_cover_core_pins():
     core = {**_pins("requirements.txt"),
             **_pins("requirements-windows.txt")}
     cons = _pins("constraints.txt")
+    assert core and cons
     for name, ver in core.items():
         assert cons.get(name) == ver, name
 
@@ -51,6 +56,10 @@ def test_constraints_cover_core_pins():
 def test_abilities_cannot_break_core_pins():
     abilities = _pins("requirements-abilities.txt")
     core = _pins("requirements.txt")
+    assert abilities and core
+    # The overlap this guard exists for must actually exist,
+    # or the loop below checks nothing.
+    assert set(abilities) & set(core)
     for name in set(abilities) & set(core):
         assert abilities[name] == core[name], name
     assert "constraints.txt" in \

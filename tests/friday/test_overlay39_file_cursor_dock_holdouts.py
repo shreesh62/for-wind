@@ -97,9 +97,9 @@ def test_no_window_docks_on_card_never_centre(monitors):
         _Desktop(), monitors,
         RoutineStep("write_file", r"E:\notes\field-journal.md",
                     text="entry", expect="field-journal.md"))
-    assert result.ok, result.detail
+    assert result.ok is True, result.detail
     visible = [i for i in intents if i["visible"]]
-    assert visible, intents
+    assert len(visible) >= 2, intents
     assert all(i["target"] != _centre(primary) for i in visible)
     # Docked status is labelled as such, never a type claim.
     assert all(i["delivery"] == "none" and
@@ -121,7 +121,7 @@ def test_editor_appearing_moves_cursor_dock_to_editor():
         _Desktop(editor_rect=editor, appears=True), monitors,
         RoutineStep("write_file", "/home/u/trip-plan.txt",
                     text="legs", expect="trip-plan.txt"))
-    assert result.ok, result.detail
+    assert result.ok is True, result.detail
     visible = [i for i in intents if i["visible"]]
     assert all(i["target"] != {"x": 960.0, "y": 580.0}
                for i in visible)
@@ -143,7 +143,7 @@ def test_close_reopen_without_window_is_honest():
         _Desktop(), monitors,
         RoutineStep("close_reopen_file", r"C:\docs\ledger.csv",
                     expect="ledger.csv"))
-    assert result.ok, result.detail
+    assert result.ok is True, result.detail
     visible = [i for i in intents if i["visible"]]
     assert all(i["target"] != {"x": 683.0, "y": 364.0}
                for i in visible)
@@ -160,13 +160,14 @@ def test_failing_write_labels_dock_then_problem():
         _Desktop(fail=True), monitors,
         RoutineStep("write_file", r"D:\x\morning-pages.txt",
                     text="hi", expect="morning-pages.txt"))
-    assert not result.ok
+    assert result.ok is False
     visible = [i for i in intents if i["visible"]]
-    assert visible[0]["label"].startswith(
-        "Writing morning-pages.txt")
-    assert visible[0]["target"] != {"x": 960.0, "y": 520.0}
-    assert visible[-1]["phase"] == "error"
-    assert visible[-1]["label"].startswith("Problem: Writing")
+    assert [(i["phase"], i["label"], i["target"])
+            for i in visible] == [
+        ("type", "Writing morning-pages.txt",
+         {"x": 1872.0, "y": 992.0}),
+        ("error", "Problem: Writing morning-pages.txt",
+         {"x": 1872.0, "y": 992.0})]
     assert visible[-1]["delivery"] == "none"
 
 
@@ -183,15 +184,30 @@ def test_no_dock_without_foreground_monitor(monitors, lane):
         RoutineStep("write_file", r"D:\x\quiet-note.txt",
                     text="hi", expect="quiet-note.txt"),
         lane=lane)
-    # Foreground/no-monitor completes progress-only; a
-    # background file step is refused by the lane router
-    # outright.  Either way no cursor journey is invented.
-    assert result.ok or "background_unavailable" in \
-        result.detail, result.detail
-    assert not any(i["visible"] for i in intents)
-    if lane == "foreground":
-        assert any(i["phase"] == "type" and i["reason"]
-                   for i in intents)
+    # Exact per lane (an ok-or-refused disjunction let either
+    # lane silently flip): background is refused outright,
+    # foreground/no-monitor completes progress-only.
+    if lane == "background":
+        assert result.ok is False
+        assert result.detail == (
+            "background_unavailable: send_input is never "
+            "background (SendInput/foreground input steals "
+            "focus/cursor); queued for the announced "
+            "foreground lane when free")
+        assert [(i["phase"], i["visible"], i["reason"])
+                for i in intents] == [
+            ("error", False,
+             "no visible target for this step; progress only")]
+    else:
+        assert result.ok is True, result.detail
+        assert [(i["phase"], i["visible"], i["reason"])
+                for i in intents] == [
+            ("type", False,
+             "no visible target for this step; progress only"),
+            ("type", False,
+             "resulting window rect unknown; progress only"),
+            ("success", False,
+             "no visible target for this step; progress only")]
 
 
 def test_progress_dedupe_keeps_target_moves():

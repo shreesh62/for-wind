@@ -510,6 +510,5 @@ def _m9_event_log(draw: Any) -> List[Tuple[str, dict]]:
 # --------------------------------------------------------------------------- #
 # Property 7 — Long-horizon goal survives restart
 # --------------------------------------------------------------------------- #
-import json  # noqa: E402
 
 

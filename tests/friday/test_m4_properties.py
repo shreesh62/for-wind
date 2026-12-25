@@ -29,7 +29,6 @@ from friday.safety.permission import (
     PermissionRequest,
     TrustZone,
 )
-from friday.safety.policy import SafetyPolicy
 from friday.safety.vault import SecretVault
 from friday.cognition.state import CognitiveStateManager
 

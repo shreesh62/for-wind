@@ -81,16 +81,10 @@ def test_p1_gather_plus_save_forces_ordered_synthesis(gather, topic, save):
     goal = f"{gather} {topic}, then {save}"
     caps = _caps(goal)
 
-    assert ToolCapability.GENERATE_TEXT in caps, f"no synthesis step for {goal!r}: {caps}"
-    assert ToolCapability.CREATE_FILE in caps
-    assert any(c in caps for c in GATHER_CAPS)
-
-    gen_idx = caps.index(ToolCapability.GENERATE_TEXT)
-    last_gather_idx = max(i for i, c in enumerate(caps) if c in GATHER_CAPS)
-    first_file_idx = caps.index(ToolCapability.CREATE_FILE)
-
-    assert gen_idx > last_gather_idx, f"synthesis not after gather: {caps}"
-    assert gen_idx < first_file_idx, f"synthesis not before save: {caps}"
+    assert caps == [ToolCapability.SEARCH_WEB,
+                    ToolCapability.EXTRACT_WEB_CONTENT,
+                    ToolCapability.GENERATE_TEXT,
+                    ToolCapability.CREATE_FILE], goal
 
 
 # --------------------------------------------------------------------------
@@ -178,31 +172,28 @@ def test_p7_deterministic_and_pure(goal):
 def test_p8_pure_research_is_gather_only():
     """Validates: Requirements 5.4, 5.5"""
     caps = _caps("research the history of jazz")
-    assert any(c in caps for c in GATHER_CAPS)
-    assert ToolCapability.GENERATE_TEXT not in caps
-    assert ToolCapability.CREATE_FILE not in caps
+    assert caps == [ToolCapability.SEARCH_WEB,
+                    ToolCapability.EXTRACT_WEB_CONTENT]
 
 
 def test_p8_pure_file_is_create_file_only():
     """Validates: Requirements 5.4, 5.5"""
     caps = _caps("save my notes to notes.txt")
-    assert ToolCapability.CREATE_FILE in caps
-    assert ToolCapability.GENERATE_TEXT not in caps
-    assert ToolCapability.SEARCH_WEB not in caps
+    assert caps == [ToolCapability.CREATE_FILE]
 
 
 def test_p8_research_plus_report_includes_synthesis():
     """Validates: Requirements 5.4, 5.5"""
     caps = _caps("research laptops and write a report")
-    assert any(c in caps for c in GATHER_CAPS)
-    assert ToolCapability.GENERATE_TEXT in caps
+    assert caps == [ToolCapability.SEARCH_WEB,
+                    ToolCapability.EXTRACT_WEB_CONTENT,
+                    ToolCapability.GENERATE_TEXT]
 
 
 def test_p8_gather_save_document_includes_ordered_synthesis():
     """Validates: Requirements 5.4, 5.5"""
     caps = _caps("research a topic and save a document summarizing it with citations")
-    assert ToolCapability.GENERATE_TEXT in caps
-    gen_idx = caps.index(ToolCapability.GENERATE_TEXT)
-    last_gather_idx = max(i for i, c in enumerate(caps) if c in GATHER_CAPS)
-    first_file_idx = caps.index(ToolCapability.CREATE_FILE)
-    assert last_gather_idx < gen_idx < first_file_idx
+    assert caps == [ToolCapability.SEARCH_WEB,
+                    ToolCapability.EXTRACT_WEB_CONTENT,
+                    ToolCapability.GENERATE_TEXT,
+                    ToolCapability.CREATE_FILE]

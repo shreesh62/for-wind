@@ -7,13 +7,11 @@ declines and unverified sends are reported honestly.
 
 from __future__ import annotations
 
-import pytest
 
 from friday.actions.delivery import (
     DeliveryChannel,
     DeliveryGate,
     DeliveryRequest,
-    DeliveryResult,
 )
 
 
@@ -39,9 +37,16 @@ class TestPreview:
 
 class TestNoAccidentalSend:
     def test_no_confirm_handler_and_no_autoconfirm_does_not_send(self):
-        gate = DeliveryGate(send_fn=lambda r: True)  # send would succeed IF called
+        sent = {"called": False}
+        def _send(r):
+            sent["called"] = True
+            return True
+        gate = DeliveryGate(send_fn=_send)  # send would succeed IF called
         result = gate.deliver(_req())
         assert result.sent is False
+        # sent=False alone would also pass if the gate had
+        # called send and then reported failure.
+        assert sent["called"] is False
         assert "not confirmed" in result.reason.lower()
 
     def test_user_decline_does_not_send(self):
@@ -113,8 +118,12 @@ class TestExecutorIntegration:
         from friday.tools.registry import ToolCapability
         ex = GoalExecutor(model_router=None, browser_controller=None)
         ctx = ExecutionContext(goal="email the report to boss")
+        # Body present, so the gate under test is the missing
+        # handler, not the empty-body gate.
+        ctx.generated_content = "report body"
         out = ex._execute_delivery(ToolCapability.SEND_EMAIL, "boss@example.com", ctx)
-        assert "gated" in out.lower()
+        assert "no delivery handler wired" in out
+        assert "nothing sent" in out
 
     def test_executor_records_delivery_evidence_on_success(self, monkeypatch):
         from friday.executor import GoalExecutor, ExecutionContext

@@ -12,7 +12,6 @@ Songs/artists/apps/geometry here are unseen; no test logic.
 """
 from __future__ import annotations
 
-import pytest
 
 from friday.human.surfaces import DesktopSurface, SurfaceUnavailable
 from friday.windows.app_launch import WindowInfoLite

@@ -15,6 +15,7 @@ Validates: TD-5 (registry-shaped dispatch), Requirements — behavior preservati
 from __future__ import annotations
 
 import os
+import pathlib
 
 os.environ["FRIDAY_DRY_RUN"] = "1"  # force dry-run for the whole module
 
@@ -100,7 +101,10 @@ def test_create_file_writes_real_file(tmp_dir):
     ctx.generated_content = "hello world content"
     out = ex._execute_step(_step(ToolCapability.CREATE_FILE, "notes.txt"), ctx)
     assert out.startswith("Created file:")
-    assert ctx.created_files
+    assert len(ctx.created_files) == 1
+    assert ctx.created_files[0].endswith("notes.txt")
+    assert pathlib.Path(ctx.created_files[0]).read_text(
+        encoding="utf-8") == "hello world content"
     from friday.verification.evidence_law import EvidenceKind
     assert ctx.evidence.has(EvidenceKind.FILE_ARTIFACT)
 
@@ -123,8 +127,9 @@ def test_run_command_is_gated():
     ctx = ExecutionContext(goal="run")
     out = ex._execute_step(_step(ToolCapability.RUN_COMMAND, "ls"), ctx)
     assert "WITHHELD" in out
-    assert ctx.withheld, "a withheld step must be recorded on the context"
-    assert ctx.gate_decisions and not ctx.gate_decisions[-1].allowed
+    assert len(ctx.withheld) == 1
+    assert len(ctx.gate_decisions) == 1
+    assert ctx.gate_decisions[0].allowed is False
 
 
 def test_verify_result_returns_check_message():

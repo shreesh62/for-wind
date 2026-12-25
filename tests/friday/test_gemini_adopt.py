@@ -104,9 +104,8 @@ def test_parse_dm_variants():
             ("jasleen ko instagram pe message bhejo kal milte hain",
              "jasleen")]:
         plan = parse_dm_command(text)
-        assert plan is not None, text
         assert plan.recipient == who
-        assert plan.message
+        assert plan.message != "", text
     assert parse_dm_command("message someone maybe") is None
     assert parse_dm_command("what is instagram") is None
 
@@ -116,7 +115,7 @@ def test_dm_pre_confirm_never_sends(tmp_path):
     plan = parse_dm_command("message jasleen on instagram saying hi")
     result = operator(site, tmp_path).run(
         "draft pre", plan.toggle, plan.pre_confirm_steps)
-    assert result.ok, result.detail
+    assert result.ok is True, result.detail
     assert site.sent == []                      # draft only
     assert site.values["Message..."] == "hi"
     assert ("click", "Send") not in site.actions
@@ -126,11 +125,11 @@ def test_dm_send_after_confirm_and_snapshot_reuse(tmp_path):
     site = FakeIG()
     plan = build_dm_plan("instagram", "jasleen", "hi")
     op = operator(site, tmp_path)
-    assert op.run("dm", plan.toggle, plan.pre_confirm_steps).ok
+    assert op.run("dm", plan.toggle, plan.pre_confirm_steps).ok is True
     before = site.observes
     result = op.run("dm send", plan.toggle, plan.send_steps,
                     preapproved=True)  # exact confirm already given
-    assert result.ok, result.detail
+    assert result.ok is True, result.detail
     assert site.sent == ["hi"]
     # 2 steps, reuse: observes = before+after step1, after step2 = 3
     # (was 4 with full re-snapshot per step)
@@ -150,9 +149,9 @@ def test_dm_speed_fixture(tmp_path):
     plan = build_dm_plan("instagram", "unnati", "hello")
     op = operator(site, tmp_path)
     t0 = time.monotonic()
-    assert op.run("dm", plan.toggle, plan.pre_confirm_steps).ok
+    assert op.run("dm", plan.toggle, plan.pre_confirm_steps).ok is True
     assert op.run("dm send", plan.toggle, plan.send_steps,
-                  preapproved=True).ok  # exact confirm already given
+                  preapproved=True).ok is True  # exact confirm already given
     elapsed = time.monotonic() - t0
     assert site.sent == ["hello"]
     assert elapsed < 2.0  # fixture bound; PC timing is separate
@@ -173,8 +172,8 @@ def test_barge_gate_needs_sustained_loud_speech():
     gate = BargeInGate(frames_needed=4, energy_floor=0.02)
     assert frame_energy(loud_frame()) > 0.02
     assert frame_energy(quiet_frame()) == 0.0
-    assert not gate.feed(loud_frame(), True)
-    assert not gate.feed(quiet_frame(), True)   # echo/quiet resets
+    assert gate.feed(loud_frame(), True) is False
+    assert gate.feed(quiet_frame(), True) is False   # echo/quiet resets
     results = [gate.feed(loud_frame(), True) for _ in range(4)]
     assert results == [False, False, False, True]
 
@@ -203,17 +202,17 @@ def test_speaker_interrupt_heard_only_and_resume():
     time.sleep(0.1)
     rest = speaker.interrupt()
     release.set()
-    assert speaker.wait_idle(2.0)
+    assert speaker.wait_idle(2.0) is True
     assert speaker.heard_text == ""        # first never completed
     assert rest == ["first sentence", "second sentence"]
     # false interruption: resume replays remainder
     played.clear()
     release.clear()
-    assert speaker.maybe_resume()
+    assert speaker.maybe_resume() is True
     time.sleep(0.1)
     speaker.interrupt()
     release.set()
-    assert speaker.wait_idle(2.0)
+    assert speaker.wait_idle(2.0) is True
     speaker.shutdown()
 
 
@@ -232,7 +231,7 @@ def test_speaker_stream_first_audio_before_brain_done():
 
     speaker = InterruptibleSpeaker(lambda t: t.encode(), play)
     assert speaker.say_stream(tokens()) == 2
-    assert speaker.wait_idle(2.0)
+    assert speaker.wait_idle(2.0) is True
     assert first_audio_at and first_audio_at[0] < 0.35
     assert "Pehla" in speaker.heard_text
     speaker.shutdown()
@@ -265,7 +264,7 @@ def test_loop_playback_nonblocking_and_barge_cuts():
     assert pipeline.speak("Ek lamba sentence. Dusra sentence.")
     assert time.monotonic() - t0 < 0.5     # enqueue, not blocking
     time.sleep(0.1)
-    assert loop.speaker.speaking
+    assert loop.speaker.speaking is True
     # Simulate pipeline barge-in transition via frames: pipeline
     # _speaking was cleared by speak() return; set it as the WT
     # pipeline does during reply, then feed speech frames.
@@ -276,5 +275,5 @@ def test_loop_playback_nonblocking_and_barge_cuts():
         if not pipeline._speaking:
             break
     release.set()
-    assert loop.speaker.wait_idle(2.0)
+    assert loop.speaker.wait_idle(2.0) is True
     loop.speaker.shutdown()

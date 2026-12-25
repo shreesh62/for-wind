@@ -144,7 +144,7 @@ def test_close_unknown_flag_open_toggle_late_rung_closes():
 
     surface.press_key = press
     assert surface._close_quick_search_overlay() is True
-    assert surface.keys.index("ctrl+k") >= 2
+    assert surface.keys == ["Escape", "Escape", "ctrl+k"]
     assert surface._spotify_quick_search_open is False
 
 
@@ -227,7 +227,7 @@ def test_media_next_detects_leftover_overlay_flag_lost():
             "evidence: playback playing: Winter Ledger "
             "by June Harbor"))
     out = surface.media_control("next")
-    assert calls and all(calls)
+    assert calls == [True] * len(calls) and len(calls) >= 1
     assert "Winter Ledger" in out
 
 

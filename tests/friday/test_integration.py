@@ -7,20 +7,16 @@ Requires: NVIDIA_API_KEY or GROQ_API_KEY in .env for LLM tests.
 Non-LLM tests work without API keys.
 """
 
-import os
 import tempfile
 
 import pytest
 
-from friday.bridge import FridayBridge, BridgeConfig, BridgeResult
-from friday.models.router import ModelRouter, ModelCapability
+from friday.bridge import FridayBridge
 from friday.router.classifier import RequestMode, ComplexityLevel
-from friday.planner import GoalParser
 from friday.perception.world_state import WorldStateBuilder
 from friday.perception.types import BoundingBox, BrowserElement, UIElement, WindowInfo
 from friday.perception.priority import PerceptionResolver
 from friday.verification import ActionVerifier, VerificationVerdict
-from friday.core import FridayEngine, EngineConfig
 
 
 @pytest.fixture
@@ -94,7 +90,7 @@ class TestPerceptionPriority:
         resolver = PerceptionResolver()
         element = resolver.find_element(state, "Google Search", clickable_only=True)
 
-        assert element is not None
+        assert element.text == "Google Search"
         assert element.is_semantic is True
         assert element.source.value == "browser"
 
@@ -112,7 +108,7 @@ class TestPerceptionPriority:
         resolver = PerceptionResolver()
         element = resolver.find_element(state, "File", clickable_only=True)
 
-        assert element is not None
+        assert element.text == "File"
         assert element.is_semantic is True
         assert element.clickable is True
 

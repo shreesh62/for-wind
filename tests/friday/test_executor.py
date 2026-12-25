@@ -21,35 +21,34 @@ class TestExecutionContext:
         ctx = ExecutionContext(goal="test")
         ctx.add_info("fact 1")
         ctx.add_info("fact 2")
-        assert len(ctx.gathered_info) == 2
-        assert "fact 1" in ctx.combined_info
-        assert "fact 2" in ctx.combined_info
+        assert ctx.gathered_info == ["fact 1", "fact 2"]
+        assert ctx.combined_info == "fact 1\n\nfact 2"
 
     def test_empty_info_ignored(self):
         ctx = ExecutionContext(goal="test")
         ctx.add_info("")
         ctx.add_info("   ")
-        assert len(ctx.gathered_info) == 0
+        assert ctx.gathered_info == []
 
 
 class TestFileTool:
     def test_create_text_file(self, tmp_dir):
         tool = FileTool(output_dir=tmp_dir)
         result = tool.create_file("test.txt", "Hello FRIDAY")
-        assert result.is_success
-        assert "test.txt" in result.target
+        assert result.is_success is True
+        assert result.target.endswith("/test.txt")
 
     def test_create_and_read(self, tmp_dir):
         tool = FileTool(output_dir=tmp_dir)
         tool.create_file("data.txt", "content here")
         result = tool.read_file("data.txt")
-        assert result.is_success
-        assert "content here" in result.message
+        assert result.is_success is True
+        assert result.message == "content here"
 
     def test_read_nonexistent(self, tmp_dir):
         tool = FileTool(output_dir=tmp_dir)
         result = tool.read_file("nope.txt")
-        assert not result.is_success
+        assert result.is_success is False
         assert result.error_category == "not_found"
 
     def test_append(self, tmp_dir):
@@ -57,24 +56,27 @@ class TestFileTool:
         tool.create_file("log.txt", "line1\n")
         tool.append_file("log.txt", "line2\n")
         result = tool.read_file("log.txt")
-        assert "line1" in result.message
-        assert "line2" in result.message
+        assert result.message == "line1 line2"
 
     def test_delete(self, tmp_dir):
         tool = FileTool(output_dir=tmp_dir)
         tool.create_file("temp.txt", "x")
         # Recycle is exact-approval gated, even for a file
         # this tool just created.
-        assert not tool.delete_file("temp.txt").is_success
+        assert tool.delete_file(
+            "temp.txt").is_success is False
         result = tool.delete_file("temp.txt", approved=True)
-        assert result.is_success
+        assert result.is_success is True
 
     def test_html_format(self, tmp_dir):
         tool = FileTool(output_dir=tmp_dir)
         result = tool.create_file("page.html", "Hello\nWorld")
-        assert result.is_success
+        assert result.is_success is True
         read = tool.read_file("page.html")
-        assert "<p>" in read.message
+        assert read.message == (
+            "<!doctype html><html><head>"
+            "<meta charset='utf-8'></head><body>"
+            "<p>Hello</p><p>World</p></body></html>")
 
 
 class TestGoalExecutor:
@@ -161,7 +163,7 @@ class TestGoalExecutor:
         executor = GoalExecutor(file_tool=FileTool(output_dir=tmp_dir))
         ctx = ExecutionContext(goal="create a word report about laptops")
         fname = executor._infer_filename("report", ctx)
-        assert fname.endswith(".docx")  # "word" + "report" → docx
+        assert fname == "create_a_word_report.docx"
 
     def test_target_to_url(self, tmp_dir):
         executor = GoalExecutor(file_tool=FileTool(output_dir=tmp_dir))
@@ -208,8 +210,8 @@ class TestBuildWorldState:
         assert ws.browser_url == "https://example.com"
         # The bug: this list used to always be empty.
         assert len(ws.browser_elements) == 2
-        texts = {e.text for e in ws.browser_elements}
-        assert "Submit" in texts and "Email" in texts
+        assert [e.text for e in ws.browser_elements] == [
+            "Submit", "Email"]
         # editable -> not clickable; non-editable -> clickable
         by_text = {e.text: e for e in ws.browser_elements}
         assert by_text["Submit"].clickable is True

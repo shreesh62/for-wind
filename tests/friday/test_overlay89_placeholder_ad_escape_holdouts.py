@@ -114,22 +114,24 @@ def make_surface(audio):
 ])
 def test_placeholder_identities_are_ads(title, artist, dur):
     m = placeholder(title=title, artist=artist, dur=dur)
-    assert DesktopSurface._media_ad_reason(m)
-    assert DesktopSurface._media_insertion_like(m)
-    assert not DesktopSurface._media_genuine_track(m)
+    assert DesktopSurface._media_ad_reason(m) != ""
+    assert DesktopSurface._media_insertion_like(m) is True
+    assert DesktopSurface._media_genuine_track(m) is False
 
 
 def test_symbol_track_neighbours_stay_genuine():
     # Long symbol-titled track by a real artist.
     long_track = media("—", "The Alder Society",
                        album="Harbour Sessions", dur=240.0)
-    assert not DesktopSurface._media_ad_reason(long_track)
-    assert DesktopSurface._media_genuine_track(long_track)
+    assert DesktopSurface._media_ad_reason(long_track) == ""
+    assert DesktopSurface._media_genuine_track(
+        long_track) is True
     # Short symbol interlude carrying its album metadata.
     interlude = media("•", "June Cartographer",
                       album="Glasshouse", dur=18.0)
-    assert not DesktopSurface._media_ad_reason(interlude)
-    assert DesktopSurface._media_genuine_track(interlude)
+    assert DesktopSurface._media_ad_reason(interlude) == ""
+    assert DesktopSurface._media_genuine_track(
+        interlude) is True
 
 
 # ---------------------------------------------------------------- next
@@ -187,12 +189,12 @@ def test_next_placeholder_never_clears_pauses_and_errors():
     surface, now = make_surface(audio)
     with pytest.raises(SurfaceUnavailable) as excinfo:
         surface.media_control("next")
-    assert "not claiming next track" in str(excinfo.value) \
-        or "could not be verified" in str(excinfo.value)
+    assert ("next track could not be verified: still "
+            "··· by  (paused)") in str(excinfo.value)
     # Honest error, and the ad is not left playing.
     assert audio.media_state.playing is False
-    assert "pause" in audio.actions
-    assert now[0] < 400.0  # bounded
+    assert audio.actions == ["next"] * 4 + ["pause"]
+    assert now[0] == pytest.approx(51.3)
 
 
 # -------------------------------------------------------------- resume
@@ -228,8 +230,9 @@ def test_resume_placeholder_never_clears_pauses_and_errors():
     with pytest.raises(SurfaceUnavailable):
         surface.media_control("play")
     assert audio.media_state.playing is False
-    assert "pause" in audio.actions
-    assert now[0] < 400.0  # bounded
+    assert audio.actions == (["play"] + ["next"] * 3
+                             + ["pause", "play", "pause"])
+    assert now[0] == pytest.approx(54.3)
 
 
 def test_resume_genuine_successor_not_escaped():

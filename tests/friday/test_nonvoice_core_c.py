@@ -60,17 +60,19 @@ def test_parser_matrix(text, intent, lang):
 
 
 def test_followup_and_ambiguous_consequential():
-    assert parse("aur batao").slots.get("followup")
+    assert parse("aur batao").slots.get("followup") is True
     for text in ("maybe delete it", "shayad file delete kar do"):
         p = parse(text)
         assert p.intent == "operator_task"
-        assert p.needs and p.ambiguous and p.consequential
+        assert p.needs == ["referent"]
+        assert p.ambiguous.startswith("Pakka karun")
+        assert p.consequential is True
 
 
 def test_remember_anywhere_and_language():
     p = parse("mera naam yaad rakho, main Aarav hun")
     assert p.intent == "memory_remember"
-    assert "Aarav" in p.slots["text"]
+    assert p.slots == {"text": "mera naam main Aarav hun hai"}
     assert detect_language("प्रकाशसंश्लेषण म्हणजे काय") == \
         "mr-devanagari"
 
@@ -108,8 +110,8 @@ def test_answer_prompt_language_brevity_detail():
     prompt, _ = build_answer_prompt(
         "explain photosynthesis in detail", language="en")
     assert "thorough" in prompt
-    assert is_identity_claim("I am Nemotron, trained by NVIDIA")
-    assert not is_identity_claim("The sky is blue because...")
+    assert is_identity_claim("I am Nemotron, trained by NVIDIA") is True
+    assert is_identity_claim("The sky is blue because...") is False
 
 
 # --------------------------------------------------------------- router
@@ -154,7 +156,7 @@ def test_answer_role_budget_and_nvidia_primary(tmp_path):
         RouteRequest(role=Role.ANSWER,
                      sensitivity=Sensitivity.PUBLIC),
         [{"role": "user", "content": "why is the sky blue"}])
-    assert result.ok and result.provider == "nvidia"
+    assert result.ok is True and result.provider == "nvidia"
     payload = svc.transport.calls[-1]["payload"]
     # ANSWER budget is 512: reasoning tokens ate a 320
     # cap whole and content came back null (live-verified).
@@ -207,7 +209,7 @@ def test_stream_privacy_404_quarantined_and_fallback(tmp_path):
     assert breaker.disabled_reason == "not_served"
     # Failed stream attempt was ledgered (quota honesty).
     spec = svc.registry.get("openrouter")
-    assert svc.ledger.used_today(spec) >= 1
+    assert svc.ledger.used_today(spec) == 1
     # Next route avoids the quarantined model as primary.
     svc.lifecycle.chains[Role.ANSWER] = [
         e for e in svc.lifecycle.chains[Role.ANSWER]
@@ -245,7 +247,7 @@ def test_breaker_persistence_across_restart(tmp_path):
                   error_kind="privacy_policy_unavailable")
     fresh = HealthStore(state_path=path)
     allowed, why = fresh.breaker("openrouter", "m:free").peek()
-    assert not allowed and why == "not_served"
+    assert allowed is False and why == "not_served"
     # Corrupt state file never bricks routing.
     path.write_text("{nope", encoding="utf-8")
     assert HealthStore(state_path=path).breaker(
@@ -309,7 +311,9 @@ def test_scheduler_killed_outcome_retries_not_advances(tmp_path):
     out = sched.run_due()
     assert out[0]["status"] == "killed"
     again = sched.get(job.id)
-    assert again.status == "active" and again.retry_after
+    assert again.status == "active"
+    assert isinstance(again.retry_after, float)
+    assert again.retry_after > 0
 
 
 # --------------------------------------------------------------- daemon bits
@@ -331,7 +335,8 @@ def test_memory_brain_consent_sync_and_embedder_migration(tmp_path):
     from friday.memory_brain import MemoryBrain
     brain = MemoryBrain(tmp_path, consent={"instagram": False})
     changed = brain.sync_consent({"memory.domain_instagram": True})
-    assert changed == ["instagram"] and brain.consent["instagram"]
+    assert changed == ["instagram"]
+    assert brain.consent["instagram"] is True
 
     class FakeEmbedder:
         name = "fake-local-embed"
@@ -343,9 +348,9 @@ def test_memory_brain_consent_sync_and_embedder_migration(tmp_path):
     brain.attach_embedder(FakeEmbedder())
     # Old hashing vectors are not compared in the new space,
     # lexical recall still works, migration is bounded.
-    assert brain.recall("cat")["items"]
+    assert len(brain.recall("cat")["items"]) == 1
     out = brain.reembed_batch(limit=10)
-    assert out["reembedded"] >= 1
+    assert out["reembedded"] == 1
     assert brain.status_view()["embedder"] == "fake-local-embed"
 
 
@@ -373,7 +378,8 @@ def test_agent_resume_stranded_and_replan(tmp_path):
     ref = runtime.store.create("interrupted goal")
     results = asyncio.run(runtime.resume_incomplete())
     stranded = [r for r in results if r["id"] == ref]
-    assert stranded and stranded[0]["status"] == "stranded"
+    assert len(stranded) == 1
+    assert stranded[0]["status"] == "stranded"
 
 
 def test_research_parallel_bounded(tmp_path):
@@ -398,4 +404,5 @@ def test_research_parallel_bounded(tmp_path):
 
     out = asyncio.run(runtime.research_parallel(
         [str(i) for i in range(10)], researcher, max_parallel=3))
-    assert len(out) == 10 and active["peak"] <= 3
+    assert out == [str(i) for i in range(10)]
+    assert active["peak"] == 3

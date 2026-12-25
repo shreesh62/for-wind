@@ -1,7 +1,5 @@
 """Audit-fixes36 windows/actions smallest-residual holdouts (VM fakes only)."""
 import os
-import threading
-import time
 
 import pytest
 
@@ -56,9 +54,21 @@ def test_delivery_preview_truncation_named():
         body="b" * 800, app="a" * 100,
         attachments=["p" * 200] * 10)
     preview = req.preview()
-    assert len(preview) <= 4000
-    if len(preview) == 4000 or "Body:" not in preview:
-        assert "truncated" in preview
+    # Fields exactly at their caps: nothing truncated, and
+    # the whole preview is under the 4000 cap.
+    assert len(preview) == 3965
+    assert "truncated" not in preview
+    assert [len(line) for line in preview.splitlines()] == [
+        111, 504, 509, 2031, 5, 800]
+    # Over-cap fields name their truncation exactly.
+    over = DeliveryRequest(
+        DeliveryChannel.POST, recipient="r" * 501,
+        subject="s" * 600, body="b" * 900, app="a" * 101,
+        attachments=["p" * 201] * 11).preview()
+    assert "…[truncated 1 chars]" in over
+    assert "…[truncated 100 chars]" in over
+    assert "(+1 more)" in over
+    assert len(over) <= 4000
 
 
 # --- UIA ---
@@ -280,7 +290,7 @@ def test_file_tool_allowed_roots_generator_bounded(tmp_path):
             yield tmp_path / f"r{i}"
 
     FileTool(output_dir=tmp_path / "out", allowed_roots=gen())
-    assert len(consumed) <= 33
+    assert len(consumed) == 32
 
 
 def test_file_tool_hardlinked_secret_not_read(tmp_path):
@@ -333,6 +343,7 @@ def test_capability_to_dict_bounded_and_redacted():
     cap = Capability("x" * 5000, True, Rung.OFFICIAL_API,
                      detail=f"password={SECRET}", binding="b" * 5000)
     d = cap.to_dict()
-    assert len(d["name"]) <= 200
-    assert SECRET not in d["detail"]
-    assert len(d["binding"]) <= 200
+    assert len(d["name"]) == 200
+    assert d["detail"] == "password=[redacted]"
+    assert len(d["binding"]) == 200
+    assert d["available"] is True

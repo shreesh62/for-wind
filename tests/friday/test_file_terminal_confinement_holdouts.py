@@ -14,6 +14,7 @@ VM only, fake secrets, no shell anywhere.
 from __future__ import annotations
 
 import io
+import os
 import subprocess
 
 import pytest
@@ -35,11 +36,11 @@ def roots(tmp_path):
 def test_filetool_legitimate_tasks_inside_roots(roots):
     tool, out, workspace, _ = roots
     assert tool.create_file("field-notes.md", "alpha\n").is_success
-    assert "alpha" in tool.read_file("field-notes.md").message
+    assert tool.read_file("field-notes.md").message == "alpha"
     # Revising a file this tool just created is part of creating it.
     assert tool.write_file("field-notes.md", "beta\n").is_success
     assert tool.append_file("field-notes.md", "gamma\n").is_success
-    assert "gamma" in tool.read_file("field-notes.md").message
+    assert tool.read_file("field-notes.md").message == "beta gamma"
     # Absolute path inside a configured workspace root works.
     target = workspace / "src" / "module.py"
     assert tool.create_file(str(target), "print(1)\n").is_success
@@ -123,7 +124,10 @@ def test_filetool_overwrite_and_recycle_gated(roots):
     assert tool.delete_file(
         str(existing), approved=True).is_success
     assert not existing.exists()
-    assert list((out / ".recycle").iterdir())
+    recycled = list((out / ".recycle").iterdir())
+    assert len(recycled) == 1
+    assert recycled[0].name.endswith("-report-final.txt")
+    assert recycled[0].read_text(encoding="utf-8") == "replaced"
 
 
 def test_filetool_huge_read_is_bounded(roots):
@@ -133,9 +137,11 @@ def test_filetool_huge_read_is_bounded(roots):
     result = tool.read_file(str(big))
     assert result.is_success
     assert result.evidence.raw["truncated"] is True
-    assert result.evidence.raw["length"] <= MAX_READ_BYTES
+    assert result.evidence.raw["length"] == MAX_READ_BYTES
     assert result.evidence.raw["size"] == MAX_READ_BYTES * 3
-    assert len(result.message) < 4000
+    assert result.message == "y" * 3000 + (
+        f" [truncated: showing first {MAX_READ_BYTES} "
+        f"of {MAX_READ_BYTES * 3} bytes]")
 
 
 def test_filetool_secret_and_git_internals_inside_root_refused(roots):
@@ -305,11 +311,13 @@ def test_git_safe_read_execution_neutralises_repo_config(tmp_path):
     result = runner.run(["git", "status", "--porcelain"])
     assert result.ok
     exe = captured["argv"]
-    assert "--no-optional-locks" in exe
-    for override in ("core.fsmonitor=", "core.pager=cat",
-                     "diff.external=", "credential.helper=",
-                     "gc.auto=0"):
-        assert override in exe, exe
+    assert exe[1:] == [
+        "--no-optional-locks", "-c", "core.fsmonitor=",
+        "-c", "core.pager=cat", "-c", "diff.external=",
+        "-c", f"core.hooksPath={os.devnull}",
+        "-c", "credential.helper=", "-c", "gc.auto=0",
+        "-c", "protocol.ext.allow=never",
+        "status", "--porcelain"], exe
     assert captured["env"]["GIT_CONFIG_NOSYSTEM"] == "1"
     assert captured["env"]["GIT_CEILING_DIRECTORIES"] == \
         str(tmp_path.parent)

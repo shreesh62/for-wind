@@ -199,7 +199,7 @@ def test_property_6a_risk_gate_monotonic() -> None:
     gate = CompetenceModel.RISK_CONFIDENCE_GATE
     order = ["observe", "reversible", "modify", "irreversible"]
     values = [gate[k] for k in order]
-    assert _is_non_decreasing(values)
+    assert values == [0.0, 0.3, 0.6, 0.85]
 
 
 @settings(max_examples=50, deadline=None)
@@ -215,8 +215,10 @@ def test_property_6b_irreversible_escalates(competence: float, goal_id: str) -> 
     Validates: Requirements 3.6, 4.2, 4.3
     """
     engine = RecoveryEngine()
-    assert (engine._required_confidence(reversible=False)
-            >= engine._required_confidence(reversible=True))
+    assert engine._required_confidence(
+        reversible=False) == 0.85
+    assert engine._required_confidence(
+        reversible=True) == 0.3
 
     plan = engine.recover(
         goal_id=goal_id,
@@ -226,7 +228,7 @@ def test_property_6b_irreversible_escalates(competence: float, goal_id: str) -> 
         competence=competence,
     )
     assert plan.chosen is None
-    assert plan.level >= RecoveryLevel.HUMAN
+    assert plan.level is RecoveryLevel.HUMAN
 
 
 # --------------------------------------------------------------------------- #

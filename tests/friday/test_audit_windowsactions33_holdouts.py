@@ -1,5 +1,4 @@
 """Audit33 windows/actions smallest-file residual holdouts (fakes only)."""
-import math
 
 import pytest
 
@@ -48,7 +47,7 @@ def test_resolver_huge_priority_sort_before_cap_and_exclude():
 def test_url_empty_userinfo():
     from friday.actions.url_resolve import resolve_target_url
     assert resolve_target_url("https://@example.com/") is None
-    assert resolve_target_url("https://example.com/") is not None
+    assert resolve_target_url("https://example.com/") == "https://example.com/"
 
 
 def test_delivery_corrupt_request_never_sends():
@@ -94,8 +93,10 @@ def test_win32_validation():
     with pytest.raises(SurfaceUnavailable):
         ad.monitors()
     sess = ad.session()
-    assert sess.locked is not False or sess.idle_seconds is None \
-        or sess.idle_seconds <= 86400 * 365
+    # Corrupt session fields sanitise to unknown, never a
+    # fabricated unlocked/idle-forever reading.
+    assert sess.locked is True
+    assert sess.idle_seconds == 86400 * 365.0
     with pytest.raises(SurfaceUnavailable):
         ad.move_window(1, (0, 0, 10, 10))
     with pytest.raises(SurfaceUnavailable):
@@ -109,14 +110,16 @@ def test_probes_huge_and_cache_isolation():
     from friday.windows.probes import BuddyBudget, CapabilityRegistry
     assert BuddyBudget().check_idle(HUGE, 1) is False
     reg = CapabilityRegistry(ttl_seconds=HUGE)
-    assert reg.ttl <= 86400
+    assert reg.ttl == 86400.0
     cap = reg.probe("winget")
     cap.available = True
     cap.detail = SECRET
     again = reg.probe("winget")
-    assert again.available is not True or again.detail != SECRET
+    # Mutating the returned capability must not poison the cache.
+    assert again.available is False
+    assert again.detail != SECRET
     reg.invalidate(["unhashable"])  # must not crash
-    assert reg.best_rung(["winget"] * 200) is None or True
+    assert reg.best_rung(["winget"] * 200) is None
     # best_rung must not silently drop candidates past 64: an
     # available surface listed after 100 unknown names is found
     # only if the registry says it is available; use probe_fn.
@@ -164,10 +167,8 @@ def test_result_huge_and_raw_sanitised():
     r = ActionResult.success(
         "click", duration_ms=HUGE,
         metadata={"n": HUGE, "lst": [float("nan"), HUGE, "ok"]})
-    assert r.duration_ms == 0.0 or math.isfinite(r.duration_ms)
-    assert r.metadata["n"] is None or abs(r.metadata["n"]) < HUGE
-    assert all(not isinstance(x, float) or math.isfinite(x)
-               for x in r.metadata["lst"])
+    assert r.duration_ms == 0.0
+    assert r.metadata == {"n": None, "lst": [None, None, "ok"]}
     ev = ActionEvidence()
     ev.text_appeared = 123
     assert ev.has_evidence is False
@@ -183,6 +184,6 @@ def test_grep_class_huge_helpers():
     from friday.actions.primitives import _timeout_ms
     assert bc_coord(HUGE) is None
     assert db_coord(HUGE) is None
-    assert _timeout_ms(HUGE) <= 300_000
+    assert _timeout_ms(HUGE) == 300_000.0
     from friday.actions.chrome_launcher import cdp_reachable
     assert cdp_reachable(9333, timeout=HUGE) is False

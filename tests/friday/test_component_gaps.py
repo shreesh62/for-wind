@@ -133,7 +133,8 @@ def test_observe_cap_prioritises_named_and_reports_truncation():
     assert result.truncated and result.total_seen == 260
     assert len(result.elements) == 50
     # Named controls survive even though they came last.
-    assert all(e.label for e in result.elements)
+    assert [e.label for e in result.elements] == [
+        f"Control {i}" for i in range(50)]
 
 
 def test_observe_ocr_merge_only_when_uia_sparse():
@@ -144,7 +145,7 @@ def test_observe_ocr_merge_only_when_uia_sparse():
                      screenshot_fn=lambda: "shot.png")
     merged = sparse.observe()
     assert merged.source == "uia+ocr"
-    assert any(e.label == "Timeline" for e in merged.elements)
+    assert [e.label for e in merged.elements] == ["", "Timeline"]
 
     rich = desktop([_Ctrl(f"C{i}") for i in range(5)],
                    ocr_fallback=ocr,
@@ -161,7 +162,11 @@ def test_observe_ocr_failure_is_recorded_not_fatal():
                       screenshot_fn=lambda: "shot.png")
     result = surface.observe()
     assert result.source == "uia"
-    assert "OCR fallback unavailable" in surface.last_fallback_error
+    assert surface.last_fallback_error == (
+        "OCR fallback unavailable: SurfaceUnavailable: no OCR "
+        "backend: install rapidocr-onnxruntime or "
+        "pytesseract+Tesseract; structure-first surfaces "
+        "remain primary")
 
 
 def test_ocr_element_click_uses_bounds_centre():
@@ -202,7 +207,9 @@ def test_unknown_ui_candidate_must_be_on_screen():
         action="click", target="New project",
         labels_seen=["Create project", "Media"])
     assert result.candidate == "Create project"
-    assert result.sources
+    assert result.sources == (
+        "https://www.capcut.com/resource/x",)
+    assert result.note == "docs candidate found on screen"
     # Second lookup: cache, researcher not needed again.
     again = hook.lookup(
         title="CapCut", process="capcut.exe", layout_hash="abc",
@@ -221,9 +228,9 @@ def test_unknown_ui_suggestion_never_clicked_and_query_clean():
         target="Split", labels_seen=["Media", "Export"])
     assert result.candidate == ""
     assert result.suggestion == "Magic Button"
-    assert "someone" not in queries[0]
-    assert "secret-project" not in queries[0]
-    assert queries[0].startswith("site:capcut.com")
+    assert queries == [
+        "site:capcut.com capcut click Split control shortcut"]
+    assert result.note == "docs researched; no candidate on screen"
 
 
 def test_unknown_ui_refuses_sensitive_target():
@@ -232,9 +239,12 @@ def test_unknown_ui_refuses_sensitive_target():
                          action="click",
                          target="someone@example.com",
                          labels_seen=[])
-    assert not result.researched and "sensitive" in result.note
-    assert build_query("capcut", "click", "Export").startswith(
-        "site:capcut.com")
+    assert result.researched is False
+    assert result.note == (
+        "unknown-UI research skipped: target looks "
+        "personal/sensitive")
+    assert build_query("capcut", "click", "Export") == (
+        "site:capcut.com capcut click Export control shortcut")
 
 
 class _Site:
@@ -355,4 +365,71 @@ def test_legacy_fallback_telemetry_bounded():
         LEGACY_FALLBACK_EVENTS, record_legacy_fallback)
     LEGACY_FALLBACK_EVENTS.clear()
     record_legacy_fallback("web_agent", "test")
-    assert LEGACY_FALLBACK_EVENTS[-1]["lane"] == "web_agent"
+    assert len(LEGACY_FALLBACK_EVENTS) == 1
+    event = LEGACY_FALLBACK_EVENTS[0]
+    assert event["lane"] == "web_agent"
+    assert event["reason"] == "test"
+    assert set(event) == {"lane", "reason", "at"}
+
+
+def test_active_window_raising_image_property_never_raises():
+    # Holdout (tests6): shot.image raising escaped the
+    # never-raises fused snapshot; unknown pixels must be a
+    # named sensor error, and OCR must not claim empty text.
+    from friday.perception.active_window import (
+        populate_active_window)
+    from friday.perception.world_state import WorldStateBuilder
+
+    class Shot:
+        pixel_hash = "abc123"
+
+        @property
+        def image(self):
+            raise RuntimeError("image boom")
+
+    class Screen:
+        def grab(self, region=None):
+            return Shot()
+
+    class Ocr:
+        available = True
+
+        def extract_regions(self, image):
+            raise AssertionError("OCR must not run without image")
+
+    class _FakeDesktop:
+        cursor_known = True
+
+        def get_active_window(self):
+            return None
+
+        def get_ui_elements(self):
+            return []
+
+        def get_cursor_position(self):
+            return (0, 0)
+
+        def get_focused_element(self):
+            return None
+
+    builder = WorldStateBuilder()
+    populate_active_window(
+        builder, desktop=_FakeDesktop(), ocr=Ocr(),
+        screen=Screen())
+    assert builder.sensor_errors == [
+        "screenshot image read failed: RuntimeError: image boom"]
+
+
+def test_fingerprint_changed_components_deduped_sorted():
+    from types import SimpleNamespace
+
+    from friday.perception.fingerprint_monitor import (
+        FingerprintMonitor)
+    last = SimpleNamespace(
+        components={"ui_fingerprint": "a", "z": "1"},
+        ui_fingerprint="a")
+    current = SimpleNamespace(
+        components={"ui_fingerprint": "b", "z": "2"},
+        ui_fingerprint="b")
+    assert FingerprintMonitor._changed_components(
+        last, current) == ["ui_fingerprint", "z"]

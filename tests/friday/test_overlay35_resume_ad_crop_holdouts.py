@@ -450,7 +450,9 @@ def _shot_setup(h, monkeypatch, colours, media=None):
 
     def fake_screenshot(path, redact_rects=(), verify=None,
                         screen_rect=None):
-        assert verify is None or verify()
+        # Capture-time re-verification is mandatory:
+        # a shot without a verify callback is unverified.
+        assert verify is not None and verify()
         colour = colours[min(grabs["count"],
                              len(colours) - 1)]
         grabs["count"] += 1
@@ -540,7 +542,7 @@ def test_screenshot_evidence_stale_duplicate(
     class _FakeShot:
         def save(self, path):
             with open(path, "wb") as f:
-                f.write(b"\x89PNG\r\n" + b"7" * 300)
+                f.write(b"\x89PNG\r\n\x1a\n" + b"7" * 300)
 
     class _FakeCapture:
         def grab(self):

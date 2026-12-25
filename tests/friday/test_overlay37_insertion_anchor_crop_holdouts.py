@@ -285,8 +285,9 @@ def test_media_crop_mismatch_stale_version_band():
     band = ("Amber Static (The Ferns) - Sped Up Version "
             "Various Artists 3:12 3:15")
     reason = harness.media_crop_mismatch(band, genuine)
-    assert reason
-    assert "qualifier" in reason or "timeline" in reason
+    assert reason == (
+        "crop shows version qualifier ['sped'] absent from "
+        "structured title 'Amber Static'")
 
 
 def test_media_crop_mismatch_legit_band():

@@ -32,14 +32,14 @@ def test_click_target_not_found_reports_clean_failure(monkeypatch):
     _unresolved(monkeypatch)
     out = GoalExecutor()._execute_click(
         "Nonexistent", ExecutionContext(goal="g"))
-    assert out.startswith("Click failed")
+    assert out == "Click failed: No adapter can handle target"
 
 
 def test_type_target_not_found_reports_clean_failure(monkeypatch):
     _unresolved(monkeypatch)
     out = GoalExecutor()._execute_type(
         "hello", ExecutionContext(goal="g"))
-    assert out.startswith("Type failed")
+    assert out == "Type failed: No adapter can handle target"
 
 
 def test_executor_has_no_exploration_hook():

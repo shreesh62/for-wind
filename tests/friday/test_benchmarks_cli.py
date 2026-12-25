@@ -23,7 +23,10 @@ def test_benchmark_cli_capability_is_honest_unmeasured(tmp_path):
     assert all(d["measured"] is False
                and d["score_without_evidence"] == 0.0
                for d in out["domains"].values())
-    assert all(b["measured"] is False
+    # Baselines cover exactly the reported domains; all() over
+    # an empty baselines dict would pass vacuously.
+    assert set(out["baselines"]) == set(out["domains"])
+    assert all(b["measured"] is False and b["score"] == 0.0
                for b in out["baselines"].values())
     assert out["ratchet_passed"] is True
 
@@ -40,6 +43,7 @@ def test_benchmark_cli_capability_reflects_measured_baseline(tmp_path):
     out = run("capability", baseline_path=str(baseline))["capability"]
     assert out["baselines"]["coding"] == {"score": 0.6,
                                           "measured": True}
+    assert set(out["baselines"]) == set(out["domains"])
     assert all(b["measured"] is False
                for name, b in out["baselines"].items()
                if name != "coding")

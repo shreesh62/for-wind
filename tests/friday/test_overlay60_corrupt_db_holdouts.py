@@ -69,7 +69,7 @@ def test_cloudqueue_healthy_preserved_and_sidecars_quarantined(tmp_path):
     # corrupt main file must be preserved aside.
     assert pathlib.Path(q3.quarantined).exists()
     q3.enqueue("after", idempotency_key="a1")
-    assert q3.get("a1") is not None
+    assert q3.get("a1").status == "queued_local"
     q3.close()
 
 
@@ -110,7 +110,11 @@ def test_repeated_corruption_same_second_unique_quarantine(tmp_path):
 def test_every_store_survives_corrupt_db(tmp_path, relpath, make):
     _corrupt(tmp_path / relpath)
     store = make(tmp_path)  # must not raise
-    assert getattr(store, "quarantined", None)
+    # Quarantine is a real preserved file, not just a truthy
+    # flag: the corrupt bytes are kept aside for inspection.
+    quarantined = getattr(store, "quarantined", None)
+    assert quarantined
+    assert pathlib.Path(quarantined).is_file()
 
 
 def test_scheduler_survives_corrupt_db(tmp_path):
@@ -122,3 +126,4 @@ def test_scheduler_survives_corrupt_db(tmp_path):
     gate = ProfileGate(Profile(user_name="T"))
     sched = Scheduler(tmp_path, gate=gate, runner=None)
     assert sched.quarantined
+    assert pathlib.Path(sched.quarantined).is_file()

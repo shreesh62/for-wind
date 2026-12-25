@@ -43,6 +43,10 @@ class TestProperty9NoSiteSpecificBranching:
             if isinstance(node, (ast.If, ast.While, ast.IfExp)):
                 condition_nodes.append(node.test)
 
+        # The module has real branching; an empty/gutted module
+        # would satisfy the loop below vacuously.
+        assert condition_nodes
+
         for test_node in condition_nodes:
             segment = ast.get_source_segment(src, test_node) or ""
             low = segment.lower()
@@ -63,6 +67,13 @@ class TestProperty9NoSiteSpecificBranching:
                 for value in ast.walk(node.value):
                     if isinstance(value, ast.Constant) and isinstance(value.value, str):
                         module_level_const_strings.append(value.value.lower())
+
+        # Hosts are data: at least one site token really is
+        # carried by a module-level constant (else the loop
+        # below could pass on a module with no provider hosts).
+        assert any(token in c
+                   for c in module_level_const_strings
+                   for token in _SITE_TOKENS)
 
         # Every occurrence of a host token in a *string constant* anywhere must be
         # matched by a module-level constant carrying that token (i.e. hosts are data).

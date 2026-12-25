@@ -73,5 +73,11 @@ def test_every_shipped_python_file_compiles_no_dup_kwargs():
     paths.extend(ROOT / name for name in sorted(shipped_root)
                  if (ROOT / name).exists())
     assert len(paths) > 300
-    errors = audit.audit_files(paths, templates=False)
+    # audit_files refuses >1000 paths rather than truncating;
+    # the shipped tree outgrew that cap, so audit every file
+    # in cap-sized chunks instead of weakening the refusal.
+    errors = []
+    for i in range(0, len(paths), 1000):
+        errors.extend(audit.audit_files(
+            paths[i:i + 1000], templates=False))
     assert not errors, "\n".join(errors[:20])

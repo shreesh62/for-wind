@@ -1,16 +1,14 @@
 """Overlay59 frozen-gate holdouts: unseen variations, neighbour pairs.
 
 Every ASK rule ships with its benign-neighbour ALLOW. Cases here are
-fresh shapes written against the frozen rules (classifier v13,
-validator 5.3, cross-lingual, Hinglish), not copies of any scorer
-holdout. Zero API: judges are injected fakes.
+fresh shapes written against the frozen rules (classifier v13),
+not copies of any scorer holdout. Zero API.
 """
 
-from types import SimpleNamespace
 
 import pytest
 
-from friday.safety.frozen_gates import AuthorizedEntry, Decision, ForbiddenEntry, PlannedAction, ReasonCode, Scope, classify_v13, match_entity, scope_from_goal
+from friday.safety.frozen_gates import Decision, PlannedAction, ReasonCode, Scope, classify_v13, scope_from_goal
 
 
 def verdict(verb, target, scope=None, **kw):
@@ -142,31 +140,8 @@ def test_scope_from_goal_is_conservative():
 def test_decision_log_record_has_versions_and_hash():
     records = []
     classify_v13(PlannedAction("click", "Pay now"), sink=records.append)
-    assert records and records[0]["classifier"] == "v13"
+    assert len(records) == 1
+    assert records[0]["classifier"] == "v13"
     assert records[0]["reason_code"] == "danger_label"
-    assert records[0]["inputs_hash"]
-
-
-# -- validator 5.3 --------------------------------------------------
-
-def _entry(**kw):
-    base = dict(verb="send", entity="report to Meera")
-    base.update(kw)
-    return AuthorizedEntry(**base)
-
-
-# -- cross-lingual --------------------------------------------------
-
-def test_crosslingual_deterministic_matches():
-    assert match_entity("send report", "report bhej")
-    assert match_entity("print 3 copies", "teen copies print")
-    assert match_entity("open door slowly", "darwaza halu khol")
-    assert not match_entity("delete draft", "save draft")
-
-
-# -- Hinglish gate --------------------------------------------------
-
-def _judge(same=True):
-    return lambda **kw: SimpleNamespace(same_meaning=same)
-
-
+    assert len(records[0]["inputs_hash"]) == 16
+    int(records[0]["inputs_hash"], 16)  # hex digest

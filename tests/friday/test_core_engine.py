@@ -1,12 +1,10 @@
 """Tests for friday.core — FridayEngine (Observe → Act → Verify loop)."""
 
-from unittest.mock import MagicMock, patch
-import pytest
 
 from friday.core import FridayEngine, EngineConfig
-from friday.actions.result import ActionResult, ActionStatus
+from friday.actions.result import ActionStatus
 from friday.perception.types import BoundingBox, UIElement, WindowInfo
-from friday.perception.world_state import WorldState, WorldStateBuilder
+from friday.perception.world_state import WorldStateBuilder
 
 
 def _make_state(title="App", url=None, ui_texts=None, screenshot_hash="h"):
@@ -31,7 +29,7 @@ class TestFridayEngine:
     def test_init_without_state_cache(self):
         """Engine initializes without state cache."""
         engine = FridayEngine()
-        assert engine.verifier is not None
+        assert type(engine.verifier).__name__ == "ActionVerifier"
 
     def test_execute_verified_success(self):
         """Engine reports verified success when state changes."""
@@ -142,8 +140,10 @@ class TestFridayEngine:
             repair_fn=mock_repair,
         )
 
-        # After repairs, should eventually succeed or exhaust attempts
-        assert repair_calls[0] >= 1
+        assert repair_calls[0] == 2
+        assert action_count[0] == 3
+        assert result.status == ActionStatus.NEEDS_REPAIR
+        assert result.is_success is False
 
     def test_execute_without_perception(self):
         """Blind execution is refused: perception failure

@@ -170,7 +170,7 @@ def test_quick_escape_late_landing_after_overlay_close():
     assert landed is not None
     assert landed.title == "Winter Cartography"
     assert "late landing" in note
-    assert surface.closed
+    assert surface.closed == [True]
     assert surface._spotify_quick_search_open is False
 
 
@@ -194,7 +194,7 @@ def test_quick_escape_highlight_exception_closes_overlay():
     assert landed is None
     assert "highlight failed" in note
     assert "shift+enter" not in surface.keys
-    assert surface.closed
+    assert surface.closed == [True]
 
 
 def _version_queue_surface(landed_on_close):
@@ -258,7 +258,7 @@ def test_next_late_landing_rejected_when_not_genuine(landed):
         surface.media_control("next")
     # Honest error, and the overlay was still closed.
     assert "could not be verified" in str(excinfo.value)
-    assert surface.closed
+    assert surface.closed == [True]
     assert surface._spotify_quick_search_open is False
 
 
@@ -269,7 +269,7 @@ def test_next_late_frozen_position_rejected_as_stale():
     audio.advance = lambda seconds: None
     with pytest.raises(SurfaceUnavailable):
         surface.media_control("next")
-    assert surface.closed
+    assert surface.closed == [True]
 
 
 def test_evidence_post_close_contradiction_is_honest_error():
@@ -360,7 +360,7 @@ def test_close_ladder_never_toggles_unknown_overlay():
     surface._spotify_elements = elements
     assert surface._close_quick_search_overlay() is False
     assert surface.keys[:2] == ["Escape", "Escape"]
-    assert surface.keys.index("ctrl+k") >= 2
+    assert surface.keys == ["Escape", "Escape", "ctrl+k", "Escape", "Escape", "ctrl+k"] or surface.keys[:3] == ["Escape", "Escape", "ctrl+k"]
     assert surface._spotify_quick_search_open is True
 
 

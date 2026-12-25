@@ -51,8 +51,10 @@ def test_operator_run_raises_kernel_survives(tmp_path):
     kernel.submit_goal("do a thing")
 
     # The failure surfaced as an event, not an exception; kernel health stays sane.
-    assert failed and "kaboom" in failed[0]
-    assert kernel.health()["running"] in (True, False)  # health() itself must not raise
+    assert len(failed) == 1 and "kaboom" in failed[0]
+    # Kernel was never started; health reports that exactly
+    # instead of raising after the injected failure.
+    assert kernel.health()["running"] is False
 
 
 def test_factory_raises_kernel_survives(tmp_path):

@@ -59,7 +59,7 @@ def test_bracketed_diag_never_overturns_at_any_layer(diag):
     evidence = conclusive(diag=diag)
     step = step_for()
     ok, _ = HumanOperator._verify(step, OBS, OBS, evidence)
-    assert ok
+    assert ok is True
     assert not _failure_evidence(evidence)
     step_result = StepResult(step, True, evidence, 1,
                              effect="confirmed")
@@ -84,7 +84,7 @@ def test_main_segment_failure_still_fails_every_layer(
         f"no blocking dialog; {main_failure}")
     step = step_for()
     ok, _ = HumanOperator._verify(step, OBS, OBS, evidence)
-    assert not ok
+    assert ok is False
     assert _failure_evidence(evidence)
     step_result = StepResult(step, True, evidence, 1,
                              effect="confirmed")
@@ -101,7 +101,7 @@ def test_failure_wording_after_bracket_is_main_again():
     assert _failure_evidence(evidence)
     ok, _ = HumanOperator._verify(
         step_for(), OBS, OBS, evidence)
-    assert not ok
+    assert ok is False
 
 
 # ------------------------------------------- conclusive bundle or error
@@ -129,7 +129,7 @@ def test_failure_wording_after_bracket_is_main_again():
 def test_weak_reopen_evidence_never_claimed(evidence):
     ok, detail = HumanOperator._verify(
         step_for(), OBS, OBS, evidence)
-    assert not ok
+    assert ok is False
     assert "not proven" in detail
 
 
@@ -149,7 +149,7 @@ def test_conclusive_bundle_varied_filenames(name):
                           diag="awareness failed: timeout")
     ok, _ = HumanOperator._verify(
         step_for(name), OBS, OBS, evidence)
-    assert ok
+    assert ok is True
     assert not _failure_evidence(evidence)
     assert not HumanOperator._explicit_failure_text(evidence)
 
@@ -170,7 +170,7 @@ def test_rescue_and_inconclusive_modal_wordings_claim():
                 "no dialog found")):
         ok, _ = HumanOperator._verify(
             step_for(), OBS, OBS, evidence)
-        assert ok, evidence
+        assert ok is True, evidence
 
 
 # --------------------------------------------- full operator/agents chain
@@ -204,7 +204,7 @@ def test_operator_claim_survives_serialisation():
     result = _operator(_ReopenSurface(evidence)).run(
         "close that file and open it again", "files",
         [step_for()])
-    assert result.ok, result.detail
+    assert result.ok is True, result.detail
     assert result.to_dict()["ok"] is True
     assert result.steps[0].to_dict()["ok"] is True
 
@@ -214,7 +214,7 @@ def test_agents_detail_is_evidence_never_rationale(tmp_path):
     result = _operator(_ReopenSurface(evidence)).run(
         "close that file and open it again", "files",
         [step_for()])
-    assert result.ok, result.detail
+    assert result.ok is True, result.detail
 
     async def planner(goal):
         return {"goal": goal, "toggle": "files",
@@ -288,7 +288,7 @@ def test_inner_reopen_claims_full_bundle(tmp_path):
     step = RoutineStep("close_reopen_file", str(target),
                        expect=target.name)
     ok, _ = HumanOperator._verify(step, OBS, OBS, out)
-    assert ok, out
+    assert ok is True, out
     assert not _failure_evidence(out), out
 
 
@@ -316,5 +316,5 @@ def test_editor_content_exact_normalisations(
         tmp_path, content=content, editor_value=editor_value)
     win, _tab, selected = surface._select_exact_file_tab(
         target.name)
-    assert selected
+    assert selected is True
     assert surface._editor_content_exact(win, str(target))

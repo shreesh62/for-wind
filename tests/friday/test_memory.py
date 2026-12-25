@@ -1,15 +1,13 @@
-"""Tests for friday.memory — multi-tier memory system."""
+"""Tests for friday.memory stores/interfaces (tier stores
+retired 2026-12-25; tier views pinned in
+test_overnight_memtiers_holdouts.py)."""
 
-import os
 import tempfile
 import time
 import pytest
 
 from friday.memory.interfaces import MemoryEntry, MemoryTier
 from friday.memory.stores import JSONFileStore
-from friday.memory.working import WorkingMemory, ActiveGoal
-from friday.memory.episodic import EpisodicMemory, Episode
-from friday.memory.procedural import ProceduralMemory, ActionPattern, RepairOutcome
 
 
 @pytest.fixture
@@ -29,11 +27,11 @@ class TestJSONFileStore:
             tier=MemoryTier.SEMANTIC,
             tags=["programming"],
         )
-        entry_id = store.store(entry)
+        store.store(entry)
 
         results = store.retrieve("python programming")
-        assert len(results) >= 1
-        assert "Python" in results[0].content
+        assert [r.content for r in results] == [
+            "Python is a programming language"]
 
     def test_retrieve_by_relevance(self, tmp_dir):
         store = JSONFileStore(f"{tmp_dir}/test.json")
@@ -42,8 +40,8 @@ class TestJSONFileStore:
         store.store(MemoryEntry(content="python programming language", tier=MemoryTier.SEMANTIC))
 
         results = store.retrieve("python", top_k=2)
-        assert len(results) == 2
-        assert all("python" in r.content.lower() for r in results)
+        assert [r.content for r in results] == [
+            "python programming language", "python is a snake"]
 
     def test_delete(self, tmp_dir):
         store = JSONFileStore(f"{tmp_dir}/test.json")
@@ -91,125 +89,5 @@ class TestJSONFileStore:
 
         results = store.retrieve("expired")
         assert len(results) == 0  # Expired entries excluded
-
-
-class TestWorkingMemory:
-    """Test volatile working memory."""
-
-    def test_add_turn(self):
-        wm = WorkingMemory()
-        wm.add_turn("hello", "hi there")
-        assert wm.turn_count == 1
-
-    def test_max_turns(self):
-        wm = WorkingMemory(max_turns=3)
-        for i in range(5):
-            wm.add_turn(f"msg {i}", f"resp {i}")
-        assert wm.turn_count == 3
-
-    def test_active_goal(self):
-        wm = WorkingMemory()
-        wm.set_goal(ActiveGoal(text="Open Chrome", steps_total=2))
-        assert wm.active_goal is not None
-        assert wm.active_goal.text == "Open Chrome"
-
-    def test_context_for_llm(self):
-        wm = WorkingMemory()
-        wm.add_turn("What is Python?", "Python is a language.")
-        wm.set_goal(ActiveGoal(text="Research task"))
-
-        ctx = wm.get_context_for_llm()
-        assert "Python" in ctx
-        assert "Research" in ctx
-
-    def test_reset(self):
-        wm = WorkingMemory()
-        wm.add_turn("test", "test")
-        wm.set_goal(ActiveGoal(text="goal"))
-        wm.reset()
-        assert wm.turn_count == 0
-        assert wm.active_goal is None
-
-
-class TestEpisodicMemory:
-    """Test persistent episodic memory."""
-
-    def test_record_and_recall(self, tmp_dir):
-        em = EpisodicMemory(f"{tmp_dir}/episodic.json")
-        em.record(Episode(
-            user_text="Open Chrome",
-            assistant_response="Chrome opened.",
-            mode="friday",
-            action_success=True,
-        ))
-
-        results = em.recall("chrome")
-        assert len(results) >= 1
-        assert "Chrome" in results[0].user_text
-
-    def test_recent(self, tmp_dir):
-        em = EpisodicMemory(f"{tmp_dir}/episodic.json")
-        em.record(Episode(user_text="first", assistant_response="r1"))
-        em.record(Episode(user_text="second", assistant_response="r2"))
-
-        recent = em.recent(limit=1)
-        assert len(recent) == 1
-        assert recent[0].user_text == "second"
-
-    def test_success_rate(self, tmp_dir):
-        em = EpisodicMemory(f"{tmp_dir}/episodic.json")
-        em.record(Episode(user_text="a", assistant_response="b", action_success=True))
-        em.record(Episode(user_text="c", assistant_response="d", action_success=True))
-        em.record(Episode(user_text="e", assistant_response="f", action_success=False))
-
-        rate = em.get_success_rate()
-        assert abs(rate - 0.667) < 0.01
-
-    def test_total_episodes(self, tmp_dir):
-        em = EpisodicMemory(f"{tmp_dir}/episodic.json")
-        em.record(Episode(user_text="a", assistant_response="b"))
-        em.record(Episode(user_text="c", assistant_response="d"))
-        assert em.total_episodes == 2
-
-
-class TestProceduralMemory:
-    """Test learned pattern memory."""
-
-    def test_record_and_suggest(self, tmp_dir):
-        pm = ProceduralMemory(f"{tmp_dir}/proc.json")
-        pm.record_success(ActionPattern(
-            action_type="click",
-            target_description="Submit button",
-            context_hash="ctx123",
-            steps=["find_element", "scroll_to", "click"],
-        ))
-
-        suggestion = pm.suggest_strategy("click", "ctx123")
-        assert suggestion is not None
-        assert "click" in suggestion
-
-    def test_repair_suggestion(self, tmp_dir):
-        pm = ProceduralMemory(f"{tmp_dir}/proc.json")
-        pm.record_repair(RepairOutcome(
-            failure_type="element_not_found",
-            repair_strategy="scroll_down",
-            succeeded=True,
-            action_type="click",
-        ))
-
-        repair = pm.suggest_repair("element_not_found", "click")
-        assert repair == "scroll_down"
-
-    def test_statistics(self, tmp_dir):
-        pm = ProceduralMemory(f"{tmp_dir}/proc.json")
-        pm.record_success(ActionPattern(
-            action_type="navigate",
-            target_description="Google",
-            context_hash="h1",
-            steps=["open_browser"],
-        ))
-
-        stats = pm.get_statistics()
-        assert stats["total_patterns"] >= 1
 
 

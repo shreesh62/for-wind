@@ -52,7 +52,10 @@ def test_placeholder_navigate_without_sources_does_not_call_navigate():
     msg = ex._dispatch_navigate("notepad", ToolCapability.NAVIGATE_URL, ctx)
 
     fake.navigate.assert_not_called()
-    assert isinstance(msg, str)
+    # Dry-run (conftest) launch fallback, naming the app:
+    # a bare isinstance(str) would pass on an error string.
+    assert msg == "[DRY-RUN] Would launch notepad"
+    assert ctx.navigated_urls == []
 
 
 def test_already_navigated_gathered_url_is_not_renavigated():

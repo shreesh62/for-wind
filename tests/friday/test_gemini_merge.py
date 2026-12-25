@@ -72,7 +72,8 @@ def test_dm_conversation_no_never_sends():
     out = engine.handle("no")
     assert out["status"] == "cancelled"
     time.sleep(0.05)
-    assert all(not g.endswith(":send") for g, *_ in op.runs)
+    assert [g for g, *_ in op.runs] == [
+        "dm:instagram:jasleen:draft", "dm:instagram:jasleen:clear"]
 
 
 def test_dm_toggle_off_denied_no_preopen():
@@ -84,9 +85,8 @@ def test_dm_toggle_off_denied_no_preopen():
         AutonomyLevel.OFF
     out = engine.handle(
         "message jasleen on instagram saying hi")
-    assert out["status"] in ("denied", "confirm")
-    if out["status"] == "denied":
-        assert op.runs == []
+    assert out["status"] == "denied"
+    assert op.runs == []
 
 
 def test_dm_legacy_operator_without_preapproved_never_sends():

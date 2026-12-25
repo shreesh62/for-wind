@@ -58,7 +58,7 @@ def test_unset_with_discoverable_primary_is_primary(tmp_path):
     assert choice.source == "primary"
     assert choice.profile_directory == "Profile 1"
     assert choice.display_name == "Owner"
-    assert not choice.is_dedicated_fallback
+    assert choice.is_dedicated_fallback is False
     assert choice.to_dict()["never_chromium"] is True
 
 
@@ -70,7 +70,7 @@ def test_unset_without_discoverable_is_none_not_dedicated(tmp_path):
         config_dir=tmp_path / "cfg", home=tmp_path)
     assert choice.source == "none"
     assert choice.profile_directory is None
-    assert not choice.is_dedicated_fallback
+    assert choice.is_dedicated_fallback is False
     # Explicit opt-in is the only way to get the dedicated lane.
     explicit = bc.resolve_browser_choice(
         explicit_dedicated_fallback=True,
@@ -78,7 +78,7 @@ def test_unset_without_discoverable_is_none_not_dedicated(tmp_path):
                  str(tmp_path / "no-chrome")},
         config_dir=tmp_path / "cfg", home=tmp_path)
     assert explicit.source == "dedicated"
-    assert explicit.is_dedicated_fallback
+    assert explicit.is_dedicated_fallback is True
 
 
 def test_explicit_dedicated_never_beats_discoverable_primary(tmp_path):
@@ -140,7 +140,7 @@ def test_configured_missing_profile_refuses_substitute(tmp_path):
         config_dir=tmp_path / "cfg", home=tmp_path)
     assert choice.source == "none"
     assert "refusing to substitute" in choice.label
-    assert not choice.is_dedicated_fallback
+    assert choice.is_dedicated_fallback is False
 
 
 def test_jarvis_env_profile_beats_friday_env(tmp_path):
@@ -174,7 +174,7 @@ def test_settings_selected_profile1_beats_last_used(tmp_path):
         config_dir=tmp_path / "cfg", home=tmp_path)
     assert choice.source == "selected"
     assert choice.profile_directory == "Profile 1"
-    assert not choice.is_dedicated_fallback
+    assert choice.is_dedicated_fallback is False
 
 
 def test_chromium_dir_refused_on_env_and_config_routes(tmp_path):
@@ -195,7 +195,7 @@ def test_chromium_dir_refused_on_env_and_config_routes(tmp_path):
         config_dir=tmp_path / "cfg", platform="linux")
     assert choice.source == "primary"
     assert choice.profile_directory == "Profile 1"
-    assert "Chromium" not in (choice.user_data_dir or "")
+    assert choice.user_data_dir == str(linux_udd)
     # Config-file route: same refusal, never the Chromium profile.
     cfg = tmp_path / "cfg2"
     bc.set_configured_user_data_dir(str(chromium), environ={},

@@ -104,11 +104,13 @@ def test_publisher_evidence_summary_bounded():
                             kind=SimpleNamespace(value=f"k{i}" + "x" * 500))
             for i in range(5000)]
     summary = _summarize_evidence(SimpleNamespace(artifacts=arts))
-    assert len(summary["kinds"]) <= 64
-    assert all(len(k) <= 64 for k in summary["kinds"])
+    assert summary == {"artifact_count": None, "kinds": {},
+                       "summary_error": "artifacts truncated"}
     # A string is not an artifact list.
     assert _summarize_evidence(
-        SimpleNamespace(artifacts="real"))["artifact_count"] in (0, None)
+        SimpleNamespace(artifacts="real")) == {
+        "artifact_count": None, "kinds": {},
+        "summary_error": "artifacts not a list"}
 
 
 # --- verification/evidence_law -------------------------------------------

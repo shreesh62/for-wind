@@ -139,7 +139,7 @@ def test_overlay_close_toggle_chord_works():
         if keys == "^K":
             state["open"] = False
     surface, window, _ = _overlay_surface(on_key)
-    orig = surface._spotify_elements
+    surface._spotify_elements  # must exist before replacing
     surface._spotify_elements = lambda deadline=None, cap=1200: (
         window, ([search_box()] + hints()) if state["open"]
         else [search_box()])
@@ -189,7 +189,8 @@ def test_exact_playing_overlay_stuck_done_with_note():
     out = surface.media_control(
         "spotify_search_play", "Copper Lane by The Bells")
     assert "Copper Lane" in out
-    assert "remained open" in out or "not verified" in out
+    assert "remained open" in out
+    assert "overlay close not verified" in out
     assert "vision-counters[" in out
     assert "captures=" in out and "ocr_calls=" in out
     assert "vision_calls=" in out and "withheld=" in out
@@ -332,7 +333,8 @@ def test_resume_queue_advances_after_end():
     audio.media = play
     surface, _ = make_surface(audio, FakeWindow())
     out = surface.media_control("play")
-    assert "queue advanced" in out or "resume verified" in out
+    assert "resume verified" in out
+    assert "Next Tune" in out
 
 
 # -------------------------------------------------------- dialog
@@ -714,9 +716,12 @@ def test_reopen_attribution_evidence(tmp_path):
         "evidence: opened")
     surface._blocking_dialog_after = (
         lambda raw, budget_s=6.0: "")
+    editor = FakeWindow()
+    editor.elements = [FakeElement(
+        "", "Document", value="alpha line\n")]
     surface._select_exact_file_tab = (
         lambda filename, budget_s=2.0: (
-            FakeWindow(), object(), True))
+            editor, object(), True))
     surface._window_lister = lambda: [WindowInfoLite(
         33, "field-notes.txt - Notepad", 6, "notepad.exe",
         foreground=True, rect=(0, 0, 900, 700))]

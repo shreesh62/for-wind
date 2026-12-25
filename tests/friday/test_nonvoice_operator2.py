@@ -11,9 +11,7 @@ honesty, DM TTL draft cleanup, verification-wall rename.
 """
 from __future__ import annotations
 
-import json
 import os
-import zipfile
 from pathlib import Path
 
 import pytest
@@ -257,7 +255,10 @@ def test_executor_type_step_newline_refused_unless_allowed():
     result = operator.run("dm", "messaging", [RoutineStep(
         "type", "Message", text="hi\nthere", exact=True,
         allow_submit_keys=True)])
-    assert surface.keys == ["Enter"]
+    # A message composer sends on plain Enter, so a confirmed
+    # multi-line draft uses Shift+Enter per line and never sends
+    # mid-draft (crazy63); editors keep plain Enter.
+    assert surface.keys == ["shift+enter"]
 
 
 # ---------------------------------------------------------------- windows

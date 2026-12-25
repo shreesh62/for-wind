@@ -20,7 +20,6 @@ from hypothesis import given, settings, strategies as st
 
 from friday.kernel.contracts.runtime import RuntimeContract
 from friday.kernel.execution import GoalExecutionRuntime
-from friday.kernel.memory_sink import MemorySink
 
 
 class _FakeKernel:
@@ -94,6 +93,11 @@ def test_property2_on_goal_created_never_raises():
     # A malformed event and a valid one both must not raise.
     runtime._on_goal_created(types.SimpleNamespace(payload=None))
     runtime._on_goal_created(types.SimpleNamespace(payload={"goal_id": "g", "text": "t"}))
+    # Malformed event ignored; valid one attempted exactly once
+    # and surfaced as one failure, never a completion.
+    emitted = [getattr(e, "event_type", "") for e in kernel.published]
+    assert emitted.count("goal.failed") == 1
+    assert emitted.count("goal.completed") == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -131,8 +135,10 @@ def test_property4_no_sink_completes_and_records_nothing():
     kernel = _FakeKernel()
     runtime.initialize(kernel)
     runtime._on_goal_created(types.SimpleNamespace(payload={"goal_id": "g", "text": "t"}))
-    # Completed event still emitted.
-    assert any(getattr(e, "event_type", "") == "goal.completed" for e in kernel.published)
+    # Completed event still emitted exactly once.
+    emitted = [getattr(e, "event_type", "") for e in kernel.published]
+    assert emitted.count("goal.completed") == 1
+    assert emitted.count("goal.failed") == 0
 
 
 def test_property4_throwing_sink_does_not_break_execution():
@@ -146,7 +152,9 @@ def test_property4_throwing_sink_does_not_break_execution():
     runtime.initialize(kernel)
     # Must not raise.
     runtime._on_goal_created(types.SimpleNamespace(payload={"goal_id": "g", "text": "t"}))
-    assert any(getattr(e, "event_type", "") == "goal.completed" for e in kernel.published)
+    emitted = [getattr(e, "event_type", "") for e in kernel.published]
+    assert emitted.count("goal.completed") == 1
+    assert emitted.count("goal.failed") == 0
 
 
 def test_property4_working_sink_records_one_episode():
@@ -176,7 +184,7 @@ def test_property8_implements_runtime_contract():
     assert runtime.observe() == []
     assert runtime.tick(0) is None
     health = runtime.health()
-    assert health["status"] in ("ok", "degraded")
+    assert health["status"] == "ok"
     assert runtime.shutdown() is None
     assert runtime.health()["status"] == "stopped"
 

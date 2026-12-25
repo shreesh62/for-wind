@@ -12,9 +12,7 @@ import os
 
 os.environ.setdefault("FRIDAY_DRY_RUN", "1")
 
-import tempfile
 
-import pytest
 
 from friday.operator import Operator
 
@@ -67,7 +65,7 @@ def test_operator_recalls_context_for_the_goal():
     memory = _FakeMemory()
     outcome = _operator(memory).run("write a short note")
     assert memory.context_queries == ["write a short note"]
-    assert any("Recalled" in line for line in outcome.trace)
+    assert outcome.trace[0].startswith("Recalled")
 
 
 def test_operator_marks_the_goal_active():
@@ -136,7 +134,7 @@ def test_operator_records_the_outcome():
     assert len(memory.episodes) == 1
     episode = memory.episodes[0]
     assert episode["goal"] == "write a short note"
-    assert episode["completed"] == outcome.completed
+    assert episode["completed"] is outcome.completed
 
 
 def test_recording_failure_does_not_fail_the_goal():

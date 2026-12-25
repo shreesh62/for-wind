@@ -20,7 +20,7 @@ from friday.router.classifier import ComplexityLevel
 
 
 def _bridge(**kwargs):
-    return FridayBridge(config=BridgeConfig(allow_legacy_fallback=False), **kwargs)
+    return FridayBridge(config=BridgeConfig(), **kwargs)
 
 
 # --------------------------------------------------------------------------- #
@@ -49,6 +49,8 @@ def test_property5_multistep_routes_to_kernel_when_kernel_is_wired():
          patch.object(bridge, "_execute_via_kernel", return_value="KERNEL") as kern:
         result = bridge._handle_friday("do a and b", {"automation": None}, ComplexityLevel.MULTI_STEP)
     assert result == "KERNEL"
+    kern.assert_called_once()
+    legacy.assert_not_called()
 
 
 def test_property5_multistep_degrades_to_legacy_without_kernel():
@@ -65,7 +67,7 @@ def test_property5_multistep_degrades_to_legacy_without_kernel():
 def test_property5_flag_on_but_no_kernel_still_legacy():
     # Flag on but kernel not wired ⇒ still legacy (guard requires both).
     bridge = FridayBridge(
-        config=BridgeConfig(allow_legacy_fallback=False, use_kernel_execution=True),
+        config=BridgeConfig(use_kernel_execution=True),
     )
     assert bridge._kernel is None
     with patch.object(bridge, "_execute_multi_step", return_value="LEGACY") as legacy, \
@@ -89,9 +91,10 @@ def test_property6_via_kernel_without_kernel_falls_back_to_legacy():
 
 def test_property6_via_kernel_returns_nonempty_string():
     bridge = _bridge()
-    with patch.object(bridge, "_execute_multi_step", return_value="something"):
+    with patch.object(bridge, "_execute_multi_step", return_value="something") as legacy:
         result = bridge._execute_via_kernel("goal")
-    assert isinstance(result, str) and result
+    assert result == "something"
+    legacy.assert_called_once_with("goal", None)
 
 
 # --------------------------------------------------------------------------- #
@@ -106,7 +109,7 @@ def test_kernel_path_used_when_flag_on_and_kernel_present():
             return "gid"
 
     bridge = FridayBridge(
-        config=BridgeConfig(allow_legacy_fallback=False, use_kernel_execution=True),
+        config=BridgeConfig(use_kernel_execution=True),
         kernel=_StubKernel(),
     )
     with patch.object(bridge, "_execute_via_kernel", return_value="KERNEL") as kern, \

@@ -1,16 +1,18 @@
 """Tests for the Browser Access Strategy resolver.
 
-Encodes the owner's decision matrix:
-- CDP reachable                          -> CDP_REUSE
-- Chrome closed                          -> CDP_LAUNCH (user's profile)
-- Chrome open (locked) + needs logins    -> DESKTOP_CONTROL (operate visible Chrome)
-- Chrome open (locked) + no logins needed -> DESKTOP_CONTROL
+Current decision matrix (M23, desktop-first):
+- Default (CDP optimization disabled)    -> DESKTOP_CONTROL for
+  every goal, regardless of CDP reachability: the canonical
+  desktop pipeline operates the user's real Chrome/profile.
+- CDP explicitly enabled + reachable     -> CDP_REUSE
+- CDP explicitly enabled + Chrome closed -> CDP_LAUNCH (user's profile)
+- CDP explicitly enabled + Chrome open (locked)
+                                         -> DESKTOP_CONTROL
   (dedicated JARVIS profile only on explicit opt-in, labelled)
 """
 
 from __future__ import annotations
 
-import pytest
 
 from friday.actions.browser_strategy import (
     BrowserMode,

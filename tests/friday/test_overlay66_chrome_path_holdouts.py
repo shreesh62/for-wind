@@ -15,19 +15,18 @@ from friday.actions.chrome_profiles import (
     discover_profiles, primary_profile)
 
 
-@pytest.fixture()
-def host():
-    # Target-flavour paths are host-independent by construction;
-    # this suite running green on either host is the PC-condition
-    # simulation (overlay65 failed only on the Windows host).
-    return None
+# Target-flavour paths are host-independent by construction;
+# this suite running green on either host is the PC-condition
+# simulation (overlay65 failed only on the Windows host).  (An
+# earlier unused `host` fixture returning None was removed: it
+# simulated nothing.)
 
 
 def norm(path) -> str:
     return str(path).replace("\\", "/")
 
 
-def test_os_paths_exact_on_either_host(host):
+def test_os_paths_exact_on_either_host():
     win = candidate_user_data_dirs(
         "win32", {"LOCALAPPDATA": "C:/Users/x/AppData/Local"},
         Path("C:/Users/x"))
@@ -53,7 +52,7 @@ def test_os_paths_exact_on_either_host(host):
     {"LOCALAPPDATA": r"%userprofile%\AppData\Local",
      "UserProfile": r"C:\Users\A B"},
 ])
-def test_localappdata_variants(host, env):
+def test_localappdata_variants(env):
     win = candidate_user_data_dirs(
         "win32", env, Path(r"C:\Users\SomeoneElse"))
     assert norm(win[0]).lower() == \
@@ -65,7 +64,7 @@ def test_localappdata_variants(host, env):
     {}, {"LOCALAPPDATA": ""}, {"LOCALAPPDATA": "   "},
     {"LOCALAPPDATA": '""'},
 ])
-def test_localappdata_missing_falls_back_home(host, env):
+def test_localappdata_missing_falls_back_home(env):
     win = candidate_user_data_dirs(
         "win32", env, Path(r"D:\Profiles\Me"))
     assert norm(win[0]) == \
@@ -73,7 +72,7 @@ def test_localappdata_missing_falls_back_home(host, env):
     assert len(win) == 1
 
 
-def test_stale_localappdata_keeps_home_fallback_second(host):
+def test_stale_localappdata_keeps_home_fallback_second():
     win = candidate_user_data_dirs(
         "win32", {"LOCALAPPDATA": r"E:\Redirected\Local"},
         Path(r"C:\Users\Me"))
@@ -87,7 +86,7 @@ def test_stale_localappdata_keeps_home_fallback_second(host):
     assert len(same) == 1
 
 
-def test_unc_and_xdg_variants(host):
+def test_unc_and_xdg_variants():
     win = candidate_user_data_dirs(
         "win32", {"LOCALAPPDATA": r"\\server\share\Local"},
         Path(r"C:\Users\Me"))

@@ -71,8 +71,11 @@ def test_p5_navigation_is_browser_invariant(title):
         else:
             sys.modules.pop("pyautogui", None)
 
-    # Exactly: focus address bar (Ctrl+L) -> type URL -> Enter, no matter the window.
+    # Exactly: own tab first (Ctrl+T, never clobber the user's
+    # tab) -> focus address bar (Ctrl+L) -> type URL -> Enter,
+    # no matter the window.
     assert seq == [
+        ("hotkey", "ctrl", "t"),
         ("hotkey", "ctrl", "l"),
         ("type", "https://example.com"),
         ("press", "enter"),

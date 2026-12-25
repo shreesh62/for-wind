@@ -86,7 +86,8 @@ def test_operator_attempts_bounded():
     result = op.run("check my gmail inbox", attempts,
                     foreground_before=1, foreground_after=lambda: 1)
     assert result.ok is False
-    assert "attempts" in result.evidence
+    assert result.evidence == "invalid attempts; nothing run"
+    assert result.attempts == []
 
 
 # --- input / delivery / notify ------------------------------------
@@ -112,8 +113,7 @@ def test_delivery_preview_omits_corrupt_fields():
         DeliveryChannel, DeliveryRequest)
     preview = DeliveryRequest(
         DeliveryChannel.EMAIL, recipient=123, body=456).preview()
-    assert "To:" not in preview
-    assert "Body:" not in preview
+    assert preview == "[EMAIL] via auto"
 
 
 # --- devices / audio / probes -------------------------------------
@@ -139,7 +139,7 @@ def test_probe_fn_corrupt_falsy_not_replaced():
     registry = CapabilityRegistry(probe_fn="")
     cap = registry.probe("uia")
     assert cap.available is False
-    assert "probe failed" in cap.detail
+    assert cap.detail == "probe failed: TypeError"
 
 
 # --- resolver / capture / uia -------------------------------------
@@ -208,6 +208,7 @@ def test_result_to_dict_recleaned_after_mutation():
     result.evidence = "junk"
     d = result.to_dict()
     assert SECRET not in str(d)
-    assert len(d["message"]) <= 5000
+    # Tail after a labelled secret is truncated, not kept.
+    assert d["message"] == "password=[redacted]"
     assert d["verified"] is False
     assert d["evidence"]["has_evidence"] is False

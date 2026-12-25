@@ -30,7 +30,7 @@ def _ok_factory(summary="done"):
 # --------------------------------------------------------------------------- #
 # Scenario catalog completeness (Req 1.5)
 # --------------------------------------------------------------------------- #
-def test_all_18_categories_present():
+def test_all_19_categories_present():
     cats = set(categories())
     assert len(cats) == 19
     scenario_cats = {s.category for s in all_scenarios()}
@@ -69,7 +69,8 @@ def test_runner_restores_flag_default():
     # The flag was not left set as a global default.
     assert os.environ.get("FRIDAY_USE_KERNEL_EXECUTION") is None
 
-    # Bridge default remains False regardless of the run.
+    # Bridge default is kernel execution (M13 flip), and the
+    # validation run must not have changed that default.
     from friday.bridge import BridgeConfig
     assert BridgeConfig().use_kernel_execution is True
 

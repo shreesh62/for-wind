@@ -23,7 +23,6 @@ import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
@@ -375,7 +374,11 @@ def test_p5_module_does_not_import_memory_competence_recovery():
     assert re.search(r"\bMemoryStore\b", source) is None
 
 
-@settings(max_examples=120)
+# too_slow is a load health check, not a property failure:
+# generation here is tiny dicts, but a saturated host can
+# stretch it past the threshold (suite6 parallel run).
+@settings(max_examples=120,
+          suppress_health_check=[HealthCheck.too_slow])
 @given(
     payload=st.one_of(
         st.none(),
@@ -479,7 +482,7 @@ def test_p5_bus_helper_isolates_layer_attach_failures():
 
     kernel = FakeKernel()
     good = SkillReflector(min_samples=3, verified_threshold=0.7, error_threshold=0.5)
-    holder = attach_reflection_layers(kernel, longterm=BoomLayer(), skill=good)
+    attach_reflection_layers(kernel, longterm=BoomLayer(), skill=good)
     # The good layer still wired despite the bad one blowing up.
     assert good._kernel is kernel
 

@@ -16,16 +16,13 @@ import time
 import urllib.parse
 from unittest import mock
 
-import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import friday.capabilities.web_search as web_search
 from friday.capabilities.web_search import (
     RESEARCH_HALF_LIFE,
-    SearchHit,
     gather,
-    http_search,
     parse_ddg_html,
     _MAX_HITS,
 )
@@ -37,6 +34,12 @@ from friday.verification.evidence_law import (
 
 _LETTERS = string.ascii_letters + string.digits
 _LOWER = string.ascii_lowercase
+# A space-only query is blank: gather refuses it with no
+# evidence (pinned explicitly below), so evidence
+# properties must generate a query with real content.
+_NONBLANK_QUERY = st.text(
+    _LETTERS + " ", min_size=1, max_size=20).filter(
+        lambda s: bool(s.strip()))
 
 
 # --------------------------------------------------------------------------- #
@@ -255,13 +258,30 @@ def test_property4_dry_run_zero_calls(query):
         assert spy2.call_count >= 1
 
 
+def test_blank_query_refused_zero_calls_no_evidence():
+    # Blank/space-only is not a search: refused as empty
+    # in both dry-run states, with no request and no
+    # fabricated evidence or beliefs.
+    for query in ("", " ", "   \t\n  "):
+        for dry_run in ("0", "1"):
+            spy = _SpyHttpx(_make_handler(SEARCH_HTML))
+            with _patch(spy, dry_run=dry_run):
+                ev = ExecutionEvidence()
+                res = gather(query, ev)
+            assert spy.call_count == 0, (query, dry_run)
+            assert res.blocked is True, (query, dry_run, res)
+            assert res.error == "empty query"
+            assert not ev.has(EvidenceKind.GATHERED_INFO)
+            assert not res.beliefs and not res.source_urls
+
+
 # --------------------------------------------------------------------------- #
 # Property 2
 # --------------------------------------------------------------------------- #
 # Feature: m16-research-competence, Property 2: Evidence recording invariant
 # (Evidence Law satisfied)
 @settings(max_examples=100, deadline=None)
-@given(hits=_good_hits, query=st.text(_LETTERS + " ", min_size=1, max_size=20))
+@given(hits=_good_hits, query=_NONBLANK_QUERY)
 def test_property2_evidence_recording_invariant(hits, query):
     """Validates: Requirements 2.1, 2.2, 2.3, 3.1, 3.4, 7.4"""
     urls = {h[0] for h in hits}
@@ -414,7 +434,7 @@ def test_property13_untrusted_content_is_data_only(body, query):
 # Feature: m16-research-competence, Property 10: Gathered findings produce beliefs
 # with provenance and freshness
 @settings(max_examples=100, deadline=None)
-@given(hits=_good_hits, query=st.text(_LETTERS + " ", min_size=1, max_size=20))
+@given(hits=_good_hits, query=_NONBLANK_QUERY)
 def test_property10_beliefs_provenance_and_freshness(hits, query):
     """Validates: Requirements 5.1, 5.2, 5.3, 5.4, 5.5"""
     html = _mk_results_html(hits)

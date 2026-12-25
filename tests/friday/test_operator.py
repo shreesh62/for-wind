@@ -2,7 +2,6 @@
 
 import tempfile
 from unittest.mock import MagicMock
-import pytest
 
 from friday.operator import Operator, OperatorOutcome
 
@@ -41,18 +40,18 @@ class TestOperator:
         outcome = operator.run("Do a simple task")
         assert isinstance(outcome, OperatorOutcome)
         assert outcome.goal == "Do a simple task"
-        assert outcome.iterations >= 1
+        assert outcome.iterations == 1
+        assert outcome.completed is False
 
     def test_discovers_requirements(self):
         """Operator discovers requirements before acting."""
         operator = Operator(model_router=None, max_iterations=1)
         outcome = operator.run("Write a report and save it")
-        # Fallback requirements should include content + file
-        assert outcome.requirements_total >= 1
+        # Fallback requirements: goal + content + file.
+        assert outcome.requirements_total == 3
 
     def test_file_goal_completes_with_router(self):
         """A generate-and-save goal completes via the loop."""
-        import os
         router = _make_router(content_response="A full report about the topic.")
         operator = Operator(model_router=router, max_iterations=2)
 
@@ -67,20 +66,28 @@ class TestOperator:
             )
             outcome = operator.run("Write a summary and save it to a file")
 
-            # Should have produced content and a file
-            assert outcome.requirements_met >= 1
-            assert len(outcome.created_files) >= 1 or outcome.final_content
+            # Produced content AND a file, both requirements met.
+            assert outcome.requirements_total == 2
+            assert outcome.requirements_met == 2
+            assert outcome.completed is True
+            assert len(outcome.created_files) == 1
+            assert outcome.created_files[0].endswith("out.txt")
+            assert outcome.final_content == \
+                "A full report about the topic."
 
     def test_trace_records_steps(self):
         operator = Operator(model_router=None, max_iterations=1)
         outcome = operator.run("Open notepad")
-        assert len(outcome.trace) >= 1
-        assert any("requirement" in t.lower() for t in outcome.trace)
+        assert outcome.trace[1] == (
+            "Discovered 1 requirements (fallback) "
+            "[discovery+plan ran in parallel]")
 
     def test_completion_ratio(self):
         operator = Operator(model_router=None, max_iterations=1)
         outcome = operator.run("Write content and save to file")
-        assert 0.0 <= outcome.completion_ratio <= 1.0
+        assert outcome.requirements_total == 3
+        assert outcome.requirements_met == 0
+        assert outcome.completion_ratio == 0.0
 
     def test_delivery_requirement_non_blocking(self):
         """Email/send requirements become non-blocking (can't auto-verify send)."""
@@ -101,9 +108,8 @@ class TestOperator:
 
         operator = Operator(model_router=router, max_iterations=1)
         outcome = operator.run("Write something and email it to Bob")
-        # The email requirement should be marked non-blocking, so it shouldn't
-        # block completion of the content requirement
-        assert outcome.requirements_total >= 1
+        # Both requirements discovered; email one non-blocking.
+        assert outcome.requirements_total == 2
 
 
 class TestSelfCorrectionLoop:
@@ -123,7 +129,8 @@ class TestSelfCorrectionLoop:
         outcome = operator.run("Open notepad")  # no file/content artifact
         # If self-correction is alive, an unsatisfiable-via-steps goal should
         # drive more than a single iteration (up to the max).
-        assert outcome.iterations >= 1
+        assert outcome.iterations == 3
+        assert outcome.completed is False
         # The trace should never claim the old "partial success, accepting"
         # break on a non-final iteration without real artifacts.
         joined = "\n".join(outcome.trace)
@@ -138,15 +145,18 @@ class TestSelfCorrectionLoop:
     def test_completed_goal_breaks_early(self):
         """When all requirements are satisfied, the loop stops immediately and
         does not burn the remaining iterations."""
-        import os
-        import tempfile
         router = _make_router(content_response="A complete report about the topic.")
         operator = Operator(model_router=router, max_iterations=5)
-        cwd = os.getcwd()
-        try:
-            os.chdir(tempfile.mkdtemp())
+        # Isolate the file output: the default output dir may
+        # already hold a same-named file, which would leave the
+        # file requirement unmet and burn every iteration.
+        from friday.executor import GoalExecutor
+        from friday.actions.file_tool import FileTool
+        with tempfile.TemporaryDirectory() as tmp:
+            operator._executor = GoalExecutor(
+                model_router=router, browser_controller=None,
+                file_tool=FileTool(output_dir=tmp))
             outcome = operator.run("Write a report and save it")
-        finally:
-            os.chdir(cwd)
-        # A satisfiable goal should complete well before the 5-iteration cap.
-        assert outcome.iterations <= 5
+        assert outcome.completed is True
+        assert outcome.requirements_met == outcome.requirements_total == 2
+        assert outcome.iterations == 1

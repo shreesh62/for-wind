@@ -94,7 +94,8 @@ def editor_surface(host, tmp_path, *, vision_loop=None,
 def modal_elements(host, missing="old-note-9f2.txt",
                    invoke_works=True, click_works=True,
                    neighbour="private-diary.txt",
-                   selected="field-notes.txt"):
+                   selected="field-notes.txt",
+                   document_value=""):
     state = {"gone": False}
 
     def dismiss():
@@ -117,7 +118,7 @@ def modal_elements(host, missing="old-note-9f2.txt",
         f"Cannot find the C:\\Users\\someone\\Documents\\"
         f"{missing} file.", "Text",
         rect=Rect(300, 300, 420, 40))
-    doc = FakeElement("", "Document")
+    doc = FakeElement("", "Document", value=document_value)
     host.elements = [tab_n, tab_s, doc, text, ok]
     return state, ok, tab_n
 
@@ -161,7 +162,8 @@ def test_modal_at_reopen_start_and_after_open(tmp_path):
     target = tmp_path / "field-notes.txt"
     target.write_text("alpha\n", encoding="utf-8", newline="")
     host = HostWindow()
-    state, _ok, neighbour = modal_elements(host)
+    state, _ok, neighbour = modal_elements(
+        host, document_value="alpha\n")
     surface, _ = editor_surface(host, tmp_path)
     surface._find_file_tab = lambda filename, budget_s=2.0: (
         host, object())

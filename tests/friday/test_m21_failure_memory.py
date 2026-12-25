@@ -9,11 +9,10 @@ verdicts and annotates them with the proposed recovery, and answers
 
 from __future__ import annotations
 
-from typing import List
 
 from friday.kernel.kernel import CognitiveKernel
 from friday.kernel.reactive_loop import attach_reactive_loop
-from friday.memory.failure_memory import FailureMemory, FailureRecord
+from friday.memory.failure_memory import FailureMemory
 from friday.verification.evidence_law import ExecutionEvidence
 from friday.verification.failure import FailureDomain, Severity, StructuredFailure
 from friday.verification.publisher import VerificationEventPublisher

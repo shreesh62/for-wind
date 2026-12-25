@@ -39,6 +39,11 @@ def test_p1_every_known_category_maps_non_unknown():
     # Feature: m24-structured-failure-recovery-activation, Property 1:
     # every existing free-form error_category classifies to a real domain.
     # Validates: Requirements 1.2
+    # Iterating the production map proves nothing if the map
+    # was emptied; pin that known categories are still in it.
+    assert len(_EXACT_CATEGORY_MAP) >= 10
+    assert "adapter_failed" in _EXACT_CATEGORY_MAP
+    assert "target_not_found" in _EXACT_CATEGORY_MAP
     for category in _EXACT_CATEGORY_MAP:
         assert classify_error_category(category) is not FailureDomain.UNKNOWN
 

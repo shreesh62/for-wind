@@ -38,7 +38,7 @@ def _kernel_bridge(tmp_path, outcome):
     runtime = GoalExecutionRuntime(lambda goal_text: types.SimpleNamespace(run=lambda g: outcome))
     kernel.register_runtime(runtime)
     return FridayBridge(
-        config=BridgeConfig(allow_legacy_fallback=False, use_kernel_execution=True),
+        config=BridgeConfig(use_kernel_execution=True),
         kernel=kernel,
     )
 
@@ -78,7 +78,7 @@ def test_kernel_path_failed_is_partial(tmp_path):
     )
     kernel.register_runtime(runtime)
     bridge = FridayBridge(
-        config=BridgeConfig(allow_legacy_fallback=False, use_kernel_execution=True),
+        config=BridgeConfig(use_kernel_execution=True),
         kernel=kernel,
     )
 
@@ -113,7 +113,7 @@ def test_default_flag_on_uses_kernel_when_kernel_present(tmp_path):
         GoalExecutionRuntime(lambda g: types.SimpleNamespace(run=lambda gg: _outcome()))
     )
     # Default config (use_kernel_execution=True), kernel present.
-    bridge = FridayBridge(config=BridgeConfig(allow_legacy_fallback=False), kernel=kernel)
+    bridge = FridayBridge(config=BridgeConfig(), kernel=kernel)
 
     with patch.object(bridge, "_execute_multi_step", return_value="LEGACY") as legacy, \
          patch.object(bridge, "_execute_via_kernel", return_value="KERNEL") as kern:
@@ -134,7 +134,7 @@ def test_explicit_flag_off_degrades_to_legacy(tmp_path):
     )
     # Explicit flag OFF — the runtime kill switch.
     bridge = FridayBridge(
-        config=BridgeConfig(allow_legacy_fallback=False, use_kernel_execution=False),
+        config=BridgeConfig(use_kernel_execution=False),
         kernel=kernel,
     )
 

@@ -12,11 +12,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-import pytest
 
 import pc_text20_tasks as harness
 from friday.human.pointer_layout import PointerCommandGuard
-from friday.human.surfaces import DesktopSurface, SurfaceUnavailable
+from friday.human.surfaces import DesktopSurface
 from friday.windows.app_launch import LaunchSpec, WindowInfoLite
 from friday.windows.audio import MediaState
 

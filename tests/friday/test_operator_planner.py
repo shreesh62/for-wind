@@ -3,7 +3,7 @@
 import pytest
 
 from friday.perception.environment import EnvironmentState, RunningApp, OpenWindow, BrowserTab
-from friday.planner.operator_planner import OperatorPlanner, OperatorPlan, OperatorStep
+from friday.planner.operator_planner import OperatorPlanner, OperatorPlan
 from friday.tools.registry import ToolCapability, build_default_registry
 
 
@@ -43,7 +43,9 @@ class TestOperatorPlanner:
         """Planning a goal produces actionable steps."""
         plan = planner.plan("Open Chrome")
         assert isinstance(plan, OperatorPlan)
-        assert plan.total_steps >= 1
+        assert [(s.capability, s.tool_name) for s in plan.steps] == [
+            (ToolCapability.NAVIGATE_URL, "browser.navigate"),
+            (ToolCapability.VERIFY_GOAL, "verification.check_goal")]
         assert plan.goal_text == "Open Chrome"
 
     def test_plan_always_ends_with_verification(self, planner):
@@ -55,9 +57,8 @@ class TestOperatorPlanner:
     def test_steps_have_tool_names(self, planner):
         """Each step knows which tool to use."""
         plan = planner.plan("Open Notepad")
-        for step in plan.steps:
-            assert step.tool_name != ""
-            assert step.tool_name != "unknown"
+        assert [s.tool_name for s in plan.steps] == [
+            "browser.navigate", "verification.check_goal"]
 
     def test_skips_when_app_already_running(self, planner):
         """Environment-aware planning detects already-running apps.
@@ -79,9 +80,12 @@ class TestOperatorPlanner:
         """If Instagram is already open, environment-aware planning notices."""
         env = _env_with_chrome()
         plan = planner.plan("Open Instagram", env_state=env)
-
-        # Plan should be produced; skip logic applies to navigate/open steps
-        assert plan.total_steps >= 1
+        # Instagram tab already open: navigate step skipped,
+        # only verification remains actionable.
+        assert plan.total_steps == 2
+        assert plan.skipped_steps == 1
+        assert [s.capability for s in plan.actionable_steps] == [
+            ToolCapability.VERIFY_GOAL]
 
     def test_no_skip_when_environment_empty(self, planner):
         """Nothing skipped when environment is empty."""
@@ -98,9 +102,9 @@ class TestOperatorPlanner:
         plan = planner.plan("Research gaming laptops under 80k")
 
         capabilities = [s.capability for s in plan.steps]
-        # Requirements-based: research needs information gathering
-        assert ToolCapability.SEARCH_WEB in capabilities
-        assert ToolCapability.EXTRACT_WEB_CONTENT in capabilities
+        assert capabilities == [ToolCapability.SEARCH_WEB,
+                                ToolCapability.EXTRACT_WEB_CONTENT,
+                                ToolCapability.VERIFY_GOAL]
 
     def test_communicate_goal_produces_send(self, planner):
         """Messaging goals produce a send capability.
@@ -110,16 +114,16 @@ class TestOperatorPlanner:
         plan = planner.plan("Send Om a message saying hello")
 
         capabilities = [s.capability for s in plan.steps]
-        # Requirements-based: messaging needs delivery
-        assert ToolCapability.SEND_MESSAGE in capabilities
+        assert capabilities == [ToolCapability.SEND_MESSAGE,
+                                ToolCapability.VERIFY_GOAL]
 
     def test_actionable_steps_excludes_skipped(self, planner):
         """actionable_steps returns only non-skipped steps."""
         env = _env_with_chrome()
-        plan = planner.plan("Open Chrome", env_state=env)
-
-        # Actionable steps should be fewer than total
-        assert len(plan.actionable_steps) <= plan.total_steps
+        plan = planner.plan("Open Instagram", env_state=env)
+        assert plan.total_steps == 2
+        assert plan.skipped_steps == 1
+        assert len(plan.actionable_steps) == 1
 
     def test_progress_tracking(self, planner):
         """Plan tracks progress as steps complete."""
@@ -131,8 +135,11 @@ class TestOperatorPlanner:
         env = _env_with_chrome()
         plan = planner.plan("Check DMs", env_state=env)
 
-        assert "foreground" in plan.environment_observations
-        assert "apps_running" in plan.environment_observations
+        assert plan.environment_observations == {
+            "foreground": "Instagram - Google Chrome",
+            "apps_running": ["chrome.exe", "explorer.exe"],
+            "windows_open": ["Instagram - Google Chrome",
+                             "File Explorer"]}
 
     def test_prefers_browser_tools_when_chrome_open(self, planner):
         """When Chrome is running, prefer browser tools for web tasks."""
@@ -140,6 +147,4 @@ class TestOperatorPlanner:
         plan = planner.plan("Search for Python tutorials", env_state=env)
 
         web_steps = [s for s in plan.steps if s.capability == ToolCapability.SEARCH_WEB]
-        assert len(web_steps) >= 1
-        # Should pick browser tool (browser.search or research.web_search)
-        assert any("browser" in s.tool_name or "research" in s.tool_name for s in web_steps)
+        assert [s.tool_name for s in web_steps] == ["browser.search"]

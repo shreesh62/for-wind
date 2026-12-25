@@ -369,7 +369,7 @@ def test_open_deadline_rematch_window_appearing_late():
         return "ok"
 
     surface = _open_surface(windows, launcher, timeout=0.05)
-    real_windows = surface._windows
+    surface._windows  # must exist before replacing
 
     def late_windows():
         calls[0] += 1

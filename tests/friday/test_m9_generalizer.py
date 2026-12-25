@@ -69,8 +69,6 @@ def test_generalize_applicability_is_broader_than_source_context() -> None:
     # apply beyond that single environment: it carries the capability class plus a wildcard
     # scope spanning the whole environment class.
     assert principle.applicability == ("cap", "cap::*")
-    # Strictly broader: more than one scope token, and none is the literal source environment.
-    assert len(principle.applicability) > 1
     assert pattern.environment not in principle.applicability
 
 
@@ -79,9 +77,7 @@ def test_generalize_preserves_provenance() -> None:
     principle = Generalizer().generalize(pattern)
 
     assert principle.source_signatures == (pattern.signature,)
-    assert principle.support == pattern.support
-    assert isinstance(principle.applicability, tuple)
-    assert isinstance(principle.source_signatures, tuple)
+    assert principle.support == pattern.support == 5
 
 
 def test_generalize_confidence_in_unit_interval_and_increases_with_support() -> None:

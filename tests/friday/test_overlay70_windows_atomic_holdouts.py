@@ -58,7 +58,12 @@ def test_transient_sharing_violation_retried(monkeypatch, tmp_path):
         "survived the AV scan"
     assert attempts["n"] == 4
     assert len(sleeps) == 3
-    assert sleeps == sorted(sleeps) or sleeps[-1] >= sleeps[0]
+    # Backoff 5ms -> 10ms -> 20ms, each plus jitter in
+    # [0, delay]: ranges are disjoint and increasing (the old
+    # sorted-or-last>=first disjunction passed any order).
+    assert 0.005 <= sleeps[0] <= 0.010
+    assert 0.010 <= sleeps[1] <= 0.020
+    assert 0.020 <= sleeps[2] <= 0.040
 
 
 def test_persistent_violation_raises_bounded(monkeypatch, tmp_path):
@@ -155,7 +160,8 @@ def test_concurrent_writers_serialised_windows(monkeypatch, tmp_path):
         t.join()
     assert errors == []
     assert collisions == []
-    assert target.read_text(encoding="utf-8").startswith("writer ")
+    final = target.read_text(encoding="utf-8")
+    assert final in {f"writer {n} round 49" for n in range(8)}
     assert list(tmp_path.glob("*.tmp")) == []
 
 

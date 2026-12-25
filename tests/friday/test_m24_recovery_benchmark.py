@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from friday.benchmarks.recovery import (
     RecoveryBenchmark,
-    RecoveryMetrics,
     RecoveryScenario,
     default_recovery_scenarios,
 )
@@ -28,11 +27,13 @@ def test_default_scenarios_yield_recovery_proposals(tmp_path):
     metrics = bench.run()
     assert metrics.total_failures == len(default_recovery_scenarios())
     assert metrics.proposals == metrics.total_failures  # every failure got a proposal
-    assert metrics.actionable >= 1
-    assert 0.0 <= metrics.recovery_rate <= 1.0
+    # Comment above is the contract: the default recoverable
+    # scenarios ALL produce actionable recoveries.
+    assert metrics.actionable == metrics.total_failures
+    assert metrics.recovery_rate == 1.0
     # Domain distribution is populated and spans multiple domains.
     assert sum(metrics.by_domain.values()) == metrics.total_failures
-    assert len(metrics.by_domain) >= 3
+    assert len(metrics.by_domain) == 4
 
 
 def test_metrics_payload_is_json_safe(tmp_path):

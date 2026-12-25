@@ -69,13 +69,12 @@ class _StubProbe:
 def test_verdict_json_round_trip():
     verdict = ProbeVerdict("p", RESULT_PASS, assertions=("saw x", "saw y"), error="")
     blob = json.loads(json.dumps(verdict.to_dict()))
-    assert blob["probe_id"] == "p"
-    assert blob["result"] == RESULT_PASS
-    assert blob["assertions"] == ["saw x", "saw y"]
+    assert blob == {"probe_id": "p", "result": RESULT_PASS,
+                    "assertions": ["saw x", "saw y"], "error": ""}
 
 
 def test_pass_with_no_assertions_is_rejected():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="assertion"):
         ProbeVerdict("p", RESULT_PASS)
 
 
@@ -85,7 +84,7 @@ def test_fail_and_skipped_may_carry_no_assertions():
 
 
 def test_invalid_result_is_rejected():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="result"):
         ProbeVerdict("p", "probably")
 
 
@@ -104,7 +103,7 @@ def test_unknown_probe_id_returns_none():
 
 
 def test_registering_without_probe_id_is_rejected():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="probe_id"):
         register_probe(_StubProbe("", ProbeVerdict("x", RESULT_FAIL)))
 
 
@@ -114,14 +113,29 @@ def test_builtin_probes_are_registered():
         "browser_fail.reconnect",
         "interrupt.pause_resume",
         "human.confirm_send",
+        "replay.event_log",
+        "checkpoint.restore_state",
     ):
-        assert get_probe(probe_id) is not None, probe_id
+        probe = get_probe(probe_id)
+        assert probe is not None, probe_id
+        assert probe.probe_id == probe_id
+        assert isinstance(probe, FaultProbe)
 
 
 def test_every_probe_scenario_has_a_registered_probe():
+    assert [(sc.id, sc.probe_id) for sc in all_scenarios()
+            if sc.probe_id] == [
+        ("interrupt.pause_resume", "interrupt.pause_resume"),
+        ("crash.restart_restore", "crash.restart_restore"),
+        ("browser_fail.reconnect", "browser_fail.reconnect"),
+        ("human.confirm_send", "human.confirm_send"),
+        ("replay.event_log", "replay.event_log"),
+        ("checkpoint.restore_state", "checkpoint.restore_state")]
     for scenario in all_scenarios():
         if scenario.probe_id:
-            assert get_probe(scenario.probe_id) is not None, scenario.id
+            probe = get_probe(scenario.probe_id)
+            assert probe is not None, scenario.id
+            assert probe.probe_id == scenario.probe_id
 
 
 # --------------------------------------------------------------------------- #
@@ -143,7 +157,13 @@ def test_probe_scenario_dispatches_to_the_probe():
     assert kernel.probe_id == "test.dispatch_hit"
     assert kernel.assertions == ("observed",)
     # The legacy row must state plainly that no legacy measurement was taken.
-    assert legacy.assertions and "no legacy-path measurement" in legacy.assertions[0]
+    assert legacy.assertions == (
+        "no legacy-path measurement was taken: probe "
+        "'test.dispatch_hit' actuates a real fault and its "
+        "verdict is path-independent; this row mirrors the "
+        "kernel-path verdict so parity arithmetic claims no "
+        "untaken measurement",)
+    assert legacy.error == "" and kernel.error == ""
 
 
 def test_non_probe_scenario_uses_the_goal_text_path():
@@ -152,7 +172,7 @@ def test_non_probe_scenario_uses_the_goal_text_path():
     legacy, kernel = ValidationRunner(_ok_factory()).run_scenario(scenario)
     assert legacy.result == "pass" and kernel.result == "pass"
     assert legacy.probe_id == "" and kernel.probe_id == ""
-    assert kernel.event_types  # the real kernel lifecycle path ran
+    assert kernel.event_types == ("goal.completed",)
 
 
 def test_unknown_probe_id_fails_and_never_passes():
@@ -164,7 +184,10 @@ def test_unknown_probe_id_fails_and_never_passes():
     legacy, kernel = ValidationRunner(_ok_factory()).run_scenario(scenario)
     assert kernel.result == RESULT_FAIL
     assert legacy.result == RESULT_FAIL
-    assert "no probe registered" in kernel.error
+    assert kernel.error == (
+        "no probe registered for id "
+        "'test.definitely_not_registered'")
+    assert legacy.error == kernel.error
 
 
 def test_probe_exception_is_recorded_as_fail():
@@ -174,7 +197,7 @@ def test_probe_exception_is_recorded_as_fail():
     )
     legacy, kernel = ValidationRunner(_ok_factory()).run_scenario(scenario)
     assert kernel.result == RESULT_FAIL
-    assert "kaboom" in kernel.error
+    assert kernel.error == "RuntimeError: kaboom"
 
 
 def test_live_probe_scenario_is_skipped_in_dry_run_without_actuating():
@@ -211,12 +234,11 @@ def test_runner_still_restores_the_execution_flag_for_probe_scenarios():
 def test_evidence_to_dict_keeps_original_keys():
     ev = ValidationEvidence("s", "kernel", "pass", event_types=("goal.completed",))
     blob = ev.to_dict()
-    for key in (
-        "scenario_id", "path", "result", "output", "event_types", "latency_ms", "error",
-    ):
-        assert key in blob
-    assert blob["probe_id"] == ""
-    assert blob["assertions"] == []
+    assert blob == {
+        "scenario_id": "s", "path": "kernel", "result": "pass",
+        "output": "", "event_types": ["goal.completed"],
+        "latency_ms": 0.0, "error": "", "probe_id": "",
+        "assertions": [], "truncated": False}
     json.dumps(blob)  # still serializable
 
 
@@ -228,12 +250,11 @@ def test_skipped_is_never_counted_as_a_pass():
         (ValidationEvidence("a", "legacy", "skipped"),
          ValidationEvidence("a", "kernel", "skipped")),
     ]
-    s = summarize(pairs)
-    assert s["skipped"] == 1
-    assert s["ran"] == 0
-    assert s["both_pass"] == 0
-    assert s["kernel_pass"] == 0 and s["legacy_pass"] == 0
-    assert s["parity_rate"] == 0.0
+    assert summarize(pairs) == {
+        "total": 1, "ran": 0, "skipped": 1, "both_pass": 0,
+        "paths_agree": 0, "parity_measured": 0, "kernel_pass": 0,
+        "legacy_pass": 0, "parity_rate": 0.0, "probe_total": 0,
+        "probe_pass": 0, "probe_fail": 0, "probe_skipped": 0}
 
 
 def test_probe_rows_do_not_inflate_the_parity_rate():
@@ -245,11 +266,11 @@ def test_probe_rows_do_not_inflate_the_parity_rate():
         (ValidationEvidence("probe", "legacy", "pass", probe_id="p", assertions=("x",)),
          ValidationEvidence("probe", "kernel", "pass", probe_id="p", assertions=("x",))),
     ]
-    s = summarize(pairs)
-    assert s["parity_measured"] == 1
-    assert s["paths_agree"] == 0
-    assert s["parity_rate"] == 0.0
-    assert s["probe_total"] == 1 and s["probe_pass"] == 1
+    assert summarize(pairs) == {
+        "total": 2, "ran": 2, "skipped": 0, "both_pass": 0,
+        "paths_agree": 0, "parity_measured": 1, "kernel_pass": 0,
+        "legacy_pass": 1, "parity_rate": 0.0, "probe_total": 1,
+        "probe_pass": 1, "probe_fail": 0, "probe_skipped": 0}
 
 
 def test_report_renders_probe_assertions_and_reason():
@@ -259,9 +280,10 @@ def test_report_renders_probe_assertions_and_reason():
                             assertions=("observed the thing",), error="because reasons")),
     ]
     out = render_markdown(pairs)
-    assert "Fault-actuation probes" in out
-    assert "observed the thing" in out
-    assert "because reasons" in out
+    assert out.count("Fault-actuation probes") == 2
+    assert "| probe | p | fail | 0.0 |" in out
+    assert "### probe — fail\n\n- observed the thing\n\n" \
+        "**Reason:** because reasons" in out
     assert render_markdown(pairs) == out  # deterministic
 
 
@@ -295,7 +317,15 @@ def test_crash_probe_fails_when_no_events_are_observed(monkeypatch):
     with tempfile.TemporaryDirectory() as workdir:
         verdict = probe.actuate(ProbeContext(scenario=scenario, workdir=workdir))
     assert verdict.result == RESULT_FAIL
-    assert "no goal-lifecycle events" in verdict.error
+    assert verdict.error == (
+        "pre-kill log contained no goal-lifecycle events "
+        "(no goal-lifecycle event within 0s); "
+        "nothing was proven")
+    assert len(verdict.assertions) == 1
+    assert verdict.assertions[0].startswith(
+        "launched real child process pid ")
+    assert verdict.assertions[0].endswith(
+        " over persisted log crash-ev.jsonl")
 
 
 def test_probe_requires_a_workdir():
@@ -304,7 +334,10 @@ def test_probe_requires_a_workdir():
         ProbeContext(scenario=scenario, workdir="")
     )
     assert verdict.result == RESULT_FAIL
-    assert "workdir" in verdict.error
+    assert verdict.error == (
+        "probe requires context.workdir for the persisted "
+        "event log")
+    assert verdict.assertions == ()
 
 
 # --------------------------------------------------------------------------- #
@@ -315,7 +348,9 @@ def test_browser_probe_skips_without_a_controller():
         ProbeContext(scenario=_scenario("browser_fail.reconnect"), browser_controller=None)
     )
     assert verdict.result == RESULT_SKIPPED
-    assert verdict.result != RESULT_PASS
+    assert verdict.error == (
+        "no browser controller available; nothing to kill")
+    assert verdict.assertions == ()
 
 
 # --------------------------------------------------------------------------- #
@@ -362,5 +397,25 @@ def test_confirmation_gate_probe_observes_the_real_gate():
     # and it is not a blanket denial.
     assert "was withheld" in joined
     assert "discriminates rather than blanket-denying" in joined
-    if verdict.result == RESULT_FAIL:
-        assert "MISSING WIRING" in verdict.error or "permits a confident" in verdict.error
+    assert verdict.result == RESULT_PASS, verdict.error
+    assert verdict.error == ""
+
+
+
+def test_failure_classifier_is_total_for_hostile_category():
+    # Holdout (tests6): classify claimed total/never-raises
+    # but a category whose __bool__/__str__ raises escaped.
+    from friday.verification.failure import (
+        FailureDomain, classify_error_category)
+
+    class Bad:
+        def __bool__(self):
+            raise RuntimeError("bool boom")
+
+        def __str__(self):
+            raise RuntimeError("str boom")
+
+    assert classify_error_category(Bad()) is FailureDomain.UNKNOWN
+    assert classify_error_category(123) is FailureDomain.UNKNOWN
+    assert classify_error_category("timeout") is \
+        FailureDomain.EXECUTION

@@ -126,9 +126,9 @@ def test_same_base_version_is_not_next(before, after):
     assert harness.media_base_title(
         before[0], before[1]) == harness.media_base_title(
             after[0], after[1])
-    assert not DesktopSurface._skip_identity_changed(b, a)
-    assert DesktopSurface._same_song_version_transition(b, a)
-    assert DesktopSurface._version_transition_vs(b, a)
+    assert DesktopSurface._skip_identity_changed(b, a) is False
+    assert DesktopSurface._same_song_version_transition(b, a) is True
+    assert DesktopSurface._version_transition_vs(b, a) is True
     check = harness.media_next_check(
         "next", state(before[0], before[1], pos=90.0),
         state(after[0], after[1], album=after[2], pos=1.0,
@@ -144,7 +144,7 @@ def test_different_base_is_next(before, after):
     b = media(before[0], before[1], pos=90.0)
     a = media(after[0], after[1], album=after[2], pos=1.0,
               dur=190.0)
-    assert DesktopSurface._skip_identity_changed(b, a)
+    assert DesktopSurface._skip_identity_changed(b, a) is True
     assert not DesktopSurface._same_song_version_transition(
         b, a)
     check = harness.media_next_check(
@@ -254,8 +254,7 @@ def test_next_skips_varied_versions_to_different_song():
         lambda *a, **kw: (None, "only versions"))
     out = surface.media_control("next")
     assert "Winter Apiary" in out
-    assert "Amber Static" not in out.split("playing:")[-1] \
-        or "Winter Apiary" in out
+    assert "Winter Apiary" in out.split("playing:")[-1]
     assert audio.actions.count("next") == 6
 
 
@@ -268,7 +267,7 @@ def test_next_only_versions_honest_bounded_error():
         surface.media_control("next")
     assert "could not be verified" in str(excinfo.value)
     # Bounded: version cap / deadline, never an endless skip.
-    assert audio.actions.count("next") <= 30
+    assert audio.actions.count("next") == 26
 
 
 def test_media_key_fallback_rejects_version_landing():
@@ -302,8 +301,8 @@ def test_symbol_titled_track_base_identity():
     b = media("Amber Static", "The Ferns", pos=90.0)
     a = media("\u2014", "Vela Quartet", album="", pos=10.0,
               dur=312.0)
-    assert DesktopSurface._skip_identity_changed(b, a)
-    assert not DesktopSurface._skip_identity_changed(a, a)
+    assert DesktopSurface._skip_identity_changed(b, a) is True
+    assert DesktopSurface._skip_identity_changed(a, a) is False
     assert harness.media_next_check(
         "next", state("Amber Static", "The Ferns", pos=90.0),
         state("\u2014", "Vela Quartet", album="", pos=10.0,

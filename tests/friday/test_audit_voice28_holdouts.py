@@ -17,7 +17,7 @@ from friday.voice.pipeline import OrbState, VoicePipeline
 from friday.voice.smart_turn import SmartTurnDetector, log_mel
 from friday.voice.streaming import (
     BargeInGate, InterruptibleSpeaker, SentenceStreamer, frame_energy)
-from friday.windows.audio import AudioAdapter, MediaState
+from friday.windows.audio import AudioAdapter
 
 LOUD = b"\xff\x7f" * 512
 SECRET = "sk-liveSECRETvalue123456"
@@ -540,8 +540,9 @@ def test_resample_and_normalize_bounds():
                      ("24000", 16000)]:
         with pytest.raises((TypeError, ValueError)):
             resample_pcm16(LOUD, src, dst)
+    # Bool volume mutes exactly: silence, not full volume.
     assert normalize_pcm([0.5] * 10, volume=True) == \
-        normalize_pcm([0.5] * 10, volume=1.0) or True
+        b"\x00\x00" * 10
     # bool volume is corrupt: must not become full volume.
     assert normalize_pcm([0.5] * 100, volume=True) != \
         normalize_pcm([0.5] * 100, volume=1.0)

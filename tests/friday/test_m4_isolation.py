@@ -44,8 +44,11 @@ _FRIDAY_ROOT = Path(__file__).resolve().parent.parent.parent / "friday"
 _SAFETY_ALLOWED_FRIDAY = (
     "friday.events", "friday.safety",
     "friday.exc_note", "friday.secrets_text")
+# friday.verdict / secrets_text / exc_note are stdlib-only
+# leaves (no friday imports), like friday.events helpers.
 _COGNITION_STATE_ALLOWED_FRIDAY = (
-    "friday.events", "friday.exc_note", "friday.secrets_text")
+    "friday.events", "friday.exc_note", "friday.secrets_text",
+    "friday.verdict")
 
 # keyring is the ONLY optional non-stdlib top-level import permitted (safety).
 _SAFETY_EXTRA_TOPLEVEL = ("keyring",)

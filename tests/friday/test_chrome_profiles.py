@@ -13,7 +13,6 @@ from pathlib import Path
 import pytest
 
 from friday.actions.chrome_profiles import (
-    ChromeProfile,
     discover_profiles,
     resolve_profile,
 )
@@ -86,17 +85,20 @@ class TestResolve:
     def test_resolve_by_display_name(self, tmp_path):
         udd = _make_user_data(tmp_path, {"Profile 1": "Shreesh"})
         p = resolve_profile("Shreesh", user_data_dir=str(udd))
-        assert p and p.directory == "Profile 1"
+        assert p.directory == "Profile 1"
+        assert p.display_name == "Shreesh"
 
     def test_resolve_by_directory(self, tmp_path):
         udd = _make_user_data(tmp_path, {"Profile 1": "Shreesh"})
         p = resolve_profile("Profile 1", user_data_dir=str(udd))
-        assert p and p.display_name == "Shreesh"
+        assert p.directory == "Profile 1"
+        assert p.display_name == "Shreesh"
 
     def test_resolve_case_insensitive_partial(self, tmp_path):
         udd = _make_user_data(tmp_path, {"Profile 1": "Shreesh"})
         p = resolve_profile("shre", user_data_dir=str(udd))
-        assert p and p.display_name == "Shreesh"
+        assert p.directory == "Profile 1"
+        assert p.display_name == "Shreesh"
 
     def test_resolve_missing_returns_none(self, tmp_path):
         udd = _make_user_data(tmp_path, {"Default": "A"})
@@ -134,12 +136,12 @@ class TestResolveBrowserChoice:
                            str(tmp_path / "no-chrome"))
         # Default: never a silent dedicated fallback.
         choice = bc.resolve_browser_choice()
-        assert choice.source in ("primary", "none")
-        assert not choice.is_dedicated_fallback
+        assert choice.source == "none"
+        assert choice.is_dedicated_fallback is False
         explicit = bc.resolve_browser_choice(
             explicit_dedicated_fallback=True)
         assert explicit.source == "dedicated"
-        assert explicit.is_dedicated_fallback
+        assert explicit.is_dedicated_fallback is True
         assert "explicit fallback" in explicit.label
 
     def test_none_when_unset_and_no_dedicated(self, tmp_path, monkeypatch):
@@ -166,8 +168,9 @@ class TestResolveBrowserChoice:
         choice = bc.resolve_browser_choice(
             use_dedicated_if_unset=False, home=tmp_path)
         assert choice.source == "primary"
-        assert choice.profile_directory in ("Default", "Profile 1")
-        assert not choice.is_dedicated_fallback
+        assert choice.profile_directory == "Default"
+        assert choice.display_name == "Other"
+        assert choice.is_dedicated_fallback is False
 
     def test_no_profile_hardcoded_in_source(self):
         """Guard: the owner's profile name must never appear in source files."""

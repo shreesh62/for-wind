@@ -2,8 +2,6 @@
 bounds and redaction across friday/windows + friday/signin.
 Fakes only; no PC/network/browser."""
 import json
-import math
-import time
 
 import pytest
 
@@ -13,18 +11,15 @@ from friday.signin import SignInExecutor, detect_state, resolve_service
 from friday.windows.app_launch import (
     LaunchSpec, WindowInfoLite, match_window, near_miss_app,
     normalize_preferred_apps, resolve_app, resolve_window_identity)
-from friday.windows.audio import AudioAdapter, MediaState
-from friday.windows.capture import Frame
-from friday.windows.chrome import ChromeSession
 from friday.windows.matrix import Rung, WindowsPlanner, walk_ladder
 from friday.windows.operator import WindowsTaskResult
 from friday.windows.probes import (
     BuddyBudget, Capability, CapabilityRegistry)
-from friday.windows.real_backends import PycawAudioBackend, Pywin32Backend, VirtualDesktopComBackend, _run_async, bitblt_capture, shell_launch
+from friday.windows.real_backends import PycawAudioBackend, Pywin32Backend, _run_async, bitblt_capture, shell_launch
 from friday.windows.shell import (
     FileOperator, launch, tree_fingerprint, validate_launch_target)
-from friday.windows.uia import SurfaceUnavailable, UiaElement
-from friday.windows.win32 import MonitorInfo, Win32Adapter, WindowInfo
+from friday.windows.uia import SurfaceUnavailable
+from friday.windows.win32 import MonitorInfo
 
 NAN = float("nan")
 INF = float("inf")
@@ -40,9 +35,9 @@ SECRET = "hunter2secretvalue"
 @pytest.mark.parametrize("dpi", [0, -96, NAN, INF, "96", True, 100000])
 def test_monitor_dpi_sanitised(dpi):
     m = MonitorInfo("m", (0, 0, 10, 10), (0, 0, 10, 10), dpi)
-    with pytest.raises((TypeError, ValueError)):
+    with pytest.raises(ValueError, match="invalid monitor DPI"):
         _ = m.scale
-    with pytest.raises((TypeError, ValueError)):
+    with pytest.raises(ValueError, match="invalid monitor DPI"):
         m.logical_to_physical(1, 1)
 
 
@@ -64,10 +59,10 @@ def test_capability_corrupt_available_never_available():
     reg = CapabilityRegistry(ttl_seconds=INF, probe_fn=probe)
     cap = reg.probe("uia")
     assert cap.available is False
-    assert len(cap.detail) <= 500
+    assert len(cap.detail) == 500
     assert reg.best_rung(["uia"]) is None
     assert reg.report()["available"] == []
-    assert math.isfinite(reg.ttl)
+    assert reg.ttl == 300.0
 
 
 @pytest.mark.parametrize("cpu,ram", [(-1, 10), (NAN, 10), (1, -1),
@@ -98,15 +93,18 @@ def test_shell_journal_undone_strict_and_overwrite_strict(tmp_path):
     # "false" is not undone; undo must act (or honestly refuse),
     # never silently skip as already-undone.
     assert op2.journal[0].undone is False
-    assert "undid" in op2.undo_last()
+    assert op2.undo_last() == f"undid copy: {src}"
 
 
 def test_shell_move_verified_and_missing_fingerprint(tmp_path):
     src = tmp_path / "a.txt"; src.write_text("hi", encoding="utf-8")
     op = FileOperator(recycle_dir=tmp_path / "r")
-    assert "hash verified" in op.move(src, tmp_path / "b.txt")
+    moved = op.move(src, tmp_path / "b.txt")
+    assert moved == (
+        "moved, hash verified "
+        + tree_fingerprint(tmp_path / "b.txt")[:12])
     assert (tmp_path / "b.txt").read_text(encoding="utf-8") == "hi"
-    with pytest.raises((SurfaceUnavailable, FileNotFoundError)):
+    with pytest.raises(SurfaceUnavailable, match="fingerprint|missing|not found"):
         tree_fingerprint(tmp_path / "missing-xyz")
     # Journal entry without fingerprint: undo copy must not delete.
     victim = tmp_path / "victim.txt"; victim.write_text("new work", encoding="utf-8")
@@ -125,12 +123,17 @@ def test_launch_target_secret_not_echoed():
     url = f"https://example.com/?token={SECRET}"
     # Either refused or accepted without echoing the secret in errors;
     # a metacharacter variant must refuse redacted.
-    with pytest.raises(SurfaceUnavailable) as ei:
+    with pytest.raises(
+            SurfaceUnavailable, match="metacharacters") as ei:
         validate_launch_target(f"https://example.com/<x>?token={SECRET}")
     assert SECRET not in str(ei.value)
-    with pytest.raises(SurfaceUnavailable):
+    assert str(ei.value) == (
+        "refusing launch target with metacharacters: "
+        "'https://example.com/<x>'")
+    with pytest.raises(
+            SurfaceUnavailable, match="no success evidence"):
         launch("Documents", runner=lambda t: "")
-    assert url  # documented above
+    assert url.startswith("https://example.com/?token=")
 
 
 # -- matrix / operator / devices / office ---------------------------------
@@ -142,7 +145,9 @@ def test_planner_gate_corrupt_allowed_denied():
         def check(self, toggle, task):
             return Decision()
     planner = WindowsPlanner(gate=Gate())
-    assert planner.route("mute volume").route in ("denied", "ask")
+    decision = planner.route("mute volume")
+    assert decision.route == "denied"
+    assert decision.notify is False
 
 
 @pytest.mark.parametrize("bad", [0, "", None])
@@ -154,14 +159,22 @@ def test_planner_human_lane_flags_corrupt_restrictive(bad):
 def test_walk_ladder_evidence_must_be_text():
     r = walk_ladder({Rung.OFFICIAL_API: lambda: {"ok": True},
                      Rung.UI_TREE: lambda: "evidence"})
-    assert r.ok and r.rung is Rung.UI_TREE
+    assert r.ok is True and r.rung is Rung.UI_TREE
+    assert r.evidence == "evidence"
+    assert r.attempts == [
+        "OFFICIAL_API: no evidence", "UI_TREE: ok"]
     r2 = walk_ladder({Rung.OFFICIAL_API: lambda: "x" * 5000})
-    assert len(r2.evidence) <= 1000
+    assert len(r2.evidence) == 200
+    assert r2.ok is True
     def boom():
         raise RuntimeError("stop check down")
     r3 = walk_ladder({Rung.OFFICIAL_API: lambda: "evidence"},
                      should_stop=boom)
-    assert r3.ok is False
+    assert r3.ok is False and r3.rung is None
+    assert r3.evidence == ""
+    assert r3.attempts == [
+        "OFFICIAL_API: stop check failed "
+        "(RuntimeError: stop check down); stopped"]
 
 
 def test_operator_result_dict_strict_and_redacted():
@@ -170,15 +183,18 @@ def test_operator_result_dict_strict_and_redacted():
                             attempts=[f"password={SECRET}"],
                             foreground_disturbed="false")
     d = res.to_dict()
-    assert d["ok"] is False and d["foreground_disturbed"] is False
-    assert SECRET not in json.dumps(d)
+    assert d == {
+        "goal": "goal password=[redacted]", "ok": False,
+        "route": None, "evidence": "token=[redacted]",
+        "attempts": ["password=[redacted]"], "human_lane": None,
+        "foreground_disturbed": False}
 
 
 # -- app_launch ------------------------------------------------------------
 def test_resolve_app_exists_must_be_true():
     # Unknown app: corrupt exists/which/registry results must
     # not fabricate an installed target.
-    with pytest.raises(Exception):
+    with pytest.raises(Exception, match="couldn't find"):
         resolve_app("someunknownapp", environ={},
                     exists=lambda p: "false",
                     which=lambda n: 12345,
@@ -203,11 +219,11 @@ def test_window_identity_and_ranking_strict():
 
 def test_near_miss_and_preferred_bounds():
     assert near_miss_app("calculater" + "x" * 5000) is None
-    assert near_miss_app("calculater", extra=["x" * 5000] * 5000) \
-        in (None, "calculator")
+    assert near_miss_app(
+        "calculater", extra=["x" * 5000] * 5000) == "calculator"
     assert normalize_preferred_apps("notadict") == {}
     out = normalize_preferred_apps({"browser": "x" * 5000})
-    assert len(out.get("browser", "")) <= 200
+    assert out == {"browser": "x" * 200}
 
 
 # -- real_backends ---------------------------------------------------------
@@ -267,7 +283,8 @@ def test_win32_backend_visible_and_move_validation():
     be = Pywin32Backend(gui=Gui(), api=object())
     assert be.list_windows() == []
     assert be.foreground_hwnd == 0
-    assert be.last_window_list_error
+    assert be.last_window_list_error == (
+        "foreground window unknown (none reported)")
     with pytest.raises(SurfaceUnavailable):
         be.move(1, (0, 0, NAN, 10))
     with pytest.raises(SurfaceUnavailable):
@@ -279,7 +296,7 @@ def test_shell_launch_result_and_secret():
         shell_launch("https://example.com/", shell_execute=lambda *a: "99")
     out = shell_launch(f"https://example.com/?token={SECRET}",
                        shell_execute=lambda *a: 99)
-    assert SECRET not in out
+    assert out == "ShellExecute opened https://example.com/"
     with pytest.raises(SurfaceUnavailable) as ei:
         shell_launch(f"https://example.com/?token={SECRET}",
                      shell_execute=lambda *a: 2)
@@ -317,7 +334,7 @@ def test_signin_password_type_case_and_truncated():
                              [_el("Sign out"), pw]), spec) == "form"
     signed = _obs("Home Search Explore Messages Profile",
                   [_el("Sign out")], truncated=True)
-    assert detect_state(signed, spec) != "signed_in"
+    assert detect_state(signed, spec) == "unknown"
 
 
 class _Broker:
@@ -358,7 +375,8 @@ def test_signin_kill_and_level_corrupt_fail_closed():
     class BadProfile(Profile):
         def level(self, toggle): return "free"
     result2 = _executor(surface, BadProfile()).sign_in("instagram")
-    assert result2.status in ("refused", "toggle_off", "needs_approval")
+    assert result2.status == "refused"
+    assert result2.human_needed is True
 
 
 def test_signin_sign_out_unknown_identity_refused():
@@ -366,7 +384,8 @@ def test_signin_sign_out_unknown_identity_refused():
         "Home Search Explore Messages Profile", [_el("Sign out")]))
     result = _executor(surface).sign_out(
         "instagram", username="alice@example.com")
-    assert result.status in ("wrong_account", "unknown")
+    assert result.status == "wrong_account"
+    assert result.human_needed is True
     assert surface.clicked == []
 
 
@@ -388,7 +407,9 @@ def test_signin_result_dict_strict():
                      human_needed="false", whatsapp_flag=1,
                      attempts="3", elapsed_s=NAN)
     d = r.to_dict()
-    assert d["human_needed"] is False and d["whatsapp_flag"] is False
-    assert isinstance(d["attempts"], int)
-    assert math.isfinite(d["elapsed_s"])
-    assert SECRET not in d["detail"]
+    assert d == {
+        "service": "instagram", "status": "unknown",
+        "detail": "password=[redacted]", "steps": [],
+        "human_needed": False, "whatsapp_flag": False,
+        "attempts": 0, "lane": "foreground", "accounts": [],
+        "truncated": False, "elapsed_s": 0.0}

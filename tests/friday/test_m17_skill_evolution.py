@@ -25,15 +25,13 @@ import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from friday.events.event import make_event
 from friday.kernel.kernel import CognitiveKernel
 from friday.learning.skill_pipeline import (
     SkillEvolutionPipeline,
-    SkillRecord,
     attach_skill_pipeline,
 )
 from friday.learning.skill_stage import SkillStage

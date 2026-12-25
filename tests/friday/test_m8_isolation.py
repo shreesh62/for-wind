@@ -40,7 +40,7 @@ _REFLECTION_FORBIDDEN_PACKAGES = (
     "friday.recovery",
 )
 # ...nor reference these symbols anywhere in its source (Req 5.2).
-_REFLECTION_FORBIDDEN_SYMBOLS = ("MemoryStore",)
+_REFLECTION_FORBIDDEN_SYMBOLS = ("FridayMemory", "MemoryStore")
 
 # Competence and Recovery must not import the memory controller (Req 5.3).
 _MEMORY_CONTROLLER_MODULE = "friday.memory.controller"
@@ -103,17 +103,51 @@ def _parse_imports(filepath: Path):
     source = filepath.read_text(encoding="utf-8", errors="replace")
     try:
         tree = ast.parse(source, filename=str(filepath))
-    except SyntaxError:
-        return
+    except SyntaxError as exc:
+        # An unparseable file proves nothing about isolation:
+        # fail, never skip.
+        raise AssertionError(
+            f"{filepath} does not parse: {exc}") from exc
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
+        if isinstance(node, ast.Call):
+            func = node.func
+            dynamic = (
+                isinstance(func, ast.Name)
+                and func.id == "__import__") or (
+                isinstance(func, ast.Attribute)
+                and func.attr == "import_module")
+            if dynamic:
+                arg = node.args[0] if node.args else None
+                if isinstance(arg, ast.Constant) and isinstance(
+                        arg.value, str):
+                    yield arg.value, None
+                else:
+                    yield "<dynamic-import>", None
+        elif isinstance(node, ast.Import):
             for alias in node.names:
                 yield alias.name, None
         elif isinstance(node, ast.ImportFrom):
-            if node.module:
+            module = node.module or ""
+            if node.level:
+                # Resolve relative imports against the file's
+                # package so "from ..memory import x" cannot
+                # evade the absolute-module boundary checks.
+                try:
+                    rel_parts = filepath.resolve().relative_to(
+                        _FRIDAY_ROOT.parent).parts
+                except ValueError:
+                    rel_parts = ()
+                package = list(rel_parts[:-1])
+                keep = max(0, len(package) - (node.level - 1))
+                base = package[:keep]
+                module = ".".join(base + ([module] if module else []))
+            if module:
                 for alias in node.names:
-                    yield node.module, alias.name
+                    yield module, alias.name
+                    # "from friday import memory" imports the
+                    # friday.memory submodule itself.
+                    yield f"{module}.{alias.name}", alias.name
 
 
 def _module_matches(module: str, forbidden: str) -> bool:
@@ -126,8 +160,9 @@ def _docstring_line_numbers(filepath: Path) -> set:
     source = filepath.read_text(encoding="utf-8", errors="replace")
     try:
         tree = ast.parse(source, filename=str(filepath))
-    except SyntaxError:
-        return set()
+    except SyntaxError as exc:
+        raise AssertionError(
+            f"{filepath} does not parse: {exc}") from exc
 
     lines: set = set()
     for node in ast.walk(tree):
@@ -193,8 +228,10 @@ def _forbidden_symbol_hits(filepath: Path):
         if lineno in docstring_lines:
             continue
         code_part = line.split("#", 1)[0]
+        # Fold "Friday" + "Memory" concatenation evasions.
+        folded = re.sub(r"[\s'\"\+()]", "", code_part)
         for symbol in _REFLECTION_FORBIDDEN_SYMBOLS:
-            if symbol in code_part:
+            if symbol in code_part or symbol in folded:
                 yield symbol
 
 
@@ -226,6 +263,8 @@ def test_reflection_does_not_import_memory_competence_recovery():
 
     violations = []
     for module, _name in _parse_imports(reflection):
+        if module == "<dynamic-import>":
+            violations.append("dynamic import of unknown module")
         for forbidden in _REFLECTION_FORBIDDEN_PACKAGES:
             if _module_matches(module, forbidden):
                 violations.append(f"imports forbidden module '{module}'")
@@ -253,6 +292,9 @@ def test_competence_does_not_import_memory_controller():
     """No file in friday/competence/ imports friday.memory.controller (Req 5.3)."""
     competence_dir = _FRIDAY_ROOT / "competence"
     assert competence_dir.exists(), "friday/competence/ not found"
+    assert sorted(
+        p.name for p in _python_files(competence_dir)) == [
+        "__init__.py", "model.py"]
 
     violations = []
     for filepath in _python_files(competence_dir):
@@ -276,6 +318,9 @@ def test_recovery_does_not_import_memory_controller():
     """No file in friday/recovery/ imports friday.memory.controller (Req 5.3)."""
     recovery_dir = _FRIDAY_ROOT / "recovery"
     assert recovery_dir.exists(), "friday/recovery/ not found"
+    assert sorted(
+        p.name for p in _python_files(recovery_dir)) == [
+        "__init__.py", "engine.py"]
 
     violations = []
     for filepath in _python_files(recovery_dir):
@@ -316,7 +361,8 @@ def test_m8_modules_have_chapter_docstrings(rel_path, chapter):
         f"{rel_path} docstring does not start with 'Ch <number>': "
         f"{docstring.splitlines()[0]!r}"
     )
-    assert docstring.startswith(f"Ch {chapter}"), (
+    # Boundary: "Ch 130" is not chapter 13.
+    assert re.match(rf"Ch {chapter}(?!\d)", docstring), (
         f"{rel_path} docstring should start with 'Ch {chapter}': "
         f"{docstring.splitlines()[0]!r}"
     )
@@ -335,7 +381,8 @@ def test_no_hardcoded_urls_or_app_names_in_m8():
     docstrings).
     """
     files = _m8_files()
-    assert files, "no M8 files found"
+    assert [str(f.relative_to(_FRIDAY_ROOT)) for f in files] == \
+        list(_M8_FILE_SET), "M8 file set incomplete"
 
     url_violations = []
     name_violations = []
@@ -347,25 +394,49 @@ def test_no_hardcoded_urls_or_app_names_in_m8():
         for lineno, scheme in _url_scheme_hits(filepath):
             url_violations.append(f"{rel}:{lineno}: contains '{scheme}'")
 
-        # Banned app names in string literals (AST, excluding docstrings).
+        # Banned app names / URL schemes in string literals
+        # (AST, excluding docstrings), including bytes and
+        # "gma" + "il" / "https" + "://" concatenation folds.
         source = filepath.read_text(encoding="utf-8", errors="replace")
         try:
             tree = ast.parse(source, filename=str(filepath))
-        except SyntaxError:
-            continue
+        except SyntaxError as exc:
+            raise AssertionError(
+                f"{filepath} does not parse: {exc}") from exc
+
+        def _fold(node):
+            if isinstance(node, ast.Constant) and isinstance(
+                    node.value, (str, bytes)):
+                value = node.value
+                return value.decode(
+                    "utf-8", "replace") if isinstance(
+                    value, bytes) else value
+            if isinstance(node, ast.BinOp) and isinstance(
+                    node.op, ast.Add):
+                left, right = _fold(node.left), _fold(node.right)
+                if left is not None and right is not None:
+                    return left + right
+            return None
 
         docstring_nodes = _docstring_node_ids(tree)
         for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Constant)
-                and isinstance(node.value, str)
-                and id(node) not in docstring_nodes
-            ):
-                value_lower = node.value.lower()
+            if id(node) in docstring_nodes:
+                continue
+            if isinstance(node, (ast.Constant, ast.BinOp)):
+                folded = _fold(node)
+                if folded is None:
+                    continue
+                # Only report the outermost fold once.
+                value_lower = folded.lower()
                 for banned in _BANNED_SITE_NAMES:
                     if banned in value_lower:
                         name_violations.append(
                             f"{rel}:{node.lineno}: string literal contains '{banned}'"
+                        )
+                for scheme in _FORBIDDEN_URL_SCHEMES:
+                    if scheme in value_lower:
+                        url_violations.append(
+                            f"{rel}:{node.lineno}: contains '{scheme}'"
                         )
 
     assert url_violations == [], (

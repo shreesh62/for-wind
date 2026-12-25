@@ -24,8 +24,6 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from friday.memory.controller import build_retrieval_router
-from friday.memory.episodic import Episode
 from friday.memory.failure_memory import FailureMemory
 from friday.memory.interfaces import MemoryEntry, MemoryTier
 from friday.memory.retrieval_router import RetrievalRouter, RetrievedItem
@@ -75,8 +73,9 @@ def _entry(content: str, tier: MemoryTier, entry_id: str = "") -> MemoryEntry:
 def test_register_rejects_invalid_source():
     # Feature: m19-retrieval-router: fail fast at wiring time (Req 1.2).
     router = RetrievalRouter()
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match="retrieve"):
         router.register_source("bad", MemoryTier.EPISODIC, object())
+    assert router.source_count == 0
 
 
 def test_register_replaces_name_and_reports_count_and_tiers():
@@ -106,7 +105,7 @@ def test_weight_clamped_non_negative():
         weight=-3.0,
     )
     res = router.route("q")
-    assert res and all(it.score == 0.0 for it in res)
+    assert [(it.content, it.score) for it in res] == [("c", 0.0)]
 
 
 def test_retrieved_item_to_dict_json_roundtrip():
@@ -116,10 +115,10 @@ def test_retrieved_item_to_dict_json_roundtrip():
         entry_id="1", timestamp=1.0, metadata={"k": "v"},
     )
     back = json.loads(json.dumps(item.to_dict()))
-    assert back["content"] == "c"
-    assert back["source"] == "s"
-    assert back["tier"] == "episodic"
-    assert back["score"] == round(0.123456789, 6)
+    assert back == {
+        "content": "c", "tier": "episodic", "score": 0.123457,
+        "source": "s", "entry_id": "1", "timestamp": 1.0,
+        "metadata": {"k": "v"}}
 
 
 # =================================================================== Property 1
@@ -194,7 +193,7 @@ def test_p2_weighted_rank_ordering(n, w1, w2):
     # Non-increasing in score, and capped.
     scores = [it.score for it in res]
     assert scores == sorted(scores, reverse=True)
-    assert len(res) <= top_k
+    assert len(res) == top_k
 
     # Equal-position comparison: higher weight >= lower weight at each rank.
     by_key = {(it.source, it.entry_id): it for it in res}
@@ -274,7 +273,7 @@ def test_p4_failing_source_isolated(n):
     res = router.route("q", top_k=10, per_source_k=10)  # must not raise
     assert all(it.source == "healthy" for it in res)
     assert len(res) == n
-    assert "bad" in router.last_errors
+    assert list(router.last_errors) == ["bad"]
 
 
 def test_p4_all_sources_failing_returns_empty_without_raising():
@@ -319,10 +318,7 @@ def test_p5_top_k_and_per_source_k_bounds(top_k, per_source_k, n):
     router = RetrievalRouter()
     router.register_source("e", MemoryTier.EPISODIC, FakeSource(entries))
     res = router.route("q", top_k=top_k, per_source_k=per_source_k)
-    assert len(res) <= max(0, top_k)
-    assert len(res) <= n
-    if top_k <= 0 or per_source_k <= 0:
-        assert res == []
+    assert len(res) == min(max(0, top_k), max(0, per_source_k), n)
 
 
 # =================================================================== Property 6
@@ -348,15 +344,10 @@ def test_p6_failure_memory_participation(tmp_path, keyword):
 
     # Unfiltered: a FAILURE-tier item is interleaved into the ranked result set.
     unfiltered = router.route(keyword, top_k=10, per_source_k=10)
-    assert any(it.tier == MemoryTier.FAILURE.value for it in unfiltered)
+    assert sorted(it.tier for it in unfiltered) == sorted([
+        MemoryTier.FAILURE.value, MemoryTier.EPISODIC.value])
 
     # {FAILURE} filter: only failure-tier results, all from the failure source.
     only_failure = router.route(keyword, tiers={MemoryTier.FAILURE}, top_k=10)
-    assert only_failure  # the seeded failure matches the query
-    assert all(it.tier == MemoryTier.FAILURE.value for it in only_failure)
-    assert all(it.source == "failure" for it in only_failure)
-
-
-# ============================================================ Factory (Task 4.1)
-
-
+    assert [(it.tier, it.source) for it in only_failure] == [
+        (MemoryTier.FAILURE.value, "failure")]

@@ -61,13 +61,16 @@ def test_conversation_is_led_by_the_fastest_working_model(router, provider):
 
 
 def test_the_timing_out_model_is_last_resort_on_interactive_capabilities(router, provider):
-    for capability in (ModelCapability.CONVERSATION, ModelCapability.CLASSIFICATION):
-        order = _order(router, provider, capability)
-        assert order[-1] in (
-            "openai/gpt-oss-120b",
-            "meta/llama-guard-4-12b",
+    # Exact tails per capability: a set-membership check would
+    # pass if the two capabilities' orderings were swapped.
+    expected_last = {
+        ModelCapability.CONVERSATION: "openai/gpt-oss-120b",
+        ModelCapability.CLASSIFICATION:
             "nvidia/nemotron-content-safety-reasoning-4b",
-        )
+    }
+    for capability, last in expected_last.items():
+        order = _order(router, provider, capability)
+        assert order[-1] == last, capability
         assert order.index("openai/gpt-oss-120b") > 1, (
             f"a model that times out must not be tried early for {capability.value}"
         )

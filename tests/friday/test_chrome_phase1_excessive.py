@@ -83,7 +83,7 @@ def test_local_state_traversal_and_corruption(tmp_path):
                 last="../outside")
     profs = cp.discover_profiles(root)
     assert [p.directory for p in profs] == ["Default"]
-    assert profs[0].is_primary
+    assert profs[0].is_primary is True
     for i, content in enumerate([
             '{"profile":{"info_cache":[]}}',
             '{"profile":{"info_cache":{"Default":"oops",'
@@ -230,7 +230,7 @@ def test_controller_dedicated_dir_not_real(tmp_path, monkeypatch):
                           profile_directory="Default",
                           dedicated_fallback_explicit=True)
     sel = c._resolve_selection()
-    assert sel.is_dedicated_fallback
+    assert sel.is_dedicated_fallback is True
     src = open(os.path.join(
         os.path.dirname(__file__), "..", "..", "friday", "actions",
         "browser_controller.py")).read()

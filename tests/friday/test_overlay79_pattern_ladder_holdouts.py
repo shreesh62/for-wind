@@ -78,7 +78,8 @@ def test_patternless_row_uses_coordinate_rung_never_pattern():
     d = s.last_delivery
     assert d["disposition"] == DELIVERY_UNVERIFIED
     assert d["method"] == "click_input"
-    assert "invoke:unsupported" in d["rungs"]
+    assert d["rungs"] == ["invoke:unsupported",
+                          "click_input:done"]
     assert d["retry_safe"] is False
 
 
@@ -134,7 +135,8 @@ def test_uncertain_dispatch_not_repeated():
     d = s.last_delivery
     assert d["disposition"] == DELIVERY_UNCERTAIN
     assert d["retry_safe"] is False
-    assert "RuntimeError" in s.last_click_error
+    assert s.last_click_error == \
+        "invoke: RuntimeError: COM died after dispatch"
 
 
 class PreDeliveryFailure:
@@ -154,8 +156,9 @@ def test_pre_delivery_failure_continues_ladder():
     assert s._click_control(el) is True
     assert el.clicked == 1
     assert s.last_delivery["method"] == "invoke"
-    assert any(r.startswith("click_input:failed")
-               for r in s.last_delivery["rungs"])
+    assert s.last_delivery["rungs"] == [
+        "click_input:failed:NoPatternInterfaceError",
+        "invoke:done"]
 
 
 class NothingWorks:
@@ -183,7 +186,12 @@ def test_no_rung_is_not_delivered_retry_safe_pointer_only():
     d = s.last_delivery
     assert d["disposition"] == DELIVERY_NOT_DELIVERED
     assert d["retry_safe"] is True
-    assert "pointer_only" in d["note"]
+    assert d["rungs"] == ["invoke:unsupported",
+                          "select:unsupported",
+                          "toggle:unsupported"]
+    assert d["method"] == ""
+    assert d["note"] == ("pointer_only: no pattern offered "
+                         "and coordinate rung unavailable")
 
 
 def test_verified_upgrade_only_from_unverified():
@@ -209,4 +217,4 @@ def test_fake_without_iface_attrs_still_activates():
 
     s, el = surface(), Plain()
     assert s._click_control(el, prefer_invoke=True) is True
-    assert el.invoked
+    assert el.invoked is True

@@ -8,10 +8,8 @@ from __future__ import annotations
 
 import socket
 
-import pytest
 
 from friday.actions.chrome_launcher import (
-    LaunchResult,
     cdp_reachable,
     ensure_chrome_debug,
 )
@@ -113,7 +111,8 @@ class TestTabAndViewportSurface:
         c = self._controller()
         for name in ("list_tabs", "switch_tab", "last_dialog",
                      "_on_new_page", "_attach_dialog_handler"):
-            assert hasattr(c, name), f"missing {name}"
+            assert callable(getattr(c, name, None)), \
+                f"missing/not callable {name}"
 
 
 class TestUploadDownloadContract:
@@ -137,5 +136,5 @@ class TestUploadDownloadContract:
 
     def test_upload_download_methods_exist(self):
         c = self._controller()
-        assert hasattr(c, "upload_file")
-        assert hasattr(c, "download_file")
+        assert callable(c.upload_file)
+        assert callable(c.download_file)
