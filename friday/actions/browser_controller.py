@@ -24,11 +24,11 @@ import asyncio
 import logging
 import os
 import threading
-import time
 from concurrent.futures import Future
 from typing import Any, Dict, List, Optional
 from friday.dom_settle import settle_page
 from friday.exc_note import exc_note
+from friday.verdict import pixel_coord as _coord
 
 logger = logging.getLogger(__name__)
 
@@ -52,17 +52,6 @@ def _clamp_int(value, default: int, lo: int, hi: int) -> int:
     except (TypeError, ValueError, OverflowError):
         return default
     return max(lo, min(number, hi))
-
-
-def _coord(value) -> Optional[int]:
-    """Finite, bounded pixel coordinate or None (never JS text)."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    import math
-    if abs(value) > 100_000 or (isinstance(value, float)
-            and not math.isfinite(value)):
-        return None
-    return int(value)
 
 
 def _typed_text(value) -> str:
@@ -159,6 +148,34 @@ def _element_blocked(el) -> bool:
         or ("visible" in el and el.get("visible") is not True)
 
 
+def _stale_identity(controller, el, current_url):
+    """Stale-element verdict or None.
+
+    An element observed on another page, or in an observation
+    superseded by a newer observe, is a stale identity: its
+    index/selector/text may now name a different element.
+    Unbound legacy elements (no observation stamp) return
+    None here and rely on live re-location uniqueness.
+    """
+    if not isinstance(el, dict):
+        return "stale element identity: not an observed element"
+    obs = el.get("observation_id")
+    if obs is not None:
+        latest = getattr(controller, "_latest_observation_id", "")
+        if not isinstance(obs, str) or not obs or obs != latest:
+            return ("stale element identity: observation "
+                    "superseded; re-observe before acting")
+    page_url = el.get("page_url")
+    if page_url is not None:
+        if not isinstance(page_url, str) or not page_url \
+                or not isinstance(current_url, str) \
+                or _redact_url(page_url).rstrip("/") \
+                != _redact_url(current_url).rstrip("/"):
+            return ("stale element identity: page changed "
+                    "since observation; re-observe before acting")
+    return None
+
+
 def _landed_echo(landed, el) -> str:
     """Observed landed value, withheld for secret fields."""
     if not isinstance(landed, str):
@@ -169,8 +186,268 @@ def _landed_echo(landed, el) -> str:
     return _bounded_note(landed, 80)
 
 
+def _fill_verified(landed, value) -> bool:
+    """Exact read-back (crazy132): a superset/prefix landing
+    ("hello123EXTRA" for "hello123", "1500" for "500") is a
+    different value, never verified.  Only display grouping
+    of the same number ("1,000" for "1000") is the same
+    value.  An empty value verifies only on empty."""
+    if not isinstance(landed, str) or not isinstance(value, str):
+        return False
+    if not value.strip():
+        return landed.strip() == ""
+    if landed.strip() == value.strip():
+        return True
+    import re as _re
+    def _num(text):
+        cleaned = _re.sub(r"[,\s]", "", text.strip())
+        return cleaned if _re.fullmatch(
+            r"-?\d+(?:\.\d+)?", cleaned) else None
+    landed_num, value_num = _num(landed), _num(value)
+    return landed_num is not None and value_num is not None \
+        and float(landed_num) == float(value_num)
+
+
 def _echo_len(value) -> int:
     return len(value) if isinstance(value, str) else 0
+
+
+_SECRET_QUERY_KEYS = frozenset((
+    "token", "access_token", "refresh_token", "id_token",
+    "auth", "authorization", "password", "passwd", "pwd",
+    "pass", "passphrase", "passcode", "secret",
+    "api_key", "apikey", "session", "session_id", "sid",
+    "code", "otp", "cvv", "pin", "signature", "sig", "key",
+    "email", "phone", "mobile", "telephone", "aadhaar",
+    "aadhar", "ssn", "iban"))
+_SECRET_QUERY_PARTS = frozenset((
+    "token", "password", "passwd", "pwd", "passphrase",
+    "passcode", "secret", "otp", "cvv", "session", "auth",
+    "signature", "aadhaar", "aadhar"))
+
+
+def _secret_query_key(key) -> bool:
+    """Secret/PII query-parameter identity, spelling-proof
+    (crazy132): percent-encoded keys, ``token[]``, camelCase
+    (``authToken``), kebab/snake compounds (``otp_code``,
+    ``client-secret``) name the same credential as ``token``.
+    Identity params (id/q/v/page) stay readable."""
+    import re as _re
+    from urllib.parse import unquote_plus
+    if not isinstance(key, str) or not key:
+        return False
+    try:
+        decoded = unquote_plus(key)
+    except Exception:
+        decoded = key
+    decoded = decoded.strip().rstrip("[]")
+    norm = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", decoded)
+    norm = _re.sub(r"[^a-zA-Z0-9]+", "_", norm).lower()
+    norm = norm.strip("_")
+    if norm in _SECRET_QUERY_KEYS:
+        return True
+    parts = [part for part in norm.split("_") if part]
+    if any(part in _SECRET_QUERY_PARTS for part in parts):
+        return True
+    return norm.endswith(("_key", "_code", "_pass"))
+
+
+def _redact_url(url):
+    """URL safe to echo: secret-named query values withheld,
+    identity params (id/q/v) kept.  The raw URL stays the
+    internal fence identity; only the report is redacted."""
+    if not isinstance(url, str):
+        return ""
+    try:
+        from urllib.parse import urlsplit, urlunsplit
+        parts = urlsplit(url)
+
+        def _scrub(raw):
+            # Rewrite only secret values so every other param
+            # keeps its exact encoding.  The key is judged
+            # decoded: "%74oken=" is the token param.
+            from urllib.parse import unquote_plus
+            kept = []
+            for pair in raw.split("&"):
+                key, eq, _value = pair.partition("=")
+                if eq and _secret_query_key(key):
+                    pair = key + "=[redacted]"
+                kept.append(pair)
+            return "&".join(kept)
+
+        def _scrub_path(path):
+            # Matrix params (";token=...") carry credentials
+            # exactly like query params (crazy129).
+            out = []
+            for segment in path.split("/"):
+                head, sep, matrix = segment.partition(";")
+                if sep:
+                    kept = []
+                    for pair in matrix.split(";"):
+                        key, eq, _value = pair.partition("=")
+                        if eq and _secret_query_key(key):
+                            pair = key + "=[redacted]"
+                        kept.append(pair)
+                    segment = head + ";" + ";".join(kept)
+                out.append(segment)
+            return "/".join(out)
+
+        # Userinfo is a credential, never report dressing.
+        netloc = parts.netloc.rpartition("@")[2] \
+            if "@" in parts.netloc else parts.netloc
+        # Bare secret shapes anywhere else in the URL (a
+        # path segment that IS a key, an encoded callback
+        # carrying token=...) redact like any other text,
+        # component by component so identity params and
+        # path structure survive ("?token=x&id=7" keeps
+        # id=7); benign components pass byte-identical.
+        from friday.secrets_text import redact as _redact
+
+        def _redact_pairs(raw):
+            out = []
+            for pair in raw.split("&"):
+                key, eq, value = pair.partition("=")
+                if eq and value != "[redacted]":
+                    pair = key + "=" + _redact(value)
+                out.append(pair)
+            return "&".join(out)
+
+        path = "/".join(
+            _redact(segment)
+            for segment in _scrub_path(parts.path).split("/"))
+        return urlunsplit((
+            parts.scheme, netloc, path,
+            _redact_pairs(_scrub(parts.query)),
+            _redact_pairs(_scrub(parts.fragment))))
+    except Exception as exc:  # noqa: BLE001 - withhold, never raw
+        # An unparseable URL may still carry a secret query;
+        # echoing it raw would leak exactly what this scrubs.
+        logger.warning("url redaction failed (%s); withheld",
+                       type(exc).__name__)
+        return ""
+
+
+def _wall_kind(url, title="", text=""):
+    """Gated-content wall kind or None (crazy107).
+
+    Challenge-shaped evidence only: an article ABOUT captchas
+    (``/captcha-history``, "history of the captcha") is
+    content, not a wall.  A login/paywall/age/region/CAPTCHA
+    landing is gated content the human clears; reporting it
+    as a clean landing invites the caller to claim the
+    requested content was reached.
+    """
+    import re as _re
+    from urllib.parse import unquote, urlsplit
+    hay = " ".join(str(v or "") for v in (title, text))
+    hay = " ".join(hay.replace("\u2019", "'").split()).lower()
+    segments = []
+    if isinstance(url, str) and url:
+        try:
+            segments = [unquote(s).lower().split(".")[0]
+                        for s in urlsplit(url).path.split("/")
+                        if s]
+        except Exception as exc:  # noqa: BLE001
+            # Unparseable URL: scan the raw path textually so
+            # a /login or /paywall segment is not lost.
+            logger.warning("wall url parse failed (%s)",
+                           type(exc).__name__)
+            segments = [s.lower().split(".")[0].split("?")[0]
+                        for s in url.split("/") if s]
+    try:
+        from friday.capabilities.verification_wall import (
+            _WALL_TEXT_RE, _url_is_wall)
+        if (isinstance(url, str) and _url_is_wall(url)) or \
+                _WALL_TEXT_RE.search(hay):
+            return "captcha"
+    except Exception as exc:  # noqa: BLE001 - unknown wall
+        # The CAPTCHA check itself failed: unknown is gated,
+        # never a clean landing (verification_wall law).
+        logger.warning("captcha wall check failed (%s)",
+                       type(exc).__name__)
+        return "captcha"
+    if any(s in ("age-check", "age-gate", "age-verification",
+                 "verify-age") for s in segments) or _re.search(
+            r"are you (18|21) or older|verify your age|"
+            r"age verification|confirm your age", hay):
+        return "age gate"
+    if _re.search(
+            r"not available in your (country|region|market|"
+            r"area)|unavailable in your (country|region)", hay):
+        return "region block"
+    if any(s in ("paywall",) for s in segments) or _re.search(
+            r"subscribe to (continue|read|keep reading)|"
+            r"subscription required|paywall|"
+            r"this article is for subscribers", hay):
+        return "paywall"
+    if any(s in ("login", "signin", "sign-in", "log-in",
+                 "sign_in") for s in segments) or _re.search(
+            r"^(sign in|log in)\b|sign in to continue|"
+            r"log in to continue|login required", hay):
+        return "login"
+    return None
+
+
+def _pii_query(query) -> bool:
+    """Email / Indian-mobile shaped query (crazy132): PII
+    never leaves in a search URL, however it was routed."""
+    import re as _re
+    if not isinstance(query, str):
+        return False
+    if _re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", query):
+        return True
+    digits = _re.sub(r"[\s-]", "", query)
+    return bool(_re.search(
+        r"(?<!\d)(?:\+?91)?[6-9]\d{9}(?!\d)", digits))
+
+
+def _private_host(host) -> bool:
+    """Private/loopback/link-local IP or .local mDNS host."""
+    if not isinstance(host, str) or not host:
+        return False
+    host = host.strip().lower().rstrip(".")
+    if host == "localhost" or host.endswith(".local"):
+        return True
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return bool(ip.is_private or ip.is_loopback
+                or ip.is_link_local or ip.is_reserved
+                or ip.is_unspecified)
+
+
+def _sponsored_text(text) -> bool:
+    """Ad identity from link text, every common shape
+    (crazy132): prefix, bracketed, or suffix sponsored/ad/
+    promoted markers.  An ad neighbour is never presented as
+    an organic result of equal standing."""
+    if not isinstance(text, str):
+        return False
+    low = " ".join(text.strip().lower().split())
+    return low.startswith((
+        "sponsored", "ad ·", "ad -", "ad:", "ad ",
+        "[ad]", "(ad)", "promoted", "advertisement")) \
+        or low.endswith(("- sponsored", "· sponsored",
+                         "(sponsored)", "[sponsored]"))
+
+
+def _viewport_wh(page):
+    """Measured viewport (w, h) from the page, else None.
+
+    Only a real dict viewport counts; an unknown viewport is
+    not a licence to click anywhere, it just cannot prove
+    the bound (callers keep their other guards)."""
+    try:
+        vs = getattr(page, "viewport_size", None)
+    except Exception:
+        return None
+    if isinstance(vs, dict):
+        w, h = _coord(vs.get("width")), _coord(vs.get("height"))
+        if w and h and w > 0 and h > 0:
+            return w, h
+    return None
 
 
 async def _locator_count(base):
@@ -218,9 +495,13 @@ class BrowserController:
         launch_real_profile_if_needed: bool = True,
         verify_fn=None,
         trusted_cdp_port: Optional[int] = None,
+        adopt_existing_tab: bool = False,
     ) -> None:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
+        # Event, not poll: start() wakes the instant the loop
+        # exists instead of up to one 50ms poll tick later.
+        self._loop_ready = threading.Event()
         self._playwright = None
         self._browser = None
         self._context = None
@@ -261,12 +542,53 @@ class BrowserController:
         # tab the user already had open in their real profile.
         self._adopted_existing_tab = False
         self._adopted_url = ""
+        # Own-tab default: JARVIS works in a tab it opened and
+        # never overwrites the user's focused tab.  Adopting an
+        # existing user tab is explicit opt-in only (constructor
+        # flag or profile setting browser.adopt_existing_tab,
+        # exact True in both cases).
+        _settings_adopt = None
+        if isinstance(profile_settings, dict):
+            _settings_adopt = profile_settings.get(
+                "browser.adopt_existing_tab")
+            _browser_cfg = profile_settings.get("browser")
+            if _settings_adopt is None and isinstance(
+                    _browser_cfg, dict):
+                _settings_adopt = _browser_cfg.get(
+                    "adopt_existing_tab")
+        self._adopt_existing_tab_explicit = (
+            adopt_existing_tab is True
+            or _settings_adopt is True)
+        self._own_tab = False
+        self._latest_observation_id = ""
+        self._observation_counter = 0
+        # Tab identity (browser29): the URL this controller
+        # last navigated to / observed / switched to.  A
+        # mutating op finding a different page there means
+        # the user (or a redirect) took the tab meanwhile;
+        # acting anyway could click/type on their page.
+        self._expected_url = ""
+        self._page_crashed = False
+        self._previous_page = None
         self._resolver = None  # injectable for hermetic tests
         self._read_truncated = False
 
+    def _page_closed(self, page=None) -> bool:
+        page = self._page if page is None else page
+        if page is None:
+            return True
+        try:
+            return page.is_closed() is True
+        except Exception:
+            return False  # unknown, ops surface the typed error
+
     @property
     def available(self) -> bool:
-        return self._started is True and self._page is not None
+        # A closed working tab is not available (browser29):
+        # claiming available sent every op into a dead page.
+        return self._started is True and self._page is not None \
+            and not self._page_closed() \
+            and getattr(self, "_page_crashed", False) is not True
 
     @property
     def connection_mode(self) -> Optional[str]:
@@ -308,7 +630,12 @@ class BrowserController:
             "is_real_chrome_profile": self.is_real_chrome_profile,
             "is_dedicated_fallback": self.is_dedicated_fallback,
             "adopted_existing_tab": self._adopted_existing_tab is True,
+            "own_tab": getattr(self, "_own_tab", False) is True,
             "adopted_url": _bounded_note(self._adopted_url, 500),
+            "page_closed": self._page_closed()
+            if self._page is not None else None,
+            "page_crashed": getattr(
+                self, "_page_crashed", False) is True,
             "never_chromium": self.is_real_chrome,
             "error": _bounded_note(self._error, 1000)
             if self._error else None,
@@ -338,9 +665,11 @@ class BrowserController:
             return True  # no-op: last_error is left as recorded
 
         # HARD SAFETY: never launch/connect a browser in dry-run mode (tests).
-        import os
-        if os.environ.get("FRIDAY_DRY_RUN", "0").strip().lower() \
-                in ("1", "true", "yes", "on"):
+        # Fail-safe spelling rule (same as SystemActions): only an
+        # explicit off spelling enables a real launch; a respelled
+        # or corrupt value is dry-run, never a launch.
+        from friday.actions.system import _is_dry_run
+        if _is_dry_run():
             self._error = "dry-run: browser launch suppressed"
             return False
 
@@ -348,15 +677,13 @@ class BrowserController:
             # A stale loop from a failed/corrupt prior start
             # must not be orphaned by overwriting the refs.
             self._shutdown_loop()
+        self._loop_ready.clear()
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
 
-        # Wait for loop to be ready
-        for _attempt in range(50):
-            if self._loop is not None:
-                break
-            if _attempt + 1 < 50:
-                time.sleep(0.05)  # poll interval
+        # Wait for loop to be ready (same 2.5s bound as the
+        # old 50x50ms poll, without the poll granularity).
+        self._loop_ready.wait(timeout=2.5)
 
         if self._loop is None:
             self._error = "Event loop failed to start"
@@ -429,6 +756,11 @@ class BrowserController:
         self._profile_label = ""
         self._adopted_existing_tab = False
         self._adopted_url = ""
+        self._own_tab = False
+        self._latest_observation_id = ""
+        self._expected_url = ""
+        self._page_crashed = False
+        self._previous_page = None
         self._last_dialog = None
         self._dialog_pages = []
         self._read_truncated = False
@@ -438,6 +770,9 @@ class BrowserController:
         """Run the dedicated event loop forever in this thread."""
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
+        ready = getattr(self, "_loop_ready", None)
+        if ready is not None:
+            ready.set()
         self._loop.run_forever()
 
     def _resolve_selection(self):
@@ -678,15 +1013,27 @@ class BrowserController:
             "cdp_dedicated_fallback", DEDICATED_LABEL)
 
     async def _adopt_user_tab(self, context):
-        """Adopt the user's existing tab in their real profile.
+        """Open JARVIS's working tab in the real profile.
 
-        Preference: focused+visible real page, then any visible
-        real page, then the most recent real page, then a blank
-        tab. Only when the profile has NO tab at all is a new tab
-        opened -- inside the same real-profile context, never a
-        fresh context/browser. Internal chrome:// pages are
-        never adopted as the working tab.
+        Default (own-tab): always a NEW tab in the same
+        real-profile context; the user's focused/existing tabs
+        are never adopted or overwritten.  Only explicit
+        opt-in (adopt_existing_tab=True / profile setting)
+        adopts an existing tab, preferring focused+visible.
+        Internal chrome:// pages are never adopted.
         """
+        if getattr(self, "_adopt_existing_tab_explicit",
+                   False) is not True:
+            chosen = await context.new_page()
+            self._adopted_existing_tab = False
+            self._own_tab = True
+            try:
+                self._adopted_url = getattr(chosen, "url", "") or ""
+            except Exception:
+                self._adopted_url = ""
+            self._note_expected(self._adopted_url)
+            self._page_crashed = False
+            return chosen
         raw_pages = getattr(context, "pages", None)
         pages = list(raw_pages)[:100] \
             if isinstance(raw_pages, (list, tuple)) else []
@@ -750,6 +1097,7 @@ class BrowserController:
                       if _page_url(pg) in ("", "about:blank")]
             chosen = blanks[-1] if blanks else None
         self._adopted_existing_tab = chosen is not None
+        self._own_tab = chosen is None
         if chosen is None:
             chosen = await context.new_page()
         try:
@@ -758,6 +1106,8 @@ class BrowserController:
             self._adopted_url = ""
             visibility_unknown.append(
                 f"adopted tab url unknown: {_typed(exc)}")
+        self._note_expected(self._adopted_url)
+        self._page_crashed = False
         if visibility_unknown:
             # A tab was adopted, but the preference scan could not
             # measure every tab: partial, not a clean adoption.
@@ -772,22 +1122,17 @@ class BrowserController:
 
     def _on_new_page(self, page) -> None:
         """A new tab/popup opened. Adopt it ONLY when it was
-        opened by our active page (target=_blank flow) or our
-        page is gone; a tab the user opened themselves must not
-        hijack the agent's working tab mid-task."""
+        opened by our active page (target=_blank flow); a tab
+        the user opened themselves must not hijack the
+        agent's working tab mid-task.  Adoption re-verifies
+        identity at decision time (browser29): a switch or
+        earlier popup adoption that landed meanwhile wins,
+        and internal chrome:// popups are never adopted."""
         self._attach_dialog_handler(page)
         current = self._page
         if current is None:
-            self._page = page
-            return
-        try:
-            import asyncio as _asyncio
-            loop = _asyncio.get_running_loop()
-        except RuntimeError as exc:
-            # Cannot schedule adoption check: keep current tab (fail-closed,
-            # no hijack) but make the unknown observable.
-            self._error = f"new-tab adoption check unscheduled: {_typed(exc)}"
-            logger.warning("%s", self._error)
+            # No working tab yet: a tab appearing now may be the
+            # user's; adopting it would overwrite their tab.
             return
         async def _maybe_adopt():
             unknown = []
@@ -807,13 +1152,91 @@ class BrowserController:
                 # but the unknown is recorded, never clean.
                 self._error = "partial: " + "; ".join(unknown)
                 logger.warning("%s", self._error)
-            if opener is current or current_gone is True:
+            if self._page is not current:
+                # Identity moved on (explicit switch / earlier
+                # popup): this stale adoption owns nothing.
+                return
+            try:
+                popup_url = page.url
+            except Exception:
+                popup_url = ""
+            _internal = isinstance(popup_url, str) and \
+                popup_url.strip().lower().startswith((
+                    "chrome://", "chrome-extension://",
+                    "devtools://", "chrome-untrusted://",
+                    "view-source:"))
+            try:
+                popup_closed = page.is_closed()
+            except Exception:
+                popup_closed = True
+            if opener is current and not _internal \
+                    and popup_closed is not True:
+                # Popup opened by our working tab: part of
+                # our flow, adopt it; the opener stays reachable
+                # via list_tabs/switch_tab.  A popup already
+                # closed is a dead identity, never adopted
+                # (crazy132), and a popup from an explicitly
+                # adopted user tab stays adopted: it is the
+                # user's flow, not a tab we opened.
+                self._previous_page = current
                 self._page = page
-        loop.create_task(_maybe_adopt())
+                self._own_tab = getattr(
+                    self, "_own_tab", False) is True
+                self._adopted_existing_tab = \
+                    not self._own_tab
+                self._page_crashed = False
+                # Bind the fence at adoption (crazy107): an
+                # empty expectation disables it, so a user
+                # navigating the adopted popup would be
+                # acted on as if it were still our flow.
+                self._expected_url = popup_url \
+                    if isinstance(popup_url, str) \
+                    and popup_url else "about:blank"
+                self._latest_observation_id = ""
+            elif current_gone is True and self._context is not None:
+                # Our tab closed: open a fresh own tab instead
+                # of hijacking whatever tab appeared.
+                try:
+                    fresh = await self._context.new_page()
+                    if self._page is not current:
+                        return  # moved on meanwhile; keep newer
+                    self._previous_page = current
+                    self._page = fresh
+                    self._own_tab = True
+                    self._adopted_existing_tab = False
+                    self._page_crashed = False
+                    self._expected_url = ""
+                    self._latest_observation_id = ""
+                    self._attach_dialog_handler(self._page)
+                except Exception as exc:
+                    unknown.append(
+                        f"own-tab reopen failed: {_typed(exc)}")
+                    self._error = "partial: " + "; ".join(unknown)
+        try:
+            import asyncio as _asyncio
+            loop = _asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            loop.create_task(_maybe_adopt())
+        elif self._loop is not None:
+            # Event delivered off the controller loop: schedule
+            # on it instead of dropping the adoption check.
+            _asyncio.run_coroutine_threadsafe(
+                _maybe_adopt(), self._loop)
+        else:
+            self._error = ("new-tab adoption check unscheduled: "
+                           "no controller loop")
+            logger.warning("%s", self._error)
 
     def _attach_dialog_handler(self, page) -> None:
-        """Auto-handle native dialogs (alert/confirm/beforeunload) so they don't
-        block automation. Accepts by default; records the message."""
+        """Auto-handle native dialogs so they don't block automation.
+
+        Safe default, never a blind Yes: alert is accepted (its
+        only button); confirm/prompt/beforeunload are dismissed
+        (No / Cancel / Stay) because accepting can delete, submit
+        or discard unsaved work nobody approved. The message and
+        the action taken are recorded for the caller."""
         async def _on_dialog(dialog):
             from friday.browser_unknown import _bounded_note
             try:
@@ -825,8 +1248,14 @@ class BrowserController:
                       "message": _bounded_note(dmsg, 500),
                       "handled": False}
             self._last_dialog = record
+            _accept = isinstance(dtype, str) and \
+                dtype.strip().lower() == "alert"
+            record["action"] = "accept" if _accept else "dismiss"
             try:
-                await dialog.accept()
+                if _accept:
+                    await dialog.accept()
+                else:
+                    await dialog.dismiss()
                 record["handled"] = True
                 # Do not clear an unrelated prior error: a
                 # handled dialog addressed only itself.  It
@@ -840,6 +1269,10 @@ class BrowserController:
             except Exception as exc:
                 record["accept_error"] = _typed(exc)
                 try:
+                    # Fallback is the other verb only for alert;
+                    # a failed dismiss must never become accept.
+                    if not _accept:
+                        raise
                     await dialog.dismiss()
                     record["handled"] = True
                     # Handled, but only via the fallback: partial.
@@ -855,6 +1288,17 @@ class BrowserController:
         if any(page is seen for seen in self._dialog_pages):
             return True  # already attached: no duplicate listeners
         try:
+            # Crash identity (browser29): a crashed tab is not
+            # a live page; navigate reopens a fresh own tab
+            # instead of goto-ing the crash page forever.
+            def _on_crash(_page=page):
+                if self._page is _page:
+                    self._page_crashed = True
+                    self._error = "working tab crashed"
+            page.on("crash", _on_crash)
+        except Exception:
+            pass  # dialog handling below is the critical lane
+        try:
             page.on("dialog", _on_dialog)
             self._dialog_pages.append(page)
             if len(self._dialog_pages) > 50:
@@ -864,6 +1308,100 @@ class BrowserController:
             self._error = f"dialog handler attach failed: {_typed(exc)}"
             logger.warning("%s", self._error)
             return False
+
+    # -- tab identity (browser29) ----------------------------------
+    def _note_expected(self, url) -> None:
+        if isinstance(url, str) and url and len(url) <= 4096:
+            self._expected_url = url
+
+    def _fence_error(self, current) -> Optional[str]:
+        """Stale-tab verdict for mutating ops, or None.
+
+        The page identity this controller last navigated to /
+        observed / switched to is compared by scheme+host+
+        path+query: the query is often the item identity
+        (?id=1 vs ?id=2, ?v=...), so a query change is a
+        different page.  Only tracking-parameter and fragment
+        churn is the same page.  A different page means the
+        user navigated the working tab meanwhile:
+        clicking/typing there would act on their page, so
+        refuse stale and let the caller re-observe to rebind
+        identity."""
+        expected = getattr(self, "_expected_url", "")
+        if not expected:
+            return None
+        if not isinstance(current, str) or not current:
+            # Identity was bound but the current page cannot
+            # be read: acting would be blind, refuse stale.
+            return ("stale tab identity: current page "
+                    "unreadable since last navigation/"
+                    "observation; re-observe before acting")
+        from urllib.parse import parse_qsl, urlsplit
+        try:
+            e, c = urlsplit(expected), urlsplit(current)
+        except Exception:
+            return ("stale tab identity: current page "
+                    "unparseable since last navigation/"
+                    "observation; re-observe before acting")
+        _tracking = ("gclid", "fbclid", "msclkid", "yclid",
+                     "_ga", "mc_cid", "mc_eid")
+        def _key(parts):
+            query = tuple(sorted(
+                (k, v) for k, v in parse_qsl(
+                    parts.query, keep_blank_values=True)
+                if not k.lower().startswith("utm_")
+                and k.lower() not in _tracking))
+            # Port is origin identity (crazy132): the same
+            # host on :8443 is a different service from the
+            # default port; an explicit default port is not.
+            try:
+                port = parts.port
+            except ValueError:
+                port = -1
+            if port is None:
+                port = {"https": 443, "http": 80}.get(
+                    parts.scheme.lower())
+            return (parts.scheme.lower(),
+                    (parts.hostname or "").lower(), port,
+                    parts.path.rstrip("/") or "/",
+                    query)
+        if _key(e) != _key(c):
+            return ("stale tab identity: page changed since "
+                    "last navigation/observation (user may "
+                    "have taken the tab); re-observe before "
+                    "acting")
+        return None
+
+    async def _ensure_live_page(self):
+        """(reopened, error) for navigate-style recovery.
+
+        A closed/crashed working tab is replaced by a FRESH
+        own tab in the same context -- never by adopting
+        whatever user tab is now focused.  Read ops do not
+        call this: reading a fresh blank would fake an empty
+        page where the real content is simply gone."""
+        page = self._page
+        if page is not None and not self._page_closed(page) \
+                and getattr(self, "_page_crashed", False) \
+                is not True:
+            return False, None
+        if self._context is None:
+            return False, ("working tab closed/crashed and no "
+                           "browser context to reopen in")
+        try:
+            fresh = await self._context.new_page()
+        except Exception as exc:
+            return False, f"own-tab reopen failed: {_typed(exc)}"
+        self._previous_page = page
+        self._page = fresh
+        self._own_tab = True
+        self._adopted_existing_tab = False
+        self._adopted_url = ""
+        self._expected_url = ""
+        self._page_crashed = False
+        self._latest_observation_id = ""
+        self._attach_dialog_handler(fresh)
+        return True, None
 
     def _record_result(self, result: Any, before: Optional[str]) -> None:
         """Set ``last_error`` from a completed operation's result.
@@ -1004,6 +1542,14 @@ class BrowserController:
             return {"url": "", "title": "", "ok": False,
                     "error": refusal}
         async def _nav():
+            # Closed/crashed working tab (user closed it
+            # mid-task): reopen a fresh OWN tab, never hijack
+            # the user's now-focused tab (browser29).
+            reopened, reopen_error = \
+                await self._ensure_live_page()
+            if reopen_error:
+                return {"url": "", "title": "", "ok": False,
+                        "error": reopen_error}
             await self._page.goto(url, wait_until="domcontentloaded", timeout=15000)
             # Wait for the page to become interactive — SPAs hydrate AFTER
             # domcontentloaded. Poll for clickable elements to appear.
@@ -1059,6 +1605,9 @@ class BrowserController:
                                hydration_error)
             result = {"url": "", "title": "", "ok": True,
                       "hydration_timed_out": hydration_timed_out}
+            if reopened:
+                result["tab_reopened"] = True
+                result["partial"] = True
             if hydration_error:
                 result["hydration_error"] = hydration_error
                 result["partial"] = True
@@ -1067,7 +1616,66 @@ class BrowserController:
                 if not isinstance(landed_url, str):
                     raise TypeError(
                         f"url is {type(landed_url).__name__}, not str")
-                result["url"] = landed_url[:4096]
+                result["url"] = _redact_url(landed_url)[:4096]
+                self._note_expected(landed_url)
+                from urllib.parse import urlsplit as _split
+                # Redirect identity (crazy74): claim only the
+                # exact landed URL.  A redirect is named with
+                # the requested URL beside it; an origin change
+                # (login wall, SSO, parked domain) is partial,
+                # never a clean "opened what was asked".
+                result["requested_url"] = \
+                    _redact_url(url)[:4096]
+                result["redirected"] = \
+                    landed_url.rstrip("/") != url.rstrip("/")
+                if result["redirected"]:
+                    _req, _land = _split(url), _split(landed_url)
+                    if _land.scheme.lower() in (
+                            "chrome", "chrome-extension",
+                            "devtools", "chrome-untrusted",
+                            "view-source", "file", "data",
+                            "javascript"):
+                        # A web navigation that lands on an
+                        # internal page did not reach the web
+                        # content; human lane, never clean.
+                        result["partial"] = True
+                        result["human_required"] = True
+                        result["perception_error"] = (
+                            "redirected to an internal page: "
+                            f"{_land.scheme.lower()}://")
+                    elif (_req.scheme.lower() == "https"
+                            and _land.scheme.lower() == "http"
+                            and not _private_host(
+                                _land.hostname)):
+                        result["partial"] = True
+                        result["perception_error"] = (
+                            "redirected with https downgrade "
+                            f"to http://{_land.hostname or ''}")
+                    elif _private_host(_land.hostname):
+                        # A public navigation landing on a
+                        # private/loopback/.local address is
+                        # an SSRF-shaped redirect, not the
+                        # requested content (crazy132).
+                        result["partial"] = True
+                        result["human_required"] = True
+                        result["perception_error"] = (
+                            "redirected to a private/loopback "
+                            "address; not the requested "
+                            "public page")
+                    elif (_req.scheme.lower(),
+                            (_req.hostname or "").lower()) != (
+                            _land.scheme.lower(),
+                            (_land.hostname or "").lower()):
+                        result["partial"] = True
+                        result["perception_error"] = (
+                            "redirected to a different origin: "
+                            f"{_land.hostname or 'unknown'}")
+                if _split(landed_url).path.lower().endswith(
+                        ".pdf"):
+                    # PDF viewer tab: content is not DOM;
+                    # observe/read will be partial, say so now.
+                    result["pdf_viewer"] = True
+                    result["partial"] = True
                 if len(landed_url) > 4096:
                     result["url_error"] = "url truncated"
                     result["partial"] = True
@@ -1088,6 +1696,26 @@ class BrowserController:
                 # duplicate navigation. Title is unknown, say so.
                 result["title_error"] = _typed(exc)
                 result["partial"] = True
+            # Gated-content wall (crazy107): a redirect into a
+            # login/CAPTCHA/paywall/age/region wall is partial
+            # human work, not the requested content.  Landing
+            # exactly where asked is flagged for the next step
+            # but is the landing that was requested.
+            _wall = _wall_kind(result.get("url", ""),
+                               result.get("title", ""))
+            if _wall:
+                result["wall"] = _wall
+                if result.get("redirected") and \
+                        _wall_kind(url) != _wall:
+                    result["partial"] = True
+                    result["human_required"] = True
+                    result["perception_error"] = (
+                        (result.get("perception_error") + "; "
+                         if result.get("perception_error")
+                         else "")
+                        + f"redirected to a {_wall} wall; "
+                        "the requested content is gated and "
+                        "clearing it is the user's lane")
             return result
         try:
             return self._submit(_nav())
@@ -1207,9 +1835,15 @@ class BrowserController:
                     except Exception:
                         href = ""
                         text_truncated += 1
-                    kept.append({
+                    _link = {
                         "text": entry["text"][:200],
-                        "href": href})
+                        "href": _redact_url(href)}
+                    # Sponsored identity (crazy107): an ad
+                    # neighbour is marked, never presented as
+                    # an organic result of equal standing.
+                    if _sponsored_text(entry["text"]):
+                        _link["sponsored"] = True
+                    kept.append(_link)
                 else:
                     malformed += 1
             if len(links) > 500:
@@ -1265,8 +1899,17 @@ class BrowserController:
                 url_error = None
             except Exception as exc:
                 before, url_error = "", _typed(exc)
+            _fence = self._fence_error(before)
+            if _fence:
+                return {"clicked": text, "ok": False,
+                        "stale": True, "error": _fence}
+            # Exact identity first: "Play" beside "Playlists"
+            # is one exact target, not an ambiguous substring.
             loc, count = await _locator_count(
-                self._page.get_by_text(text, exact=False))
+                self._page.get_by_text(text, exact=True))
+            if type(count) is int and count == 0:
+                loc, count = await _locator_count(
+                    self._page.get_by_text(text, exact=False))
             if type(count) is not int or count < 0:
                 raise TypeError("click target count unknown")
             if count != 1:
@@ -1276,7 +1919,7 @@ class BrowserController:
                                   if count > 1 else
                                   "click target not found")}
             await loc.click(timeout=10000)
-            result = {"clicked": text, "url_before": before, "ok": True}
+            result = {"clicked": text, "url_before": _redact_url(before), "ok": True}
             if url_error:
                 result["url_error"] = url_error
                 result["partial"] = True
@@ -1290,7 +1933,8 @@ class BrowserController:
                 if not isinstance(after, str):
                     raise TypeError(
                         f"url is {type(after).__name__}, not str")
-                result["url_after"] = after
+                result["url_after"] = _redact_url(after)
+                self._note_expected(after)
             except Exception as exc:
                 result["url_after"] = ""
                 result["url_error"] = _typed(exc)
@@ -1309,6 +1953,15 @@ class BrowserController:
             self._error = "type text/selector missing or too long"
             return {"typed": "", "ok": False, "error": self._error}
         async def _type():
+            try:
+                _cur = self._page.url
+            except Exception:
+                _cur = ""
+            _fence = self._fence_error(_cur)
+            if _fence:
+                return {"typed": "", "typed_len": 0,
+                        "ok": False, "stale": True,
+                        "error": _fence}
             if isinstance(selector, str) and selector.strip():
                 await self._page.fill(selector, text, timeout=10000)
                 ignored = False
@@ -1336,6 +1989,13 @@ class BrowserController:
         the execution context mid-read.
         """
         async def _observe():
+            if self._page_closed() or getattr(
+                    self, "_page_crashed", False) is True:
+                # Reading a fresh blank would fake an empty
+                # page; the content is gone, say so (browser29).
+                raise RuntimeError(
+                    "working tab closed/crashed; "
+                    "navigate to reopen a fresh own tab")
             # Let any in-flight navigation settle before reading.
             settled = True
             settle_error = None
@@ -1373,14 +2033,14 @@ class BrowserController:
                 title, title_error = "", _typed(exc)
             elements = await self._page.evaluate(
                 """() => {
-                    const out = [];
+                    const out = []; const partial = [];
                     const vh = window.innerHeight || 800;
-                    const sel = 'a,button,input,textarea,select,[role=button],[role=link],[role=textbox],[role=menuitem],[contenteditable=true]';
+                    const sel = 'a,button,input,textarea,select,[role=button],[role=link],[role=textbox],[role=menuitem],[role=option],[role=tab],[role=switch],[role=checkbox],[role=radio],[role=menuitemradio],[role=menuitemcheckbox],[role=treeitem],[role=combobox],[role=searchbox],[role=slider],[contenteditable=true]';
                     let i = 0;
                     // Walk a root (document or shadowRoot), descending into open
                     // shadow DOM and same-origin iframes. frameOff offsets coords
                     // so nested-frame elements get correct page positions.
-                    const walk = (root, frameOff) => {
+                    const walk = (root, frameOff, frameUrl) => {
                         if (!root || i >= 150) return;
                         let nodes = [];
                         try { nodes = Array.from(root.querySelectorAll(sel)); } catch (e) {}
@@ -1389,20 +2049,38 @@ class BrowserController:
                             const r = el.getBoundingClientRect();
                             if (r.width === 0 || r.height === 0) continue;
                             const style = window.getComputedStyle(el);
-                            if (style.visibility === 'hidden' || style.display === 'none'
-                                || style.opacity === '0') continue;
+                            if (style.visibility === 'hidden' || style.visibility === 'collapse'
+                                || style.display === 'none'
+                                || style.pointerEvents === 'none'
+                                || parseFloat(style.opacity || '1') <= 0.01) continue;
                             if (el.closest && el.closest('[aria-hidden="true"],[inert]')) continue;
                             const tag = el.tagName.toLowerCase();
                             const role = el.getAttribute('role') || tag;
                             const inputType = (el.getAttribute('type') || '').toLowerCase();
                             const ident = ((el.getAttribute('name') || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('autocomplete') || '')).toLowerCase();
                             const sensitive = inputType === 'password' || /(password|passwd|pwd|passphrase|otp|secret|token|passcode|cvv|one[-_ ]?time|\bpin\b|api[-_ ]?key|verification|auth|card|security|seed|recovery|private|mnemonic|ssn|iban|aadhaar|cc[-_ ]?(number|csc))/.test(ident);
-                            const fullLabel = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || (sensitive ? '' : el.value) ||
-                                           el.getAttribute('placeholder') || el.getAttribute('name') || '').trim();
+                            // Accessible name (crazy88):
+                            // aria-labelledby, then aria-label,
+                            // then visible text; icon-only
+                            // buttons may be named only by img
+                            // alt / svg title / title attr.
+                            const byId = (el.getAttribute('aria-labelledby') || '').split(/\\s+/).map(id => {
+                                const ref = id && document.getElementById(id);
+                                return ref ? (ref.innerText || '').trim() : '';
+                            }).filter(Boolean).join(' ');
+                            let iconName = '';
+                            try {
+                                const img = el.querySelector && el.querySelector('img[alt]');
+                                const svgTitle = el.querySelector && el.querySelector('svg title');
+                                iconName = (img && img.getAttribute('alt')) || (svgTitle && svgTitle.textContent) || '';
+                            } catch (e) {}
+                            const fullLabel = (byId || el.getAttribute('aria-label') || el.innerText || iconName || el.getAttribute('placeholder') || el.getAttribute('name') || (sensitive ? '' : el.value) ||
+                                           el.getAttribute('title') || '').trim();
                             const label = fullLabel.substring(0,80);
                             const editable = (tag === 'input' || tag === 'textarea' ||
                                               el.getAttribute('contenteditable') === 'true' ||
-                                              role === 'textbox');
+                                              role === 'textbox' || role === 'combobox' ||
+                                              role === 'searchbox');
                             if (!label && !editable) continue;
                             let selector = '';
                             if (el.id) selector = '#' + CSS.escape(el.id);
@@ -1412,7 +2090,34 @@ class BrowserController:
                             const vw = window.innerWidth || 0;
                             const inView = (ay >= 0 && ay < vh
                                             && ax >= 0 && ax < vw);
-                            out.push({ index: i++, role, tag, text: label, editable, selector,
+                            // Sticky-header occlusion: centre
+                            // hit-test on the main document.
+                            let occluded = false;
+                            if (!frameUrl && inView) {
+                                try {
+                                    const hit = document.elementFromPoint(
+                                        ax + r.width/2, ay + r.height/2);
+                                    occluded = !!hit && hit !== el
+                                        && !el.contains(hit)
+                                        && !hit.contains(el);
+                                } catch (e) {}
+                            }
+                            const state = {};
+                            for (const k of ['aria-pressed', 'aria-checked',
+                                'aria-selected', 'aria-expanded', 'aria-current',
+                                'aria-invalid', 'aria-busy', 'aria-sort',
+                                'aria-posinset', 'aria-setsize', 'aria-valuenow',
+                                'aria-valuetext', 'aria-haspopup',
+                                'aria-rowindex', 'aria-colindex',
+                                'aria-level']) {
+                                const v = el.getAttribute(k);
+                                if (v !== null) state[k] = v;
+                            }
+                            if ((inputType === 'checkbox' || inputType === 'radio')
+                                && typeof el.checked === 'boolean')
+                                state.checked = el.checked ? 'true' : 'false';
+                            out.push({ index: i++, role, tag, text: label, editable, selector, ...state,
+                                       frame_url: frameUrl || '', occluded,
                                        type: inputType,
                                        name: el.getAttribute('name') || '',
                                        truncated_label: fullLabel.length > 80,
@@ -1420,28 +2125,106 @@ class BrowserController:
                                        visible: true,
                                        in_view: inView,
                                        x: Math.round(ax + r.width/2),
-                                       y: Math.round(ay + r.height/2 + window.scrollY) });
+                                       y: Math.round(ay + r.height/2) });
                         }
                         // Descend into open shadow roots.
                         let hosts = [];
                         try { hosts = Array.from(root.querySelectorAll('*')).filter(e => e.shadowRoot); } catch (e) {}
-                        for (const h of hosts) { if (i >= 150) break; walk(h.shadowRoot, frameOff); }
+                        for (const h of hosts) {
+                            if (i >= 150) break;
+                            const hr = h.getBoundingClientRect();
+                            const hs = window.getComputedStyle(h);
+                            if (hr.width === 0 || hr.height === 0
+                                || hs.visibility === 'hidden' || hs.display === 'none') continue;
+                            walk(h.shadowRoot, frameOff, frameUrl);
+                        }
                         // Descend into same-origin iframes.
                         let frames = [];
                         try { frames = Array.from(root.querySelectorAll('iframe')); } catch (e) {}
                         for (const f of frames) {
                             if (i >= 150) break;
+                            const fr = f.getBoundingClientRect();
+                            const fs = window.getComputedStyle(f);
+                            if (fr.width === 0 || fr.height === 0
+                                || fs.visibility === 'hidden' || fs.display === 'none') continue;
                             let doc = null;
                             try { doc = f.contentDocument; } catch (e) { doc = null; }
-                            if (!doc) continue;  // cross-origin: skip safely
-                            const fr = f.getBoundingClientRect();
-                            walk(doc, { x: frameOff.x + fr.x, y: frameOff.y + fr.y });
+                            if (!doc) {
+                                // Cross-origin frame content is
+                                // unobserved: partial, never clean.
+                                if (!partial.includes('cross-origin iframe skipped'))
+                                    partial.push('cross-origin iframe skipped');
+                                continue;
+                            }
+                            walk(doc, { x: frameOff.x + fr.x + (f.clientLeft || 0),
+                                        y: frameOff.y + fr.y + (f.clientTop || 0) },
+                                 f.src || frameUrl || '');
                         }
                     };
-                    walk(document, { x: 0, y: 0 });
-                    return out;
+                    walk(document, { x: 0, y: 0 }, '');
+                    // Partial-inventory detectors (browser29):
+                    // skeleton/spinner, canvas-only, closed
+                    // shadow, virtualised list, PDF viewer and
+                    // still-loading pages are not clean-empty.
+                    try {
+                        if (document.readyState !== 'complete')
+                            partial.push('page still loading (readyState '
+                                + document.readyState + ')');
+                        if (document.contentType === 'application/pdf')
+                            partial.push('pdf viewer tab: content not in DOM');
+                        if (document.querySelector('[aria-busy="true"]')
+                            || document.querySelector(
+                                '[role="progressbar"]:not([aria-valuenow])'))
+                            partial.push('loading indicators present; '
+                                + 'DOM may be partial');
+                        let bigCanvas = false;
+                        for (const cv of document.querySelectorAll('canvas')) {
+                            const cr = cv.getBoundingClientRect();
+                            if (cr.width * cr.height
+                                > window.innerWidth * vh * 0.25)
+                                bigCanvas = true;
+                        }
+                        if (bigCanvas && out.length < 5)
+                            partial.push('canvas-only content not in DOM');
+                        let virtualTotal = 0;
+                        for (const v of document.querySelectorAll(
+                                '[aria-setsize],[aria-rowcount]')) {
+                            const n = parseInt(
+                                v.getAttribute('aria-setsize')
+                                || v.getAttribute('aria-rowcount')
+                                || '0', 10);
+                            if (n > virtualTotal) virtualTotal = n;
+                        }
+                        if (virtualTotal > out.length + 5)
+                            partial.push('virtualised list: only '
+                                + 'rendered rows observed of '
+                                + virtualTotal);
+                        let closedShadow = 0;
+                        for (const h of document.querySelectorAll('*')) {
+                            if (h.tagName && h.tagName.includes('-')
+                                && !h.shadowRoot
+                                && h.childElementCount === 0) {
+                                const hr = h.getBoundingClientRect();
+                                if (hr.width > 40 && hr.height > 20)
+                                    closedShadow++;
+                            }
+                            if (closedShadow > 3) break;
+                        }
+                        if (closedShadow)
+                            partial.push('possible closed shadow DOM '
+                                + 'content not walked');
+                    } catch (e) {}
+                    return { elements: out, partial_reasons: partial };
                 }"""
             )
+            partial_reasons = []
+            if isinstance(elements, dict):
+                raw_reasons = elements.get("partial_reasons")
+                if isinstance(raw_reasons, list):
+                    partial_reasons = [
+                        r[:200] for r in raw_reasons[:10]
+                        if isinstance(r, str) and r]
+                elements = elements.get("elements")
             if not isinstance(elements, list):
                 raise TypeError(
                     f"elements is {type(elements).__name__}, not list")
@@ -1472,13 +2255,35 @@ class BrowserController:
                     if selector:
                         e = {**e, "truncated_label": True}
                 for key in ("editable", "in_view", "disabled",
-                            "visible", "truncated_label"):
+                            "visible", "truncated_label",
+                            "occluded"):
                     clean[key] = e.get(key) is True
+                _fu = e.get("frame_url")
+                clean["frame_url"] = _redact_url(_fu)[:4096] \
+                    if isinstance(_fu, str) else ""
                 clean["x"] = _coord(e.get("x"))
                 clean["y"] = _coord(e.get("y"))
                 for key in ("type", "name"):
                     if isinstance(e.get(key), str):
                         clean[key] = e[key][:200]
+                # Toggle/selection/current state (crazy42),
+                # judged by the one shared vocabulary: an
+                # already-on shuffle/captions/filter must be
+                # visible as on, or reasoning clicks it off.
+                # aria-disabled evidence (crazy88) disables
+                # the clean row by the same shared judgement,
+                # even when a legacy row's disabled flag
+                # disagrees.
+                from friday.human.perception import (
+                    clean_element_state,
+                    element_blocked_evidence)
+                clean["state"] = clean_element_state(e)
+                if element_blocked_evidence({
+                        k: v for k, v in e.items()
+                        if str(k).replace("-", "").replace(
+                            "_", "").lower()
+                        in ("ariadisabled", "isariadisabled")}):
+                    clean["disabled"] = True
                 if _secret_label({**e, "text": ""}):
                     # A secret field's observed value is not a
                     # label to hand to reasoning/logs.
@@ -1487,6 +2292,17 @@ class BrowserController:
                     from friday.browser_unknown import _bounded_note
                     clean["text"] = _bounded_note(clean["text"], 300)
                 kept.append(clean)
+            # Identity binding: every element is bound to this
+            # observation + page, so a later click/fill on a
+            # superseded list or another page is refused stale
+            # instead of acting on a same-labelled element.
+            self._observation_counter = getattr(
+                self, "_observation_counter", 0) + 1
+            _obs_id = f"obs-{self._observation_counter}"
+            self._latest_observation_id = _obs_id
+            for _el in kept:
+                _el["observation_id"] = _obs_id
+                _el["page_url"] = _redact_url(url)[:4096]
             dropped = len(elements) - len(kept)
             cap = _clamp_int(limit, 60, 0, 150)
             truncated = len(kept) > cap or len(elements) >= 150
@@ -1495,12 +2311,36 @@ class BrowserController:
             if len(title) > 1000 and not title_error:
                 title_error = "title truncated"
             from friday.browser_unknown import _bounded_note as _bn
-            result = {"url": url[:4096],
+            result = {"observation_id": _obs_id,
+                      "url": _redact_url(url)[:4096],
                       "title": _bn(title, 1000),
                       "elements": kept[:cap],
                       "ok": True, "settled": settled,
                       "truncated": truncated}
             result["settle_timed_out"] = settle_timed_out
+            # Observing rebinds tab identity (browser29).
+            self._note_expected(url)
+            # Gated-content wall (crazy107): the observed
+            # elements are the wall's, not the requested
+            # content's; partial + human, never clean.
+            _wall = _wall_kind(url, title)
+            if _wall:
+                result["wall"] = _wall
+                result["human_required"] = True
+                partial_reasons = partial_reasons + [
+                    f"{_wall} wall: content gated, "
+                    "human lane"]
+            from urllib.parse import urlsplit as _osplit
+            if _osplit(url).path.lower().endswith(".pdf") or \
+                    any("pdf viewer" in r
+                        for r in partial_reasons):
+                result["pdf_viewer"] = True
+                result["partial"] = True
+                if not any("pdf viewer" in r
+                           for r in partial_reasons):
+                    partial_reasons = partial_reasons + [
+                        "pdf viewer tab: content not in DOM"]
+                    result["partial_reasons"] = partial_reasons
             if settle_error:
                 result["settle_error"] = settle_error
             if url_error:
@@ -1516,8 +2356,14 @@ class BrowserController:
                     (result.get("perception_error") + "; "
                      if result.get("perception_error") else "")
                     + "elements truncated")
+            if partial_reasons:
+                result["partial_reasons"] = partial_reasons
+                result["perception_error"] = (
+                    (result.get("perception_error") + "; "
+                     if result.get("perception_error") else "")
+                    + "partial: " + "; ".join(partial_reasons))
             if settle_error or url_error or title_error \
-                    or dropped or truncated:
+                    or dropped or truncated or partial_reasons:
                 result["partial"] = True
             return result
         # Retry once if a navigation destroyed the context mid-read.
@@ -1578,7 +2424,28 @@ class BrowserController:
                 url_error = None
             except Exception as exc:
                 before, url_error = "", _typed(exc)
+            _stale = _stale_identity(self, el, before)
+            if _stale:
+                return {"ok": False, "clicked_index": index,
+                        "error": _stale, "stale": True}
+            # Index ops share the stale-tab fence (crazy107):
+            # an unbound legacy element carries no observation
+            # stamp, so without this a user-navigated tab
+            # would be clicked as if it were still ours.
+            _fence = self._fence_error(before)
+            if _fence:
+                return {"ok": False, "clicked_index": index,
+                        "error": _fence, "stale": True}
             loc, locator_error = await self._locate(el)
+            if loc is None and locator_error and \
+                    locator_error.startswith(
+                        ("stale:", "ambiguous:")):
+                # Live re-location cleanly found nothing, or
+                # found duplicates: the frozen coordinates are
+                # a stale/ambiguous identity, not a fallback
+                # target (crazy132).
+                return {"ok": False, "clicked_index": index,
+                        "error": locator_error, "stale": True}
             if loc is not None:
                 click_attempted = False
                 try:
@@ -1589,7 +2456,7 @@ class BrowserController:
                               "text": el.get("text", "")[:200]
                               if isinstance(el.get("text"), str)
                               else "", "method": "locator",
-                              "url_before": before}
+                              "url_before": _redact_url(before)}
                     if locator_error:
                         result["locator_error"] = locator_error
                     if url_error:
@@ -1607,7 +2474,11 @@ class BrowserController:
                         result["url_error"] = _typed(exc)
                         result["partial"] = True
                         result["changed_unknown"] = True
-                    result.update({"url_after": after,
+                    # Our own click navigated: rebind
+                    # identity (crazy107), else the next
+                    # op is false-stale on our own landing.
+                    self._note_expected(after)
+                    result.update({"url_after": _redact_url(after),
                                    "changed": (after != before
                                                if not result.get(
                                                    "changed_unknown")
@@ -1622,7 +2493,7 @@ class BrowserController:
                         result = {"ok": True, "clicked_index": index,
                                   "text": str(el.get("text", ""))[:200],
                                   "method": "locator",
-                                  "url_before": before, "url_after": "",
+                                  "url_before": _redact_url(before), "url_after": "",
                                   "changed": False,
                                   "changed_unknown": True,
                                   "partial": True,
@@ -1636,6 +2507,14 @@ class BrowserController:
                         f"; {locator_error}" if locator_error else "")
                     logger.warning("locator click failed, coords fallback: %s",
                                    locator_error)
+            if el.get("occluded") is True:
+                # Coordinate click would hit the sticky header
+                # covering the target, not the target.
+                return {"ok": False, "clicked_index": index,
+                        "error": "element occluded (sticky "
+                                 "header/overlay); coordinate "
+                                 "click refused",
+                        "occluded": True}
             # Fallback: scroll so the element's page-y is near viewport center,
             # then click at its viewport position.
             try:
@@ -1659,7 +2538,13 @@ class BrowserController:
                 if _coord(scroll_y) is None:
                     raise ValueError("scroll position unknown")
                 vy = el_y - _coord(scroll_y)
-                if _coord(vy) is None or vy < 0 or vy > 20000:
+                _vp = _viewport_wh(self._page)
+                if _coord(vy) is None or vy < 0 or vy > 20000 \
+                        or (_vp and (el_x >= _vp[0]
+                                     or vy >= _vp[1])):
+                    # Outside the measured viewport (zoom/DPI
+                    # mismatch) a coordinate click lands on
+                    # whatever is actually there (crazy107).
                     raise ValueError(
                         "element viewport position unknown")
                 await self._page.mouse.click(el_x, vy)
@@ -1667,7 +2552,7 @@ class BrowserController:
                           "text": el.get("text", "")[:200]
                           if isinstance(el.get("text"), str)
                           else "", "method": "coords",
-                          "url_before": before}
+                          "url_before": _redact_url(before)}
                 if locator_error:
                     result["locator_error"] = locator_error
                 if url_error:
@@ -1685,7 +2570,11 @@ class BrowserController:
                     result["url_error"] = _typed(exc)
                     result["partial"] = True
                     result["changed_unknown"] = True
-                result.update({"url_after": after,
+                # Our own click navigated: rebind
+                # identity (crazy107), else the next
+                # op is false-stale on our own landing.
+                self._note_expected(after)
+                result.update({"url_after": _redact_url(after),
                                "changed": (after != before
                                            if not result.get(
                                                "changed_unknown")
@@ -1729,16 +2618,44 @@ class BrowserController:
                     "not a count")
             if count > 1:
                 # First-match is a different element guess:
-                # ambiguous identity must not be clicked/filled.
+                # ambiguous identity must not be clicked/filled,
+                # and must not fall back to frozen coordinates
+                # either (crazy132): the coords name whichever
+                # duplicate happens to sit there now.
                 raise ValueError(
-                    f"locator ambiguous: {count} matches")
+                    f"ambiguous: locator ambiguous: "
+                    f"{count} matches")
             return loc if count else None
 
+        # Iframe-nested target (browser29): locate inside the
+        # exact frame it was observed in.  Duplicate frame
+        # URLs are ambiguous identity, never first-match.
+        base_page = self._page
+        frame_url = el.get("frame_url")
+        if isinstance(frame_url, str) and frame_url:
+            frames = getattr(self._page, "frames", None)
+            matches = []
+            if isinstance(frames, (list, tuple)):
+                for fr in frames[:100]:
+                    try:
+                        if _redact_url(
+                                getattr(fr, "url", None)
+                                or "") == _redact_url(
+                                frame_url):
+                            matches.append(fr)
+                    except Exception:
+                        continue
+            if len(matches) != 1:
+                return None, (
+                    "stale: iframe identity ambiguous/gone "
+                    f"({len(matches)} frames match); "
+                    "re-observe before acting")
+            base_page = matches[0]
         selector = el.get("selector")
         try:
             if isinstance(selector, str) and selector \
                     and len(selector) <= 1000:
-                loc = await _count(self._page.locator(selector))
+                loc = await _count(base_page.locator(selector))
                 if loc is not None:
                     return loc, "; ".join(errors) or None
             elif selector:
@@ -1749,7 +2666,7 @@ class BrowserController:
             if "ambiguous" in str(exc):
                 # A weaker text/role match could be a
                 # different element entirely.
-                return None, "; ".join(errors)
+                return None, "ambiguous: " + "; ".join(errors)
         if text and el.get("truncated_label") is True:
             errors.append(
                 "element label truncated; text identity unproven")
@@ -1757,25 +2674,30 @@ class BrowserController:
         if text:
             try:
                 loc = await _count(
-                    self._page.get_by_text(text, exact=True))
+                    base_page.get_by_text(text, exact=True))
                 if loc is not None:
                     return loc, "; ".join(errors) or None
             except Exception as exc:
                 errors.append(f"text locate failed: {_typed(exc)}")
                 logger.warning("%s", errors[-1])
                 if "ambiguous" in str(exc):
-                    return None, "; ".join(errors)
+                    return None, "ambiguous: " + "; ".join(errors)
             # role-based for buttons/links
             try:
                 role = "button" if tag == "button" else ("link" if tag == "a" else None)
                 if role:
                     loc = await _count(
-                        self._page.get_by_role(role, name=text, exact=True))
+                        base_page.get_by_role(role, name=text, exact=True))
                     if loc is not None:
                         return loc, "; ".join(errors) or None
             except Exception as exc:
                 errors.append(f"role locate failed: {_typed(exc)}")
                 logger.warning("%s", errors[-1])
+        if not errors and (selector or text):
+            # Every live strategy answered cleanly with zero
+            # matches: element is gone, identity is stale.
+            return None, ("stale: element not found live; "
+                          "re-observe before acting")
         return None, "; ".join(errors) or None
 
     def scroll(self, direction: str = "down", amount: int = 600) -> Dict[str, Any]:
@@ -1792,6 +2714,16 @@ class BrowserController:
             return {"ok": False, "error": self._error}
         amount = int(min(amount, 100_000))
         async def _scroll():
+            # Scrolling is a mutation of the visible page:
+            # share the stale-tab fence (crazy74).
+            try:
+                _cur = self._page.url
+            except Exception:
+                _cur = ""
+            _fence = self._fence_error(_cur)
+            if _fence:
+                return {"ok": False, "stale": True,
+                        "error": _fence}
             before = await self._page.evaluate("window.scrollY")
             if direction == "top":
                 await self._page.evaluate("window.scrollTo(0, 0)")
@@ -1858,6 +2790,16 @@ class BrowserController:
                 return {"ok": False, "error": self._error}
 
         async def _upload():
+            # Uploading into a tab the user has since taken
+            # over sends the file to their page (crazy74).
+            try:
+                _cur = self._page.url
+            except Exception:
+                _cur = ""
+            _fence = self._fence_error(_cur)
+            if _fence:
+                return {"ok": False, "stale": True,
+                        "error": _fence}
             loc = None
             locator_error = None
             if index is not None:
@@ -1869,6 +2811,12 @@ class BrowserController:
                 if _element_blocked(el):
                     return {"ok": False,
                             "error": "element disabled/hidden"}
+                _stale = _stale_identity(
+                    self, el,
+                    _cur if isinstance(_cur, str) else "")
+                if _stale:
+                    return {"ok": False, "stale": True,
+                            "error": _stale}
                 loc, locator_error = await self._locate(el)
                 if loc is None:
                     out = {"ok": False,
@@ -1944,12 +2892,40 @@ class BrowserController:
             return {"ok": False, "error": self._error}
 
         async def _download():
+            # Clicking a download trigger on a tab the user
+            # has since taken over acts on their page.
+            try:
+                _cur = self._page.url
+            except Exception:
+                _cur = ""
+            _fence = self._fence_error(_cur)
+            if _fence:
+                return {"ok": False, "stale": True,
+                        "error": _fence}
+            _stale = _stale_identity(
+                self, el, _cur if isinstance(_cur, str) else "")
+            if _stale:
+                return {"ok": False, "stale": True,
+                        "error": _stale}
             loc, locator_error = await self._locate(el)
+            if loc is None and locator_error and \
+                    locator_error.startswith(
+                        ("stale:", "ambiguous:")):
+                # Gone/duplicate trigger: coordinate-clicking
+                # the frozen spot downloads whatever sits
+                # there now (crazy132).
+                return {"ok": False, "stale": True,
+                        "error": locator_error}
             try:
                 async with self._page.expect_download(timeout=30000) as dl_info:
                     if loc is not None:
                         await loc.click(timeout=8000)
                     else:
+                        if el.get("occluded") is True:
+                            raise ValueError(
+                                "element occluded (sticky "
+                                "header/overlay); coordinate "
+                                "click refused")
                         el_y, el_x = _coord(el.get("y")), _coord(el.get("x"))
                         scroll_y = await self._page.evaluate(
                             "window.scrollY")
@@ -1958,11 +2934,34 @@ class BrowserController:
                             raise ValueError(
                                 "element coordinates unknown")
                         vy = el_y - scroll_y
-                        if el_x < 0 or vy < 0 or vy > 20000:
+                        _vp = _viewport_wh(self._page)
+                        if el_x < 0 or vy < 0 or vy > 20000 \
+                                or (_vp and (el_x >= _vp[0]
+                                             or vy >= _vp[1])):
                             raise ValueError(
                                 "element coordinates unknown")
                         await self._page.mouse.click(el_x, vy)
                 download = await dl_info.value
+                # A download the browser reports as failed/
+                # canceled/blocked is a failure however the
+                # click landed (crazy74): never save-and-claim.
+                _failure = None
+                _failure_fn = getattr(download, "failure", None)
+                if callable(_failure_fn):
+                    try:
+                        _failure = await _failure_fn()
+                    except Exception as exc:
+                        _failure = None
+                        locator_error = locator_error or (
+                            "download failure state unknown: "
+                            f"{_typed(exc)}")
+                if _failure:
+                    out = {"ok": False,
+                           "error": "download failed: "
+                                    f"{str(_failure)[:300]}"}
+                    if locator_error:
+                        out["locator_error"] = locator_error
+                    return out
                 raw_name = download.suggested_filename or "download"
                 # Suggested names are server-controlled: basename
                 # only, never a path that escapes dest_dir.
@@ -1971,7 +2970,13 @@ class BrowserController:
                 suggested = "".join(
                     c for c in suggested[:200]
                     if ord(c) >= 0x20 and ord(c) != 0x7f
-                    and c not in '<>:"/\\|?*') \
+                    and c not in '<>:"/\\|?*'
+                    # Bidi/zero-width spoofing (crazy132):
+                    # invoice<U+202E>fdp.exe renders as a PDF.
+                    and not (0x200b <= ord(c) <= 0x200f
+                             or 0x202a <= ord(c) <= 0x202e
+                             or 0x2066 <= ord(c) <= 0x2069
+                             or ord(c) == 0xfeff)) \
                     .strip(" .") or "download"
                 if suggested.split(".")[0].strip().upper() in (
                         "CON", "PRN", "AUX", "NUL",
@@ -1979,12 +2984,24 @@ class BrowserController:
                         *(f"LPT{i}" for i in range(1, 10))):
                     suggested = "_" + suggested
                 path = _os.path.join(dest_dir, suggested)
-                if _os.path.lexists(path):
+                # Keep both, case-insensitively: the target
+                # filesystem (Windows) folds case, so
+                # REPORT.pdf and report.pdf are one name there
+                # and saving over it would destroy the old
+                # file (crazy74).
+                try:
+                    _taken = {name.casefold() for name in
+                              _os.listdir(dest_dir)}
+                except Exception:
+                    _taken = set()
+                if suggested.casefold() in _taken or \
+                        _os.path.lexists(path):
                     stem, ext = _os.path.splitext(suggested)
                     for n in range(1, 100):
                         cand = f"{stem} ({n}){ext}"
                         cand_path = _os.path.join(dest_dir, cand)
-                        if not _os.path.lexists(cand_path):
+                        if cand.casefold() not in _taken and \
+                                not _os.path.lexists(cand_path):
                             suggested, path = cand, cand_path
                             break
                     else:
@@ -2001,6 +3018,50 @@ class BrowserController:
                 await download.save_as(path)
                 result = {"ok": True, "path": path,
                           "filename": suggested}
+                # Exact read-back: the saved file and its size,
+                # or partial-unknown.  save_as returning is not
+                # proof the bytes are on disk (crazy74).
+                try:
+                    result["size_bytes"] = \
+                        _os.path.getsize(path) \
+                        if _os.path.isfile(path) else None
+                except Exception:
+                    result["size_bytes"] = None
+                if result["size_bytes"] is None:
+                    result["partial"] = True
+                    result["perception_error"] = (
+                        "saved download not found on disk; "
+                        "size unknown")
+                elif result["size_bytes"] == 0:
+                    # Zero bytes is a failed/empty payload,
+                    # not a clean download (crazy132).
+                    result["partial"] = True
+                    result["perception_error"] = (
+                        "saved download is empty (0 bytes)")
+                # An executable/script payload (including the
+                # double-extension shape invoice.pdf.exe) is
+                # saved only as a flagged partial: opening it
+                # is a security decision, never implied clean.
+                _ext = _os.path.splitext(suggested)[1] \
+                    .lower().lstrip(".")
+                if _ext in ("exe", "msi", "bat", "cmd", "com",
+                            "scr", "ps1", "psm1", "vbs", "vbe",
+                            "js", "jse", "jar", "dll", "sys",
+                            "reg", "cpl", "hta", "lnk", "msp",
+                            "sh", "apk", "dmg", "pkg", "deb",
+                            "rpm", "appimage",
+                            # Script-bearing / shortcut /
+                            # installer shapes (crazy132).
+                            "html", "htm", "svg", "msix",
+                            "appx", "msixbundle", "url",
+                            "scf", "wsf", "wsh", "gadget",
+                            "application", "iso", "img"):
+                    result["dangerous_extension"] = True
+                    result["partial"] = True
+                    result.setdefault(
+                        "perception_error",
+                        "download is an executable/installer "
+                        f"(.{_ext}); opening it needs the user")
                 if isinstance(raw_name, str) and \
                         len(raw_name) > 200:
                     result["partial"] = True
@@ -2046,9 +3107,32 @@ class BrowserController:
                         "verified": False,
                         "error": "element not editable; "
                                  "not filling"}
+            try:
+                _cur_url = self._page.url
+            except Exception:
+                _cur_url = ""
+            _stale = _stale_identity(
+                self, el, _cur_url if isinstance(_cur_url, str)
+                else "")
+            if _stale:
+                return {"ok": False, "filled_index": index,
+                        "verified": False, "error": _stale,
+                        "stale": True}
+            _fence = self._fence_error(
+                _cur_url if isinstance(_cur_url, str) else "")
+            if _fence:
+                return {"ok": False, "filled_index": index,
+                        "verified": False, "error": _fence,
+                        "stale": True}
             # Prefer a live locator: scroll into view + fill (handles off-screen,
             # actionability, and most input widgets reliably).
             loc, locator_error = await self._locate(el)
+            if loc is None and locator_error and \
+                    locator_error.startswith(
+                        ("stale:", "ambiguous:")):
+                return {"ok": False, "filled_index": index,
+                        "verified": False,
+                        "error": locator_error, "stale": True}
             if loc is not None:
                 fill_attempted = False
                 try:
@@ -2095,11 +3179,7 @@ class BrowserController:
                                     f"{type(landed).__name__}, "
                                     "not str")
                             landed = landed or ""
-                            met = (
-                                landed.strip() == value.strip()
-                                or (len(value.strip()) >= 4
-                                    and value.strip()[:20] in landed)) \
-                                if value.strip() else landed == ""
+                            met = _fill_verified(landed, value)
                             return met, landed
 
                         outcome = await async_poll_until(
@@ -2116,6 +3196,12 @@ class BrowserController:
                         result["verify_error"] = _typed(exc)
                     return result
             # Fallback: scroll element into view, click at corrected viewport y, type.
+            if el.get("occluded") is True:
+                return {"ok": False, "filled_index": index,
+                        "verified": False, "occluded": True,
+                        "error": "element occluded (sticky "
+                                 "header/overlay); coordinate "
+                                 "click refused"}
             el_y = _coord(el.get("y"))
             el_x = _coord(el.get("x"))
             if el_y is None or el_x is None or el_x < 0:
@@ -2140,7 +3226,9 @@ class BrowserController:
                         "verified": False,
                         "error": "scroll position unknown"}
             vy = el_y - scroll_y
-            if vy < 0 or vy > 20000:
+            _vp = _viewport_wh(self._page)
+            if vy < 0 or vy > 20000 or (
+                    _vp and (el_x >= _vp[0] or vy >= _vp[1])):
                 return {"ok": False, "filled_index": index,
                         "verified": False,
                         "error": "element viewport position unknown"}
@@ -2180,11 +3268,7 @@ class BrowserController:
                         f"landed value is "
                         f"{type(landed).__name__}, not str")
                 landed = landed or ""
-                met = (
-                    landed.strip() == value.strip()
-                    or (len(value.strip()) >= 4
-                        and value.strip()[:20] in landed)) \
-                    if value.strip() else landed.strip() == ""
+                met = _fill_verified(landed, value)
                 return met, landed
 
             try:
@@ -2220,6 +3304,14 @@ class BrowserController:
             self._error = "key missing or too long"
             return {"ok": False, "error": self._error}
         async def _press():
+            try:
+                _cur = self._page.url
+            except Exception:
+                _cur = ""
+            _fence = self._fence_error(_cur)
+            if _fence:
+                return {"ok": False, "key": key, "stale": True,
+                        "error": _fence}
             await self._page.keyboard.press(key)
             # Allow a possible navigation/results load to settle.
             settled = True
@@ -2249,7 +3341,8 @@ class BrowserController:
                 if not isinstance(url, str):
                     raise TypeError(
                         f"url is {type(url).__name__}, not str")
-                result["url"] = url[:4096]
+                result["url"] = _redact_url(url)[:4096]
+                self._note_expected(url)
                 if len(url) > 4096:
                     result["url_error"] = "url truncated"
                     result["partial"] = True
@@ -2374,8 +3467,21 @@ class BrowserController:
                 url_error = None
             except Exception as exc:
                 before, url_error = "", _typed(exc)
+            _fence = self._fence_error(before)
+            if _fence:
+                return {"ok": False, "x": x, "y": y,
+                        "stale": True, "error": _fence}
+            _vp = _viewport_wh(self._page)
+            if _vp and (x >= _vp[0] or y >= _vp[1]):
+                # Outside the measured viewport the click
+                # cannot land on the intended element
+                # (zoom/DPI mismatch, crazy107).
+                return {"ok": False, "x": x, "y": y,
+                        "error": "click coordinates outside "
+                                 f"viewport {_vp[0]}x{_vp[1]}; "
+                                 "not clicking"}
             await self._page.mouse.click(x, y)
-            result = {"ok": True, "x": x, "y": y, "url_before": before}
+            result = {"ok": True, "x": x, "y": y, "url_before": _redact_url(before)}
             if url_error:
                 result["url_error"] = url_error
                 result["partial"] = True
@@ -2386,7 +3492,8 @@ class BrowserController:
                 if not isinstance(after, str):
                     raise TypeError(
                         f"url is {type(after).__name__}, not str")
-                result["url_after"] = after
+                result["url_after"] = _redact_url(after)
+                self._note_expected(after)
             except Exception as exc:
                 result["url_after"] = ""
                 result["url_error"] = _typed(exc)
@@ -2410,6 +3517,16 @@ class BrowserController:
             self._error = "search query missing or too long"
             return {"query": "", "text": "", "links": [],
                     "ok": False, "error": self._error}
+        # Query fence (crazy107): a secret-bearing query must
+        # never leave in a search URL, however it was routed
+        # here.  The planner refuses these too; the lane that
+        # actually sends enforces it last.
+        from friday.secrets_text import contains_secret
+        if contains_secret(query) or _pii_query(query):
+            self._error = ("search query refused: it carries "
+                           "a secret/PII value")
+            return {"query": "", "text": "", "links": [],
+                    "ok": False, "error": self._error}
         import os as _os
         engine = _os.environ.get(
             "FRIDAY_SEARCH_ENGINE", "duckduckgo").strip().lower()
@@ -2425,7 +3542,22 @@ class BrowserController:
             search_url = f"https://duckduckgo.com/html/?q={q}"
 
         async def _search():
+            reopened, reopen_error = \
+                await self._ensure_live_page()
+            if reopen_error:
+                return {"query": query, "text": "", "links": [],
+                        "ok": False, "engine": engine,
+                        "error": reopen_error}
             await self._page.goto(search_url, wait_until="domcontentloaded", timeout=30000)
+            try:
+                self._note_expected(self._page.url)
+            except Exception as exc:
+                # Expected-URL tracking lost: later fence
+                # checks judge against the stale expectation,
+                # so the loss must be visible, not silent.
+                logger.warning(
+                    "search expected-url note failed: %s",
+                    _typed(exc))
             # DOM-stability settle, old 1500ms as deadline.
             # Landed on the search page; reads below may still
             # work, but a settle timeout makes them partial.
@@ -2452,17 +3584,28 @@ class BrowserController:
                 )
                 if not isinstance(links, list):
                     raise TypeError(f"search links is {type(links).__name__}")
-                kept = [{"text": entry["text"][:200],
-                         "href": entry["href"][:4096]}
-                        for entry in links[:100]
-                        if isinstance(entry, dict)
-                        and isinstance(entry.get("text"), str)
-                        and isinstance(entry.get("href"), str)]
+                kept = []
+                for entry in links[:100]:
+                    if not (isinstance(entry, dict)
+                            and isinstance(
+                                entry.get("text"), str)
+                            and isinstance(
+                                entry.get("href"), str)):
+                        continue
+                    _link = {
+                        "text": entry["text"][:200],
+                        "href": _redact_url(
+                            entry["href"])[:4096]}
+                    if _sponsored_text(entry["text"]):
+                        _link["sponsored"] = True
+                    kept.append(_link)
                 if len(kept) != len(links):
                     links_error = (
                         f"dropped {len(links) - len(kept)} "
                         "malformed search link(s)")
-                    links = kept
+                # Redacted/sponsored-marked shape always
+                # (crazy132), not only when a link dropped.
+                links = kept
             except Exception as exc:
                 links, links_error = [], _typed(exc)
             if text_error and links_error and not links:
@@ -2486,6 +3629,14 @@ class BrowserController:
                       "partial": bool(text_error or links_error
                                       or settle.error or truncated)}
             result.update(settle.fields())
+            # CAPTCHA/verification wall (crazy107): blocked
+            # search text is not results; human lane exactly
+            # once, never a retry/bypass loop.
+            if _wall_kind("", "", text) == "captcha":
+                result["partial"] = True
+                result["human_required"] = True
+                result["captcha"] = True
+                result["wall"] = "captcha"
             if text_error:
                 result["text_error"] = text_error
             if links_error:
@@ -2506,7 +3657,7 @@ class BrowserController:
                 raise TypeError("url is blank, not a current url")
             if len(url) > 4096:
                 self._error = "partial: current_url truncated"
-            return url[:4096]
+            return _redact_url(url)[:4096]
         except Exception as exc:
             self._error = f"current_url unknown: {_typed(exc)}"
             logger.warning("%s", self._error)
@@ -2534,13 +3685,29 @@ class BrowserController:
             out = []
             for i, pg in enumerate(list(raw_pages)[:100]):
                 entry = {"index": i, "url": "", "title": "",
-                         "active": pg is self._page}
+                         "active": pg is self._page,
+                         "closed": self._page_closed(pg),
+                         "internal": False,
+                         # Own-tab identity is ours to state;
+                         # pinned/muted/audible are not exposed
+                         # by the CDP page: unknown (None),
+                         # never a fabricated False (crazy107).
+                         "own_tab": pg is self._page and
+                         getattr(self, "_own_tab", False) is True,
+                         "pinned": None, "muted": None,
+                         "audible": None, "incognito": None}
                 try:
                     url = pg.url
                     if not isinstance(url, str):
                         raise TypeError(
                             f"url is {type(url).__name__}, not str")
-                    entry["url"] = url[:4096]
+                    entry["url"] = _redact_url(url)[:4096]
+                    entry["internal"] = url.strip().lower(
+                        ).startswith((
+                            "chrome://", "chrome-extension://",
+                            "devtools://",
+                            "chrome-untrusted://",
+                            "view-source:"))
                     if len(url) > 4096:
                         entry["url_error"] = "url truncated"
                 except Exception as exc:
@@ -2582,17 +3749,50 @@ class BrowserController:
                     or index < 0 or index >= len(pages):
                 return {"ok": False, "error": f"tab {_index_label(index)} out of range (have {len(pages)})"}
             pg = pages[index]
+            if self._page_closed(pg):
+                # Switching to a dead tab would strand every
+                # later op; keep the current working tab.
+                return {"ok": False, "index": index,
+                        "error": f"tab {index} is closed; "
+                                 "working tab unchanged"}
+            _same_tab = pg is self._page
+            self._previous_page = self._page
             self._page = pg
+            self._page_crashed = False
+            self._expected_url = ""
+            if not _same_tab:
+                # Explicit switch = explicit adoption of
+                # that tab.  Switching to the tab already
+                # ours changes no identity (crazy107).
+                self._adopted_existing_tab = True
+                self._own_tab = False
+            self._latest_observation_id = ""
             dialog_ok = self._attach_dialog_handler(pg)
             result = {"ok": True, "index": index, "url": "",
                       "switched": True, "brought_to_front": True,
+                      "own_tab": getattr(
+                          self, "_own_tab", False) is True,
                       "dialog_handler": dialog_ok}
             try:
                 url = pg.url
                 if not isinstance(url, str):
                     raise TypeError(
                         f"url is {type(url).__name__}, not str")
-                result["url"] = url[:4096]
+                result["url"] = _redact_url(url)[:4096]
+                self._note_expected(url)
+                result["internal"] = url.strip().lower(
+                    ).startswith((
+                        "chrome://", "chrome-extension://",
+                        "devtools://", "chrome-untrusted://",
+                        "view-source:"))
+                if result["internal"]:
+                    # An extension popup / internal page is
+                    # not the web page its title may mimic:
+                    # switched, but partial identity.
+                    result["partial"] = True
+                    result["perception_error"] = (
+                        "switched to an internal/extension "
+                        "page, not a web page")
                 if len(url) > 4096:
                     result["url_error"] = "url truncated"
                     result["partial"] = True

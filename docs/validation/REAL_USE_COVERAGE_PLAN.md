@@ -1,5 +1,14 @@
 # Real-Use Coverage Plan (M18-audit Medium)
 
+> **Historical / superseded — do not follow as current instructions.**
+> Dated snapshot from before the singular-JARVIS consolidation
+> (2026-12-20); it may describe the retired kernel, JSON memory
+> tiers, FRIDAY branding, Groq, Chromium or File Explorer paths
+> that are not current. Current truth: `README.md`,
+> `docs/QUICKSTART.md`, `docs/spec-compliance.md`,
+> `docs/legacy-quarantine.md`. Kept for history; not rewritten.
+
+
 **Purpose.** The automated suite runs entirely under `FRIDAY_DRY_RUN=1` (see
 `tests/conftest.py`), so the product's *live* action paths — real browser control,
 desktop control, input (keyboard/mouse), and message/email send — are never exercised

@@ -204,8 +204,26 @@ def _search_compat(ctx, request) -> list:
                    "semantic, procedural or null")
     results = []
     _seen_content = set()
-    if request.tier in (None, "episodic"):
-        for ep in _bounded_items(ctx.memory.episodic.recall(
+    # Compat memory without the tier surface (the JSON tier
+    # stores are retired; SingularMemory tier views are the
+    # surface) is unavailable, not a crash or a fake empty.
+    _episodic = getattr(ctx.memory, "episodic", None)
+    _semantic = getattr(ctx.memory, "semantic", None)
+    _procedural = getattr(ctx.memory, "procedural", None)
+    _lanes = {
+        "episodic": callable(getattr(_episodic, "recall", None)),
+        "semantic": callable(getattr(_semantic, "search", None)),
+        "procedural": callable(getattr(
+            getattr(_procedural, "_store", None),
+            "retrieve", None)),
+    }
+    _wanted = [request.tier] if request.tier else list(_lanes)
+    if not any(_lanes[tier] for tier in _wanted):
+        raise HTTPException(
+            status_code=503,
+            detail="memory tiers not wired on this memory")
+    if request.tier in (None, "episodic") and _lanes["episodic"]:
+        for ep in _bounded_items(_episodic.recall(
                 request.query, top_k=request.top_k)):
             results.append(_entry(
                 f"User: {clean_str(getattr(ep, 'user_text', None), limit=2000)}\n"
@@ -216,8 +234,8 @@ def _search_compat(ctx, request) -> list:
                     getattr(ep, "action_type", None), limit=100),
                  "success": strict_bool(
                      getattr(ep, "action_success", None))}))
-    if request.tier in (None, "semantic"):
-        for fact in _bounded_items(ctx.memory.semantic.search(
+    if request.tier in (None, "semantic") and _lanes["semantic"]:
+        for fact in _bounded_items(_semantic.search(
                 request.query, top_k=request.top_k)):
             results.append(_entry(
                 getattr(fact, "content", ""), "semantic",
@@ -226,9 +244,10 @@ def _search_compat(ctx, request) -> list:
                 {"confidence": finite_float(
                     getattr(fact, "confidence", None),
                     lo=0.0, hi=1.0)}))
-    if request.tier in (None, "procedural"):
+    if request.tier in (None, "procedural") \
+            and _lanes["procedural"]:
         for entry in _bounded_items(
-                ctx.memory.procedural._store.retrieve(
+                _procedural._store.retrieve(
                     request.query, top_k=request.top_k)):
             tags = getattr(entry, "tags", [])
             results.append(_entry(
@@ -294,8 +313,15 @@ def build_router(ctx, auth) -> APIRouter:
             episodes = await run_in_threadpool(_recent)
         elif ctx.memory:
             def _recent_compat():
-                episodes = ctx.memory.episodic.recent(
-                    limit=limit) or []
+                _recent = getattr(
+                    getattr(ctx.memory, "episodic", None),
+                    "recent", None)
+                if not callable(_recent):
+                    raise HTTPException(
+                        status_code=503,
+                        detail="memory tiers not wired on "
+                               "this memory")
+                episodes = _recent(limit=limit) or []
                 return [
                     MemoryEpisodeSchema(
                         user=_redact_text(

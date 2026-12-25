@@ -1,5 +1,14 @@
 # Real-Machine Capability Scorecard — first run on a working model layer
 
+> **Historical / superseded — do not follow as current instructions.**
+> Dated snapshot from before the singular-JARVIS consolidation
+> (2026-12-20); it may describe the retired kernel, JSON memory
+> tiers, FRIDAY branding, Groq, Chromium or File Explorer paths
+> that are not current. Current truth: `README.md`,
+> `docs/QUICKSTART.md`, `docs/spec-compliance.md`,
+> `docs/legacy-quarantine.md`. Kept for history; not rewritten.
+
+
 `python -m scripts.kernel_validation.run_capability_benchmarks --no-cdp --browser`
 (live NVIDIA models, live browser controller, CDP disabled, `--record` NOT passed).
 

@@ -27,6 +27,8 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 from friday.exc_note import exc_note
+from friday.verdict import pixel_coord as _coord
+from friday.verdict import clamp_int as _clamp_int
 
 logger = logging.getLogger(__name__)
 
@@ -34,25 +36,6 @@ logger = logging.getLogger(__name__)
 def _typed(exc: BaseException) -> str:
     """Type-qualified error; str(exc) alone erases empty-message failures."""
     return exc_note(exc)
-
-
-def _coord(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    import math
-    if abs(value) > 100_000 or (isinstance(value, float)
-            and not math.isfinite(value)):
-        return None
-    return int(value)
-
-
-def _clamp_int(value, default, lo, hi):
-    if isinstance(value, bool):
-        return default
-    try:
-        return max(lo, min(int(value), hi))
-    except (TypeError, ValueError, OverflowError):
-        return default
 
 
 def _typeable(text, limit):
@@ -151,7 +134,7 @@ class DesktopBrowserController:
     pixels) for the foreground window; interaction is keyboard/mouse via pyautogui.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, adopt_existing_tab: bool = False) -> None:
         self._started = False
         self._last_url = ""
         # The window that was in the foreground when we started — i.e. the target
@@ -175,6 +158,13 @@ class DesktopBrowserController:
         # unverified window is recorded but flagged unverified.
         self._url_known = False
         self._url_verified = False
+        # Own-tab default: first navigation opens JARVIS's own
+        # tab (Ctrl+T); the user's focused tab is overwritten
+        # only on explicit adopt_existing_tab=True.
+        self._adopt_existing_tab = adopt_existing_tab is True
+        self._own_tab_open = False
+        self._latest_observation_id = ""
+        self._observation_counter = 0
 
     @property
     def last_error(self) -> Optional[str]:
@@ -281,6 +271,8 @@ class DesktopBrowserController:
         self._read_unknown = False
         self._url_known = False
         self._url_verified = False
+        self._own_tab_open = False
+        self._latest_observation_id = ""
         self._last_error = None
         return {"ok": True, "error": None}
 
@@ -506,6 +498,11 @@ class DesktopBrowserController:
                         or "desktop control unavailable"}
             if not self._ensure_foreground():
                 return self._foreground_refusal({"url": ""})
+            if not self._own_tab_open and \
+                    not self._adopt_existing_tab:
+                pyautogui.hotkey("ctrl", "t")  # own tab first
+                time.sleep(0.4)
+                self._own_tab_open = True
             pyautogui.hotkey("ctrl", "l")   # focus address bar (universal)
             time.sleep(0.2)  # focus pacing: no observable condition
             pyautogui.typewrite(url, interval=0.01)
@@ -562,6 +559,7 @@ class DesktopBrowserController:
                 return self._foreground_refusal(
                     {"query": query, "text": "", "links": []})
             pyautogui.hotkey("ctrl", "t")    # new tab (universal)
+            self._own_tab_open = True
             time.sleep(0.4)  # new-tab focus pacing, no condition
             pyautogui.typewrite(query, interval=0.01)
             pyautogui.press("enter")
@@ -1005,7 +1003,14 @@ class DesktopBrowserController:
                 self._note_partial(
                     "window title unknown: "
                     f"{type(title_raw).__name__}, not str")
-        result = {"url": self._last_url if self._url_known else "",
+        self._observation_counter += 1
+        _obs_id = f"obs-{self._observation_counter}"
+        self._latest_observation_id = _obs_id
+        for _el in elements:
+            _el["observation_id"] = _obs_id
+            _el["page_url"] = self._last_url if self._url_known else ""
+        result = {"observation_id": _obs_id,
+                  "url": self._last_url if self._url_known else "",
                   "title": title, "elements": elements,
                   "ok": True, "mode": "desktop",
                   "foreground_verified": self._foreground_verified,
@@ -1026,6 +1031,13 @@ class DesktopBrowserController:
             result["perception_error"] = self._last_error
         return result
 
+    def _stale_identity(self, el):
+        obs = el.get("observation_id") if isinstance(el, dict) else None
+        if obs is not None and obs != self._latest_observation_id:
+            return ("stale element identity: observation "
+                    "superseded; re-observe before acting")
+        return None
+
     def click_index(self, index: int, elements: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Click the element at `index` by its screen coordinates."""
         self._begin()
@@ -1033,6 +1045,11 @@ class DesktopBrowserController:
         if not el:
             self._last_error = f"no element index {_index_label(index)}"
             return {"ok": False, "error": self._last_error}
+        _stale = self._stale_identity(el)
+        if _stale:
+            self._last_error = _stale
+            return {"ok": False, "error": _stale, "stale": True,
+                    "clicked_index": index}
         try:
             import pyautogui
             if not self._ensure_foreground():
@@ -1080,6 +1097,11 @@ class DesktopBrowserController:
         if "editable" in el and el.get("editable") is not True:
             self._last_error = "element not editable; not filling"
             return {"ok": False, "error": self._last_error}
+        _stale = self._stale_identity(el)
+        if _stale:
+            self._last_error = _stale
+            return {"ok": False, "error": _stale, "stale": True,
+                    "filled_index": index}
         try:
             if not _typeable(value, 100_000):
                 raise TypeError(

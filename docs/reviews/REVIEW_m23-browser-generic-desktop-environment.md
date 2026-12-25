@@ -1,5 +1,14 @@
 # After-Milestone Review — M23 Browser as a Generic Desktop Environment
 
+> **Historical / superseded — do not follow as current instructions.**
+> Dated snapshot from before the singular-JARVIS consolidation
+> (2026-12-20); it may describe the retired kernel, JSON memory
+> tiers, FRIDAY branding, Groq, Chromium or File Explorer paths
+> that are not current. Current truth: `README.md`,
+> `docs/QUICKSTART.md`, `docs/spec-compliance.md`,
+> `docs/legacy-quarantine.md`. Kept for history; not rewritten.
+
+
 > Governance gate. M23 inverts the browser execution model: the general desktop-cognition
 > pipeline becomes the PRIMARY, canonical browser execution path; CDP/Playwright is demoted to
 > an optional optimization plugin. The milestone succeeds if FRIDAY can operate a real browser

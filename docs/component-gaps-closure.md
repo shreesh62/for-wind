@@ -65,10 +65,10 @@ actions); see commit message. No PC claim upgraded.
 | 4 | Conversation | PASS-VM | Unchanged: live answer quality 39/53 keyword, no human-graded set |
 | 5 | Spoken-form | PARTIAL | Unchanged, voice last: ear test + Hinglish romanizer grading PC |
 | 6 | Router/keys | PASS-VM live seeds | Diagnosis distinguishes key states; PC key-green is owner re-paste + Test; Gemini/Cloudflare/SambaNova seeds not live-verified; OpenRouter deny-404 upstream |
-| 7 | Memory | PARTIAL | Unchanged: real embedder injection (make_memory_embedder exists, local-only), observer stub, live reading PC sign-in |
+| 7 | Memory | PARTIAL | Unchanged: real embedder injection (make_memory_embedder exists, local-only), observer live preview wired VM (open_changed honest-off), live reading PC sign-in |
 | 8 | Scheduler/daemon | PASS-VM | Unchanged: autostart PC, proactive timing unevaluated |
 | 9 | Cloud queue | PARTIAL/BLOCKED-OWNER | Unchanged: Worker deploy needs owner Cloudflare account, laptop-off proof |
-| 10 | Agents/planner | PARTIAL | Unknown-UI hook + vision fallback wired; replan exists in operator, agent resume/parallel research still not in production path; full T01-T20 unrun PC |
+| 10 | Agents/planner | PARTIAL | Unknown-UI hook + vision fallback wired; replan exists in operator, agent resume identity-bound + parallel research in gather (observer41); full T01-T20 unrun PC |
 | 11 | Screen perception | PARTIAL/BLOCKED-PC | OCR/vision wiring + bounds diff + truncation done VM; real screen/OCR/UIA + MSS/pytesseract absent VM, PC-verify |
 | 12 | Research | PARTIAL | Unknown-UI escalation now integrated; live quality/citation grading, DDG fragility remain |
 | 13 | Windows UIA/COM | BLOCKED-PC part-proven | Cap/prioritisation done; real UIA/SendInput/Task View/toast/keychain/WebView2 PC-verify, real_backends coverage |
@@ -96,7 +96,7 @@ actions); see commit message. No PC claim upgraded.
 
 ## PC-only / human-only remainder
 
-Owner (Shreesh): re-paste model key in Settings + Test if
+Owner: re-paste model key in Settings + Test if
 key_saved_not_green; Chrome CDP Allow at
 chrome://inspect/#remote-debugging; licence/GPL bundle decision;
 rotate REMOTE_API_KEY + Porcupine key; Tauri signing/updater keys

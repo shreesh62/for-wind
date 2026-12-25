@@ -1,5 +1,14 @@
 # Architecture v2.1 — Traceability Matrix
 
+> **Historical / superseded — do not follow as current instructions.**
+> Dated snapshot from before the singular-JARVIS consolidation
+> (2026-12-20); it may describe the retired kernel, JSON memory
+> tiers, FRIDAY branding, Groq, Chromium or File Explorer paths
+> that are not current. Current truth: `README.md`,
+> `docs/QUICKSTART.md`, `docs/spec-compliance.md`,
+> `docs/legacy-quarantine.md`. Kept for history; not rewritten.
+
+
 Maps each v2.1 concept → FAS chapter(s) → current code state → owning milestone. Code state:
 **Built** (implemented + tested on the kernel substrate), **Partial** (pieces exist, not fully
 normative/wired), **Absent** (not yet built). No implementation occurs in M13; "owning milestone" is

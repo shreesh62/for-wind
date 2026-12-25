@@ -124,6 +124,10 @@ def _clean_by_type(value):
             key = redact(k)[:64] or "unknown"
         except Exception:  # noqa: BLE001
             key = "[withheld]"
+        # Keys land in markdown tables: no control chars or pipes.
+        key = "".join(
+            ch if ch.isprintable() and ch != "|" else " "
+            for ch in key).strip() or "unknown"
         out[key] = out.get(key, 0) + (_count(v) or 0)
     return out
 
@@ -133,6 +137,14 @@ def _ratio(num, den):
     if n is None or d is None or d <= 0 or n > d:
         return 0.0
     return n / d
+
+def _exact_clean(exact, total):
+    """Exact-match count for display: a corrupt over-total
+    numerator is unmeasured (0), matching _ratio's rate --
+    never clamped to a perfect total in one field while the
+    rate says 0 in another."""
+    n, d = _count(exact), _count(total)
+    return n if n is not None and d is not None and n <= d else 0
 
 # ----------------------------------------------------------------------- metrics
 
@@ -160,7 +172,7 @@ class ReflectionMetrics:
         """Expected-proposal precision in [0, 1].
 
         With no scenarios there is nothing to score (0.0). With scenarios but no
-        emitted proposals there are no false positives, so precision is perfect.
+        emitted proposals there are no false positives; precision is unmeasured (0.0), never perfect.
         """
         # No emitted labels = unmeasured, never perfect.
         if _count(self.total_scenarios) in (None, 0):
@@ -175,7 +187,7 @@ class ReflectionMetrics:
         """Expected-proposal recall in [0, 1].
 
         With no scenarios there is nothing to score (0.0). With scenarios but no
-        expected proposals there are no false negatives, so recall is perfect.
+        expected proposals there are no false negatives; recall is unmeasured (0.0), never perfect.
         """
         if _count(self.total_scenarios) in (None, 0):
             return 0.0
@@ -186,7 +198,11 @@ class ReflectionMetrics:
 
     @property
     def exact_match_rate(self) -> float:
-        """Fraction of scenarios whose emitted set matched expectations, in [0,1]."""
+        """Fraction of scenarios whose emitted set matched expectations, in [0,1].
+
+        A corrupt numerator above the total is unmeasured
+        (0.0 via _ratio), never clamped to a perfect 1.0.
+        """
         return _ratio(self.exact_match, self.total_scenarios)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -195,7 +211,7 @@ class ReflectionMetrics:
             "true_positives": _count(self.true_positives) or 0,
             "false_positives": _count(self.false_positives) or 0,
             "false_negatives": _count(self.false_negatives) or 0,
-            "exact_match": min(_count(self.exact_match) or 0, _count(self.total_scenarios) or 0),
+            "exact_match": _exact_clean(self.exact_match, self.total_scenarios),
             "precision": round(self.precision, 4),
             "recall": round(self.recall, 4),
             "exact_match_rate": round(self.exact_match_rate, 4),
@@ -212,7 +228,7 @@ class ReflectionMetrics:
             f"- Recall: {self.recall:.4f} "
             f"(TP {_count(self.true_positives) or 0} / FN {_count(self.false_negatives) or 0})",
             (
-                f"- Exact-match scenarios: {min(_count(self.exact_match) or 0, _count(self.total_scenarios) or 0)}/{_count(self.total_scenarios) or 0} "
+                f"- Exact-match scenarios: {_exact_clean(self.exact_match, self.total_scenarios)}/{_count(self.total_scenarios) or 0} "
                 f"({self.exact_match_rate:.4f})"
             ),
             "",
@@ -328,8 +344,43 @@ class ReflectionBenchmark:
         arch_error_threshold: float = _BENCH_ARCH_ERROR_THRESHOLD,
         arch_min_capabilities: int = _BENCH_ARCH_MIN_CAPABILITIES,
     ) -> None:
+        if scenarios is not None and (
+                not isinstance(scenarios, (list, tuple))
+                or len(scenarios) > 10000
+                or any(not isinstance(sc, ReflectionScenario)
+                       or not isinstance(sc.scenario_id, str)
+                       or not isinstance(sc.samples, (list, tuple))
+                       or len(sc.samples) > 100000
+                       or any(not isinstance(s, ReflectionSample)
+                              for s in sc.samples)
+                       or not isinstance(
+                           sc.expected_proposals,
+                           (set, frozenset))
+                       or not set(sc.expected_proposals)
+                       <= set(PROPOSAL_TYPES)
+                       for sc in scenarios)):
+            # Corrupt scenario shape is a typed refusal, not an
+            # AttributeError mid-run or a fabricated metric.
+            raise ValueError("scenarios must be ReflectionScenario items")
+        for _name, _val, _lo, _hi in (
+                ("window", window, 1, 100000),
+                ("min_samples", min_samples, 1, 100000),
+                ("arch_min_capabilities", arch_min_capabilities, 1, 1000)):
+            if isinstance(_val, bool) or not isinstance(_val, int) \
+                    or not _lo <= _val <= _hi:
+                raise ValueError(f"{_name} out of range")
+        for _name, _val in (
+                ("longterm_error_threshold", longterm_error_threshold),
+                ("skill_verified_threshold", skill_verified_threshold),
+                ("skill_error_threshold", skill_error_threshold),
+                ("arch_error_threshold", arch_error_threshold)):
+            if isinstance(_val, bool) \
+                    or not isinstance(_val, (int, float)) \
+                    or _val != _val or not 0.0 <= float(_val) <= 1.0:
+                raise ValueError(f"{_name} out of range")
         self._scenarios = (
-            scenarios if scenarios is not None else default_reflection_scenarios()
+            tuple(scenarios) if scenarios is not None
+            else default_reflection_scenarios()
         )
         self._window = window
         self._min_samples = min_samples

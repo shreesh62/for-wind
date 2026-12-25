@@ -10,13 +10,20 @@ global cwd-relative FridayMemory, no env-key kernel operator,
 and no legacy Playwright/automation resurrection path in
 production wiring.
 
-## Module matrix (after stream B other-quarantine, 2026-12-20)
+## Module matrix (stream B 2026-12-20; counts re-derived 2026-12-25)
 
 Entrypoints: main.py, start_jarvis.py, python -m friday.api.server,
 python -m jarvis.api.server, python -m friday.daemon.
-288 production modules (friday/ + jarvis/) **as of 2026-12-20**:
-276 reachable from production entrypoints, 12
-explicit-CLI/packaging-only, **zero quarantined-unreachable**.
+314 production modules (friday/ + jarvis/) **as of 2026-12-25
+(hygiene93 re-derivation; the memtiers retirement had taken
+the 309 count to 307, then verdict/live_info/
+forms/window_state/live_lookup/send_lane/protected_roots lanes landed)**:
+300 reachable from production entrypoints, 14
+explicit-CLI/packaging-only (benchmarks, shell validation,
+overlay/motor evidence harnesses), **zero
+quarantined-unreachable**. (The 2026-12-20 matrix was
+288 / 276 / 12; the 2026-12-23 audit counted 326 before
+29 dead modules were retired.)
 Counts grow as modules are added; the guard test below is the
 live source, not this number. Guard:
 tests/friday/test_nonvoice_wiring_guard.py fails on any new dead

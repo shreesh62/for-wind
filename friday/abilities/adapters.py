@@ -45,6 +45,19 @@ def _redact(value):
         return "[withheld]"
 
 
+def _redact_text(value):
+    """Full-length secret redaction for captured screen/image
+    text: OCR/vision output is a secret-capture lane (a password
+    or OTP on screen must not ride into logs/model/memory)."""
+    if not isinstance(value, str):
+        return ""
+    try:
+        from friday.secrets_text import redact
+        return redact(value)
+    except Exception:
+        return "[withheld]"
+
+
 def _bounded_text(value, limit=_MAX_TEXT):
     """(text, truncated) for adapter output, type-safe."""
     if not isinstance(value, str):
@@ -514,8 +527,9 @@ class OcrAdapter:
             warning = ("OCR returned no text; the image may be "
                        "blank or unreadable (unknown, not "
                        "verified empty)")
-        return {"engine": "rapidocr", "text": text,
-                "lines": txts, "ok": not warning and not _cut,
+        return {"engine": "rapidocr", "text": _redact_text(text),
+                "lines": [_redact_text(t) for t in txts],
+                "ok": not warning and not _cut,
                 "truncated": _cut,
                 "warning": warning,
                 "confidence": (sum(clean_scores) / len(clean_scores)
@@ -560,7 +574,7 @@ class ImageUnderstandingAdapter:
                                     out.get("engine"))[:100]
                                 if isinstance(out.get("engine"), str)
                                 else "vision",
-                                "text": bounded,
+                                "text": _redact_text(bounded),
                                 "truncated": truncated,
                                 "detail": _redact(
                                     out.get("detail"))[:1000]}
@@ -600,9 +614,10 @@ class ImageUnderstandingAdapter:
         ocr_text, ocr_cut = _bounded_text(result.get("text"))
         return {"ok": result.get("ok") is True and not ocr_cut
                 and not vision_truncated,
-                "engine": "rapidocr", "text": ocr_text,
+                "engine": "rapidocr",
+                "text": _redact_text(ocr_text),
                 "truncated": ocr_cut or vision_truncated,
-                "lines": [ln[:10000] for ln in
+                "lines": [_redact_text(ln[:10000]) for ln in
                           result.get("lines", [])[:1000]
                           if isinstance(ln, str)]
                 if isinstance(result.get("lines"), list) else [],
@@ -733,10 +748,38 @@ class DataAdapter:
             cols = [str(d[0])[:200] for d in conn.execute(
                 "SELECT * FROM data LIMIT 0").description
                 ][:_MAX_COLS]
+            # Same known-answer contract as the builtin lane:
+            # numeric aggregates for every numeric column, so
+            # callers never lose the figures just because the
+            # faster engine happened to be installed.
+            numeric: Dict[str, dict] = {}
+            _numeric_types = (
+                "TINYINT", "SMALLINT", "INTEGER", "BIGINT",
+                "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER",
+                "UBIGINT", "FLOAT", "DOUBLE", "DECIMAL")
+            for _name, _type, *_rest in conn.execute(
+                    "DESCRIBE data").fetchall()[:_MAX_COLS]:
+                if not str(_type).upper().startswith(
+                        _numeric_types):
+                    continue
+                _quoted = '"' + str(_name).replace(
+                    '"', '""') + '"'
+                _agg = conn.execute(
+                    f"SELECT sum({_quoted}), min({_quoted}), "
+                    f"max({_quoted}), avg({_quoted}) "
+                    "FROM data").fetchone()
+                if _agg is None or _agg[0] is None:
+                    continue
+                _vals = [float(v) for v in _agg]
+                if all(math.isfinite(v) for v in _vals):
+                    numeric[str(_name)[:200]] = {
+                        "sum": _vals[0], "min": _vals[1],
+                        "max": _vals[2], "mean": _vals[3]}
             return {"engine": "duckdb",
                     "rows": int(rows) if isinstance(
                         rows, int) else 0,
                     "columns": cols,
+                    "numeric": numeric,
                     "truncated": bool(
                         isinstance(rows, int)
                         and rows > _MAX_ROWS)}

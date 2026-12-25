@@ -1,5 +1,14 @@
 # Cognitive Kernel — Production Readiness Verdict
 
+> **Historical / superseded — do not follow as current instructions.**
+> Dated snapshot from before the singular-JARVIS consolidation
+> (2026-12-20); it may describe the retired kernel, JSON memory
+> tiers, FRIDAY branding, Groq, Chromium or File Explorer paths
+> that are not current. Current truth: `README.md`,
+> `docs/QUICKSTART.md`, `docs/spec-compliance.md`,
+> `docs/legacy-quarantine.md`. Kept for history; not rewritten.
+
+
 **Milestone:** M13 — Production Validation & Architecture v2.1 (Part 1)
 **Latest assessment:** real-machine fault-actuation run on a **working model layer with the
 per-capability model mix in effect** (live NVIDIA models, live browser, real process kills, real

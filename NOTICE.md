@@ -107,6 +107,7 @@ from package metadata at the locked versions on 2026-12-20.
 Permissive unless flagged:
 
 - MIT: annotated-doc, annotated-types, anyio, attrs,
+  blinker (dev), pluggy (dev),
   charset-normalizer, dlinfo, et-xmlfile, greenlet (MIT AND
   PSF-2.0), h11, iniconfig (dev), jaraco.classes,
   jaraco.context, jaraco.functools, more-itertools, mss,
@@ -234,7 +235,8 @@ copied from any of these projects:
 | Opensky (saadkamal/opensky) | MIT | Highlighting the candidate control before acting |
 | localdive (EschatiaLabs/localdive) | Apache-2.0 | Optional lightweight overlay; capture origin+scale coordinate mapping (PySide6 shell rejected as heavier than raw Win32 here) |
 | openSkydive (ThinkFlowLab/openSkydive) | Apache-2.0 | One shared protocol-fixture file across daemon/frontend/tests (`friday/overlay/fixtures.jsonl`, JARVIS's own schema) |
-| Jiwa (AryaBandhu/jiwa, v0.9.2; itself an Opensky derivative) | MIT (dual copyright: Aryabandhu/Yashu Developer + Saad Kamal/Opensky) | Glide movement (straight minimum-jerk, max 198ms, segment-contained, abort-per-frame), overlay mark vocabulary (pointer/pulse/numbered badges/padded clamped target box/labels, reduced motion), target re-identification after movement (bounded, fail-closed, approved clicks never follow), hover-disambiguate (right wala)-exact-confirm-re-verify flow; all reimplemented in friday/overlay/ (animation/render/tracking/hover). Its Electron shell, tremor/overshoot humanPath, hands-free send/purchase default, Gemini-Live-first/paid routes and analytics were not adopted |
+| Jiwa (AryaBandhu/jiwa, v0.9.2; itself an Opensky derivative) | MIT (dual copyright: Aryabandhu/Yashu Developer + Saad Kamal/Opensky) | Glide movement (straight minimum-jerk, max 198ms, segment-contained, abort-per-frame), overlay mark vocabulary (pointer/pulse/numbered badges/padded clamped target box/labels, reduced motion), target re-identification after movement (bounded, fail-closed, approved clicks never follow), hover-disambiguate (right wala)-exact-confirm-re-verify flow; all reimplemented in friday/overlay/ (animation/render; the
+tracking/hover modules were retired as dead 2026-12-23). Its Electron shell, tremor/overshoot humanPath, hands-free send/purchase default, Gemini-Live-first/paid routes and analytics were not adopted |
 
 Electron (Opensky) and Rust/Tauri overlay stacks were explicitly
 not adopted; the Windows shell is stdlib ctypes + GDI layered

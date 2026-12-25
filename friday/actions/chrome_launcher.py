@@ -77,6 +77,8 @@ def cdp_reachable(port: int, host: str = "127.0.0.1",
         return False
     if host not in ("127.0.0.1", "::1"):
         return False
+    if isinstance(timeout, bool):
+        return False
     try:
         timeout = float(timeout)
     except (TypeError, ValueError, OverflowError):
@@ -196,6 +198,19 @@ class LaunchResult:
         if self.ok and self.error:
             # Explicit failure beside ok is not a clean launch.
             self.ok = False
+        if self.ok and self.port == 0:
+            # ok with no endpoint is fabricated success: there
+            # is nothing for the caller to attach to.
+            self.ok = False
+            self.error = self.error or "no CDP endpoint"
+        if self.ok and self.launched and self.already_running:
+            self.ok = False
+            self.error = self.error or "contradictory launch state"
+        if self.ok and self.used_dedicated_profile and \
+                self.profile_mode != "dedicated_fallback":
+            # Dedicated profile labelled as the real one.
+            self.ok = False
+            self.error = self.error or "dedicated profile mislabelled"
 
     @property
     def is_dedicated_fallback(self) -> bool:

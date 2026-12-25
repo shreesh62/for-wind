@@ -28,8 +28,33 @@ from typing import Any, Dict, List, Optional
 
 
 def _ok(result) -> bool:
-    """Only an explicit ok:True is success ("false"/1 never)."""
-    return isinstance(result, dict) and result.get("ok") is True
+    """Only an explicit, uncontradicted ok:True is success.
+
+    Partial landed-unknown shapes (settle_error, verified
+    False, partial) stay ok; an error/status/code beside
+    ok:True is a contradiction, never clean success."""
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        return False
+    if result.get("error") not in (None, "", False):
+        return False
+    status = result.get("status")
+    if isinstance(status, str) and status.strip().lower() \
+            .replace("-", "_").replace(" ", "_") in (
+            "failed", "failure", "error", "pending", "queued",
+            "draft", "scheduled", "processing", "in_progress",
+            "blocked", "cancelled", "canceled", "unknown",
+            "not_sent", "undelivered", "incomplete"):
+        return False
+    for key in ("http_status", "status_code"):
+        code = result.get(key)
+        if code is not None and not (
+                isinstance(code, (int, float))
+                and not isinstance(code, bool)
+                and 100 <= code < 400):
+            return False
+    if result.get("failed") not in (None, False, "", "false"):
+        return False
+    return True
 
 
 def _text(value, limit: int = 500) -> str:
@@ -54,9 +79,16 @@ def _shot_usable(shot) -> bool:
     width = getattr(shot, "width", None)
     height = getattr(shot, "height", None)
     if image is not None and isinstance(width, int) \
-            and isinstance(height, int) and width > 0 and height > 0:
+            and not isinstance(width, bool) \
+            and isinstance(height, int) \
+            and not isinstance(height, bool) \
+            and width > 0 and height > 0:
         return True
-    return image is not None and getattr(image, "size", (0, 0))[0] > 0
+    size = getattr(image, "size", None)
+    return image is not None and isinstance(size, (tuple, list)) \
+        and len(size) >= 2 and all(
+            isinstance(v, int) and not isinstance(v, bool)
+            and v > 0 for v in size[:2])
 
 
 def _index(value) -> int:
@@ -162,7 +194,7 @@ class WebAgent:
             landed_unknown, last_error_of, read_text_unknown,
             result_notes, typed, url_unknown)
         from friday.verification.screenshot_evidence import (
-            is_blocked_page, capture_screenshot,
+            capture_browser_screenshot, is_blocked_page,
         )
 
         last_action_summary = "(none)"
@@ -239,7 +271,8 @@ class WebAgent:
                 if cleared is True:
                     result.history.append("captcha: cleared by human")
                     continue  # page moved past captcha, re-observe
-                shot = capture_screenshot(label="webagent_blocked")
+                shot = capture_browser_screenshot(
+                    self._browser, label="webagent_blocked")
                 if evidence is not None and getattr(shot, 'is_real', False) is True:
                     evidence.add_screenshot(shot.path, shot.size, "webagent_blocked")
                 result.stuck_reason = "verification/login wall encountered"
@@ -261,7 +294,7 @@ class WebAgent:
                             "why": "decision unknown: not a dict"}
             # Model output is untrusted input: sanitise every field
             # before it can reach a browser action or history.
-            action = _text(decision.get("action"), 50) or "stuck"
+            action = _text(decision.get("action"), 50).strip().lower() or "stuck"
             # A truncated type/navigate payload must never be
             # executed as if it were the whole instruction.
             if (isinstance(decision.get("text"), str)
@@ -288,11 +321,12 @@ class WebAgent:
             # observed: an index that is not on the page, a
             # free-form key chord, or an unknown scroll direction
             # is refused, never executed blind.
-            if action in ("click", "type") and decision["index"] not in {
-                    e.get("index") for e in elements
-                    if isinstance(e, dict)}:
+            _indices = [e.get("index") for e in elements
+                        if isinstance(e, dict)]
+            if action in ("click", "type") and \
+                    _indices.count(decision["index"]) != 1:
                 result.stuck_reason = (
-                    "decision index not in observed elements; "
+                    "decision index not uniquely in observed elements; "
                     "refusing to act on an unobserved target")
                 break
             if action == "type" and not decision["text"].strip():
@@ -343,6 +377,22 @@ class WebAgent:
                         "Enter (duplicate/send risk)")
                     break
                 if last_fill_state == "verified":
+                    # Auto-Enter in a message/comment field is
+                    # a send the model never chose: stop with
+                    # the verified text in place instead.
+                    _el = next((e for e in elements
+                                if isinstance(e, dict) and
+                                e.get("index") ==
+                                decision.get("index")), {})
+                    _field = str(_el.get("text") or "").lower()
+                    if any(w in _field or w in goal.lower()
+                           for w in ("message", "comment",
+                                     "reply", "chat", "post")):
+                        result.stuck_reason = (
+                            "typed and verified; not "
+                            "auto-submitting a message-like "
+                            "field (send risk)")
+                        break
                     # We already typed this and verified it; submit
                     # instead of retyping.
                     pr = self._browser.press("Enter")
@@ -400,7 +450,15 @@ class WebAgent:
                         r = self._browser.navigate(
                             decision.get("url", ""))
                     action_result = r
-                    if _ok(r):
+                    if _ok(r) and isinstance(r.get("url"), str) \
+                            and r.get("url") and not \
+                            _landed_url_ok(r.get("url")):
+                        landed_unknown_sig = signature
+                        last_action_summary = (
+                            "navigate landed on a refused "
+                            "private/credential URL; not "
+                            "treating as success, do not repeat")
+                    elif _ok(r):
                         notes = result_notes(r)
                         last_action_summary = (
                             f"navigated to {r.get('url') or decision.get('url','')}"
@@ -603,10 +661,12 @@ class WebAgent:
     def _record_step_evidence(self, evidence, step, url) -> None:
         if evidence is None:
             return
-        from friday.verification.screenshot_evidence import capture_screenshot
+        from friday.verification.screenshot_evidence import (
+            capture_browser_screenshot)
         if url:
             evidence.add_navigation(url)
-        shot = capture_screenshot(label=f"webagent_step{step+1}")
+        shot = capture_browser_screenshot(
+            self._browser, label=f"webagent_step{step+1}")
         if getattr(shot, 'is_real', False) is True:
             evidence.add_screenshot(shot.path, shot.size, f"webagent_step{step+1}")
 

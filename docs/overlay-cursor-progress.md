@@ -1,8 +1,8 @@
 # Virtual cursor + task progress overlay
 
-Shreesh's binding requirement: *"For the cursor and showing the
-progress of a task Jarvis is doing use front end UI of an alternative
-of Skydive like the cursor and cursor movement and all that one."*
+The owner's binding requirement, in substance: show task
+progress and cursor movement with a front-end overlay in the
+style of a Skydive alternative.
 
 This is JARVIS's original implementation of that experience. No code
 was copied from any Skydive alternative; mechanisms were studied and
@@ -61,8 +61,8 @@ reimplemented (attribution in `NOTICE.md`).
 | `harness.py` | Repeatable excessive evidence harness |
 | `fixtures.jsonl` | Shared progress-event contract fixtures |
 
-The Windows shell is deliberately the lightest option for a Ryzen
-7520U: two small content-sized GDI layered windows, no Electron, no
+The Windows shell is deliberately the lightest option for a
+low-power laptop CPU: two small content-sized GDI layered windows, no Electron, no
 second webview, message thread blocked on a queue when idle.
 Classic GDI has no per-shape alpha, so soft glow washes are skipped
 on Windows (crisp arrow/ring/pill); the PIL preview shows the full
@@ -116,14 +116,13 @@ with tests in `tests/friday/overlay/test_jiwa_mechanisms.py`:
 - **Marks**: pointer, click pulse, numbered candidate badges,
   target box padded 10 px and clamped to the display, labels,
   reduced-motion respect.
-- **Re-identification** (`tracking.py`): after movement, verify the
-  same control (window/id/role/name/selected/hit-test); follow a
-  moved control at most 3 attempts, then fail closed ("nothing was
-  clicked"). Approved clicks never follow. Duplicates fail.
-- **Hover flow** (`hover.py`): hover without clicking, disambiguate
-  with badges or Hinglish ordinals ("right wala", "dusra"), exact
-  confirm within 15 s, then re-verify pointer/window/identity.
-  User-moved pointer or window change invalidates the target.
+- **Re-identification / hover flow**: mechanisms studied from
+  Jiwa (verify the same control after movement, bounded
+  fail-closed follow; hover badges + Hinglish ordinals with
+  exact confirm). The standalone `tracking.py`/`hover.py`
+  modules were retired as dead code 2026-12-23 and are **not
+  shipped**; do not cite them as a live feature. Live
+  re-verification lives in the operator/surface paths.
 - Progress surfaces keep JARVIS's step model (done/current/next,
   concurrent tasks, elapsed, evidence, pause/resume/cancel), which
   Jiwa's single status line lacks. The Hinglish romanizer already

@@ -37,6 +37,14 @@ from friday.exc_note import exc_note
 from friday.placeholder_keys import real_key_or_empty
 
 MAX_BODY_BYTES = 1_000_000
+# The one route whose legitimate body exceeds the cap: profile
+# restore carries a base64 backup archive (field cap 45,000,000
+# chars in routes/panel.py, ~32 MiB archive). Without this the
+# restore route was unreachable for any archive over ~750 KB.
+# Exact method+path only, still a hard streamed cap, and the
+# JSON-object validation below still applies.
+_RESTORE_BODY_BYTES = 45_100_000
+_RESTORE_PATH = "/api/panel/profiles/restore"
 
 _DEFAULT_CORS = [
     "http://127.0.0.1:8801",
@@ -58,6 +66,8 @@ def validate_cors_origins(raw: str) -> list:
     with a warning, never silently widened.
     """
     origins = []
+    if not isinstance(raw, str):
+        return origins
     for entry in raw.split(","):
         origin = entry.strip()
         if not origin:
@@ -68,7 +78,7 @@ def validate_cors_origins(raw: str) -> list:
         except ValueError:
             port = -1
         scheme = parsed.scheme.lower()
-        host = (parsed.hostname or "").lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
         import ipaddress as _ip
         try:
             _addr = _ip.ip_address(host)
@@ -272,7 +282,8 @@ def create_jarvis_api(
                    for o in cors_origins}
 
     def _security_headers(response, path):
-        if not path.startswith(("/docs", "/redoc")):
+        if path not in ("/docs", "/redoc") and not \
+                path.startswith(("/docs/", "/redoc/")):
             response.headers.setdefault(
                 "Content-Security-Policy",
                 "default-src 'none'; frame-ancestors 'none'; "
@@ -341,14 +352,20 @@ def create_jarvis_api(
                      in ("cors", "no-cors")):
             return refuse("cross-site request refused", 403)
         length = request.headers.get("content-length")
+        _body_limit = (_RESTORE_BODY_BYTES
+                       if request.method == "POST"
+                       and request.url.path == _RESTORE_PATH
+                       else MAX_BODY_BYTES)
         # ASCII digits only, bounded length: int() on a
         # several-thousand-digit (or unicode-digit) header
         # raised ValueError out of the guard as a 500.
         if length and length.isascii() and length.isdigit() \
-                and (len(length) > 7
-                     or int(length) > MAX_BODY_BYTES):
+                and (len(length) > 8
+                     or int(length) > _body_limit):
             return refuse(
-                "request body too large (1 MB limit)", 413)
+                "request body too large (1 MB limit)"
+                if _body_limit == MAX_BODY_BYTES else
+                "request body too large (restore limit)", 413)
         # Stream every body with a hard cap: a chunked upload
         # without Content-Length (any method, GET included)
         # must not be buffered whole before the limit checks.
@@ -364,9 +381,11 @@ def create_jarvis_api(
         if not _no_body:
             async for chunk in request.stream():
                 total += len(chunk)
-                if total > MAX_BODY_BYTES:
+                if total > _body_limit:
                     return refuse(
-                        "request body too large (1 MB limit)",
+                        "request body too large (1 MB limit)"
+                        if _body_limit == MAX_BODY_BYTES else
+                        "request body too large (restore limit)",
                         413)
                 chunks.append(chunk)
         body = b"".join(chunks)

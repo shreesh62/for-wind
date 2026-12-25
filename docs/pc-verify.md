@@ -1,7 +1,13 @@
 # PC-only verification checklist
 
-Run on the real Windows PC. Nothing here is claimed verified from
-the Linux VM.
+Run on the real Windows PC, in a separately approved round.
+Nothing here is claimed verified from the Linux VM. Last PC
+proof (2026-12-24): strict smoke 4/4 once, full T01-T20
+3 PASS / 17 FAIL; overnight VM work since then is not
+PC-proven, and T21 has not been sent. Voice
+stays off and last: do not run the Voice section until the
+text task sequence passes (T01-T20, then the gated T21
+self-message) and the owner explicitly enables voice.
 
 ## Surface and Chrome
 - [ ] Primary/selected REAL Chrome profile is the default lane:
@@ -21,7 +27,9 @@ the Linux VM.
       and lock-screen routines produce evidence.
 
 ## Windows backends
-- [ ] pywinauto UIA tree/patterns on Notepad, Settings, Explorer.
+- [ ] pywinauto UIA tree/patterns on Notepad, Settings, and
+      the profile file manager (RustyFiles when preferred;
+      never assume Explorer).
 - [ ] pywin32 window enumeration, cloaked detection, DPI, move.
 - [ ] Clipboard round-trip with Devanagari text.
 - [ ] SendInput Unicode typing including Devanagari.

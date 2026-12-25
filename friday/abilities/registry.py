@@ -424,7 +424,14 @@ class AbilityRegistry:
         if not isinstance(ability_id, str):
             return None
         key = ability_id.strip().lower()
-        return self.abilities.get(aliases.get(key, key))
+        wanted = aliases.get(key, key)
+        # Registration refuses case-duplicates, so a
+        # case-insensitive lookup is unambiguous: an ability
+        # registered as "MyTool" must be gettable as such.
+        for stored_id, ability in self.abilities.items():
+            if stored_id.lower() == wanted:
+                return ability
+        return None
 
     def enabled(self, ability: Ability) -> bool:
         if self.profile is None:
@@ -718,6 +725,15 @@ def default_abilities() -> List[Ability]:
             golden_test="Devanagari/Roman/receipt digit accuracy",
             adapter=adapters.ocr,
             alt_modules=("rapidocr_onnxruntime",)),
+        Ability(
+            "image-understanding", "Image understanding",
+            "Vision when a caller supplies it, honest OCR "
+            "fallback, never guessed image text",
+            "own code + free models", "files", "interface",
+            pinned="built-in",
+            golden_test="image fixture + OCR fallback honesty",
+            adapter=adapters.image_understanding,
+            builtin_fallback=True),
         Ability(
             "trafilatura", "Trafilatura reader",
             "Clean article text + metadata from a page",

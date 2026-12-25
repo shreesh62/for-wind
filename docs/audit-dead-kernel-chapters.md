@@ -1,6 +1,6 @@
 # Dead-kernel retirement — decisions record (2026-12-23)
 
-Owner decision (Shreesh, 2026-12-23): fix/organise everything
+Owner decision (2026-12-23): fix/organise everything
 on the Muse PC for the final candidate. The dead inventory
 formerly listed here (29 whole modules + 45 dead public defs
 >=20 lines, re-verified round 9 at `aab29db`) is resolved:
@@ -29,7 +29,8 @@ formerly listed here (29 whole modules + 45 dead public defs
   way; listed in section 3 so the record is complete.
 - Guard: `tests/friday/test_audit_dead_holdouts.py` now keeps
   `DEAD_MODULES`/`DEAD_DEFS` **empty** via the same AST scan
-  (326-module reachability method as before), so new dead code
+  (same reachability method; 326 modules at that base,
+  308 after this retirement), so new dead code
   fails. `ENTRYPOINT_ONLY` (benchmark/daemon CLIs, motor/overlay
   harnesses, shell validator, jarvis API launcher) is unchanged:
   those are live entrypoints, not dead. The deliberate retired
@@ -97,14 +98,14 @@ below is from the round-9 inventory.
 | `friday.daemon.supervisor.ProcessSupervisor` | retire | no production caller; LoopSupervisor live (benchmark section removed) |
 | `friday.escalation.core.FakeAdapter` | retire | test double shipped in production; script keeps a local scripted adapter |
 | `friday.escalation.core.GuiDelegationAdapter` | retire | no production caller; CliDelegationAdapter/Escalator live |
-| `friday.hardening.core.backup_profile` | retire | no production caller or UI; profile store/export paths live (wire was a feature decision, owner chose retire) |
-| `friday.hardening.core.restore_profile` | retire | no production caller or UI; see backup_profile |
+| `friday.hardening.core.backup_profile` | wired (backup37) | secret-free profile backup archive + panel `GET /profiles/backup`; see docs/profile-backup.md |
+| `friday.hardening.core.restore_profile` | wired (backup37) | restore into fresh profile, collision refuse/rename + panel `POST /profiles/restore`; see docs/profile-backup.md |
 | `friday.human.surfaces.VisionFallback` | retire | no production caller; Browser/Desktop/OcrFallback surfaces live |
 | `friday.human.vision_loop.sensitive_ocr_boxes` | retire | no production caller; vision_loop redaction paths live |
 | `friday.kernel.contracts.capability.CapabilityContract` | retire | no implementers/callers; kernel contracts/runtime live |
 | `friday.mechanisms.SmartTurn` | retire | no production caller; voice/smart_turn live |
 | `friday.mechanisms.validate_skill_md` | retire | no production caller; mechanisms panel paths live |
-| `friday.memory.controller.FridayMemory` | retire | only comments/docstrings; build_retrieval_router + memory tiers live |
+| `friday.memory.controller.FridayMemory` | retire | only comments/docstrings; build_retrieval_router live; memory tiers (episodic/semantic/procedural/working JSON stores) retired 2026-12-25 (overnight memtiers): they duplicated ProfileMemory kinds (event/fact/preference) + MemoryBrain's own working/episodic/semantic/people/procedural tiers with consent domains and scoped forget, and sat outside forget-everything/secret screen; tier views on SingularMemory completed over the singular store instead (recall/search/recent/write/scoped clear/working turns, retrieval-router sources, compat routes 503 without tiers), DEAD_MODULES empty again, holdouts in tests/friday/test_overnight_memtiers_holdouts.py |
 | `friday.memory_brain.embeddings.embedding_ab` | retire | no production caller; embedding providers live |
 | `friday.motor.executor.VirtualCursorBackend` | retire | no production caller; Recording/Win32Pointer backends live |
 | `friday.motor.paths.resample_polyline` | retire | no production caller; other path samplers live |
@@ -117,7 +118,7 @@ below is from the round-9 inventory.
 | `friday.router.buddy.LocalModelResidency` | retire | no production caller; LocalModelCaps/local_model_caps live |
 | `friday.safety.frozen_gates.hinglish_gate` | retire | no production caller; classify_v13/scope gates live (HinglishResult/extract_slots cascaded) |
 | `friday.safety.frozen_gates.postcheck_extractor` | retire | no production caller; frozen_gates live paths remain |
-| `friday.safety.frozen_gates.validate_53` | retire | no production caller; frozen_gates live paths remain |
+| `friday.safety.frozen_gates.validate_53` | retire | no production caller; frozen_gates live paths remain. Validator remnants (AuthorizedEntry/ForbiddenEntry/match_entity/Slots/versions/reason codes) removed chaos round2; live surface is classify_v13 + scope_from_goal |
 | `friday.safety.web_fetch.resolved_ssrf_refusal` | retire | no production caller; literal_ssrf_refusal live |
 | `friday.voice.interfaces.FasterWhisperSTT` | retire | no production caller; WhisperCppSTT + STT tiers live (voice off/last) |
 | `friday.windows.audio.FakeAudioBackend` | retire | test double shipped in production; AudioAdapter live |
@@ -193,3 +194,28 @@ retired module by name; scripts that used retired defs
 `scripts/hard_tasks_signin.py`) were updated to live/local
 equivalents. Historical research docs outside this record
 were not rewritten.
+
+## suite68 addendum (2026-12-25)
+
+- **RETIRED:** `friday.safety.web_fetch.capped_read` — observer41
+  moved every fetch lane to `pinned_fetch`/`pinned_stream`;
+  `read_capped_stream` is the live capped judge.
+- **INVENTORIED, awaiting wiring:** crazy59
+  `friday.human.window_state` judges `verify_window_action`,
+  `resolve_window_target`, `point_occluded`,
+  `layout_restore_plan`. They are pure/tested, but observation
+  geometry carries no hwnd/pid/process identity and surfaces
+  enumerate no z-order window list, so a caller today could
+  only feed unknown identity. Wire them when the surface
+  enumeration lane lands, then empty `DEAD_DEFS` again.
+- **WIRED (crazy99, 2026-12-25):** the surface enumeration
+  lane landed. `DesktopSurface.observe` enumerates windows
+  (hwnd/pid/process, rect, minimized/maximized/cloaked/
+  topmost/responding/owner, z-order) and monitors (rect,
+  work area, DPI) into `Observation.window_state`;
+  `verify_window_action` judges executor window steps,
+  `point_occluded` judges click occlusion,
+  `resolve_window_target` guards title anchoring, and
+  `layout_restore_plan` restores stranded windows in the
+  desktop-awareness pass. `DEAD_DEFS` is empty again. Real
+  Win32 enumeration proof remains PC-only.

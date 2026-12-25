@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import math
 import os
 import re
 import sqlite3
@@ -31,29 +30,51 @@ KINDS = ("event", "fact", "preference")
 from friday.secrets_text import contains_secret as _contains_secret
 from friday.secrets_text import redact as _redact_text
 from friday.secrets_text import redact_obj as _redact_obj
+from friday.verdict import is_finite_number as _is_finite_number
 
 _SINGULAR = ("exam","favourite","favorite","colour","color","food",
   "name","helmet","bike","mood","blood group","sister","brother",
-  "mother","father","college","school","city","birthday","phone")
+  "mother","father","college","school","city","birthday","phone",
+  "sheher","rang","khana","janamdin","pata","naam","budget",
+  "village","gaon","hometown",
+  "address","gaana","film","identity")
 _SUBJECT_MY = re.compile(
     r"(?:my|mera|meri|मेरा|मेरी)\s+(.+?)\s+(?:is|hai|है)\b")
 _SUBJECT_IS = re.compile(r"(?:the\s+)?(.+?)\s+is\s+(?:now\s+)?(?:on\s+)?")
+# One attribute across languages is one subject (crazy105):
+# "my city is Pune" then "mera sheher Mumbai hai" accumulated
+# both values because the subject keys differed ("city" vs
+# "sheher Mumbai" -- the Hinglish copula-final shape put the
+# value inside the key).  Canonicalise attribute tokens and
+# take only the attribute from copula-final shapes.
+_SUBJECT_SYNONYMS = {
+    "sheher": "city", "shahar": "city", "rang": "colour",
+    "color": "colour", "khana": "food", "khaana": "food",
+    "gaana": "song", "gana": "song", "film": "movie",
+    "naam": "name", "naav": "name", "janamdin": "birthday",
+    "pata": "address", "vishay": "subjects",
+    "subject": "subjects", "shaunk": "hobbies",
+    "hobby": "hobbies", "behen": "sister", "bahin": "sister",
+    "bhai": "brother", "bhau": "brother", "maa": "mother",
+    "aai": "mother", "mom": "mother", "papa": "father",
+    "dad": "father", "dost": "friend", "mitra": "friend",
+    "pariksha": "exam", "kitaab": "book", "kitab": "book",
+    "gaon": "village", "gaav": "village",
+    "hometown": "village"}
+_SUBJECT_VARIANTS = {}
+for _variant, _canon in _SUBJECT_SYNONYMS.items():
+    _SUBJECT_VARIANTS.setdefault(_canon, set()).add(_variant)
+_SINGULAR_ATTRS = {
+    "exam", "colour", "food", "name", "helmet", "bike",
+    "mood", "sister", "brother", "mother", "father",
+    "college", "school", "city", "birthday", "phone",
+    "village",
+    "budget", "address", "song", "movie", "book"}
 _TOKEN_RE = re.compile(r"[^\s,.;:!?]+")
 _CORRECTED_RE = re.compile(r"\b(now|not|ab|nahi|instead)\b")
 _WS_RE = re.compile(r"\s+")
 _REMEMBER_RE = re.compile(r"(?i)remember(?: that)? (.+)")
 _MY_IS_RE = re.compile(r"(?i)my ([a-z ]{2,30}) is (.+)")
-
-
-def _is_finite_number(value) -> bool:
-    """math.isfinite that survives huge ints (10**400 raises
-    OverflowError in float conversion, crashing the caller)."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(float(value))
-    except OverflowError:
-        return False
 
 
 MAX_EVENT_CHARS = 20000
@@ -125,24 +146,67 @@ def _safe_ts(value):
     return float(value)
 
 
+def _canon_subject(tokens):
+    return " ".join(_SUBJECT_SYNONYMS.get(t, t) for t in tokens)
+
+
 def _subject_key(text):
     low = normalise(text).lower()
-    m = _SUBJECT_MY.match(low)
-    if m: return m.group(1).strip()
+    # Identity predicate: "main vegetarian (nahi) hun" /
+    # "i am (not) vegetarian" is one singular predicate, so
+    # a change of mind replaces, never accumulates both.
+    m = re.match(r"^(?:main|mein)\s+(.+?)\s+(?:nahi\s+)?"
+                 r"(?:hun|hoon)$", low) or re.match(
+        r"^i\s+am\s+(?:not\s+)?(?:an?\s+)?(.+)$", low)
+    if m and len(m.group(1).split()) <= 3:
+        return "identity " + _canon_subject(
+            m.group(1).strip(" .?").split())
+    m = re.match(
+        r"^(?:my|mera|meri|mere|maza|mazi|majha|majhi|"
+        r"मेरा|मेरी|माझा|माझी)\s+(.+)$", low)
+    if m:
+        toks = m.group(1).strip(" .?").split()
+        if "is" in toks:
+            attr = toks[:toks.index("is")]
+            if attr and len(attr) <= 4:
+                return _canon_subject(attr)
+        elif toks and toks[-1] in ("hai", "hain", "ahe",
+                                   "ahet", "है", "आहे"):
+            body = toks[:-1]
+            if len(body) >= 2:
+                first = _SUBJECT_SYNONYMS.get(body[0], body[0])
+                second = _SUBJECT_SYNONYMS.get(body[1], body[1])
+                if first in _SINGULAR_ATTRS:
+                    return first
+                if first in ("favourite", "favorite",
+                             "pasandeeda", "pasandida"):
+                    return f"favourite {second}"
+                if second in _SINGULAR_ATTRS:
+                    return _canon_subject(body[:2])
+        m2 = _SUBJECT_MY.match(low)
+        if m2:
+            return _canon_subject(m2.group(1).strip().split())
     m = _SUBJECT_IS.match(low)
-    if m and len(m.group(1).split()) <= 4: return m.group(1).strip()
+    if m and len(m.group(1).split()) <= 4:
+        return _canon_subject(m.group(1).strip().split())
     return ""
 
 
 _FAVOURITE_WORDS = ("favourite", "favorite", "pasandeeda",
                     "pasandida", "pasandeda")
 _FAVOURITE_DROP = {"my", "mera", "meri", "mere", "मेरा", "मेरी",
+                   # Marathi possessives are self, not an owner
+                   # (crazy46: "maza favourite rang" filtered
+                   # out of its own recall).
+                   "maza", "mazi", "maze", "majha", "majhi",
+                   "majhe", "माझा", "माझी", "माझे",
                    "ka", "ki", "ke", "the", "a", "an", "s",
                    # Intensifiers are not owners: "mera sabse
                    # pasandeeda rang" is still my favourite.
                    "sabse", "sab", "most", "very", "bahut",
                    "bohut", "zyada", "jyada"}
-_COPULA_WORDS = {"is", "are", "hai", "है", "हैं", "h"}
+_COPULA_WORDS = {"is", "are", "hai", "hain", "ahe", "ahet",
+                 "है", "हैं", "h"}
 
 
 _FAVOURITE_SYNONYM_GROUPS = (
@@ -152,7 +216,9 @@ _FAVOURITE_SYNONYM_GROUPS = (
     {"film", "movie"},
     {"kitaab", "kitab", "book"},
     {"khel", "game", "sport"},
-    {"sheher", "shahar", "city"})
+    {"sheher", "shahar", "city"},
+    {"vishay", "subject", "subjects"},
+    {"gaon", "gaav", "village", "hometown"})
 _FAVOURITE_SYNONYMS = {
     w: sorted(g)[0]
     for g in _FAVOURITE_SYNONYM_GROUPS for w in g}
@@ -196,7 +262,6 @@ def _favourite_key(text):
             return None
         return owner, attribute, tuple(value)
     return None
-
 
 
 def normalise(text: str) -> str:
@@ -500,6 +565,15 @@ class ProfileMemory:
                 if subject_rule:
                     clauses.append("norm LIKE ? ESCAPE '\\'")
                     params.append(_like(key))
+                    # Cross-language rows carry the variant
+                    # spelling, not the canonical key
+                    # ("mera sheher..." for key "city").
+                    for _tok in key.split():
+                        for _var in _SUBJECT_VARIANTS.get(
+                                _tok, ()):
+                            clauses.append(
+                                "norm LIKE ? ESCAPE '\\'")
+                            params.append(_like(_var))
                 if fav:
                     for word in _FAVOURITE_WORDS:
                         clauses.append("norm LIKE ? ESCAPE '\\'")
@@ -631,14 +705,24 @@ class ProfileMemory:
                 # Orphan FTS row (deleted/legacy): the index
                 # copy must not resurrect forgotten memory.
                 continue
-            text, source = found
+            text, source, ts = found
             if not isinstance(text, str) or not text:
                 continue
+            # Redaction is deferred to the returned slice
+            # below (crazy72): every candidate paid three
+            # secret scans (id/text/source) although at most
+            # ``limit`` rows ever leave.  Raw candidates stay
+            # inside this call, bounded at the redactor's own
+            # input cap.
             results[(row["kind"], row["ref_id"])] = {
                 "kind": row["kind"],
-                "id": _safe_row_text(row["ref_id"], 256),
-                "text": _safe_row_text(text),
-                "source": _safe_row_text(source, 256),
+                "id": row["ref_id"],
+                "text": text[:20000],
+                # Real stored timestamp: search consumers
+                # (memory routes, tier views) previously saw
+                # no ts and reported epoch 0 for every hit.
+                "ts": _safe_ts(ts),
+                "source": source,
             }
         # Substring fallback: catches Devanagari combining-mark and
         # partial-word cases FTS tokenisation misses.
@@ -648,7 +732,7 @@ class ProfileMemory:
             for kind, table, idcol in (("event", "events", "id"),
                                        ("fact", "facts", "id")):
                 for row in self._conn.execute(
-                        f"SELECT {idcol} AS ref, text, source FROM {table}"
+                        f"SELECT {idcol} AS ref, text, source, ts FROM {table}"
                         " WHERE text LIKE ? ESCAPE '\\' "
                         "ORDER BY CAST(ts AS REAL) DESC LIMIT ?",
                         (like, limit)).fetchall():
@@ -657,12 +741,12 @@ class ProfileMemory:
                     results.setdefault(
                         (kind, row["ref"]),
                         {"kind": kind,
-                         "id": _safe_row_text(row["ref"], 256),
-                         "text": _safe_row_text(row["text"]),
-                         "source": _safe_row_text(
-                             row["source"], 256)})
+                         "id": row["ref"],
+                         "text": row["text"][:20000],
+                         "ts": _safe_ts(row["ts"]),
+                         "source": row["source"]})
             for row in self._conn.execute(
-                    "SELECT key, value, source FROM preferences"
+                    "SELECT key, value, source, ts FROM preferences"
                     " WHERE key LIKE ? ESCAPE '\\' OR value LIKE ? "
                     "ESCAPE '\\' ORDER BY CAST(ts AS REAL) DESC "
                     "LIMIT ?",
@@ -672,10 +756,10 @@ class ProfileMemory:
                 results.setdefault(
                     ("preference", row["key"]),
                     {"kind": "preference",
-                     "id": _safe_row_text(row["key"], 256),
-                     "text": _safe_row_text(
-                         f"{row['key']}: {row['value']}"),
-                     "source": _safe_row_text(row["source"], 256)})
+                     "id": row["key"],
+                     "text": f"{row['key']}: {row['value']}"[:20000],
+                     "ts": _safe_ts(row["ts"]),
+                     "source": row["source"]})
         q_tokens = [t.lower() for t in terms if len(t) > 1]
         q_low = q.lower()
         # Lowercase each candidate once; scoring, the full-match
@@ -733,10 +817,18 @@ class ProfileMemory:
                 _item_fav = _favourite_key(r["text"])
                 return not _item_fav or _item_fav[0] == _owner
             ranked = [r for r in ranked if _fav_ok(r)]
-        return ranked[:limit]
+        # Only rows that leave are secret-redacted/bounded,
+        # exactly as every candidate was before deferral.
+        return [{
+            "kind": item["kind"],
+            "id": _safe_row_text(item["id"], 256),
+            "text": _safe_row_text(item["text"]),
+            "ts": item["ts"],
+            "source": _safe_row_text(item["source"], 256),
+        } for item in ranked[:limit]]
 
     def _batch_detail(self, rows) -> Dict[tuple, tuple]:
-        """(kind, ref) -> (text, source) for FTS rows, one query
+        """(kind, ref) -> (text, source, ts) for FTS rows, one query
         per kind instead of two per row. Missing rows are absent
         (caller falls back to the FTS text, source "")."""
         by_kind: Dict[str, list] = {}
@@ -752,40 +844,23 @@ class ProfileMemory:
                 marks = ",".join("?" * len(chunk))
                 if kind == "preference":
                     found = self._conn.execute(
-                        "SELECT key, value, source FROM preferences"
+                        "SELECT key, value, source, ts FROM preferences"
                         f" WHERE key IN ({marks})", chunk).fetchall()
                     for r in found:
                         detail[(kind, r["key"])] = (
                             f"{_row_text(r['key'])}: "
                             f"{_row_text(r['value'])}",
-                            _row_text(r["source"]))
+                            _row_text(r["source"]), r["ts"])
                 else:
                     table = "events" if kind == "event" else "facts"
                     found = self._conn.execute(
-                        f"SELECT id, text, source FROM {table}"
+                        f"SELECT id, text, source, ts FROM {table}"
                         f" WHERE id IN ({marks})", chunk).fetchall()
                     for r in found:
                         detail[(kind, r["id"])] = (
-                            r["text"], r["source"])
+                            r["text"], r["source"], r["ts"])
         return detail
 
-    def _text_for(self, kind: str, ref: str) -> Optional[str]:
-        if kind == "preference":
-            value = self.get_preference(ref)
-            return f"{ref}: {value}" if value is not None else None
-        table = "events" if kind == "event" else "facts"
-        row = self._conn.execute(
-            f"SELECT text FROM {table} WHERE id=?", (ref,)).fetchone()
-        return row["text"] if row else None
-
-    def _source_for(self, kind: str, ref: str) -> str:
-        table = {"event": "events", "fact": "facts",
-                 "preference": "preferences"}[kind]
-        idcol = "key" if kind == "preference" else "id"
-        row = self._conn.execute(
-            f"SELECT source FROM {table} WHERE {idcol}=?",
-            (ref,)).fetchone()
-        return row["source"] if row else ""
 
     def list_items(self, kind: str = "fact", *,
                    limit: int = 100) -> List[dict]:

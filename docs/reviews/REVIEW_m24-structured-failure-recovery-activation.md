@@ -1,5 +1,14 @@
 # After-Milestone Review — M24 Structured Failure Taxonomy & Verification-Event Activation
 
+> **Historical / superseded — do not follow as current instructions.**
+> Dated snapshot from before the singular-JARVIS consolidation
+> (2026-12-20); it may describe the retired kernel, JSON memory
+> tiers, FRIDAY branding, Groq, Chromium or File Explorer paths
+> that are not current. Current truth: `README.md`,
+> `docs/QUICKSTART.md`, `docs/spec-compliance.md`,
+> `docs/legacy-quarantine.md`. Kept for history; not rewritten.
+
+
 > Governance gate. M24 implements audit architectural objectives 1–4 (structured error model,
 > unified observability, failure classification, recovery framework) by fixing a concrete
 > root-cause defect: the failure→recovery/competence/reflection loop was dormant because nothing

@@ -24,10 +24,18 @@ _URL_QUERY_RE = re.compile(
     re.IGNORECASE)
 
 
+# Same home-prefix policy as friday.exc_note: every separator
+# spelling, spaced/apostrophe names terminated by the next
+# separator (stopping at the space leaked "Smith" from
+# C:/Users/Alice Smith/...).
 _HOME_RE = re.compile(
-    r"(?:[A-Za-z]:\\Users\\|/home/|/Users/"
-    r"|\\\\[^\\/'\"]+\\[^\\/'\"]+\\Users\\)"
-    r"[^\\/'\"]+?(?=\\|/|\s|$)")
+    r"(?:[A-Za-z]:[\\/]Users[\\/]"
+    r"|(?:\\\\|//)[^\\/\s'\"]+[\\/]"
+    r"(?:[^\\/\s'\"]+[\\/])?Users[\\/]"
+    r"|/(?:home|Users)/)"
+    r"[^\\/'\"]+?(?:'[^\\/'\"]+?)*(?=[\\/])"
+    r"|(?:[A-Za-z]:[\\/]Users[\\/]|/(?:home|Users)/)"
+    r"[^\\/'\"\s]+", re.IGNORECASE)
 # Greedy to the LAST @ before the path: a password may itself
 # contain @, and stopping at the first one leaked its tail.
 _USERINFO_RE = re.compile(
@@ -140,8 +148,43 @@ def _canonical_result(result: dict) -> dict:
             continue
         canonical = _KEY_ALIASES.get(
             re.sub(r"[^a-z0-9]", "", key.lower()))
-        if canonical and canonical not in out:
+        if not canonical:
+            continue
+        if canonical not in out:
             out[canonical] = value
+        elif key != canonical and out[canonical] != value:
+            # Contradictory spellings of one verdict field
+            # (settle_error=None beside settleError="boom",
+            # ok=True beside OK=False): the failure/unknown
+            # spelling wins, never the clean one.  Clean
+            # values are None/""/[]/{} and, for positive
+            # verdict keys, True; anything else is evidence.
+            clean = (None, "", [], {})
+            positive = canonical in (
+                "ok", "success", "complete", "completed",
+                "done", "finished", "settled", "verified",
+                "measured", "foreground_verified",
+                "url_verified", "automation_verified",
+                "fill_verified", "dialog_handler")
+            existing, incoming = out[canonical], value
+            if positive:
+                if existing is True and incoming is not True:
+                    out[canonical] = incoming
+            elif existing in clean and incoming not in clean:
+                out[canonical] = incoming
+            elif canonical in ("status", "state", "outcome",
+                               "verdict") and isinstance(
+                    incoming, str) and incoming.strip() \
+                    and incoming != existing:
+                # Two different status words: keep the one
+                # that is not a recognised success word.
+                ok_words = ("ok", "success", "succeeded",
+                            "complete", "completed", "done",
+                            "settled", "verified", "ready", "")
+                if not isinstance(existing, str) or \
+                        existing.strip().lower() in ok_words:
+                    if incoming.strip().lower() not in ok_words:
+                        out[canonical] = incoming
     return out
 
 
@@ -335,6 +378,20 @@ def screenshot_unknown(obj: Any, shot: Any) -> Optional[str]:
         "screenshot unknown: capture returned no image data"
 
 
+def _benign_error(value: Any) -> bool:
+    """Empty or explicitly-no-error value: not an error note."""
+    if value in (None, "", [], {}):
+        return True
+    if isinstance(value, str):
+        norm = re.sub(r"[^a-z0-9]+", "_",
+                      value.strip().lower()).strip("_")
+        return norm in ("false", "no", "none", "0",
+                        "no_error", "no_errors", "error_free",
+                        "not_failed", "no_failure",
+                        "no_failures", "failure_free")
+    return False
+
+
 def _code_is_failure(result: dict) -> bool:
     """Nonzero/corrupt error/exit codes and HTTP error statuses
     beside an ok verdict are explicit failure, never clean."""
@@ -407,7 +464,7 @@ def measured_viewport(vp: Any) -> Tuple[Optional[int], Optional[int], Optional[s
                       and vp.get("verdict").strip().lower() in (
                           "ok", "success", "pass", "passed",
                           "measured", "ready"))) or \
-            any(key in vp and vp.get(key) not in (None, "", [], {})
+            any(key in vp and not _benign_error(vp.get(key))
                 for key in ("error", "errors",
                             "perception_error")):
         # Corrupt flags ("false"/0/1) are not measured proof.
@@ -466,7 +523,13 @@ def result_notes(result: Any) -> List[str]:
     for key in ("settle_error", "verify_error", "text_error",
                 "links_error", "title_error", "locator_error",
                 "hydration_error", "perception_error", "url_error"):
-        if key in result and result.get(key) not in (None, ""):
+        # Singular *_error: only None / a benign string is
+        # clean; []/{} is a corrupt container, unlike the
+        # plural "errors" list where [] means no errors.
+        _v = result.get(key)
+        _benign = _v is None or (
+            isinstance(_v, str) and _benign_error(_v))
+        if key in result and not _benign:
             # A present-but-corrupt error value (123/[]/False)
             # is unknown aftermath, never a clean result.
             notes.append(f"{key}: {_bounded_note(result[key])}")
@@ -489,10 +552,13 @@ def result_notes(result: Any) -> List[str]:
     if "selector_ignored" in result and _flag_is_unknown(
             result.get("selector_ignored")):
         notes.append("selector_ignored: typing was untargeted")
-    if "error" in result and result.get("error") not in (None, ""):
+    _ev = result.get("error")
+    if "error" in result and not (
+            _ev is None
+            or (isinstance(_ev, str) and _benign_error(_ev))):
         notes.append(f"error: {_bounded_note(result['error'])}")
-    if "errors" in result and result.get("errors") not in (
-            None, "", [], {}):
+    if "errors" in result and not _benign_error(
+            result.get("errors")):
         notes.append(f"errors: {_bounded_note(result['errors'])}")
     if "success" in result and result.get("success") is not True:
         notes.append("success: not confirmed")
@@ -578,6 +644,7 @@ def landed_unknown(result: Any) -> bool:
     """True when a result landed but settle/verify/change is unknown."""
     if not isinstance(result, dict):
         return False
+    result = _canonical_result(result)
     def _spelling(value):
         return value is True or (
             type(value) in (int, float) and value == 1) or (

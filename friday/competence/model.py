@@ -12,14 +12,8 @@ and never imports ``friday.memory.controller``.
 
 from __future__ import annotations
 
-import math
 
-def _is_finite(value) -> bool:
-    """math.isfinite without OverflowError on huge ints."""
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import is_finite as _is_finite
 
 import hashlib
 from collections import OrderedDict
@@ -37,10 +31,13 @@ NEUTRAL_PRIOR: float = 0.5
 CompetenceKey = Tuple[str, str]  # (capability, environment)
 
 
-
 _FAILED_STATUSES = frozenset({
-    "failed", "failure", "error", "timeout", "timed_out", "partial",
-    "unknown", "incomplete", "blocked", "denied", "cancelled", "canceled"})
+    "failed", "failure", "error", "errored", "timeout", "timed_out",
+    "timedout", "time_out", "partial", "partial_success", "unknown",
+    "incomplete", "blocked", "denied", "cancelled", "canceled",
+    "unverified", "not_verified", "skipped", "aborted", "rejected",
+    "pending", "queued", "running", "in_progress", "not_done",
+    "truncated", "fail", "unsuccessful", "not_ok"})
 
 
 def _explicit_failure(payload) -> bool:
@@ -49,9 +46,14 @@ def _explicit_failure(payload) -> bool:
         return True
     for key in ("status", "state", "result", "outcome"):
         value = payload.get(key)
-        if isinstance(value, str) and value.strip().lower().replace(
-                "-", "_").replace(" ", "_") in _FAILED_STATUSES:
-            return True
+        if isinstance(value, str):
+            text = value.strip().lower().replace(
+                "-", "_").replace(" ", "_")
+            # "failed: boom" states the verdict first.
+            head = text.split(":")[0].split("_-_")[0]
+            if text in _FAILED_STATUSES or \
+                    head in _FAILED_STATUSES:
+                return True
     for key in ("error", "errors"):
         value = payload.get(key)
         if value not in (None, "", False, [], {}):
@@ -90,7 +92,10 @@ def _clean_key(key: Any) -> Optional[CompetenceKey]:
         return None
     if not isinstance(environment, str) or len(environment) > 256:
         return None
-    return (_safe_label(capability), _safe_label(environment))
+    # Surrounding whitespace is not identity: " cap " must
+    # not split evidence from "cap".
+    return (_safe_label(capability.strip()),
+            _safe_label(environment.strip()))
 
 
 def _clean_tick(value: Any) -> int:
@@ -147,8 +152,10 @@ class CompetenceModel:
         self._decay_half_life = half_life if \
             _is_finite(half_life) and half_life > 0 else 10_000.0
         self._kernel: Any = None
+        self._attached_kernels: list = []
         self.last_error = ""
         self._seen_events: "OrderedDict[str, None]" = OrderedDict()
+        self._latest_tick = 0
 
     # ------------------------------------------------------------------ core
 
@@ -189,6 +196,9 @@ class CompetenceModel:
             node.record.successes += 1
         node.last_evidence_tick = max(
             _clean_tick(node.last_evidence_tick), _clean_tick(tick))
+        self._latest_tick = max(
+            _clean_tick(getattr(self, "_latest_tick", 0)),
+            _clean_tick(tick))
         return self._copy_node(node)
 
     @staticmethod
@@ -288,11 +298,15 @@ class CompetenceModel:
         return max(0.0, min(1.0, number)) \
             if _is_finite(number) else NEUTRAL_PRIOR
 
-    def is_permitted(self, key: CompetenceKey, risk: str) -> bool:
-        """Ch 28.11 — gate: ``confidence(key) >= RISK_CONFIDENCE_GATE[risk]``.
+    def is_permitted(self, key: CompetenceKey, risk: str,
+                     now_tick=None) -> bool:
+        """Ch 28.11 — gate on decayed effective confidence.
 
-        Unknown risk labels are treated as maximally risky (never permitted
-        unless confidence is a perfect 1.0), which fails safe.
+        Stale evidence decays toward the neutral prior, so old
+        competence must not permit risky actions forever. The
+        reference time is ``now_tick`` when supplied, else the
+        latest tick this model has seen evidence at. Unknown
+        risk labels are never permitted, which fails safe.
         """
         canonical = {"observe": 0.0, "reversible": 0.3,
                      "modify": 0.6, "irreversible": 0.85}
@@ -304,7 +318,14 @@ class CompetenceModel:
                 or not _is_finite(gate) \
                 or gate < canonical[risk]:
             gate = canonical[risk]  # a lowered/corrupt gate never permits
-        return self.confidence(key) >= gate
+        when = _clean_tick(getattr(self, "_latest_tick", 0))
+        if now_tick is not None:
+            if isinstance(now_tick, bool) or not isinstance(
+                    now_tick, (int, float)) or \
+                    not _is_finite(now_tick):
+                return False  # unknown time permits nothing risky
+            when = max(when, int(now_tick))
+        return self.effective_confidence(key, when) >= gate
 
     def graph(self) -> Dict[CompetenceKey, CompetenceNode]:
         """Return copies; mutating them cannot fabricate stored evidence."""
@@ -316,11 +337,16 @@ class CompetenceModel:
         """Subscribe to ``verification.completed`` (Ch 52 — kernel-driven)."""
         if kernel is None:
             return
-        self._kernel = kernel
+        if any(kernel is seen
+               for seen in self._attached_kernels):
+            return  # duplicate attach double-counts id-less events
         try:
             kernel.subscribe("verification.completed", self._on_verification)
         except Exception as exc:  # noqa: BLE001
             self.last_error = f"subscribe failed: {exc_note(exc)}"
+            return
+        self._attached_kernels.append(kernel)
+        self._kernel = kernel
 
     def _on_verification(self, event: Any) -> None:
         """Update competence from a ``verification.completed`` event, then publish.
@@ -338,6 +364,9 @@ class CompetenceModel:
             if key is None:
                 return  # malformed delivery does not consume the id
             event_id = getattr(event, "id", None)
+            if isinstance(event_id, int) \
+                    and not isinstance(event_id, bool):
+                event_id = str(event_id)
             if isinstance(event_id, str) and event_id:
                 # Hash any-length ids: overlong duplicates are
                 # still duplicates, never fresh evidence.
@@ -378,7 +407,11 @@ class CompetenceModel:
                         "attempts": node.record.attempts,
                     },
                 )
-                self._kernel.publish_event(updated)
+                delivered = self._kernel.publish_event(updated)
+                from friday.events.bus import _result_failed
+                if delivered is False or _result_failed(delivered):
+                    self.last_error = (
+                        "competence update was not delivered")
         except Exception as exc:  # noqa: BLE001 - never break loop
             self.last_error = (f"competence event failed: "
                                f"{exc_note(exc)}")

@@ -1,5 +1,14 @@
 # Live Product-Path Session — Kernel Execution
 
+> **Historical / superseded — do not follow as current instructions.**
+> Dated snapshot from before the singular-JARVIS consolidation
+> (2026-12-20); it may describe the retired kernel, JSON memory
+> tiers, FRIDAY branding, Groq, Chromium or File Explorer paths
+> that are not current. Current truth: `README.md`,
+> `docs/QUICKSTART.md`, `docs/spec-compliance.md`,
+> `docs/legacy-quarantine.md`. Kept for history; not rewritten.
+
+
 Real application (`friday.api.server.create_app`) built with
 `FRIDAY_USE_KERNEL_EXECUTION=1`, driven through the real route
 `POST /api/command`. Routing is proven by counting kernel goal-lifecycle

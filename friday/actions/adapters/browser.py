@@ -96,6 +96,19 @@ class BrowserAdapter:
 
         elems = bounded_items(
             getattr(world_state, "browser_elements", []))
+        # Hidden/disabled controls are not resolvable targets:
+        # clicking one is a guess at an invisible surface.
+        from friday.perception.types import (
+            _element_hidden_disabled)
+        def _usable(e):
+            if getattr(e, "visible", True) is not True:
+                return False
+            if getattr(e, "enabled", True) is not True:
+                return False
+            attrs = getattr(e, "attributes", None)
+            return not _element_hidden_disabled(
+                attrs if isinstance(attrs, dict) else {})
+        elems = [e for e in elems if _usable(e)]
         def _f(e, name):
             if name == "text":
                 # Password/corrupt-flag fields never match or
@@ -106,14 +119,32 @@ class BrowserAdapter:
         selector = target_text(target, "selector")
         text = target_text(target, "text")
         role = target_text(target, "role")
+        # Identity fields are conjunctive: a selector match
+        # with different text/role is a different element,
+        # however strong the selector stage alone looks.
+        def _identity(e, *, exact_text):
+            if selector and _f(e, "selector") != selector:
+                return False
+            if role and _f(e, "role") != role:
+                return False
+            if text:
+                actual = _f(e, "text")
+                if exact_text:
+                    return actual.strip().lower() == \
+                        text.strip().lower()
+                return text.lower() in actual.lower()
+            return True
         stages = []
-        if selector:
-            stages.append([e for e in elems if _f(e, "selector") == selector])
         if text:
+            # Exact identity before substring: "Play" must not
+            # resolve to an earlier "Playlists".
             stages.append([e for e in elems
-                           if text.lower() in _f(e, "text").lower()])
-        if role:
-            stages.append([e for e in elems if _f(e, "role") == role])
+                           if _identity(e, exact_text=True)])
+            stages.append([e for e in elems
+                           if _identity(e, exact_text=False)])
+        elif selector or role:
+            stages.append([e for e in elems
+                           if _identity(e, exact_text=True)])
         match = None
         for stage in stages:
             if stage:

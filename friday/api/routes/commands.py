@@ -112,15 +112,25 @@ async def _broadcast(ctx, message: dict) -> None:
     clients = getattr(ctx, "ws_clients", None)
     if not isinstance(clients, list):
         return  # corrupt client registry: command already ran
-    disconnected = []
-    for ws in clients[:64]:
+    # Snapshot: clients joining/leaving mid-broadcast must
+    # not mutate the iteration. Sends run in parallel with a
+    # per-client timeout: serial sends let N hung tabs stall
+    # a finished command's response for N x timeout.
+    snapshot = list(clients[:64])
+
+    async def _send(ws):
         try:
             await asyncio.wait_for(ws.send_json(message),
                                    timeout=2.0)
+            return None
         except Exception as exc:  # noqa: BLE001 - drop dead client
             logger.warning("websocket broadcast send failed: %s",
                            exc_note(exc))
-            disconnected.append(ws)
-    for ws in disconnected:
-        if ws in clients:
-            clients.remove(ws)
+            return ws
+
+    if snapshot:
+        disconnected = await asyncio.gather(
+            *(_send(ws) for ws in snapshot))
+        for ws in disconnected:
+            if ws is not None and ws in clients:
+                clients.remove(ws)

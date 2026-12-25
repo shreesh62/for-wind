@@ -37,6 +37,20 @@ friday_data/
 baseline.local.json
 friday/benchmarks/capability/baseline.local.json
 
+# Signing keys / certificates (never committed; the Tauri
+# updater private key and any Authenticode material live
+# outside git, docs/release-signing.md)
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa*
+id_ed25519*
+*signing-key*
+*tauri-signing*
+
 # Secrets and credential stores
 # Runtime memory stores (local state, may contain personal data)
 jarvis_memory/
@@ -52,3 +66,20 @@ edge_temp.wav
 
 # Generated installer dry-run output
 packaging/build-manifest.json
+
+# Build outputs / release artefacts (never committed)
+shell/src-tauri/target/
+Jarvis-Setup.exe
+Jarvis-Setup.exe.sig
+latest.json
+
+# Tool caches / coverage
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Local agent mailbox (tasks/reports may quote runtime state;
+# never ship or commit it)
+.muse-codex/

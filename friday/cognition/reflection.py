@@ -18,14 +18,8 @@ from __future__ import annotations
 import logging
 
 import hashlib
-import math
 
-def _is_finite(value) -> bool:
-    """math.isfinite without OverflowError on huge ints."""
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import is_finite as _is_finite
 
 import uuid
 from collections import OrderedDict, deque
@@ -651,6 +645,22 @@ class ReflectionEngine:
             self._calibrator.calibration_error
             if self._calibrator is not None else 1.0
         )
+        # Learning keys repetition on outcome_signature and
+        # validation on competence_delta: emit both from the
+        # record that actually observed the outcome, or real
+        # reflection events can never enter learning. The
+        # signature hashes observed beliefs only (no belief
+        # text leaves), and is empty when nothing was observed
+        # rather than fabricated from context.
+        observed = sorted(
+            b.strip().lower() for b in record.observed_beliefs
+            if isinstance(b, str) and b.strip())
+        outcome_signature = (
+            "obs-" + hashlib.sha256(
+                "\x00".join(observed).encode("utf-8")
+            ).hexdigest()[:32] if observed else "")
+        competence_delta = record.to_candidate_payload().get(
+            "competence_delta", 0.0)
         event = make_event(
             event_type="reflection.completed",
             source="reflection",
@@ -665,6 +675,8 @@ class ReflectionEngine:
                 "verified": record.verified is True,
                 "capability": _clean_reason_text(record.capability),
                 "environment": _clean_reason_text(record.environment),
+                "outcome_signature": outcome_signature,
+                "competence_delta": competence_delta,
             },
         )
         try:

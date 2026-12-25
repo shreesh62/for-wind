@@ -112,9 +112,10 @@ def canonical_key(key) -> str:
     ``is_success`` / ``ok``."""
     if not isinstance(key, str):
         return ""
-    text = unicodedata.normalize("NFKC", key)
-    text = "".join(c for c in text
-                   if unicodedata.category(c) != "Cf")
+    # Homoglyph spellings render as the plain key
+    # ("p<cy-a>ssword", "<cy-o>k"): fold before judging.
+    from friday.secrets_text import fold_key_name
+    text = fold_key_name(key)
     text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
     text = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", text)
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
@@ -189,7 +190,10 @@ def failure_evidence_text(value) -> bool:
         r"retry (?:required|needed)|needs retry|"
         r"(?:returned|http|status) [45]\d\d|"
         r"assumed|presumed|maybe|possibly|"
-        r"appears to have|not attempted)\b",
+        r"appears to have|not attempted|not really|"
+        r"wrong (?:person|recipient|file|window|target|"
+        r"account|button|tab|app|document|folder)|"
+        r"still (?:open|showing|visible) (?:after|despite))\b",
         low))
 
 
@@ -210,6 +214,28 @@ def _is_secret_key(key) -> bool:
         return True
     if tokens[-2:] in (["recovery", "phrase"],
                        ["security", "answer"]):
+        return True
+    # Plural credential labels and credential-bearing
+    # connection labels: spelling/plural is not a loophole.
+    tokens = [{"codes": "code", "links": "link",
+               "keys": "key"}.get(t, t) for t in tokens]
+    if "maiden" in tokens:
+        return True
+    if tokens[-1:] == ["answer"] and any(
+            t in ("security", "secret", "question")
+            for t in tokens):
+        return True
+    if "dsn" in tokens:
+        return True
+    if tokens[-1:] in (["url"], ["uri"]) and any(
+            t in ("database", "db", "webhook", "connection",
+                  "mongodb", "mongo", "redis", "postgres",
+                  "postgresql", "mysql", "amqp", "kafka",
+                  "mariadb", "oracle", "mssql", "sqlserver")
+            for t in tokens):
+        return True
+    if tokens[:2] == ["connection", "string"] or \
+            tokens[:2] == ["connection", "uri"]:
         return True
     # Plural labels carry the same secret ("secrets",
     # "passwords", "cookies", "tokens" beside the singulars).
@@ -287,64 +313,69 @@ def _code_is_failure(value, http=False) -> bool:
 
 
 def _metadata_contradiction(meta, depth=0, budget=None) -> bool:
-    """Explicit failure anywhere in (bounded, nested) metadata:
-    verdict/failed/contra flags, failure status spellings and
-    nonzero codes, under any key spelling.  ``verified=False``
-    and ``approved`` are pinned non-contradictions, and a
-    landed_unknown that is not exactly False means the outcome
-    is unknown, which a SUCCESS claim cannot stand beside."""
+    """Explicit failure anywhere in (bounded, nested) metadata.
+
+    Iterative with a node budget: nesting depth is not a
+    loophole (a failed flag four dicts deep still contradicts
+    SUCCESS), and hostile nesting cannot exhaust the stack.
+    ``verified=False``/``approved`` stay non-contradictions."""
     if budget is None:
         budget = [2000]
-    if depth > 3 or budget[0] <= 0:
-        return budget[0] <= 0
-    if isinstance(meta, (list, tuple)):
-        return any(_metadata_contradiction(x, depth + 1, budget)
-                   for x in islice(meta, 50))
-    if not isinstance(meta, dict):
-        return False
-    for raw_key, value in meta.items():
+    stack = [meta]
+    while stack:
+        node = stack.pop()
         budget[0] -= 1
         if budget[0] <= 0:
             return True
-        key = canonical_key(raw_key)
-        if key in (_VERDICT_KEYS - {"verified", "approved"}) \
-                and value is not True:
-            return True
-        if (key in _FAILED_KEYS or key in _CONTRA_KEYS) \
-                and _flag_value(key, value):
-            return True
-        if key == "landed_unknown" and value is not False:
-            return True
-        if key == "error" and value not in (None, "", False):
-            return True
-        if key in _STATUS_KEYS and isinstance(value, str) \
-                and canonical_key(value) \
-                in _FAILURE_STATUS_VALUES:
-            return True
-        if key in _CODE_KEYS and _code_is_failure(
-                value, http=key in ("http_status",
-                                    "status_code")):
-            return True
-        if isinstance(value, (dict, list, tuple)) \
-                and _metadata_contradiction(
-                    value, depth + 1, budget):
-            return True
+        if isinstance(node, (list, tuple)):
+            stack.extend(islice(node, 50))
+            continue
+        if not isinstance(node, dict):
+            continue
+        for raw_key, value in node.items():
+            budget[0] -= 1
+            if budget[0] <= 0:
+                return True
+            key = canonical_key(raw_key)
+            if key in (_VERDICT_KEYS - {"verified", "approved"}) \
+                    and value is not True:
+                return True
+            if (key in _FAILED_KEYS or key in _CONTRA_KEYS) \
+                    and _flag_value(key, value):
+                return True
+            if key == "landed_unknown" and value is not False:
+                return True
+            if key == "error" and value not in (None, "", False):
+                return True
+            if key in _STATUS_KEYS and isinstance(value, str) \
+                    and canonical_key(value) \
+                    in _FAILURE_STATUS_VALUES:
+                return True
+            if key in _CODE_KEYS and _code_is_failure(
+                    value, http=key in ("http_status",
+                                        "status_code")):
+                return True
+            if isinstance(value, (dict, list, tuple)):
+                stack.append(value)
     return False
 
 
 def metadata_safety_flag(meta) -> bool:
     """Landed / do-not-retry anywhere in (bounded, nested)
-    metadata under any spelling; only exactly False is no."""
+    metadata under any spelling; only exactly False is no.
+    Iterative: deep nesting is not a retry loophole."""
     budget = [2000]
-
-    def scan(node, depth):
-        if depth > 3 or budget[0] <= 0:
-            return budget[0] <= 0
+    stack = [meta]
+    while stack:
+        node = stack.pop()
+        budget[0] -= 1
+        if budget[0] <= 0:
+            return True
         if isinstance(node, (list, tuple)):
-            return any(scan(x, depth + 1)
-                       for x in islice(node, 50))
+            stack.extend(islice(node, 50))
+            continue
         if not isinstance(node, dict):
-            return False
+            continue
         for raw_key, value in node.items():
             budget[0] -= 1
             if budget[0] <= 0:
@@ -352,16 +383,13 @@ def metadata_safety_flag(meta) -> bool:
             if canonical_key(raw_key) in _SAFETY_KEYS \
                     and value is not False:
                 return True
-            if isinstance(value, (dict, list, tuple)) \
-                    and scan(value, depth + 1):
-                return True
-        return False
-
-    return scan(meta, 0)
+            if isinstance(value, (dict, list, tuple)):
+                stack.append(value)
+    return False
 
 
 def _clean_raw(raw, depth=0):
-    if not isinstance(raw, dict) or depth > 2:
+    if not isinstance(raw, dict) or depth > 8:
         return {}
     # Safety/verdict keys survive the 50-key cap wherever they
     # sit: a do_not_retry past the cap must not be truncated
@@ -404,7 +432,9 @@ def _clean_raw(raw, depth=0):
             if canonical_key(v) in _FAILURE_STATUS_VALUES:
                 merged[norm] = (prev_k, v)
         elif norm in _CODE_KEYS:
-            if _code_is_failure(v) and not _code_is_failure(prev_v):
+            _http = norm in ("http_status", "status_code")
+            if _code_is_failure(v, http=_http) and not \
+                    _code_is_failure(prev_v, http=_http):
                 merged[norm] = (prev_k, v)
         elif norm == "error" and not prev_v and v:
             merged[norm] = (prev_k, v)

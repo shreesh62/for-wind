@@ -1,5 +1,14 @@
 # After-Milestone Review — M16 Research Competence
 
+> **Historical / superseded — do not follow as current instructions.**
+> Dated snapshot from before the singular-JARVIS consolidation
+> (2026-12-20); it may describe the retired kernel, JSON memory
+> tiers, FRIDAY branding, Groq, Chromium or File Explorer paths
+> that are not current. Current truth: `README.md`,
+> `docs/QUICKSTART.md`, `docs/spec-compliance.md`,
+> `docs/legacy-quarantine.md`. Kept for history; not rewritten.
+
+
 > Completed per the governance rule: every milestone must improve a *measured* capability. Unlike
 > M15 (which shipped a mechanism without moving its target number), M16 was chosen specifically to
 > move a measured benchmark — and it did.

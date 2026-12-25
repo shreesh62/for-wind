@@ -26,7 +26,7 @@ Rotation checklist (owner action, not done by contributors):
 1. On the PC, set a fresh, long, random `REMOTE_API_KEY` in the
    local `.env` (never commit it). Restart JARVIS so the old
    value stops working, then update any client that sends
-   `X-API-Key` (panel, phone dashboard, scripts).
+   `X-API-Key` (panel, shell, scripts).
 2. If that old value was reused as a password anywhere else
    (it was short and personal, so reuse is the real risk),
    change it on every such account and turn on 2FA there.

@@ -115,6 +115,8 @@ def resolve_host_port(host=None, port=None):
             f"JARVIS_HOST must be text; unset it to use "
             f"{DEFAULT_HOST}.")
     host = host.strip()
+    if host.endswith(".") and not host.endswith(".."):
+        host = host[:-1]  # FQDN root dot: localhost. is localhost
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]  # bracketed IPv6 literal
     if len(host) > 253:
@@ -154,6 +156,17 @@ def resolve_host_port(host=None, port=None):
         raise ValueError(
             "JARVIS_HOST is not a valid host; unset "
             f"it to use {DEFAULT_HOST}.")
+    if ":" not in host:
+        labels = host.split(".")
+        if all(label.isdigit() for label in labels) and not (
+                len(labels) == 4 and all(
+                    int(label) <= 255 for label in labels)):
+            # 127.1 / 2130706433 are inet_aton loopback
+            # shorthand, not hostnames: refusing avoids a
+            # loopback bind misread as public (or vice versa).
+            raise ValueError(
+                "JARVIS_HOST is not a valid host; unset "
+                f"it to use {DEFAULT_HOST}.")
     if host.lower() == "localhost":
         host = "localhost"
     return host, port_int
@@ -164,7 +177,7 @@ def _is_loopback_host(host) -> bool:
     ::1/localhost, not just the exact default strings (a
     127.0.0.2 bind previously demanded a key as if public,
     while LOCALHOST was treated as non-loopback)."""
-    host = str(host or "").strip().lower()
+    host = str(host or "").strip().lower().rstrip(".")
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]
     if host in _LOOPBACK:
@@ -190,7 +203,9 @@ def kernel_enabled() -> bool:
         value = os.getenv(name)
         if value is not None:
             normalized = value.strip().lower()
-            if normalized in ("0", "false", "no", "off", ""):
+            if normalized == "":
+                continue  # empty is unset, legacy flag decides
+            if normalized in ("0", "false", "no", "off"):
                 return False
             if normalized not in ("1", "true", "yes", "on"):
                 # Default-on preserved, but a typo'd rollback
@@ -347,7 +362,9 @@ def _build_kernel(panel, singular_memory):
             kernel=kernel,
             memory=singular_memory,
             settings_provider=lambda: dict(
-                panel.profile.settings or {}))
+                panel.profile.settings)
+            if isinstance(panel.profile.settings, dict)
+            else None)
 
     runtime = GoalExecutionRuntime(
         _operator_factory,
@@ -473,12 +490,13 @@ def create_app():
         llm_callable=panel.router_adapter.llm_callable(),
         model_router=panel.router_adapter,
         config=BridgeConfig(
-            allow_legacy_fallback=False,
             use_kernel_execution=use_kernel),
         kernel=kernel,
         memory=singular_memory,
         settings_provider=lambda: dict(
-            panel.profile.settings or {}))
+            panel.profile.settings)
+        if isinstance(panel.profile.settings, dict)
+        else None)
     print("[✓] Bridge: JARVIS routing active")
 
     from friday.placeholder_keys import real_key_or_empty
@@ -558,15 +576,17 @@ def main(argv=None) -> int:
         print("Next steps (no code editing): see "
               "docs/QUICKSTART.md.")
         return 2
-    probe = socket.socket()
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    probe = socket.socket(family)
     try:
         probe.bind((host, port))
     except OSError:
         print(f"JARVIS could not start: port {port} on {host} "
               f"is already in use. JARVIS may already be "
               f"running: open http://{host}:{port}/panel first. "
-              f"Otherwise close the other app or start with "
-              f"JARVIS_PORT={port + 1}.")
+              "Otherwise close the other app or start with "
+              + (f"JARVIS_PORT={port + 1}." if port < 65535
+                 else "a different JARVIS_PORT."))
         return 2
     finally:
         probe.close()

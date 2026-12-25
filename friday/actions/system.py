@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import time  # noqa: F401 - patch seam for launch poll sleep
 import unicodedata
 from typing import Dict, List, Optional
@@ -77,6 +78,19 @@ class SystemActions:
             print("Chrome launched")
     """
 
+    def __init__(self, preferred_apps=None) -> None:
+        # Profile-preferred apps by role; file-manager tasks
+        # (explorer / folder opens) go to the user's chosen
+        # manager (e.g. RustyFiles), never hardcoded Explorer.
+        self.preferred_apps = preferred_apps \
+            if isinstance(preferred_apps, (dict, str)) else None
+        self.last_list_windows_error = ""
+
+    def _file_manager(self) -> str:
+        from friday.windows.app_launch import \
+            preferred_file_manager
+        return preferred_file_manager(self.preferred_apps)
+
     def launch_app(self, app_name: str) -> ActionResult:
         """Launch an application by name.
 
@@ -115,6 +129,18 @@ class SystemActions:
                     target="", error_category="invalid_input",
                     started_at=timer.started_at)
             command = _APP_COMMANDS.get(app_lower, app_lower)
+            display_name = app_name
+            if app_lower in ("explorer", "file explorer",
+                             "windows explorer", "file manager",
+                             "my file manager"):
+                manager = self._file_manager()
+                if manager:
+                    # Profile manager replaces Explorer entirely;
+                    # the message names what actually launches
+                    # (files25: "Would launch explorer" while
+                    # spawning RustyFiles is the T01 label bug).
+                    command = manager.lower().replace(" ", "")
+                    display_name = manager
 
             # DRY-RUN GUARD (defense-in-depth): the lowest-level actuator itself
             # must never perform a real launch under dry-run, so a direct caller
@@ -124,7 +150,7 @@ class SystemActions:
                 return ActionResult.success(
                     action="launch_app",
                     target=app_name,
-                    message=f"[DRY-RUN] Would launch {app_name}",
+                    message=f"[DRY-RUN] Would launch {display_name}",
                     evidence=ActionEvidence(
                         state_changed=False,
                         raw={"dry_run": True, "command": command},
@@ -196,7 +222,7 @@ class SystemActions:
                 return ActionResult.success(
                     action="launch_app",
                     target=app_name,
-                    message=f"Launched {app_name}",
+                    message=f"Launched {display_name}",
                     evidence=ActionEvidence(state_changed=True, raw=raw),
                     started_at=timer.started_at,
                     duration_ms=timer.duration_ms,
@@ -227,7 +253,8 @@ class SystemActions:
                     duration_ms=timer.duration_ms,
                 )
 
-    def _spawn(self, command: str) -> Optional[subprocess.Popen]:
+    def _spawn(self, command: str,
+               args=()) -> Optional[subprocess.Popen]:
         """Launch ``command`` WITHOUT a shell (no command-injection surface).
 
         The command is always treated as a single program/target, never a shell
@@ -244,6 +271,24 @@ class SystemActions:
            and simply fails to resolve (``FileNotFoundError``) — it cannot inject.
         """
         # 1. Protocol/URI (e.g. "ms-settings:", "mailto:", "https://...").
+        if not isinstance(args, (list, tuple)) or any(
+                not isinstance(a, str) for a in args):
+            # A dropped argument launches the wrong thing
+            # (manager home instead of the folder) while the
+            # caller claims the intended open.
+            raise ValueError("spawn arguments must be text")
+        args = tuple(args)
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError("spawn command must be text")
+        _low = command.strip().lower()
+        _drive = len(_low) > 2 and _low[1] == ":" \
+            and _low[2] in "\\/"
+        if ":" in _low and not _drive \
+                and _low != "ms-settings:":
+            # Only the one settings protocol is a launch;
+            # javascript:/file:/mailto: etc. never reach
+            # ShellExecute through this lane.
+            raise ValueError("protocol targets are not launches")
         if command.endswith(":") or "://" in command:
             os.startfile(command)  # type: ignore[attr-defined]  # Windows-only
             return None
@@ -252,13 +297,22 @@ class SystemActions:
         resolved = shutil.which(command)
         if resolved:
             return subprocess.Popen(
-                [resolved],
+                [resolved, *args],
                 shell=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
 
         # 3. Fallback: ShellExecute via App Paths registry (still no shell parsing).
+        if args:
+            # App Paths name + argument: resolve via startfile
+            # on the argument only for folders would go to the
+            # OS default manager, defeating the profile choice;
+            # use the named program through Popen instead.
+            return subprocess.Popen(
+                [command, *args], shell=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
         os.startfile(command)  # type: ignore[attr-defined]  # Windows-only
         return None
 
@@ -342,7 +396,134 @@ class SystemActions:
                 )
 
             try:
-                os.startfile(path)  # Windows-specific
+                if _is_dry_run():
+                    # Dry-run covers EVERY open, not only the
+                    # profile-manager folder lane: a plain
+                    # document must not really open either.
+                    return ActionResult.success(
+                        action="open_file", target=file_path,
+                        message=f"[DRY-RUN] Would open "
+                                f"{os.path.basename(path)}",
+                        evidence=ActionEvidence(raw={
+                            "path": path, "dry_run": True}),
+                        metadata={"dry_run": True,
+                                  "simulated": True,
+                                  "unknown_notes": [
+                                      "dry-run: nothing opened"]},
+                        started_at=timer.started_at,
+                        duration_ms=timer.duration_ms)
+                manager = self._file_manager()
+                if manager and os.path.isdir(path):
+                    # Folder opens go to the profile file
+                    # manager, not ShellExecute's OS default
+                    # (Explorer on a RustyFiles profile).
+                    if _is_dry_run():
+                        return ActionResult.success(
+                            action="open_file", target=file_path,
+                            message=f"[DRY-RUN] Would open "
+                                    f"{os.path.basename(path)} "
+                                    f"in {manager}",
+                            evidence=ActionEvidence(raw={
+                                "path": path, "dry_run": True,
+                                "file_manager": manager}),
+                            metadata={"dry_run": True,
+                                      "simulated": True},
+                            started_at=timer.started_at,
+                            duration_ms=timer.duration_ms)
+                    # Identity: hand the manager the real
+                    # folder (a link spelling's window title
+                    # would name the link, not the folder),
+                    # and poll like launch_app -- a manager
+                    # that exits nonzero at once did not open
+                    # anything (files25).
+                    real_path = os.path.realpath(path)
+                    try:
+                        process = self._spawn(
+                            manager.lower().replace(" ", ""),
+                            (real_path,))
+                    except FileNotFoundError:
+                        return ActionResult.failed(
+                            action="open_file",
+                            error=(f"profile file manager "
+                                   f"{manager} not found; "
+                                   "folder not opened"),
+                            target=file_path,
+                            error_category="not_found",
+                            repair_hints=["check_app_installed"],
+                            metadata={"landed": False},
+                            started_at=timer.started_at,
+                            duration_ms=timer.duration_ms)
+                    exit_code = None
+                    still_running = False
+                    if process is not None:
+                        from friday.polling import poll_until
+                        outcome = poll_until(
+                            lambda: (process.poll() is not None,
+                                     process.poll()),
+                            timeout_s=0.5, interval_s=0.02)
+                        exit_code = outcome.value
+                        still_running = outcome.timed_out is True
+                        if isinstance(exit_code, int) and not \
+                                isinstance(exit_code, bool) and \
+                                exit_code != 0:
+                            return ActionResult.failed(
+                                action="open_file",
+                                error=(f"{manager} exited with "
+                                       f"code {exit_code}; "
+                                       "folder not opened"),
+                                target=file_path,
+                                error_category="launch_failed",
+                                metadata={"landed": False},
+                                started_at=timer.started_at,
+                                duration_ms=timer.duration_ms)
+                    return ActionResult.success(
+                        action="open_file", target=file_path,
+                        message=f"Opened "
+                                f"{os.path.basename(real_path)} "
+                                f"in {manager}",
+                        evidence=ActionEvidence(raw={
+                            "path": real_path,
+                            "file_manager": manager,
+                            "exit_code": exit_code,
+                            "still_running_at_deadline":
+                                still_running}),
+                        metadata={"landed": True,
+                                  "do_not_retry": True,
+                                  "unknown_notes": [
+                                      "open effect not measured"]},
+                        started_at=timer.started_at,
+                        duration_ms=timer.duration_ms)
+                if hasattr(os, "startfile"):
+                    os.startfile(path)  # Windows ShellExecute
+                else:
+                    # Linux/macOS have no os.startfile: the
+                    # OS opener, argv-only (no shell), is
+                    # the same default-application lane.  An
+                    # opener exiting nonzero at once opened
+                    # nothing; say so (files25).
+                    opener = "open" if sys.platform == "darwin" \
+                        else "xdg-open"
+                    process = self._spawn(opener, (path,))
+                    if process is not None:
+                        from friday.polling import poll_until
+                        outcome = poll_until(
+                            lambda: (process.poll() is not None,
+                                     process.poll()),
+                            timeout_s=0.5, interval_s=0.02)
+                        code = outcome.value
+                        if isinstance(code, int) and not \
+                                isinstance(code, bool) and \
+                                code != 0:
+                            return ActionResult.failed(
+                                action="open_file",
+                                error=(f"opener exited with "
+                                       f"code {code}; "
+                                       "nothing opened"),
+                                target=file_path,
+                                error_category="launch_failed",
+                                metadata={"landed": False},
+                                started_at=timer.started_at,
+                                duration_ms=timer.duration_ms)
                 return ActionResult.success(
                     action="open_file",
                     target=file_path,
@@ -417,6 +598,18 @@ class SystemActions:
                         )
                     windows = exact
                 window = windows[0]
+                _raw_title = getattr(window, "title", None)
+                if not isinstance(_raw_title, str) or \
+                        title_substring.strip().lower() not in \
+                        _raw_title.strip().lower():
+                    return ActionResult.failed(
+                        action="focus_window",
+                        error="window title changed; refusing focus",
+                        target=title_substring,
+                        error_category="window_not_found",
+                        repair_hints=["re_observe"],
+                        started_at=timer.started_at,
+                        duration_ms=timer.duration_ms)
                 _title = getattr(window, "title", "")
                 _title = _title if isinstance(_title, str) else ""
                 try:

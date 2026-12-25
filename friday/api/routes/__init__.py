@@ -7,4 +7,6 @@ Each module is a focused router:
 - models: model router info
 - tasks: task monitoring
 - websocket: real-time event stream
+- panel: panel/orb/toggles/profile/models/security surface
+- perception: retired legacy worldstate (410)
 """

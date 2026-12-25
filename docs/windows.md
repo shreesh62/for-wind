@@ -37,22 +37,24 @@ human-like where the human surface is the point.
 | Module | Role |
 |---|---|
 | `probes.py` | Capability registry, TTL probes, buddy budget |
-| `sta.py` | STA worker pool, COM deadline watchdog |
 | `uia.py` | UIA patterns (bound allowlist; Text/Grid/Transform recognised but unbound), password values never read, fingerprint required for mutating patterns, Window pattern foreground-lane only |
 | `win32.py` | Windows, monitors/DPI (physical px), session/power |
-| `input.py` | SendInput fencing, clipboard snapshot/restore, Unicode/Indic typing |
 | `shell.py` | Known folders, launch allowlist (https/known ms-settings/app ids/documents; executables exact-approval only, UNC/ADS/protocols refused), file ops refuse overwrite, fingerprint-verified undo journal, recycle-only delete |
-| `system.py` | PowerShell/CIM allowlist worker, registry journal, Task Scheduler (interactive session only) |
-| `devices.py` | Wifi/bluetooth/printers/PnP (WinRT + CIM) |
 | `audio.py` | WASAPI endpoints, GSMTC media session |
 | `capture.py` | Tree-first, then WGC -> DXGI -> PrintWindow -> BitBlt |
-| `notify.py` | Toast approvals: HMAC-signed, expiring, panel is source of truth |
-| `packages.py` | winget exact-id, approval-gated, list-verified |
 | `chrome.py` | Real-profile (primary/selected) auto-connect; dedicated profile explicit labelled fallback only |
-| `office.py` | Office COM private instance, macros force-disabled |
-| `credentials.py` | Credential Manager via keyring/DPAPI broker |
+| `app_launch.py` | Known-app launch (profile file manager, e.g. RustyFiles when preferred, never hardcoded Explorer), window/title matching |
+| `real_backends.py` | Real pywin32/pywinauto/pycaw/comtypes backends: window/cloaked/DPI, clipboard, SendInput Unicode typing, WASAPI/GSMTC, BitBlt/WGC capture, shell launch, virtual desktops |
 | `matrix.py` | 24-task capability matrix, planner routing, ladder, human lane |
 | `operator.py` | Route -> ladder -> evidence, kill switch, disturbance check |
+
+Retired 2026-12-23 (dead re-export/chapter modules, do not
+cite as live): `sta.py`, `input.py`, `system.py`,
+`devices.py`, `notify.py`, `packages.py`, `office.py`,
+`credentials.py` — their live replacements are
+`real_backends.py`, `friday/terminal/`, daemon autostart,
+and the profile credential broker. See
+`docs/audit-dead-kernel-chapters.md`.
 
 Stdlib core. Windows bindings are lazy and optional
 (`requirements-windows.txt`): pywin32, pywinauto, uiautomation,
@@ -72,8 +74,9 @@ and fake adapters exercise identical routing logic.
   existing context; the user's tabs are never reused/navigated,
   and a fresh context is never labelled as the real profile.
 - Operator-open SSRF guard refuses every non-global address in
-  decimal/hex/octal/short spellings; DNS-rebinding hostnames are
-  not claimed covered. Composite routing refuses
+  decimal/hex/octal/short spellings; server-side fetches
+  resolve+validate+pin (observer41), Chrome-internal navigation
+  DNS is the documented residual. Composite routing refuses
   file:/javascript:/data:/chrome:/protocol/executable targets.
 - Typed text containing newline/tab is refused unless a
   confirm-gated step explicitly allows submit keys; DM/composer

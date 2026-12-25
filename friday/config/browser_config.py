@@ -74,6 +74,10 @@ def _config_path(environ: Optional[Mapping[str, str]] = None,
 def _load(environ: Optional[Mapping[str, str]] = None,
           config_dir: Optional[Union[str, Path]] = None) -> dict:
     p = _config_path(environ, config_dir)
+    if p.is_symlink() and not p.is_file():
+        # Broken symlink: a configured selection exists but is
+        # unreadable -- unknown, never "nothing configured".
+        raise _CorruptConfig("browser config corrupt: broken link")
     if p.exists() and not p.is_file():
         # config.json as a directory/FIFO is a corrupt
         # configured selection, not "nothing configured".
@@ -127,7 +131,7 @@ def get_configured_profile(
             # never truncated into a different profile identity.
             clean = val.strip()
             return clean if len(clean) <= 500 and not any(
-                ord(c) < 0x20 for c in clean) else None
+                ord(c) < 0x20 or ord(c) == 0x7f for c in clean) else None
     try:
         val = _load(env, config_dir).get("chrome_profile")
     except _CorruptConfig:
@@ -135,7 +139,7 @@ def get_configured_profile(
     if isinstance(val, str) and val.strip():
         clean = val.strip()
         return clean if len(clean) <= 500 and not any(
-            ord(c) < 0x20 for c in clean) else None
+            ord(c) < 0x20 or ord(c) == 0x7f for c in clean) else None
     return None
 
 
@@ -146,7 +150,7 @@ def set_configured_profile(
     """Persist the CLI-selected profile (display name or directory)."""
     if not isinstance(selection, str) or not selection.strip() \
             or len(selection) > 500 or any(
-                ord(c) < 0x20 for c in selection):
+                ord(c) < 0x20 or ord(c) == 0x7f for c in selection):
         raise ValueError("profile selection must be a clean string")
     data = _load(environ, config_dir)
     data["chrome_profile"] = selection.strip()
@@ -169,7 +173,7 @@ def get_configured_user_data_dir(
         if isinstance(v, str) and v.strip():
             clean = v.strip()
             return clean if len(clean) <= 2000 and not any(
-                ord(c) < 0x20 for c in clean) else None
+                ord(c) < 0x20 or ord(c) == 0x7f for c in clean) else None
     try:
         val = _load(env, config_dir).get("chrome_user_data_dir")
     except _CorruptConfig:
@@ -177,7 +181,7 @@ def get_configured_user_data_dir(
     if isinstance(val, str) and val.strip():
         clean = val.strip()
         return clean if len(clean) <= 2000 and not any(
-            ord(c) < 0x20 for c in clean) else None
+            ord(c) < 0x20 or ord(c) == 0x7f for c in clean) else None
     return None
 
 
@@ -186,7 +190,7 @@ def set_configured_user_data_dir(
         environ: Optional[Mapping[str, str]] = None,
         config_dir: Optional[Union[str, Path]] = None) -> None:
     if not isinstance(path, str) or not path.strip() \
-            or len(path) > 2000 or any(ord(c) < 0x20 for c in path):
+            or len(path) > 2000 or any(ord(c) < 0x20 or ord(c) == 0x7f for c in path):
         raise ValueError("user data dir must be a clean string")
     data = _load(environ, config_dir)
     data["chrome_user_data_dir"] = path.strip()
@@ -210,7 +214,7 @@ def _configured_value_corrupt(env, config_dir) -> bool:
         if val and not clean:
             return True
         if clean and (len(clean) > 2000 or any(
-                ord(c) < 0x20 for c in clean)):
+                ord(c) < 0x20 or ord(c) == 0x7f for c in clean)):
             return True
         if clean and "PROFILE" in var and len(clean) > 500:
             return True
@@ -270,7 +274,11 @@ def _is_chromium_udd(path: str) -> bool:
     only its own last components name it -- an ancestor
     folder merely mentioning chromium does not rename a
     real Chrome profile inside it."""
-    parts = [part for part in re.split(r"[\\/]+", path) if part]
+    try:
+        resolved = os.path.realpath(path)
+    except Exception:
+        resolved = path
+    parts = [part for part in re.split(r"[\\/]+", resolved) if part]
     return _is_chromium_dir("/".join(parts[-2:]))
 
 
@@ -287,7 +295,7 @@ def _validated_user_data_dir(raw: Optional[str]) -> Optional[str]:
         return None
     # Resolve symlinks: a link named innocently that points
     # into a Chromium user-data dir is still Chromium.
-    if _is_chromium_dir(raw):
+    if _is_chromium_udd(raw):
         # No raw path in logs: it carries the home username.
         logger.warning(
             "Refusing configured user-data dir: Chromium "
@@ -349,6 +357,8 @@ class ResolvedBrowserChoice:
                 "/" in self.profile_directory
                 or "\\" in self.profile_directory
                 or self.profile_directory.strip() in ("", ".", "..")
+                or self.profile_directory != self.profile_directory.strip()
+                or self.profile_directory.endswith(".")
                 or any(ord(c) < 0x20 or ord(c) == 0x7f
                        or ord(c) in (0x200b, 0x200c, 0x200d,
                                      0xfeff)
@@ -362,10 +372,10 @@ class ResolvedBrowserChoice:
         udd = self.user_data_dir if isinstance(
             self.user_data_dir, str) and \
             len(self.user_data_dir) <= 2000 and \
-            not any(ord(c) < 0x20 for c in self.user_data_dir) \
+            not any(ord(c) < 0x20 or ord(c) == 0x7f for c in self.user_data_dir) \
             else None
         udd_corrupt = self.user_data_dir is not None and udd is None
-        chromium = bool(udd) and _is_chromium_dir(udd)
+        chromium = bool(udd) and _is_chromium_udd(udd)
         if chromium:
             udd = None
         source = self.source if self.source in (
@@ -423,6 +433,8 @@ class ResolvedBrowserChoice:
             and "/" not in self.profile_directory
             and "\\" not in self.profile_directory
             and self.profile_directory.strip() not in ("", ".", "..")
+            and self.profile_directory == self.profile_directory.strip()
+            and not self.profile_directory.endswith(".")
             and not any(ord(c) < 0x20 or ord(c) == 0x7f
                         or ord(c) in (0x200b, 0x200c, 0x200d,
                                       0xfeff)

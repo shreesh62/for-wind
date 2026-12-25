@@ -29,104 +29,15 @@ _MAX_STATE_CHARS = 100_000
 _MAX_GOAL_CHARS = 4000
 
 
-
-def _canon(value) -> str:
-    """Canonical verdict/key spelling: fullwidth, zero-width,
-    camelCase and separator variants are one identity."""
-    if not isinstance(value, str):
-        return ""
-    import re as _re
-    import unicodedata as _ud
-    text = "".join(ch for ch in _ud.normalize("NFKC", value)
-                   if _ud.category(ch) != "Cf")
-    text = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
-    return _re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
-
-
-def _claim_ok(value) -> bool:
-    return value is True or (isinstance(value, int)
-                             and not isinstance(value, bool)
-                             and value == 1) or _canon(value) in (
-                                 "true", "yes", "on", "1", "ok",
-                                 "success", "done", "verified",
-                                 "completed", "passed", "finished",
-                                 "complete")
-
-
-def _flag_set(value) -> bool:
-    if value is None or value is False:
-        return False
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value != 0
-    if isinstance(value, str):
-        return _canon(value) not in (
-            "", "false", "no", "off", "0", "none", "error_free",
-            "no_error", "not_failed", "failure_free")
-    return True
-
-
-_FAILURE_STATUSES = frozenset({
-    "failed", "failure", "error", "denied", "killed",
-    "cancelled", "canceled", "partial", "incomplete", "unknown",
-    "timeout", "timed_out", "refused", "landed_unknown",
-    "needs_approval", "queued", "blocked", "paused",
-    "human_lane", "waiting", "not_completed", "not_done",
-    "pending", "running", "skipped", "unverified",
-    "not_started", "in_progress", "needs_choice", "incomplete",
-    "needs_choice", "awaiting_approval", "approval_needed"})
+from friday.verdict import EXTENDED_FAILURE_STATUSES as _FAILURE_STATUSES
+from friday.verdict import canon as _canon
+from friday.verdict import claim_ok as _claim_ok  # noqa: F401  re-exported
+from friday.verdict import flag_set as _flag_set  # noqa: F401  re-exported
+from friday.verdict import record_failure as _record_failure_shared
 
 
 def _record_failure(record) -> bool:
-    """Explicit failure evidence in a verdict record, under any
-    canonical key/status spelling. Benign error_free/error_code=0
-    and author/verification_status fields stay clean."""
-    if not isinstance(record, dict):
-        return True
-    for key, value in list(record.items())[:256]:
-        name = _canon(key)
-        if name in ("error", "errors", "failed", "is_failed", "has_failed",
-                    "truncated", "is_truncated", "landed_unknown",
-                    "needs_approval", "refusal", "refused",
-                    "blocked", "cancelled", "canceled"):
-            if _flag_set(value):
-                return True
-        elif name in ("error_code", "status_code", "http_status",
-                      "code"):
-            if isinstance(value, bool) or value is None:
-                if value is not None:
-                    return True
-            elif isinstance(value, (int, float)):
-                if value not in (0, 200, 201, 202, 204) and not (
-                        name == "code" and value == 0):
-                    # error_code=0 is benign; a bare code is only
-                    # failure evidence when it is an HTTP error.
-                    if name != "code" or value >= 400:
-                        return True
-            elif _canon(value) not in ("", "0", "ok", "success",
-                                       "none", "error_free"):
-                return True
-        elif name == "status":
-            if value is not None and not isinstance(value, str):
-                if isinstance(value, (int, float)) and not isinstance(
-                        value, bool):
-                    if value >= 400:
-                        return True
-                else:
-                    return True
-            elif _canon(value) in _FAILURE_STATUSES:
-                return True
-        elif name in ("ok", "success", "done", "verified",
-                      "completed", "passed", "finished",
-                      "complete", "is_done", "is_complete",
-                      "is_success", "succeeded"):
-            if not _claim_ok(value):
-                return True
-        elif name in ("finish_reason", "finishreason"):
-            if _canon(value) in ("length", "content_filter",
-                                 "error", "max_tokens", "refusal",
-                                 "incomplete", "failed"):
-                return True
-    return False
+    return _record_failure_shared(record, _FAILURE_STATUSES)
 
 def _strict_true(value) -> bool:
     """Only a real True is consent/ok/verified: "false", 1 and
@@ -148,7 +59,6 @@ def _clean_epoch(value) -> float:
         return 0.0
     return epoch if math.isfinite(epoch) and 0 <= epoch <= 4102444800 \
         else 0.0
-
 
 
 def _redact(text):
@@ -222,6 +132,14 @@ class CheckpointStore:
     def __init__(self, profile_dir: Path) -> None:
         self.path = Path(profile_dir) / "brain.db"
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Identity binding (observer41): checkpoints are stamped
+        # with a hash of a per-profile token file, and resume
+        # re-verifies it. Copying brain.db alone into another
+        # profile therefore strands its tasks instead of
+        # executing them under the wrong profile's toggles,
+        # approvals and memory. Copying the whole profile keeps
+        # the token, so a legitimate move still resumes.
+        self._identity = self._load_identity(self.path.parent)
         self._lock = threading.RLock()
         from friday.sqlite_guard import quarantine_if_corrupt
         self.quarantined = quarantine_if_corrupt(self.path)
@@ -232,10 +150,61 @@ class CheckpointStore:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS agent_tasks ("
                 " id TEXT PRIMARY KEY, goal TEXT, status TEXT, stage TEXT,"
-                " state TEXT, created_at REAL, updated_at REAL)")
+                " state TEXT, created_at REAL, updated_at REAL,"
+                " identity TEXT)")
+            columns = {row[1] for row in conn.execute(
+                "PRAGMA table_info(agent_tasks)")}
+            if "identity" not in columns:
+                conn.execute(
+                    "ALTER TABLE agent_tasks ADD COLUMN identity TEXT")
             conn.commit()
         self._conn, _q, _p = open_resilient(self.path, _init)
         self.quarantined = getattr(self, 'quarantined', None) or _q
+
+
+    @staticmethod
+    def _load_identity(profile_dir: Path) -> str:
+        import hashlib
+        import os
+        token_path = Path(profile_dir) / ".agent-identity"
+        token = ""
+        try:
+            raw = token_path.read_text(
+                encoding="utf-8", errors="strict").strip()
+            if 32 <= len(raw) <= 64 and all(
+                    c in "0123456789abcdef" for c in raw):
+                token = raw
+        except (OSError, UnicodeDecodeError):
+            token = ""
+        if not token:
+            token = uuid.uuid4().hex
+            try:
+                fd = os.open(token_path,
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                             0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(token)
+            except FileExistsError:
+                # Another process minted it first: adopt theirs
+                # so both stamp the same identity.
+                try:
+                    raw = token_path.read_text(
+                        encoding="utf-8").strip()
+                    if 32 <= len(raw) <= 64 and all(
+                            c in "0123456789abcdef" for c in raw):
+                        token = raw
+                except (OSError, UnicodeDecodeError):
+                    pass
+            except OSError:
+                # Unwritable profile dir: identity is per-process,
+                # so checkpoints strand on restart rather than
+                # resuming unverified. Honest, never silent-match.
+                pass
+        return hashlib.sha256(token.encode()).hexdigest()
+
+    def identity_matches(self, task) -> bool:
+        return isinstance(task, dict) and \
+            task.get("identity_match") is True
 
     def create(self, goal: str, ref: str = "") -> str:
         if not isinstance(ref, str) or len(ref) > 128 \
@@ -251,9 +220,11 @@ class CheckpointStore:
             # its checkpointed state.
             self._conn.execute(
                 "INSERT OR IGNORE INTO agent_tasks"
-                " VALUES(?,?,?,?,?,?,?)",
+                " (id, goal, status, stage, state, created_at,"
+                "  updated_at, identity)"
+                " VALUES(?,?,?,?,?,?,?,?)",
                 (ref, _redact(goal)[:4000], "running", "", "{}",
-                 now, now))
+                 now, now, self._identity))
             self._conn.commit()
         return ref
 
@@ -292,12 +263,14 @@ class CheckpointStore:
         with self._lock:
             cur = self._conn.execute(
                 "UPDATE agent_tasks SET stage=?, state=?, status=?,"
-                " updated_at=? WHERE id=?",
+                " updated_at=? WHERE id=? AND identity=?",
                 (stage[:64], encoded, status[:64],
-                 time.time(), ref))
+                 time.time(), ref, self._identity))
             if not cur.rowcount:
                 self._conn.rollback()
-                raise ValueError("checkpoint ref does not exist")
+                raise ValueError(
+                    "checkpoint ref does not exist or belongs "
+                    "to a different profile identity")
             if status != "running":
                 self._prune_history_locked()
             self._conn.commit()
@@ -336,7 +309,14 @@ class CheckpointStore:
         except ValueError:
             state = {"_corrupt_state":
                      _bounded_text(raw_state, 200)}
+        try:
+            stored_identity = row["identity"]
+        except (IndexError, KeyError):
+            stored_identity = None
         return {"id": _bounded_text(row["id"], 128),
+                "identity_match": isinstance(
+                    stored_identity, str)
+                and stored_identity == self._identity,
                 "goal": _bounded_text(row["goal"], _MAX_GOAL_CHARS),
                 "status": _bounded_text(row["status"], 64),
                 "stage": _bounded_text(row["stage"], 64),
@@ -431,6 +411,14 @@ class AgentRuntime:
         # cleanup "Pause any music").  A threading lock acquired
         # off-loop serialises GUI work across loops AND threads.
         self._gui_lock = _CrossLoopLock()
+        # Per-task locks: two concurrent run_goal calls for the
+        # same task id both read the same checkpoint and both
+        # executed (duplicate side effects, last writer wins).
+        # Refcounted so the registry stays bounded; a waiter
+        # holds a reference, so its lock is never swapped out
+        # from under it.
+        self._task_locks: Dict[str, list] = {}
+        self._task_locks_guard = threading.Lock()
 
     @staticmethod
     def _default_verify(plan: Dict[str, Any],
@@ -472,7 +460,38 @@ class AgentRuntime:
         if task_id is not None and (
                 not isinstance(task_id, str) or len(task_id) > 128):
             task_id = None
-        existing = self.store.get(task_id) if task_id else None
+        ref = task_id or self.store.create(goal)
+        with self._task_locks_guard:
+            entry = self._task_locks.setdefault(
+                ref, [_CrossLoopLock(), 0])
+            entry[1] += 1
+            task_lock = entry[0]
+        try:
+            async with task_lock:
+                return await self._run_goal_locked(
+                    goal, ref, bool(task_id), on_waiting)
+        finally:
+            with self._task_locks_guard:
+                entry[1] -= 1
+                if entry[1] <= 0:
+                    self._task_locks.pop(ref, None)
+
+    async def _run_goal_locked(self, goal: str, ref: str,
+                               caller_id: bool,
+                               on_waiting=None) -> dict:
+        task_id = ref if caller_id else None
+        existing = self.store.get(ref)
+        if existing is not None and not self.store.identity_matches(
+                existing):
+            # Persisted state from another profile (or a legacy
+            # row with no identity stamp) must never execute
+            # under this profile's toggles/approvals/memory.
+            return {"id": task_id, "goal": _redact(goal)[:4000],
+                    "status": "stranded",
+                    "detail": "checkpoint identity does not match "
+                              "this profile; not resuming it -- "
+                              "re-issue the task here",
+                    "verified": False, "state": {}}
         if existing is not None and goal.strip() \
                 and existing.get("goal", "").strip() \
                 and _redact(goal)[:4000] != existing["goal"]:
@@ -483,8 +502,7 @@ class AgentRuntime:
                     "detail": "task id already belongs to a "
                               "different goal; not reusing it",
                     "verified": False, "state": {}}
-        ref = task_id or self.store.create(goal)
-        if task_id and existing is None:
+        if existing is None:
             self.store.create(goal, ref=ref)
         state: Dict[str, Any] = {}
         if existing and existing["state"]:
@@ -655,6 +673,14 @@ class AgentRuntime:
         results = []
         for task in self.store.incomplete():
             task_state = task.get("state") or {}
+            if not self.store.identity_matches(task):
+                results.append({
+                    "id": task["id"], "goal": task["goal"],
+                    "status": "stranded",
+                    "detail": "checkpoint identity does not "
+                              "match this profile; not resuming "
+                              "it -- re-issue the task here"})
+                continue
             if (task.get("stage") not in STAGES
                     or "_corrupt_state" in task_state
                     or ("_truncated_state" in task_state

@@ -1,5 +1,14 @@
 # After-Milestone Review - M18 Resource Manager v2
 
+> **Historical / superseded — do not follow as current instructions.**
+> Dated snapshot from before the singular-JARVIS consolidation
+> (2026-12-20); it may describe the retired kernel, JSON memory
+> tiers, FRIDAY branding, Groq, Chromium or File Explorer paths
+> that are not current. Current truth: `README.md`,
+> `docs/QUICKSTART.md`, `docs/spec-compliance.md`,
+> `docs/legacy-quarantine.md`. Kept for history; not rewritten.
+
+
 > Governance record for FAS v2.1 A2.6.  M18 is additive over M4 and is the
 > dependency-clean architectural prerequisite for Deliberation v2.
 

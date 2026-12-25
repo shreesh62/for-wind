@@ -1,7 +1,9 @@
 # Conversational JARVIS + background daemon
 
-The panel app is rarely needed. Chat text and voice transcripts
-go through one conversational layer (`friday/conversation/`);
+The panel app is rarely needed. Chat text (and voice
+transcripts, when voice is explicitly enabled — it is off by
+default and last in the verification sequence) go through
+one conversational layer (`friday/conversation/`);
 background work runs in a supervised daemon (`friday/daemon/`);
 terminal work is allowlisted (`friday/terminal/`); optional
 super-abilities register lazily (`friday/abilities/`).
@@ -96,7 +98,10 @@ isolation, golden test and install hint. P0: MarkItDown,
 Docling, Office write, RapidOCR, Trafilatura, DuckDB, Polars,
 Gitleaks/OSV-Scanner/Trivy (pinned external), OmniParser v3
 MIT interface, IndicTrans2/Hinglish, FFmpeg external. Nothing
-heavy imports or downloads at startup; first use installs with
-consent (`requirements-abilities.txt` lists the optional pins).
+heavy imports or downloads at startup;
+`requirements-abilities.txt` lists the optional pins.
+Install-on-consent from conversation is **not yet wired**
+(registry + install hints only; see
+`docs/component-gaps-closure.md` row 25).
 Licence traps (n8n, Firecrawl, MinerU/Marker weights, NLLB,
 FLUX-dev, Groq) are registered as rejected with the reason.

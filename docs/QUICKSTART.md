@@ -9,8 +9,10 @@ in the Jarvis panel in your browser.
 1. Install **Python 3.12** and **Google Chrome** (real Chrome;
    JARVIS never uses Chromium). Use Python 3.12 specifically:
    3.14 is not the tested install yet.
-2. Open the JARVIS folder, then open a terminal in that folder
-   (in File Explorer: right-click inside the folder and choose
+2. Open the JARVIS folder in your file manager (your preferred
+   one, e.g. RustyFiles when set in your profile), then open a
+   terminal in that folder
+   (right-click inside the folder and choose
    "Open in Terminal", if Windows offers it). Paths with spaces
    or OneDrive are fine.
 3. Create Jarvis's private Python environment and install what
@@ -130,13 +132,16 @@ JARVIS boots degraded with a notice instead of crashing.
 
 ```bash
 python3.12 -m venv .venv && . .venv/bin/activate
-pip install -c constraints.txt -r requirements.txt -r requirements-windows.txt
+pip install -c constraints.txt -r requirements.txt
 python packaging/first_run.py --no-input
 python start_jarvis.py   # headless-safe; capture lane degrades honestly
 ```
 
-Desktop/Chrome/voice-hardware lanes are Windows surfaces; on
-other OSes JARVIS queues those tasks honestly instead of faking.
+Do not add `requirements-windows.txt` here: it is the
+Windows-only binding set (its one unmarked pin, `keyring`,
+is already in `requirements.txt`). Desktop/Chrome/
+voice-hardware lanes are Windows surfaces; on other OSes
+JARVIS queues those tasks honestly instead of faking.
 
 ## Talk to it
 
@@ -149,10 +154,14 @@ first; "no" cancels a pending confirm.
 
 ## Tests
 
-```bash
+On Windows:
+
+```bat
 pip install -c constraints.txt -r requirements.txt -r requirements-windows.txt -r requirements-dev.txt
 python -m pytest tests -q
 ```
+
+On Linux/macOS, omit `-r requirements-windows.txt`.
 
 Optional super-abilities go in a **separate venv** (preferred) or
 with core constraints, so they can never upgrade core pins:

@@ -98,6 +98,14 @@ def _ratio(num, den):
         return 0.0
     return n / d
 
+def _exact_clean(exact, total):
+    """Exact-match count for display: a corrupt over-total
+    numerator is unmeasured (0), matching _ratio's rate --
+    never clamped to a perfect total in one field while the
+    rate says 0 in another."""
+    n, d = _count(exact), _count(total)
+    return n if n is not None and d is not None and n <= d else 0
+
 # ----------------------------------------------------------------------- metrics
 
 
@@ -160,7 +168,7 @@ class SkillMetrics:
             "true_positives": _count(self.true_positives) or 0,
             "false_positives": _count(self.false_positives) or 0,
             "false_negatives": _count(self.false_negatives) or 0,
-            "exact_match": min(_count(self.exact_match) or 0, _count(self.total_scenarios) or 0),
+            "exact_match": _exact_clean(self.exact_match, self.total_scenarios),
             "total_emissions": _count(self.total_emissions) or 0,
             "precision": round(self.precision, 4),
             "recall": round(self.recall, 4),
@@ -177,7 +185,7 @@ class SkillMetrics:
             f"- Recall: {self.recall:.4f} "
             f"(TP {self.true_positives} / FN {self.false_negatives})",
             (
-                f"- Exact-match scenarios: {self.exact_match}/{self.total_scenarios} "
+                f"- Exact-match scenarios: {_exact_clean(self.exact_match, self.total_scenarios)}/{_count(self.total_scenarios) or 0} "
                 f"({self.exact_match_rate:.4f})"
             ),
             f"- Total candidate emissions: {self.total_emissions}",

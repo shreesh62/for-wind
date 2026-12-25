@@ -1,6 +1,8 @@
 # Release signing and installer readiness
 
-Status on 2026-12-20 (`other-release` branch): **unsigned**.
+Status on 2026-12-20, rechecked 2026-12-24 at 53b012b2:
+**unsigned** (Cargo.lock still missing, updater pubkey
+still the placeholder).
 Nothing here is faked: there is no code-signing certificate, no
 Tauri updater keypair, and no signed artifact yet. This file is
 the exact sequence to change that, in order.
@@ -120,12 +122,21 @@ $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "<password>"
 npm run tauri build
 ```
 
-  `bundle.createUpdaterArtifacts` is already `true`, so the
-  build emits the NSIS installer plus its `.sig`.
-- Publish installer, `.sig`, and `latest.json` (version,
-  `windows-x86_64` url + signature from the `.sig` file) to
-  GitHub Releases. Test the update path from the previous
-  version before announcing it.
+  Set `bundle.createUpdaterArtifacts` to `true` in the same
+  change that replaces the placeholder pubkey (it is `false`
+  while the pubkey is a placeholder: `true` + placeholder
+  traps the build demanding a signing key that does not exist
+  yet, and the installer dry-run hard-fails that pairing), so
+  the build emits the NSIS installer plus its `.sig`.
+- Publish installer, `.sig`, and `latest.json` to GitHub
+  Releases. Generate `latest.json` with
+  `python scripts/make_latest_json.py --version X.Y.Z --url
+  <release installer URL> --sig-file <installer>.sig --out
+  latest.json` (validates semver/https/minisign shape and
+  refuses to fabricate a signature). Test the update path
+  from the previous version before announcing it: with
+  `shell.update_check` on, the panel must prompt and only
+  install on the explicit Install click, then relaunch.
 
 ## Step 3: Windows Authenticode code signing (costs money; decide at community release)
 
@@ -134,8 +145,8 @@ Options, honestly:
 1. **Azure Artifact Signing** (formerly Trusted Signing):
    Microsoft-managed HSM signing, monthly fee, identity
    validation, limited country/identity eligibility. Check
-   eligibility for an individual in India before planning on
-   it. Tauri integrates via `bundle.windows.signCommand`:
+   eligibility for an individual in your country before
+   planning on it. Tauri integrates via `bundle.windows.signCommand`:
 
    ```json
    "bundle": { "windows": { "signCommand":

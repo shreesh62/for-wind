@@ -33,14 +33,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import math
 
-def _is_finite(value) -> bool:
-    """math.isfinite without OverflowError on huge ints."""
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import is_finite as _is_finite
 
 from collections import OrderedDict, deque
 from dataclasses import dataclass
@@ -265,11 +259,12 @@ class LongTermReflector:
         self.last_error: str = ""
         # key=(capability, environment) → bounded deque of (error, calibration).
         self._samples: "OrderedDict[Tuple[str, str], Deque[Tuple[float, float]]]" = OrderedDict()
+        self._latched: set = set()
 
     def attach(self, kernel: Any) -> None:
         """Subscribe to ``reflection.completed`` (no-op without a kernel)."""
-        if kernel is None:
-            return
+        if kernel is None or getattr(self, "_kernel", None) is kernel:
+            return  # double-attach would double-count samples
         self._kernel = kernel
         kernel.subscribe("reflection.completed", self._on_reflection)
 
@@ -299,16 +294,21 @@ class LongTermReflector:
                 return
             mean_error = _mean_error(window)
             if mean_error < self._error_threshold:
+                self._latched.discard(key)
                 return
-
+            if key in self._latched:
+                return  # one proposal per crossing, not per sample
             mean_calibration = _mean_second(window)
-            self._emit(
+            if self._emit(
                 capability=capability,
                 environment=environment,
                 sample_count=len(window),
                 mean_error=mean_error,
                 mean_calibration=mean_calibration,
-            )
+            ):
+                # Latch only once the proposal actually landed;
+                # a bus failure must retry on the next sample.
+                self._latched.add(key)
         except Exception as exc:  # noqa: BLE001
             self.last_error = (f"handler failed: "
                                f"{exc_note(exc)}")
@@ -400,13 +400,18 @@ class SkillReflector:
         self._error_threshold = _as_float(error_threshold, _DEFAULT_SKILL_ERROR_THRESHOLD)
         self._kernel: Any = None
         self.last_error: str = ""
-        # capability → bounded deque of (prediction_error, verified_bool).
-        self._samples: "OrderedDict[str, Deque[Tuple[float, bool]]]" = OrderedDict()
+        # (capability, environment) → bounded deque of
+        # (prediction_error, verified_bool). Environment is
+        # part of identity: the skill pipeline keys on it, so
+        # a proposal without it never matches validated
+        # learning from a named environment.
+        self._samples: "OrderedDict[Tuple[str, str], Deque[Tuple[float, bool]]]" = OrderedDict()
+        self._latched: set = set()
 
     def attach(self, kernel: Any) -> None:
         """Subscribe to ``reflection.completed`` (no-op without a kernel)."""
-        if kernel is None:
-            return
+        if kernel is None or getattr(self, "_kernel", None) is kernel:
+            return  # double-attach would double-count samples
         self._kernel = kernel
         kernel.subscribe("reflection.completed", self._on_reflection)
 
@@ -419,12 +424,17 @@ class SkillReflector:
             capability = _clean_label(payload.get("capability", ""))
             if not capability.strip():
                 return
+            raw_env = payload.get("environment", "")
+            if isinstance(raw_env, str) and len(raw_env) > 256:
+                return
+            environment = _clean_label(raw_env)
             verified = _read_verified(payload, prediction_error)
 
             if _is_duplicate_event(self, event):
                 return
+            key = (capability, environment)
             window = _window_for(
-                self._samples, capability, self._window)
+                self._samples, key, self._window)
             window.append((prediction_error, verified))
 
             if len(window) < self._min_samples:
@@ -432,17 +442,20 @@ class SkillReflector:
             count = len(window)
             mean_error = _mean_error(window)
             verified_rate = _verified_rate(window)
-            if verified_rate < self._verified_threshold:
+            if verified_rate < self._verified_threshold or \
+                    mean_error > self._error_threshold:
+                self._latched.discard(key)
                 return
-            if mean_error > self._error_threshold:
-                return
-
-            self._emit(
+            if key in self._latched:
+                return  # one proposal per crossing, not per sample
+            if self._emit(
                 capability=capability,
+                environment=environment,
                 sample_count=count,
                 mean_error=mean_error,
                 verified_rate=verified_rate,
-            )
+            ):
+                self._latched.add(key)
         except Exception as exc:  # noqa: BLE001
             self.last_error = (f"handler failed: "
                                f"{exc_note(exc)}")
@@ -453,6 +466,7 @@ class SkillReflector:
         self,
         *,
         capability: str,
+        environment: str = "",
         sample_count: int,
         mean_error: float,
         verified_rate: float,
@@ -466,6 +480,7 @@ class SkillReflector:
             logical_time=_next_tick(self._kernel),
             payload={
                 "capability": capability,
+                "environment": environment,
                 "sample_count": int(sample_count),
                 "mean_error": float(mean_error),
                 "verified_rate": float(verified_rate),
@@ -485,8 +500,16 @@ class SkillReflector:
         """Return the current per-capability summary (count, mean error, rate)."""
         result: Dict[str, Dict[str, Any]] = {}
         samples = self._samples if isinstance(self._samples, dict) else {}
-        for capability, window in list(samples.items())[:512]:
+        for key, window in list(samples.items())[:512]:
+            capability = key[0] if isinstance(key, tuple) else key
             if not isinstance(capability, str):
+                continue
+            # Same capability in two environments is two
+            # aggregates; keying by capability alone silently
+            # overwrote one environment's summary.
+            if isinstance(key, tuple) and len(key) > 1 and key[1]:
+                capability = f"{capability}@{key[1]}"
+            if capability in result:
                 continue
             count = len(_window_entries(window))
             if count == 0:
@@ -541,8 +564,8 @@ class ArchitecturalReflector:
 
     def attach(self, kernel: Any) -> None:
         """Subscribe to ``reflection.completed`` (no-op without a kernel)."""
-        if kernel is None:
-            return
+        if kernel is None or getattr(self, "_kernel", None) is kernel:
+            return  # double-attach would double-count samples
         self._kernel = kernel
         kernel.subscribe("reflection.completed", self._on_reflection)
 

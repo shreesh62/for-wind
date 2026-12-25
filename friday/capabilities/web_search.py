@@ -43,6 +43,7 @@ from friday.capabilities.research import (
     _landed_url_ok)
 from friday.safety.web_fetch import pinned_fetch
 from friday.verification.evidence_law import ExecutionEvidence
+from friday.verdict import clamp_int as _clamp_int
 
 logger = logging.getLogger(__name__)
 
@@ -57,15 +58,6 @@ def _clamp_timeout(value) -> float:
     if number != number or number in (float("inf"), float("-inf")):
         return 10.0
     return max(0.1, min(number, 60.0))
-
-
-def _clamp_int(value, default, lo, hi) -> int:
-    if isinstance(value, bool):
-        return default
-    try:
-        return max(lo, min(int(value), hi))
-    except (TypeError, ValueError, OverflowError):
-        return default
 
 
 def _safe_hit_url(url) -> str:
@@ -151,6 +143,7 @@ class _DDGResultParser(HTMLParser):
         self._in_snippet = False
         self._snippet_parts: List[str] = []
         self._pending_snippet = ""
+        self._snippet_depth = 0
 
     @staticmethod
     def _classes(attrs) -> str:
@@ -167,13 +160,17 @@ class _DDGResultParser(HTMLParser):
         return ""
 
     def handle_starttag(self, tag: str, attrs) -> None:
+        if self._in_snippet and tag not in (
+                "br", "img", "hr", "input", "meta", "link"):
+            self._snippet_depth += 1
         classes = self._classes(attrs).split()
         if tag == "a" and "result__a" in classes:
             self._in_anchor = True
             self._anchor_text_parts = []
             self._cur_href = _decode_ddg_redirect(self._href(attrs))
-        elif "result__snippet" in classes:
+        elif "result__snippet" in classes and not self._in_snippet:
             self._in_snippet = True
+            self._snippet_depth = 1
             self._snippet_parts = []
 
     def handle_data(self, data: str) -> None:
@@ -201,6 +198,11 @@ class _DDGResultParser(HTMLParser):
                     url=url, snippet=snippet, title=title))
             self._cur_href = None
         elif self._in_snippet:
+            # Inner markup (</b>, </span>) does not close the
+            # snippet; only its own closing tag does.
+            self._snippet_depth -= 1
+            if self._snippet_depth > 0:
+                return
             # A snippet may close before or after its anchor; buffer it and also
             # backfill the most recent hit that has no snippet yet.
             self._in_snippet = False
@@ -439,6 +441,15 @@ def _build_beliefs(query: str, findings, source_urls, *, max_sources: int):
     beliefs = []
     now = time.time()
     max_sources = _clamp_int(max_sources, 3, 0, 20)
+    # A bare string is one finding/source, not its characters;
+    # generators are materialised once so every belief gets
+    # the same provenance.
+    if isinstance(findings, str):
+        findings = [findings]
+    if isinstance(source_urls, str):
+        source_urls = [source_urls]
+    urls = [u for u in list(source_urls or [])[:20]
+            if isinstance(u, str)]
     for text in list(findings or [])[:max_sources]:
         if not isinstance(text, str) or not text.strip():
             continue
@@ -449,9 +460,8 @@ def _build_beliefs(query: str, findings, source_urls, *, max_sources: int):
             observed_at=now,
             half_life_seconds=RESEARCH_HALF_LIFE,
         )
-        for url in list(source_urls or [])[:20]:
-            if isinstance(url, str):
-                belief = belief.add_supporting_observation(url)
+        for url in urls:
+            belief = belief.add_supporting_observation(url)
         beliefs.append(belief)
     return beliefs
 
@@ -562,8 +572,12 @@ def gather(
     # allow_loopback exists only for hermetic real-socket tests.
     fetch_urls = [h.url for h in _unique_hits if h.url][:max_sources]
     do_fetch = fetch if callable(fetch) else pinned_fetch
-    page_errors = []
-    for url in fetch_urls:
+    # Parallel research (observer41): reading is parallel-safe,
+    # so source pages fetch concurrently under a bounded pool
+    # while evidence/findings are recorded in source order.
+    # Each fetch is still pinned/capped individually; a slow or
+    # failing source neither blocks nor poisons the others.
+    def _fetch_page(url):
         try:
             resp = do_fetch(
                 "GET", url,
@@ -573,18 +587,29 @@ def gather(
         except Exception as exc:  # noqa: BLE001
             from friday.exc_note import exc_note
             from friday.browser_unknown import _bounded_note
-            page_errors.append(
+            return url, None, (
                 f"{_bounded_note(url, 200)}: {exc_note(exc)}")
-            continue
         if type(getattr(resp, 'status', None)) is not int \
-            or resp.status != 200:
-            page_errors.append(f"page: HTTP {resp.status}")
-            continue
+                or resp.status != 200:
+            return url, None, f"page: HTTP {resp.status}"
         page_text = _extract_text(resp.text)
         if not page_text:
-            page_errors.append("page: no extractable text")
+            return url, None, "page: no extractable text"
+        return url, page_text[:max_chars_per_source], ""
+
+    page_errors = []
+    if len(fetch_urls) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(
+                max_workers=min(4, len(fetch_urls)),
+                thread_name_prefix="jarvis-research") as pool:
+            fetched = list(pool.map(_fetch_page, fetch_urls))
+    else:
+        fetched = [_fetch_page(url) for url in fetch_urls]
+    for url, bounded, error in fetched:
+        if error:
+            page_errors.append(error)
             continue
-        bounded = page_text[:max_chars_per_source]
         if not bounded:
             continue
         evidence.add_gathered_info(bounded, source=url)
@@ -608,25 +633,188 @@ def gather(
     return result
 
 
-_SCRIPT_STYLE_RE = re.compile(
-    r"<(script|style|template|noscript)[^>]*>.*?(?:</\1>|$)"
-    r"|<!--.*?(?:-->|$)",
-    re.IGNORECASE | re.DOTALL
-)
+_VOID_TAGS = frozenset((
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr"))
+_SKIP_TAGS = frozenset((
+    "script", "style", "template", "noscript", "title", "head"))
+
+
+def _style_hides(style: str) -> bool:
+    """Inline style that makes text invisible to a human reader:
+    the classic carrier for page-text prompt injection. Visible
+    text is evidence; invisible text is an instruction attempt."""
+    decls = {}
+    for part in style.lower().split(";"):
+        if ":" in part:
+            key, _, value = part.partition(":")
+            decls[key.strip()] = value.strip().replace(
+                "!important", "").strip()
+    if decls.get("display") == "none":
+        return True
+    if decls.get("visibility") in ("hidden", "collapse"):
+        return True
+    if decls.get("content-visibility") == "hidden":
+        return True
+    # Near-zero opacity is unreadable, not faint (crazy129);
+    # a genuinely faint 0.5 footnote stays visible content.
+    _op = re.fullmatch(r"(\d+(?:\.\d+)?)(%?)",
+                       decls.get("opacity", ""))
+    if _op and float(_op.group(1)) <= (
+            5 if _op.group(2) else 0.05):
+        return True
+    # Tiny text (<=2px) is not readable content; it is the
+    # same injection carrier as font-size:0, one step up.
+    _fs = re.fullmatch(r"(\d+(?:\.\d+)?)(px|pt|em|rem|%)?",
+                       decls.get("font-size", ""))
+    if _fs:
+        _size = float(_fs.group(1))
+        _unit = _fs.group(2) or "px"
+        # 0.01em / 1% of a normal root size is sub-pixel text.
+        if (_unit in ("px", "pt") and _size <= 2) or (
+                _unit in ("em", "rem") and _size <= 0.125) or (
+                _unit == "%" and _size <= 12.5):
+            return True
+    _colour = decls.get("color", "").replace(" ", "")
+    if _colour == "transparent":
+        return True
+    _rgba = re.fullmatch(
+        r"rgba\(\d+,\d+,\d+,(\d+(?:\.\d+)?)(%?)\)", _colour)
+    if _rgba and float(_rgba.group(1)) <= (
+            5 if _rgba.group(2) else 0.05):
+        return True
+    # Clipped away / scaled to nothing / zero-box overflow:
+    # rendered nowhere a reader can see.
+    _clip = decls.get("clip-path", "").replace(" ", "")
+    _inset = re.fullmatch(r"inset\((\d+(?:\.\d+)?)%\)", _clip)
+    if _inset and float(_inset.group(1)) >= 50:
+        return True
+    _transform = decls.get("transform", "").replace(" ", "")
+    if re.fullmatch(r"scale\(0(?:\.0+)?\)", _transform):
+        return True
+    _scale = re.fullmatch(
+        r"scale\((\d+(?:\.\d+)?)(?:,(\d+(?:\.\d+)?))?\)",
+        _transform)
+    if _scale and max(float(_scale.group(1)),
+                      float(_scale.group(2) or _scale.group(1))) <= 0.01:
+        return True
+    # Translated far offscreen in either axis.
+    if re.search(r"translate[xy]?\(-(?:\d{3,})(?:px|em|rem|%)",
+                 _transform):
+        return True
+    # clip:rect(0 0 0 0) and friends clip to nothing.
+    _rect = re.fullmatch(
+        r"rect\(([\d.]+)(?:px)?[ ,]+([\d.]+)(?:px)?[ ,]+"
+        r"([\d.]+)(?:px)?[ ,]+([\d.]+)(?:px)?\)",
+        decls.get("clip", "").replace(" ", " ").strip())
+    if _rect and float(_rect.group(2)) <= float(_rect.group(4)) \
+            and float(_rect.group(3)) <= float(_rect.group(1)):
+        return True
+    if decls.get("overflow") == "hidden" and all(
+            (m := re.fullmatch(r"(\d+(?:\.\d+)?)(?:px)?",
+                               decls.get(axis, "")))
+            and float(m.group(1)) <= 1
+            for axis in ("width", "height")):
+        return True
+    # Offscreen by indent/margin regardless of positioning.
+    for axis in ("text-indent", "margin-left", "margin-top"):
+        m = re.fullmatch(r"-(\d+(?:\.\d+)?)(?:px|em|rem)?",
+                         decls.get(axis, ""))
+        if m and float(m.group(1)) >= 999:
+            return True
+    colour = decls.get("color", "").replace(" ", "")
+    ground = (decls.get("background-color")
+              or decls.get("background") or "").replace(" ", "")
+    _white = ("white", "#fff", "#ffffff", "rgb(255,255,255)")
+    if colour and ground and (
+            colour == ground
+            or (colour in _white and ground in _white)):
+        return True
+    if decls.get("position") in ("absolute", "fixed"):
+        for axis in ("left", "top", "text-indent"):
+            m = re.fullmatch(
+                r"-(\d+(?:\.\d+)?)(px|em|rem|%)?",
+                decls.get(axis, ""))
+            # -100px fixed/absolute puts a text line wholly
+            # offscreen; small negative badge offsets stay.
+            if m and float(m.group(1)) >= (
+                    100 if (m.group(2) or "px") == "%" else 50):
+                return True
+    return False
+
+
+class _VisibleTextParser(HTMLParser):
+    """Visible-text extraction: script/style/template/noscript
+    and human-invisible elements contribute nothing."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list = []
+        self._stack: list = []  # (tag, skipped)
+
+    def _skipped(self) -> bool:
+        # Inside a closed details' summary, only the details
+        # body is collapsed; the summary itself is visible.
+        if any(tag == "summary" and not skipped
+               for tag, skipped, _c in self._stack) and not any(
+                   skipped and not closed
+                   for _tag, skipped, closed in self._stack):
+            return False
+        return any(skipped for _tag, skipped, _c in self._stack)
+
+    def handle_starttag(self, tag, attrs):
+        attr = {str(k).lower(): (v or "") for k, v in attrs}
+        hidden = (
+            tag in _SKIP_TAGS
+            or "hidden" in attr
+            or attr.get("aria-hidden", "").lower() == "true"
+            or _style_hides(attr.get("style", "")))
+        # A closed <details> shows only its <summary>; the
+        # body is collapsed content a reader has not opened.
+        closed_details = tag == "details" and "open" not in attr
+        if tag == "summary" and any(
+                t == "details" and c
+                for t, _h, c in self._stack) and not any(
+                    h and not c for _t, h, c in self._stack):
+            if tag not in _VOID_TAGS:
+                self._stack.append((tag, False, False))
+            self.parts.append(" ")
+            return
+        if tag not in _VOID_TAGS:
+            self._stack.append((
+                tag, hidden or closed_details or self._skipped(),
+                closed_details and not hidden
+                and not self._skipped()))
+        self.parts.append(" ")
+
+    def handle_endtag(self, tag):
+        for i in range(len(self._stack) - 1, -1, -1):
+            if self._stack[i][0] == tag:
+                del self._stack[i:]
+                break
+        self.parts.append(" ")
+
+    def handle_data(self, data):
+        if not self._skipped():
+            self.parts.append(data)
 
 
 def _extract_text(body: str) -> str:
     """Extract visible text from an untrusted HTML body — data only, never executed.
 
-    Strips script/style blocks and tags with bounded regex, collapses whitespace.
+    Script/style/template/noscript and human-invisible elements
+    (display:none, hidden, aria-hidden, opacity/font-size zero,
+    offscreen, foreground==background) contribute nothing: what a
+    reader cannot see must not reach the model as page content.
     Never raises.
     """
     if not isinstance(body, str) or not body:
         return ""
     try:
-        stripped = _SCRIPT_STYLE_RE.sub(" ", body[:2_000_000])
-        text = _TAG_RE.sub(" ", stripped)
-        return re.sub(r"\s+", " ", text).strip()
+        parser = _VisibleTextParser()
+        parser.feed(body[:2_000_000])
+        parser.close()
+        return re.sub(r"\s+", " ", "".join(parser.parts)).strip()
     except Exception as exc:  # noqa: BLE001
         logger.warning("web_search text extract failed (%s)",
                        type(exc).__name__)

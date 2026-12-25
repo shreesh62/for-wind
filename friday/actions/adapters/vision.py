@@ -11,6 +11,8 @@ Sources: PerceptionSource.OCR (text match), PerceptionSource.SCREEN (coordinates
 from __future__ import annotations
 
 import asyncio
+import re
+import unicodedata
 from typing import List, Optional
 
 from friday._lazy_pyautogui import pyautogui
@@ -53,19 +55,39 @@ class VisionAdapter:
     # Resolution
     # ------------------------------------------------------------------
 
-    def can_handle(self, target: Target, world_state: WorldState) -> bool:
-        text = target_text(target, "text")
-        if text:
-            for region in bounded_items(
-                    getattr(world_state, "ocr_regions", [])):
-                rt = getattr(region, "text", "")
-                if isinstance(rt, str) and text.lower() in rt.lower():
-                    return True
-            # Named text not seen: coordinates are not evidence
-            # the named element is there.
+    @staticmethod
+    def _text_matches(text: str, region_text) -> bool:
+        """Exact or word-boundary OCR identity.
+
+        A bare substring match resolves "Play" to the
+        "Playlists" region and clicks the wrong element;
+        "Play" inside "Play now" is the same control label.
+        """
+        if not isinstance(region_text, str):
             return False
-        return valid_coordinates(
-            getattr(target, "coordinates", None)) is not None
+        # OCR labels carry zero-width/format chars and odd
+        # spacing (NBSP, runs of spaces); identity must see
+        # through them or the named control is missed.
+        def norm(s):
+            s = "".join(c for c in s
+                        if unicodedata.category(c) != "Cf")
+            return " ".join(s.split()).lower()
+        needle = norm(text)
+        hay = norm(region_text)
+        if not needle or not hay:
+            return False
+        if needle == hay:
+            return True
+        return re.search(
+            r"(?<!\w)" + re.escape(needle) + r"(?!\w)",
+            hay) is not None
+
+    def can_handle(self, target: Target, world_state: WorldState) -> bool:
+        # Capability must agree with resolution: a text match
+        # on a zero/corrupt-geometry region resolves to None,
+        # so claiming it here steals the target from adapters
+        # that could actually act and then fails.
+        return self.resolve_element(target, world_state) is not None
 
     def resolve_element(
         self, target: Target, world_state: WorldState
@@ -76,14 +98,21 @@ class VisionAdapter:
             matches = []
             for region in bounded_items(
                     getattr(world_state, "ocr_regions", [])):
-                rt = getattr(region, "text", "")
-                if isinstance(rt, str) and text.lower() in rt.lower():
+                if self._text_matches(
+                        text, getattr(region, "text", "")):
                     matches.append(region)
             if matches:
                 exact = [r for r in matches
                          if isinstance(getattr(r, "text", None), str)
-                         and r.text.strip().lower()
-                         == text.strip().lower()]
+                         and self._text_matches(text, r.text)
+                         and " ".join(
+                             "".join(c for c in r.text
+                                     if unicodedata.category(c)
+                                     != "Cf").split()).lower()
+                         == " ".join(
+                             "".join(c for c in text
+                                     if unicodedata.category(c)
+                                     != "Cf").split()).lower()]
                 if exact:
                     matches = exact
                 index = valid_index(
@@ -98,7 +127,7 @@ class VisionAdapter:
                         getattr(bb, "height", None)) if bb else None
                 if valid_point(bbox) is None:
                     return None
-                conf = region.confidence
+                conf = getattr(region, "confidence", 0.0)
                 conf = float(conf) if isinstance(conf, (int, float)) \
                     and not isinstance(conf, bool) \
                     and abs(conf) <= 1 else 0.0
@@ -241,6 +270,30 @@ class VisionAdapter:
     ) -> ActionResult:
         if not valid_typed_text(text, ascii_only=True):
             return invalid("type_text", "focused element", "text")
+        if element is not None:
+            # A named element must be focused first: typing
+            # into whatever happens to be focused can put the
+            # text (or a secret) in the wrong field/window.
+            try:
+                x, y = self._get_click_point(element)
+            except (ValueError, AttributeError, TypeError):
+                return geometry_invalid(
+                    "type_text", safe_text(element))
+            try:
+                with pyautogui_pointer_return(
+                        pyautogui) as _guard:
+                    _guard.expect((x, y))
+                    await asyncio.to_thread(pyautogui.click, x, y)
+            except Exception as exc:
+                return ActionResult.failed(
+                    action="type_text",
+                    target=safe_text(element),
+                    error=exc_note(exc),
+                    error_category="adapter_failed",
+                    repair_hints=["re_observe", "click_target_first"],
+                    metadata={"landed_unknown": True,
+                              "do_not_retry": True},
+                )
         try:
             await asyncio.to_thread(pyautogui.write, text)
             return ActionResult.success(
@@ -313,11 +366,20 @@ class VisionAdapter:
         if spec is None or spec[0] in ("left", "right", "l", "r"):
             return invalid("scroll", f"{direction} {amount}", "scroll")
         direction, amount = spec
+        point = None
+        if element is not None:
+            try:
+                point = self._get_click_point(element)
+            except Exception:
+                # Pre-dispatch: nothing sent, so no
+                # landed-unknown/do-not-retry claim.
+                return geometry_invalid(
+                    "scroll", f"{direction} {amount}")
         try:
             scroll_amount = amount if direction in ("up", "u") else -amount
 
-            if element is not None:
-                x, y = self._get_click_point(element)
+            if point is not None:
+                x, y = point
                 # Real pointer returns to the user after
                 # this foreground action (even on failure).
                 with pyautogui_pointer_return(

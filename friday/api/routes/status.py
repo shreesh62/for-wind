@@ -153,11 +153,64 @@ def _status(ctx):
         elif getattr(panel, "paused", False) is True \
                 and mode == "idle":
             mode = "paused"
+        elif mode == "idle" and (
+                getattr(panel, "degraded_notices", None)
+                or getattr(panel, "daemon_lock_error", "")
+                or getattr(panel, "_pause_persist_error", "")):
+            # Offline beside "idle" contradicted itself.
+            mode, online = "degraded", False
     if not isinstance(memory_stats, dict):
         memory_stats = {"available": False,
                         "reason": "memory stats not a mapping"}
     return memory_stats, active_goal, _model_stats(ctx), \
         online, mode
+
+
+def _health(ctx):
+    """(status, degraded): "ok" only when actually healthy.
+
+    Liveness still answers 200 in every state (a probe must
+    distinguish "process up but degraded/killed/paused" from
+    "process gone"), but the body never claims ok beside a
+    tripped kill, corrupt governance, a daemon lock error,
+    degraded notices, or failing daemon ticks. Coarse state
+    only: reasons stay behind auth in /api/status."""
+    panel = getattr(ctx, "panel", None)
+    if panel is None:
+        if getattr(ctx, "memory", None):
+            return "ok", False
+        return "degraded", True
+    kill = getattr(panel, "kill", None)
+    tripped = getattr(kill, "tripped", None) \
+        if kill is not None else None
+    if tripped is True:
+        return "killed", True
+    if type(tripped) is not bool or type(
+            getattr(panel, "paused", None)) is not bool:
+        return "unknown", True
+    degraded = bool(
+        getattr(panel, "degraded_notices", None)
+        or getattr(panel, "daemon_lock_error", "")
+        or getattr(panel, "_pause_persist_error", ""))
+    daemon = getattr(panel, "daemon", None)
+    if daemon is not None:
+        if getattr(daemon, "_tick_errors", None) \
+                or getattr(daemon, "_log_error", "") \
+                or (getattr(daemon, "_stop_failed", False)
+                    is True
+                    and getattr(daemon, "running", False)
+                    is True):
+            degraded = True
+        try:
+            if daemon.state() == "unknown":
+                return "unknown", True
+        except Exception:  # noqa: BLE001 - health never 500s
+            degraded = True
+    if degraded:
+        return "degraded", True
+    if getattr(panel, "paused", False) is True:
+        return "paused", False
+    return "ok", False
 
 
 def build_router(ctx, auth) -> APIRouter:
@@ -167,8 +220,10 @@ def build_router(ctx, auth) -> APIRouter:
     @router.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
         """Health check — no auth required."""
+        status, degraded = _health(ctx)
         return HealthResponse(
-            status="ok", version="0.1.0", uptime=_uptime(ctx))
+            status=status, degraded=degraded,
+            version="0.1.0", uptime=_uptime(ctx))
 
     @router.get("/status", response_model=StatusResponse,
                 dependencies=[Depends(auth)])

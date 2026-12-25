@@ -63,10 +63,16 @@ def strict_int(value, *, lo=None, hi=None):
     """Real int (not bool) clamped to [lo, hi], else None."""
     if isinstance(value, bool) or not isinstance(value, int):
         return None
-    if lo is not None:
-        value = max(lo, value)
-    if hi is not None:
-        value = min(hi, value)
+    for bound, fn in ((lo, max), (hi, min)):
+        if isinstance(bound, bool) or not isinstance(
+                bound, (int, float)):
+            continue
+        try:
+            bound = float(bound)
+        except OverflowError:
+            continue
+        if math.isfinite(bound):
+            value = fn(int(bound), value)
     return value
 
 
@@ -81,10 +87,16 @@ def finite_float(value, *, lo=None, hi=None):
         return None  # huge int is not a measurement
     if not math.isfinite(value):
         return None
-    if lo is not None:
-        value = max(lo, value)
-    if hi is not None:
-        value = min(hi, value)
+    for bound, fn in ((lo, max), (hi, min)):
+        if isinstance(bound, bool) or not isinstance(
+                bound, (int, float)):
+            continue
+        try:
+            bound = float(bound)
+        except OverflowError:
+            continue
+        if math.isfinite(bound):
+            value = fn(bound, value)
     return value
 
 
@@ -100,7 +112,8 @@ _SECRET_KEY_TOKENS = frozenset((
     "secret", "token", "session", "cookie", "otp", "pin",
     "auth", "pwd", "private", "cvv", "cvc", "ssn", "iban",
     "jwt", "totp", "signature", "credential", "credentials",
-    "bearer", "mnemonic", "authorization"))
+    "bearer", "mnemonic", "authorization", "passport",
+    "aadhaar", "aadhar", "dsn"))
 _SECRET_KEY_HINTS = (
     "password", "passwd", "secret", "token", "apikey",
     "credential", "privatekey", "authorization", "cookie",
@@ -119,6 +132,8 @@ _SECRET_KEY_PAIRS = frozenset((
     ("security", "key"), ("backup", "key"),
     ("license", "key"), ("ssh", "key"), ("hmac", "key"),
     ("restore", "code"), ("confirmation", "code"),
+    ("user", "pass"), ("database", "url"),
+    ("connection", "string"),
     ("activation", "code")))
 
 
@@ -156,6 +171,12 @@ def secret_key_name(key) -> bool:
     folded = "".join(
         ch for ch in _ud.normalize("NFKC", key)
         if _ud.category(ch) != "Cf").translate(_confusable)
+    # Leet spellings (p455word, t0ken, s3cret) name the same
+    # secret; fold digits only for the hint scan below via a
+    # second lowered form, keeping token logic untouched.
+    _leet = folded.translate(str.maketrans(
+        {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+         "7": "t", "@": "a", "$": "s"}))
     split = _re.sub(
         r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])",
         "_", folded)
@@ -170,8 +191,9 @@ def secret_key_name(key) -> bool:
     if any(pair in _SECRET_KEY_PAIRS
            for pair in zip(singular, singular[1:])):
         return True
-    lowered = _re.sub(r"[^a-z0-9]", "", folded.lower())
-    if "2fa" in lowered or "twofactor" in lowered:
+    lowered = _re.sub(r"[^a-z]", "", _leet.lower())
+    if "2fa" in _re.sub(r"[^a-z0-9]", "", folded.lower()) \
+            or "twofactor" in lowered:
         return True
     return any(h in lowered for h in _SECRET_KEY_HINTS)
 
@@ -209,6 +231,12 @@ def mask_glued_secrets(text: str) -> str:
     return _re.sub(
         r"(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}"
         r"|AKIA[0-9A-Z]{12,}|xox[baprs]-[A-Za-z0-9-]{8,}"
+        r"|nvapi-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{20,}"
+        r"|hf_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{12,}"
+        r"|npm_[A-Za-z0-9]{16,}|pypi-[A-Za-z0-9_-]{16,}"
+        r"|xai-[A-Za-z0-9]{16,}|pplx-[A-Za-z0-9]{16,}"
+        r"|dop_v1_[a-f0-9]{32,}|shpat_[a-f0-9]{16,}"
+        r"|sq0atp-[A-Za-z0-9_-]{16,}|ya29\.[A-Za-z0-9_-]{16,}"
         r"|-----BEGIN [A-Z ]*PRIVATE KEY-----)",
         "[redacted]", text)
 
@@ -219,7 +247,8 @@ def explicit_failure_value(value) -> bool:
         return True
     if isinstance(value, (int, float)) \
             and not isinstance(value, bool):
-        return value == 0 or value != value
+        return value == 0 or value != value or value in (
+            float("inf"), float("-inf"))
     return isinstance(value, str) and \
         value.strip().lower() in (
             "false", "failed", "failure", "error", "refused",
@@ -234,7 +263,9 @@ def explicit_true_value(value) -> bool:
         return True
     if isinstance(value, (int, float)) \
             and not isinstance(value, bool):
-        return value == value and value != 0
+        # Only a real 1 is an explicit true; 2/-1/inf are
+        # corrupt verdicts, not flags.
+        return value == 1
     return isinstance(value, str) and \
         value.strip().lower() in ("true", "yes", "1", "on")
 
@@ -249,7 +280,20 @@ def result_is_ok(result) -> bool:
         return False
     if result.get("ok") is not True:
         return False
-    if result.get("error") or result.get("errors"):
+    def _benign(v):
+        if v in (None, "", [], {}):
+            return True
+        if isinstance(v, str):
+            import re as _re2
+            norm = _re2.sub(r"[^a-z0-9]+", "_",
+                            v.strip().lower()).strip("_")
+            return norm in ("false", "no", "none", "0",
+                            "no_error", "no_errors",
+                            "error_free", "not_failed",
+                            "no_failure", "no_failures")
+        return False
+    if not _benign(result.get("error")) \
+            or not _benign(result.get("errors")):
         return False
     for status_key in ("status", "state", "outcome",
                        "verdict"):
@@ -280,6 +324,27 @@ def result_is_ok(result) -> bool:
         if key in result and explicit_true_value(
                 result.get(key)):
             return False
+    for raw_key, value in result.items():
+        if not isinstance(raw_key, str):
+            continue
+        key = raw_key.strip().lower().replace("-", "_")
+        if key in ("ok", "success", "done", "complete",
+                   "completed", "handled", "verified"):
+            if value is not None and not (
+                    value is True or value == 1
+                    and not isinstance(value, bool)
+                    or isinstance(value, str) and value.strip(
+                        ).lower() in ("true", "yes", "1", "on",
+                                      "ok", "success", "done")):
+                return False
+        if key in ("failed", "failure", "refused", "denied",
+                   "cancelled", "canceled", "killed",
+                   "incomplete", "pending", "queued",
+                   "truncated", "partial", "error", "errors"):
+            if value not in (None, False, 0, "", "false",
+                             "no", "0", "none") \
+                    and not _benign(value):
+                return False
     return True
 
 
@@ -320,7 +385,7 @@ def json_safe_bounded(value, *, depth=0):
             if isinstance(key, str) and contains_secret(key):
                 label = "<redacted key>"
             elif isinstance(key, str):
-                label = key[:100]
+                label = mask_glued_secrets(key)[:100]
             elif isinstance(key, bool):
                 label = f"<bool key {key}>"
             elif isinstance(key, int) \
@@ -368,7 +433,9 @@ def _key_matches(candidate: str, api_key: str) -> bool:
     # weird header is a clean 401, never a 500. The configured
     # key is stored stripped (real_key_or_empty), so surrounding
     # whitespace from a client config is not part of the key.
-    candidate = str(candidate or "").strip()
+    if not isinstance(candidate, str):
+        return False
+    candidate = candidate.strip()
     return bool(candidate) and hmac.compare_digest(
         candidate.encode("utf-8", "replace"),
         str(api_key).encode("utf-8", "replace"))
@@ -380,7 +447,7 @@ def _is_loopback_client(host) -> bool:
     "testclient" is Starlette's in-process transport (no
     socket); anything else must parse as a loopback IP.
     Forwarded headers are never consulted."""
-    host = str(host or "").strip().lower()
+    host = str(host or "").strip().lower().rstrip(".")
     if host in ("testclient", "localhost"):
         return True
     import ipaddress
@@ -439,15 +506,23 @@ class AuthFailureLimiter:
 
     def _now(self) -> float:
         try:
-            now = float(self.clock())
+            raw = self.clock()
+            if isinstance(raw, bool):
+                return time.time()
+            now = float(raw)
         except (TypeError, ValueError, OverflowError):
             return time.time()
-        if isinstance(now, bool) or not math.isfinite(now):
+        if not math.isfinite(now):
             return time.time()
         return now
 
+    @staticmethod
+    def _ip_key(ip) -> str:
+        return ip[:128] if isinstance(ip, str) and ip else "unknown"
+
     def record_failure(self, ip: str) -> bool:
         """Record one failure; True when the IP is over the limit."""
+        ip = self._ip_key(ip)
         now = self._now()
         with self._lock:
             expired = [k for k, hits in self._failures.items()
@@ -476,6 +551,7 @@ class AuthFailureLimiter:
         inside the window. Checked BEFORE the key compare, so
         the limiter actually limits guessing instead of merely
         relabelling failures 429 while checking every guess."""
+        ip = self._ip_key(ip)
         now = self._now()
         with self._lock:
             hits = [t for t in self._failures.get(ip, [])
@@ -492,7 +568,7 @@ class AuthFailureLimiter:
         key is not locked out by earlier typos (or by another
         local client's guesses from the same loopback IP)."""
         with self._lock:
-            self._failures.pop(ip, None)
+            self._failures.pop(self._ip_key(ip), None)
 
     def tracked_ips(self) -> int:
         with self._lock:
@@ -569,7 +645,7 @@ def _origin_allowed(origin: str, cors_origins=None) -> bool:
     # An Origin is scheme://host[:port] only: a path/query/
     # fragment or an invalid port is not a browser origin.
     return parsed.scheme in ("http", "https", "tauri") and \
-        (parsed.hostname or "") in _LOOPBACK_HOSTS and \
+        (parsed.hostname or "").rstrip(".") in _LOOPBACK_HOSTS and \
         port != 0 and \
         parsed.path in ("", "/") and \
         not parsed.query and not parsed.fragment and \

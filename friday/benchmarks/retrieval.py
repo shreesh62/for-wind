@@ -141,7 +141,9 @@ def _clean_counts(value):
         if isinstance(key, str) and _count(count) is not None:
             try:
                 from friday.secrets_text import redact
-                clean_key = redact(key)[:64] or "unknown"
+                clean_key = "".join(
+                ch if ch.isprintable() and ch != "|" else " "
+                for ch in redact(key)[:64]).strip() or "unknown"
             except Exception:  # noqa: BLE001
                 clean_key = "[withheld]"
             out[clean_key] = out.get(clean_key, 0) + count
@@ -196,7 +198,12 @@ class RetrievalMetrics:
         if total and len(ranks) != total:
             # Missing rank evidence is missing, never a perfect 0.
             return float(MISSING_RANK)
-        if not ranks or any(_count(r) is None or r == 0 for r in ranks):
+        if ranks and any(_count(r) is None or r == 0
+                         for r in ranks):
+            # Corrupt rank evidence present is missing, never
+            # the no-data 0.0 (lower-is-better: 0 beats perfect).
+            return float(MISSING_RANK)
+        if not ranks:
             return float(MISSING_RANK) if total else 0.0
         return sum(ranks) / len(ranks)
 
@@ -222,14 +229,14 @@ class RetrievalMetrics:
         lines = [
             "# Retrieval Router Benchmark",
             "",
-            f"- Scenarios: {self.total_scenarios}",
-            f"- Coverage: {self.covered}/{self.total_scenarios} ({self.coverage:.4f})",
+            f"- Scenarios: {_count(self.total_scenarios) or 0}",
+            f"- Coverage: {_count(self.covered) or 0}/{_count(self.total_scenarios) or 0} ({self.coverage:.4f})",
             (
-                f"- Correct-tier attributions: {self.correct_tier}/{self.total_scenarios} "
+                f"- Correct-tier attributions: {_count(self.correct_tier) or 0}/{_count(self.total_scenarios) or 0} "
                 f"({self.correct_tier_rate:.4f})"
             ),
             (
-                f"- Dedup-clean outputs: {self.dedup_clean}/{self.total_scenarios} "
+                f"- Dedup-clean outputs: {_count(self.dedup_clean) or 0}/{_count(self.total_scenarios) or 0} "
                 f"({self.dedup_rate:.4f})"
             ),
             f"- Mean rank of relevant item: {self.mean_rank:.4f} "
@@ -420,8 +427,35 @@ class RetrievalBenchmark:
     def __init__(
         self, scenarios: Optional[Tuple[RetrievalScenario, ...]] = None
     ) -> None:
+        if scenarios is not None and (
+                not isinstance(scenarios, (list, tuple))
+                or len(scenarios) > 10000
+                or any(not isinstance(sc, RetrievalScenario)
+                       or not isinstance(sc.scenario_id, str)
+                       or not isinstance(sc.query, str)
+                       or not isinstance(sc.sources, (list, tuple))
+                       or not isinstance(sc.relevant_entry_id, str)
+                       or sc.relevant_tier not in
+                       {t.value for t in MemoryTier}
+                       or isinstance(sc.top_k, bool)
+                       or not isinstance(sc.top_k, int)
+                       or not 1 <= sc.top_k <= 10000
+                       or isinstance(sc.per_source_k, bool)
+                       or not isinstance(sc.per_source_k, int)
+                       or not 1 <= sc.per_source_k <= 10000
+                       or any(not isinstance(spec, SyntheticSourceSpec)
+                              or spec.tier not in
+                              {t.value for t in MemoryTier}
+                              or not isinstance(
+                                  spec.entries, (list, tuple))
+                              or any(not isinstance(e, PlantedEntry)
+                                     for e in spec.entries)
+                              for spec in sc.sources)
+                       for sc in scenarios)):
+            raise ValueError("scenarios must be RetrievalScenario items")
         self._scenarios = (
-            scenarios if scenarios is not None else default_retrieval_scenarios()
+            tuple(scenarios) if scenarios is not None
+            else default_retrieval_scenarios()
         )
 
     def run(self) -> RetrievalMetrics:

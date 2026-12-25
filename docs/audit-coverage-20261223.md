@@ -1,6 +1,9 @@
 # Coverage inventory (audit cov9, 2026-12-23)
 
 Base: `aab29db` (audit-fixes8). VM only; no PC evidence.
+Counts below are at that base (326 production modules);
+after dead-code retirement the tree is 308 modules
+(294 reachable, 14 CLI-only) at 53b012b2, 2026-12-24.
 
 ## Method and honest scope
 

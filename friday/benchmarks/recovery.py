@@ -82,9 +82,11 @@ def _clean_counts(value):
 
 def _ratio(num, den):
     n, d = _count(num), _count(den)
-    if n is None or d is None or d <= 0 or n > d:
+    if n is None or d is None or d <= 0:
         return 0.0
-    return n / d
+    # More proposals than failures caps at 1.0, not 0.0
+    # (which read as "no proposals at all").
+    return min(n, d) / d
 
 @dataclass
 class RecoveryMetrics:

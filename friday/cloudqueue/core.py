@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from friday.exc_note import exc_note
+from friday.verdict import strict_number as _finite_number
 
 MAX_PAYLOAD_BYTES = 64 * 1024          # D1 row / Worker body sanity
 MAX_GOAL_CHARS = 2000                  # matches panel QueueCreate cap
@@ -98,6 +99,33 @@ def _validate_json_value(value: Any, depth: int = 0,
     raise QueueError("payload must be JSON-shaped")
 
 
+def _canonical_number(value: float) -> str:
+    """JS ``JSON.stringify`` number form (the Worker mirror).
+
+    Integral floats print as integers below 1e21 (Python json
+    prints ``1000000000000000.0`` / ``1e+16``), and exponents
+    carry no leading zero (``1e-7``, not ``1e-07``); either
+    drift makes the Worker reject the payload hash.
+    """
+    if value == 0:
+        return "0"
+    if value.is_integer() and abs(value) < 1e21:
+        return str(int(value))
+    text = repr(value)
+    if "e" in text or "E" in text:
+        mantissa, _, exponent = text.lower().partition("e")
+        exp = int(exponent)
+        if -7 < exp < 21:
+            # JS uses plain decimal in this range; Decimal
+            # keeps every shortest-repr digit (format "f"
+            # would round to six decimal places).
+            from decimal import Decimal
+            text = format(Decimal(repr(value)), "f")
+            return text or "0"
+        return f"{mantissa}e{'+' if exp >= 0 else '-'}{abs(exp)}"
+    return text
+
+
 def _canonical_json(value: Any) -> str:
     """Cross-language canonical JSON (mirrored in worker.js).
 
@@ -107,13 +135,19 @@ def _canonical_json(value: Any) -> str:
     form and rejects a supplied hash that does not match, so the
     definition must not drift between the two implementations;
     holdout vectors pin it."""
-    if isinstance(value, float) and value.is_integer() \
-            and abs(value) < 1e15:
-        value = int(value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return _canonical_number(value)
     if isinstance(value, dict):
+        # JS sorts keys by UTF-16 code unit, Python by code
+        # point: they differ for astral-plane keys.
+        keys = sorted(
+            value, key=lambda k: str(k).encode(
+                "utf-16-be", "surrogatepass"))
         items = ",".join(
             json.dumps(str(k), ensure_ascii=False) + ":"
-            + _canonical_json(value[k]) for k in sorted(value))
+            + _canonical_json(value[k]) for k in keys)
         return "{" + items + "}"
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(
@@ -142,17 +176,6 @@ def _legacy_payload_hash(goal: str, kind: str, payload: dict) -> str:
     body = json.dumps({"goal": goal, "kind": kind, "payload": payload},
                       sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
-
-
-def _finite_number(value):
-    """Finite float or None; huge ints overflow float()."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        number = float(value)
-    except OverflowError:
-        return None
-    return number if math.isfinite(number) else None
 
 
 @dataclass
@@ -219,7 +242,7 @@ def _bounded_result(value: Any) -> str:
     was_long = len(text) > 8000
     try:
         from friday.secrets_text import redact
-        text = redact(text[:9000])
+        text = redact(text[:20000])
     except Exception:
         text = "[withheld: redaction failed]"
     if was_long or len(text) > 8000:
@@ -246,6 +269,10 @@ class LocalQueue:
 
         def init(conn):
             conn.execute("PRAGMA journal_mode=WAL")
+            # Multi-process enqueue/claim serialise on
+            # BEGIN IMMEDIATE; wait for the writer instead of
+            # surfacing "database is locked" as a queue error.
+            conn.execute("PRAGMA busy_timeout=5000")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS tasks ("
                 "key TEXT PRIMARY KEY, goal TEXT, kind TEXT, "
@@ -324,6 +351,7 @@ class LocalQueue:
             # NaN would make expires_at NaN: never expires, never
             # pruned. A string would crash the comparison.
             raise QueueError("ttl out of range (1s .. 30d)")
+        generated_key = idempotency_key is None
         key = idempotency_key if idempotency_key is not None \
             else uuid.uuid4().hex
         if not isinstance(key, str) or len(key) > 128 \
@@ -335,41 +363,78 @@ class LocalQueue:
         now = self._now()
         ph = payload_hash(goal, kind, payload)
         with self._lock:
+            # BEGIN IMMEDIATE: duplicate check, active-cap
+            # check and insert are one atomic step across
+            # processes sharing this queue file; otherwise two
+            # processes both see "no row" and one crashes on
+            # the primary key instead of reading duplicate.
+            began = False
+            try:
+                if not self._conn.in_transaction:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    began = True
+                return self._enqueue_locked(
+                    goal, kind, payload, body, key, ph, now,
+                    ttl_seconds, generated_key=generated_key)
+            except BaseException:
+                if began and self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
+
+    def _enqueue_locked(self, goal, kind, payload, body, key,
+            ph, now, ttl_seconds,
+            generated_key: bool = False) -> QueueTask:
+        row = self._conn.execute(
+            "SELECT payload_hash FROM tasks WHERE key=?",
+            (key,)).fetchone()
+        if row:
+            if row[0] not in (ph, _legacy_payload_hash(
+                    goal, kind, payload)):
+                raise ConflictError(
+                    "idempotency key already used with a "
+                    "different payload")
+            if row[0] != ph:
+                self._conn.execute(
+                    "UPDATE tasks SET payload_hash=? WHERE key=?",
+                    (ph, key))
+                self._conn.commit()
+            task = self._get_locked(key)
+            self._conn.commit()
+            task.duplicate = True
+            return task
+        if generated_key:
+            # No caller idempotency key (panel double-click):
+            # an identical still-active task is the same work
+            # already queued, not a second copy. Terminal
+            # rows do not block a genuine re-queue.
             row = self._conn.execute(
-                "SELECT payload_hash FROM tasks WHERE key=?",
-                (key,)).fetchone()
+                "SELECT key FROM tasks WHERE payload_hash=? "
+                "AND status NOT IN "
+                "('done','expired','conflict','failed') "
+                "ORDER BY created_at LIMIT 1", (ph,)).fetchone()
             if row:
-                if row[0] not in (ph, _legacy_payload_hash(
-                        goal, kind, payload)):
-                    raise ConflictError(
-                        "idempotency key already used with a "
-                        "different payload")
-                if row[0] != ph:
-                    self._conn.execute(
-                        "UPDATE tasks SET payload_hash=? WHERE key=?",
-                        (ph, key))
-                    self._conn.commit()
-                task = self._get_locked(key)
+                task = self._get_locked(row[0])
+                self._conn.commit()
                 task.duplicate = True
                 return task
-            active = self._conn.execute(
-                "SELECT count(*) FROM tasks WHERE status NOT IN "
-                "('done','expired','conflict','failed')"
-            ).fetchone()[0]
-            if active >= MAX_ACTIVE_TASKS:
-                raise QueueError(
-                    f"queue full ({MAX_ACTIVE_TASKS} active tasks); "
-                    "let queued work finish or expire first")
-            self._prune_terminal_locked()
-            self._conn.execute(
-                "INSERT INTO tasks (key,goal,kind,payload,"
-                "payload_hash,status,created_at,expires_at,version,"
-                "prepared_result,result,attempts,claim_token) "
-                "VALUES (?,?,?,?,?,?,?,?,?, '', '', 0, '')",
-                (key, goal, kind, body, ph, "queued_local", now,
-                 now + ttl_seconds, 1))
-            self._conn.commit()
-            return self._get_locked(key)
+        active = self._conn.execute(
+            "SELECT count(*) FROM tasks WHERE status NOT IN "
+            "('done','expired','conflict','failed')"
+        ).fetchone()[0]
+        if active >= MAX_ACTIVE_TASKS:
+            raise QueueError(
+                f"queue full ({MAX_ACTIVE_TASKS} active tasks); "
+                "let queued work finish or expire first")
+        self._prune_terminal_locked(commit=False)
+        self._conn.execute(
+            "INSERT INTO tasks (key,goal,kind,payload,"
+            "payload_hash,status,created_at,expires_at,version,"
+            "prepared_result,result,attempts,claim_token) "
+            "VALUES (?,?,?,?,?,?,?,?,?, '', '', 0, '')",
+            (key, goal, kind, body, ph, "queued_local", now,
+             now + ttl_seconds, 1))
+        self._conn.commit()
+        return self._get_locked(key)
 
     def _row_task(self, row) -> QueueTask:
         # A corrupt row must not crash list/claim/status: it
@@ -449,7 +514,7 @@ class LocalQueue:
         with self._lock:
             return self._get_locked(key)
 
-    def _prune_terminal_locked(self) -> int:
+    def _prune_terminal_locked(self, *, commit: bool = True) -> int:
         """Keep only the newest terminal rows (idempotency history
         is bounded; active work is never pruned)."""
         cur = self._conn.execute(
@@ -457,9 +522,16 @@ class LocalQueue:
             "('done','expired','conflict','failed') AND key NOT IN "
             "(SELECT key FROM tasks WHERE status IN "
             "('done','expired','conflict','failed') "
-            "ORDER BY created_at DESC LIMIT ?)",
+            # Corrupt text/NULL created_at sorts above every
+            # number in SQLite: without the typeof guard,
+            # corrupt terminal rows are retained forever and
+            # legit history is pruned in their place.
+            "ORDER BY (typeof(created_at) "
+            "IN ('integer','real')) DESC, created_at DESC "
+            "LIMIT ?)",
             (MAX_TERMINAL_KEPT,))
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
         return cur.rowcount
 
     def list(self, status: Optional[str] = None,
@@ -565,11 +637,18 @@ class LocalQueue:
 
     # -- wake execution (desktop GUI, exactly once) -------------------
     def claim_ready_gui(self, *, allow_local: bool = True) -> List[QueueTask]:
-        # Only exact True may claim locally-queued work.
-        allow_local = allow_local is True
         """Claim prepared GUI tasks for desktop execution. Claiming
         is atomic; a second claim returns nothing for the same task,
-        so a wake-sync replay cannot double-execute."""
+        so a wake-sync replay cannot double-execute.
+
+        A corrupt row (unparseable payload, unknown kind, empty
+        or secret-shaped goal/payload that status views redact)
+        is marked failed and skipped: claiming it would execute
+        a fabricated empty/redacted task while the row sat in
+        ``executing`` behind a ``failed``-looking task object.
+        """
+        # Only exact True may claim locally-queued work.
+        allow_local = allow_local is True
         self.expire_due()
         claimed = []
         with self._lock:
@@ -581,8 +660,20 @@ class LocalQueue:
                 + " AND kind='gui' AND goal IS NOT NULL "
                 "AND length(trim(goal)) > 0 "
                 "ORDER BY created_at LIMIT ?",
-                (MAX_CLAIM_BATCH,)).fetchall()
+                (MAX_CLAIM_BATCH * 10,)).fetchall()
             for row in rows:
+                if len(claimed) >= MAX_CLAIM_BATCH:
+                    break
+                task = self._row_task(row)
+                if task.status == "failed" or \
+                        task.goal != row[1] or \
+                        not self._payload_intact(row):
+                    self._conn.execute(
+                        "UPDATE tasks SET status='failed', "
+                        "claim_token='' WHERE key=? AND status=?",
+                        (row[0], row[5]))
+                    self._conn.commit()
+                    continue
                 token = uuid.uuid4().hex
                 cur = self._conn.execute(
                     "UPDATE tasks SET status='executing', claimed_at=?, "
@@ -591,9 +682,28 @@ class LocalQueue:
                 if cur.rowcount == 1:
                     self._conn.commit()
                     task = self._get_locked(row[0])
+                    if task is None:
+                        continue
                     task.claim_token = token
                     claimed.append(task)
             return claimed
+
+    @staticmethod
+    def _payload_intact(row) -> bool:
+        """Stored payload parses, validates, and carries no
+        secret the status view would have to redact away."""
+        raw = row[3] if isinstance(row[3], str) else ""
+        if len(raw) > MAX_PAYLOAD_BYTES * 2:
+            return False
+        try:
+            payload = json.loads(raw or "{}")
+            if not isinstance(payload, dict):
+                return False
+            _validate_json_value(payload)
+            from friday.secrets_text import payload_has_secret
+            return not payload_has_secret(payload)
+        except Exception:  # noqa: BLE001 - corrupt row
+            return False
 
     def _check_claim_token(self, key, claim_token):
         if claim_token is None:

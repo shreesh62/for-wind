@@ -69,6 +69,12 @@ _LOGIN_SIGNALS = (
     "facebook", "twitter", "linkedin", "youtube studio", "drive", "calendar",
     "order", "my orders", "cart", "bank", "subscription", "notifications",
     "send a message", "reply", "post ", "upload",
+    "login", "log in", "sign in", "signin", "dmed", "dm me",
+    "send hi", "send hello", "message me", "text me",
+    "sign up", "signup", "register", "checkout", "buy",
+    "purchase", "pay", "passwords", "saved passwords",
+    "bookmarks", "history", "spotify", "comment", "follow",
+    "subscribe", "call",
 )
 
 
@@ -88,7 +94,28 @@ def goal_needs_user_session(goal_text: str) -> bool:
     # Chunked NFKC + format-char stripping: fullwidth or
     # zero-width spellings of a login surface are the same
     # signal, not a clean-profile invitation.
+    import re
     import unicodedata
+    # Word-boundary signals: "admin"/"border"/"cartoon"/
+    # "recorder" contain dm/order/cart as substrings but are
+    # not login surfaces. Plurals (dms/emails) still count.
+    pattern = re.compile(
+        r"(?<![a-z0-9])(?:"
+        + "|".join(
+            re.escape(sig.strip())
+            + (r"(?:s|es)?" if " " not in sig.strip() else "")
+            for sig in _LOGIN_SIGNALS)
+        + r")(?![a-z0-9])")
+    # "send/message/text <person> ..." needs the logged-in
+    # session even with no app named; "send a file to disk"
+    # style goals are excluded by requiring a short person
+    # phrase with no file/path words.
+    _send_person = re.compile(
+        r"(?<![a-z0-9])(?:send|message|text|dm)\s+"
+        r"(?:a\s+|an\s+)?(?:message\s+|text\s+)?to\s+"
+        r"(?![a-z0-9])|"
+        r"(?<![a-z0-9])(?:send|message|text)\s+"
+        r"(?:hi|hello|hey)\s+to\s+")
     for start in range(0, len(goal_text), 4000):
         chunk = unicodedata.normalize(
             "NFKC", goal_text[start:start + 4000 + 32])
@@ -96,7 +123,14 @@ def goal_needs_user_session(goal_text: str) -> bool:
             ch for ch in chunk
             if unicodedata.category(ch) not in ("Cf", "Cc"))
         chunk = chunk.lower()
-        if any(sig in chunk for sig in _LOGIN_SIGNALS):
+        if pattern.search(chunk) or _send_person.search(chunk):
+            return True
+        if re.match(r"\s*(?:message|text|dm|send|tell|call)"
+                    r"\s+\w+\s+\S", chunk) and not re.match(
+                    r"\s*send\s+(?:a\s+)?(?:file|photo|image|"
+                    r"document|link|email\s+to\s+disk)\b", chunk):
+            # "send mom hi" / "tell dad bye" need the logged-in
+            # session exactly like "message mom hi".
             return True
     return False
 

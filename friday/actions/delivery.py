@@ -170,6 +170,13 @@ class DeliveryGate:
             # headers ("ok.txt\nTo: evil" confirms a lie).
             problem = ("recipient/subject/app/attachments "
                        "must be single-line visible text")
+        elif any(c in request.body for c in
+                 "\u202a\u202b\u202c\u202d\u202e"
+                 "\u2066\u2067\u2068\u2069"):
+            # Bidi overrides in the body make the confirm
+            # preview read differently from the bytes sent.
+            # (ZWJ emoji sequences stay legal.)
+            problem = "body must not contain bidi controls"
         if problem is not None:
             result.reason = f"invalid delivery request: {problem}"
             return result

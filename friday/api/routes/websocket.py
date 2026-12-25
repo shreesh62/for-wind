@@ -123,6 +123,12 @@ def build_router(ctx) -> APIRouter:
                         await send_error(
                             "speak must be a boolean")
                         continue
+                    if "text" not in data:
+                        # Missing field is a malformed frame,
+                        # not an empty command the user sent.
+                        await send_error(
+                            "command text is required")
+                        continue
                     text = data.get("text", "")
                     if not isinstance(text, str):
                         await send_error(
@@ -190,6 +196,11 @@ def build_router(ctx) -> APIRouter:
                         },
                     })
                 elif msg_type == "ping":
+                    if set(data) - {"type"}:
+                        await send_error(
+                            "unknown ping field; refused "
+                            "instead of silently ignored")
+                        continue
                     await websocket.send_json({"type": "pong"})
                 else:
                     # No echo: the type field is attacker-

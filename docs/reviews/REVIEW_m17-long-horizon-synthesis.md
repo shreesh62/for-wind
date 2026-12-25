@@ -1,5 +1,14 @@
 # After-Milestone Review — M17 Long-Horizon Synthesis
 
+> **Historical / superseded — do not follow as current instructions.**
+> Dated snapshot from before the singular-JARVIS consolidation
+> (2026-12-20); it may describe the retired kernel, JSON memory
+> tiers, FRIDAY branding, Groq, Chromium or File Explorer paths
+> that are not current. Current truth: `README.md`,
+> `docs/QUICKSTART.md`, `docs/spec-compliance.md`,
+> `docs/legacy-quarantine.md`. Kept for history; not rewritten.
+
+
 > Governance gate. M17 targeted the last 0.0 domain (`long_horizon`) and moved it.
 
 ## 0. Milestone under review

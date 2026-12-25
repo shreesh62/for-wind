@@ -1,4 +1,13 @@
-n# CRAZY SMOKE TEST — Real System Evidence
+# CRAZY SMOKE TEST — Real System Evidence
+
+> **Historical / superseded — do not follow as current instructions.**
+> Dated snapshot from before the singular-JARVIS consolidation
+> (2026-12-20); it may describe the retired kernel, JSON memory
+> tiers, FRIDAY branding, Groq, Chromium or File Explorer paths
+> that are not current. Current truth: `README.md`,
+> `docs/QUICKSTART.md`, `docs/spec-compliance.md`,
+> `docs/legacy-quarantine.md`. Kept for history; not rewritten.
+
 
 **Run:** 2026-07-28 21:41:25
 **Result:** 6/6 tests passed
@@ -13,6 +22,14 @@ n# CRAZY SMOKE TEST — Real System Evidence
 | 6_chrome_interaction | Navigate Google → type → search → scroll → read | direct_browser | 0s | ✓ |  |  |
 
 ## Screenshots
+
+> **Evidence caveat (2026-12-24 hygiene audit):** screenshots
+> 1-5 below are byte-identical (same md5, 38,267 bytes each),
+> so they cannot evidence five distinct scenes; only 6a-6d
+> differ. Treat this file as a historical run log, not visual
+> proof of tests 1-5. Re-capture per-test screenshots before
+> citing it as evidence again.
+
 
 - `1_jarvis_conversation.png` (38,267 bytes)
 - `2_friday_file_gen.png` (38,267 bytes)

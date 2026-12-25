@@ -16,13 +16,13 @@ never holds passwords, browser sessions, or master keys.
 Local half: `friday/cloudqueue/` (durable SQLite outbox, HMAC
 signer, sync engine, exactly-once wake claim).
 
-## Sign-in / deploy steps (Shreesh, one time, free tier)
+## Sign-in / deploy steps (owner, one time, free tier)
 
 Nothing here was deployed from the build VM. To switch it on:
 
 1. Create a free Cloudflare account at dash.cloudflare.com and
-   verify the email. (Sign-in help: message Muse on WhatsApp if
-   any step blocks.)
+   verify the email. (If a step blocks, stop and ask whoever
+   set JARVIS up; never paste passwords into chat.)
 2. Install Node.js LTS on the PC, then `npm install -g wrangler`.
 3. `wrangler login` — this opens the browser for Cloudflare
    sign-in; approve it there. Never paste the password into chat.

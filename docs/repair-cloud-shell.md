@@ -35,9 +35,11 @@ Deploy steps for the free Cloudflare account are in
 
 ## Shell (`shell/`, Tauri 2)
 
-Orb always-on-top + panel window, autostart, signed updater via
-GitHub Releases (`latest.json` + minisign signature verified before
-install). Least-privilege capabilities: no window can touch the
+Orb always-on-top + panel window, autostart, and an updater
+designed to verify a minisign signature (`latest.json`)
+before install — **not signed yet**: the updater pubkey is
+still a placeholder and update checks fail closed until the
+owner generates the keypair (see `docs/release-signing.md`). Least-privilege capabilities: no window can touch the
 filesystem or shell; the daemon does that work. Frontend bridge
 talks only to the localhost panel API. Config is validated in
 tests (`friday/shell/validate.py`); the placeholder updater pubkey
@@ -63,7 +65,7 @@ is pinned. Hashes not yet verifiable are flagged in the manifest
 and onboarding warns before downloading — no invented hashes.
 Panel: `GET /api/panel/onboarding/models`.
 
-## New requirements: interfaces now, full build slice 8/9
+## Memory import / people / background (status)
 
 - Memory import (ChatGPT/Gemini/Muse/Claude exports): shipped
   in slice 8 as `friday/memory_import/` (the slice-7 contract
@@ -78,14 +80,18 @@ Panel: `GET /api/panel/onboarding/models`.
   toggle + `people.learning_enabled` (default off), forget-person
   supported. Frequent human-like GUI reading of WhatsApp Web /
   Instagram in real Chrome (no connectors, no unofficial
-  libraries) + panel people view: slice 9. Sign-in needed on PC:
-  WhatsApp Web QR scan and Instagram login in his real Chrome
-  profile, done by Shreesh himself (WhatsApp message for help).
+  libraries) + panel people view: **not yet built** (observer
+  live preview is wired consent/domain-gated with a candidate
+  sink, and `open_changed` is honest-off pending PC identity
+  proof; see `docs/spec-compliance.md`).
+  Sign-in needed on PC: WhatsApp Web QR scan and Instagram
+  login in the owner's real Chrome profile, done by the
+  owner personally.
 - Background computer use: `friday/human/background.py` lane
   contract + honest feasibility (CDP background tab yes, UIA
   patterns partial, SendInput never background, virtual-desktop
   placement partial via official IVirtualDesktopManager with a
-  user-created Task View desktop on his laptop, Cua escape hatch). Orb gains
+  user-created Task View desktop on the owner's laptop). Orb gains
   `background_busy` state; panel `GET /api/panel/background`.
   Zero cursor/focus theft is enforced by refusing foreground-only
   actions in the background lane.

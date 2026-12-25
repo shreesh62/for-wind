@@ -264,7 +264,7 @@ def _execution_block_reason(panel) -> str:
 
 _ORB_STATES = frozenset((
     "idle", "listening", "thinking", "acting", "waiting",
-    "error", "offline", "background_busy"))
+    "error", "offline", "background_busy", "paused"))
 
 
 def _raw_orb_state(panel) -> str:
@@ -280,50 +280,93 @@ def _orb_aggregate(panel) -> str:
     background work ran, while paused, and after kill tripped;
     the 4s orb poll then overwrote the progress poll's acting/
     waiting. Priority: kill > waiting > acting/background >
-    paused > foreground state. A progress snapshot failure is
+    paused > foreground state. Kill tripped is its own
+    "killed" state, never generic "error" (the orb/panel must
+    say the kill switch tripped, not look like any failure).
+    A progress snapshot failure is
     "unknown", never a confirmed idle. Corrupt raw state is
     likewise unknown, not a 500 or a fabricated idle.
     """
     if _kill_tripped(panel):
-        return "error"
+        return "killed"
     # Corrupt/missing kill/paused ("false"/1/None) is
     # unknown, not idle.
     if _kill_unknown(panel) or _paused_unknown(panel):
         return "unknown"
     raw = _raw_orb_state(panel)
+    if raw == "listening":
+        # A stale foreground "listening" must never claim a
+        # live mic while voice is off (toggle flip, kill
+        # cleanup and voice stop all leave the raw state
+        # behind). Voice explicitly off proves idle (real
+        # work still outranks via progress below); corrupt
+        # voice state is unknown, never listening.
+        voice = getattr(panel, "voice", None)
+        if voice is not None:
+            try:
+                enabled = getattr(voice, "enabled", None)
+            except Exception:
+                enabled = None
+            if enabled is False:
+                raw = "idle"
+            elif enabled is not True:
+                raw = "unknown"
     progress_state = None
-    snapshot = getattr(getattr(panel, "progress", None),
-                       "snapshot", None)
-    if callable(snapshot):
+    progress_obj = getattr(panel, "progress", None)
+    snapshot = getattr(progress_obj, "snapshot", None)
+    if progress_obj is not None:
+        # An attached progress lane whose snapshot is missing
+        # or malformed is a failed read, exactly like a
+        # raising one: unknown, never a confirmed idle.
+        # (progress=None is the not-attached lane; raw stands.)
+        if not callable(snapshot):
+            return "waiting" if raw == "waiting" else "unknown"
         try:
             snap = snapshot()
         except Exception as exc:
             _log_swallowed("orb progress snapshot", exc)
             return "waiting" if raw == "waiting" else "unknown"
-        if isinstance(snap, dict):
-            candidate = snap.get("orb_state")
-            if candidate in _ORB_STATES:
-                progress_state = candidate
+        candidate = snap.get("orb_state") \
+            if isinstance(snap, dict) else None
+        if candidate not in _ORB_STATES:
+            return "waiting" if raw == "waiting" else "unknown"
+        progress_state = candidate
     background_busy = False
-    status = getattr(getattr(panel, "background", None),
-                     "status", None)
-    if callable(status):
+    background_obj = getattr(panel, "background", None)
+    status = getattr(background_obj, "status", None)
+    if background_obj is not None:
+        if not callable(status):
+            return "waiting" if raw == "waiting" else "unknown"
         try:
             view = status()
-            background_busy = isinstance(view, dict) \
-                and view.get("busy") is True
         except Exception as exc:
             _log_swallowed("orb background status", exc)
             return "waiting" if raw == "waiting" else "unknown"
+        if not isinstance(view, dict) \
+                or type(view.get("busy")) is not bool:
+            # Corrupt busy ("yes"/1/missing) is unknown,
+            # never a confirmed not-busy idle.
+            return "waiting" if raw == "waiting" else "unknown"
+        background_busy = view["busy"]
     if raw == "waiting" or progress_state == "waiting":
         return "waiting"
-    if progress_state == "acting" or raw == "acting":
+    if progress_state == "acting":
+        # A step genuinely still running under a cooperative
+        # pause is acting until the executor confirms hold.
         return "acting"
     if progress_state == "background_busy" or background_busy:
         return "background_busy" if raw in (
             "idle", "background_busy", "unknown") else raw
-    if _paused(panel):
+    if progress_state == "paused" or _paused(panel):
+        # Global pause outranks a stale raw acting/listening/
+        # thinking claim: no foreground lane runs while
+        # paused, so the avatar must not claim it does.
         return "paused"
+    if raw == "acting":
+        return "acting"
+    if progress_state == "thinking" and raw in (
+            "idle", "unknown"):
+        return "thinking"
     return raw
 
 
@@ -465,6 +508,31 @@ _CURRENT_TASK_ID: contextvars.ContextVar = contextvars.ContextVar(
     "jarvis_current_task_id", default="")
 
 
+_APPROVAL_MAX_LIFETIME_S = 86400.0
+_APPROVAL_CLOCK_SKEW_S = 300.0
+
+
+def _approval_expired(approval, now=None) -> bool:
+    """Pending-approval expiry truth, shared by card, list
+    and decide: finite future expiry, created not in the
+    future, and lifetime within the 24h every creation site
+    grants. An expiry mutated/imported years out (or a
+    future created_at stretching it) is expired, never a
+    longer grant than was created."""
+    now = time.time() if now is None else now
+    expires = _finite_number(
+        getattr(approval, "expires_at", None), default=None)
+    created = _finite_number(
+        getattr(approval, "created_at", None), default=None)
+    if expires is None or expires <= now:
+        return True
+    if created is None or created < 0 \
+            or created > now + _APPROVAL_CLOCK_SKEW_S:
+        return True
+    return expires - created > (
+        _APPROVAL_MAX_LIFETIME_S + _APPROVAL_CLOCK_SKEW_S)
+
+
 @dataclass
 class Approval:
     id: str
@@ -478,6 +546,46 @@ class Approval:
     created_at: float = field(default_factory=time.time)
     expires_at: float = field(
         default_factory=lambda: time.time() + 86400)
+
+    def __post_init__(self):
+        # A binding valid for this approval's current fields
+        # in a weaker form (legacy action+amount+detail, or
+        # toggle/task-bound) is upgraded at birth to the
+        # full identity binding (crazy129: toggle, task, id
+        # and lifetime included), however the approval was
+        # constructed or loaded.  A binding valid for no
+        # current field set is left untouched and refused
+        # at decide time; an empty binding stays empty.
+        if not self.binding or not isinstance(
+                self.binding, str):
+            return
+        try:
+            from friday.mechanisms import (
+                exact_approval_binding)
+            weaker = {
+                exact_approval_binding(
+                    self.action, self.amount, self.detail),
+                # Toggle-only (crazy128 creation sites) and
+                # task-only forms are weaker-but-valid too.
+                exact_approval_binding(
+                    self.action, self.amount, self.detail,
+                    toggle=self.toggle),
+                exact_approval_binding(
+                    self.action, self.amount, self.detail,
+                    task_id=self.task_id),
+                exact_approval_binding(
+                    self.action, self.amount, self.detail,
+                    toggle=self.toggle, task_id=self.task_id),
+            }
+            if self.binding in weaker:
+                self.binding = exact_approval_binding(
+                    self.action, self.amount, self.detail,
+                    toggle=self.toggle, task_id=self.task_id,
+                    approval_id=self.id,
+                    expires_at=self.expires_at,
+                    created_at=self.created_at)
+        except Exception:  # noqa: BLE001 - decide fails closed
+            pass
 
     def to_dict(self) -> dict:
         # Re-typed/bounded vs mutation: NaN amounts, unknown
@@ -496,7 +604,18 @@ class Approval:
                     value = redact(value)
                 except Exception:
                     value = "[redacted]"
-            return value[:limit]
+            if len(value) > limit:
+                # Head+tail, never head-only: the recipient /
+                # amount / constraint a card asks about often
+                # sits at the tail, and truncating it away
+                # asks the user to approve what they cannot
+                # see. The marker keeps the cut honest.
+                marker = " ...[truncated]... "
+                keep = max(0, limit - len(marker))
+                head = keep // 2
+                value = (value[:head] + marker
+                         + value[len(value) - (keep - head):])
+            return value
         # _finite_number, never math.isfinite on the raw
         # value: a mutated huge int raised OverflowError.
         amount = _finite_number(self.amount)
@@ -510,12 +629,10 @@ class Approval:
         status = self.status if self.status in (
             "pending", "approved", "always", "denied",
             "expired") else "unknown"
-        if status == "pending":
-            expires = _finite_number(self.expires_at)
-            if expires is None or expires <= time.time():
-                # Corrupt/past expiry is expired, never a
-                # clean pending approval (snapshot parity).
-                status = "expired"
+        if status == "pending" and _approval_expired(self):
+            # Corrupt/past/over-long expiry is expired, never
+            # a clean pending approval (snapshot parity).
+            status = "expired"
         return {"id": _text(self.id, 128),
                 "toggle": _text(self.toggle, 64),
                 "action": _text(self.action, 2000),
@@ -608,7 +725,8 @@ class PanelTask:
                 "status": self.status if self.status in (
                     "queued", "running", "waiting_approval",
                     "done", "error", "denied", "killed",
-                    "unverified") else "unknown",
+                    "unverified", "paused", "blocked",
+                    "cancelling") else "unknown",
                 "result": _text(self.result, 20000),
                 "toggle": _text(self.toggle, 64),
                 "approval_id": _text(self.approval_id, 128),
@@ -747,6 +865,11 @@ class PanelState:
         # persist -> execute must not interleave with a second
         # decide of the same (or another) approval.
         self._decide_lock = threading.RLock()
+        # Profile/settings mutations are read-merge-save:
+        # concurrent PUTs must serialise or the second merge
+        # (from the pre-first base) silently drops the first
+        # update while both report success.
+        self._profile_lock = threading.RLock()
         self._executing_tasks: set = set()
         self._executing_lock = threading.Lock()
         # Short-TTL discovery caches for polled endpoints
@@ -790,10 +913,20 @@ class PanelState:
         # Slice 3: human operator. Surface is injected by the runtime
         # on the user's PC (real Chrome/desktop); without one, operator
         # tasks queue honestly instead of pretending to act.
-        self.kill = KillSwitch()
         profile_dir = self.store.profile_dir(
             self._profile_slug or self.profile.user_name or "default")
         self.profile_dir = profile_dir
+        # Durable kill: a restart must not silently un-kill;
+        # only the explicit kill/reset route clears it.
+        self.kill = KillSwitch(
+            state_path=profile_dir / "kill-switch.state")
+        # Durable pause, same contract: a restart (update,
+        # crash) must not silently un-pause and fire the
+        # scheduled/background work the user held. Only an
+        # explicit resume clears the marker.
+        self._pause_state_path = profile_dir / "pause.state"
+        self._pause_persist_error = ""
+        self._paused_value = self._pause_marker_present()
         if self.settings_migration_notes:
             try:
                 self.save()
@@ -1186,6 +1319,8 @@ class PanelState:
             require_approval_consequential=_setting_bool(
                 _settings, "repair.require_approval_consequential",
                 default=True, invalid=True),
+            pause_checker=lambda: _paused(self)
+            or _paused_unknown(self),
             approve=lambda proposal: proposal.get("patch_hash")
             in self._repair_approved_hashes)
         self.repair_audit = self.repair.audit
@@ -1205,18 +1340,28 @@ class PanelState:
                               default=True):
             self._start_desktop_awareness()
         self.observer_state = {"running": False, "last": None}
+        self._observer_lock = threading.Lock()
         # Conversational layer + background daemon + terminal +
         # super-abilities: chat/voice can do nearly everything
         # the panel can; daemon loops are supervised, not ad-hoc.
-        self.paused = False
+        # (paused was initialised from the durable marker
+        # beside the kill switch; never reset it here.)
         self._ctx = None
         from friday.terminal import TerminalRunner
         _term_root = (self.profile.settings or {}).get(
             "terminal.root")
         if not isinstance(_term_root, str) or not _term_root.strip():
             _term_root = None
+        from friday.protected_roots import collect_protected_roots
         self.terminal = TerminalRunner(
             Path(_term_root) if _term_root else profile_dir,
+            # Install folder (runner default) + profile
+            # terminal.protected_roots + env (crazy119): the
+            # panel/conversation terminal lane can never
+            # destructive-git the canonical tree, even after
+            # exact approval.
+            protected_roots=collect_protected_roots(
+                settings=self.profile.settings or {}),
             kill_check=lambda: _kill_blocked(self),
             audit=lambda entry: self.memory.add_event(
                 f"Terminal: {entry['argv']} -> "
@@ -1241,6 +1386,35 @@ class PanelState:
                                  decision),
             model_answer=lambda text: self._model_answer(text),
             classifier=model_classifier(self.router_adapter))
+        # Live-lookup lane (crazy100): live questions check
+        # via the existing GUI search lane on the panel
+        # surface (real Chrome profile, own tab) -- no API
+        # connector/key, no model quota for the fetch.
+        # Providers are late-bound so a surface attached or
+        # a toggle flipped after boot is honoured; absent
+        # surface/toggle-off stays honest needs-live-check.
+        from friday.conversation.live_lookup import (
+            LiveLookupLane)
+        self.live_lookup = LiveLookupLane(
+            surface_provider=lambda: getattr(
+                self, "surface", None),
+            enabled_provider=lambda: self.profile.is_enabled(
+                "browser"),
+            private_terms_provider=lambda: (
+                getattr(self.profile, "user_name", ""),))
+        self.conversation.live_lookup = self.live_lookup
+        # First-action warmup (speed round): deterministic-lane
+        # regex/module compilation happens on a one-shot daemon
+        # thread while idle, not inside the first command.
+        # Production or explicit opt-in only, like desktop
+        # awareness, so tests never spawn it implicitly.
+        self.warmup_started = False
+        if production or os.getenv("JARVIS_WARMUP") == "1":
+            try:
+                from friday.warmup import start_warmup_once
+                self.warmup_started = start_warmup_once()
+            except Exception as exc:  # noqa: BLE001
+                _log_swallowed("warmup spawn", exc)
         # Every store is constructed by now: any DB a store
         # quarantined on open becomes a visible degraded
         # notice, never a silently-empty store.
@@ -1399,6 +1573,76 @@ class PanelState:
                 "earlier data-loss notice may be missing")
         return notices
 
+    # -- durable pause (mirrors the kill switch contract) --
+    def _pause_marker_present(self) -> bool:
+        path = getattr(self, "_pause_state_path", None)
+        if path is None:
+            return False
+        try:
+            return path.is_symlink() or path.exists()
+        except OSError:
+            return True  # unreadable is not resumed
+
+    @property
+    def paused(self):
+        if "_paused_value" not in self.__dict__ and \
+                "_pause_state_path" not in self.__dict__:
+            # Panel double without __init__: missing stays
+            # missing (unknown), never a fabricated False.
+            raise AttributeError("paused")
+        value = self.__dict__.get("_paused_value", False)
+        if type(value) is not bool:
+            return value  # corrupt: unknown, fail closed
+        return value or self._pause_marker_present()
+
+    @paused.setter
+    def paused(self, value) -> None:
+        if type(value) is not bool:
+            self._paused_value = value
+            return
+        path = getattr(self, "_pause_state_path", None)
+        if value:
+            # In-memory pause lands first and stands even if
+            # persistence fails; the failure is degraded
+            # truth, never a silent un-pause on restart.
+            self._paused_value = True
+            if path is None:
+                return
+            try:
+                if path.is_symlink():
+                    raise OSError("pause state path is a symlink")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                from friday.atomic_io import write_text_atomic
+                write_text_atomic(path, "paused\n")
+            except Exception as exc:  # noqa: BLE001
+                self._pause_persist_error = _log_swallowed(
+                    "pause persist", exc)
+                notice = (
+                    "pause is in memory only; saving it failed ("
+                    + self._pause_persist_error
+                    + "), so a restart would resume work")
+                if notice not in self.degraded_notices:
+                    self.degraded_notices.append(notice)
+            else:
+                self._pause_persist_error = ""
+            return
+        # Resume: the durable marker goes first. If it cannot
+        # be removed the panel stays paused, so a restart
+        # cannot resurrect a pause the user was told cleared
+        # (or clear one they were not).
+        if path is not None and self._pause_marker_present():
+            try:
+                if path.is_symlink():
+                    raise OSError("pause state path is a symlink")
+                path.unlink(missing_ok=True)
+            except Exception as exc:  # noqa: BLE001
+                self._paused_value = True
+                self._pause_persist_error = _log_swallowed(
+                    "pause clear", exc)
+                return
+        self._paused_value = False
+        self._pause_persist_error = ""
+
     # -- approvals/tasks persistence (D-H3) --
     def _inbox_path(self):
         return self.profile_dir / "approvals-tasks.json"
@@ -1417,11 +1661,11 @@ class PanelState:
             for approval in self.approvals.values():
                 if approval.status != "pending":
                     continue
-                expires = _finite_number(approval.expires_at)
-                if expires is None or expires <= now:
-                    # Past-due/corrupt expiry is expired, not
-                    # a decision the user still owes. Every
-                    # unexpired approval stays listed (uncapped).
+                if _approval_expired(approval, now):
+                    # Past-due/corrupt/over-long expiry is
+                    # expired, not a decision the user still
+                    # owes. Every unexpired approval stays
+                    # listed (uncapped).
                     approval.status = "expired"
             return list(self.approvals.values())
 
@@ -1429,9 +1673,96 @@ class PanelState:
         with self._inbox_lock:
             self.tasks[task.id] = task
 
-    def _add_approval(self, approval: Approval) -> None:
+    def _add_approval(self, approval: Approval) -> Approval:
+        """Add, deduping a double-clicked identical request.
+
+        A pending approval for the same toggle/action/amount/
+        detail/task is the same decision already awaiting the
+        user; a second copy would stay live after the first
+        is decided and could be approved again. Returns the
+        approval that stands (existing or new).
+
+        A binding that validly covers the approval's current
+        fields in a weaker form (legacy action+amount+detail,
+        or toggle/task-bound at creation) is upgraded here to
+        the full identity binding (crazy129), so any later
+        mutation of toggle/task/id/expiry is detectable at
+        decide time.  A binding valid for no current field
+        set is left untouched and refused at decide."""
+        from friday.mechanisms import exact_approval_binding
         with self._inbox_lock:
+            if approval.binding and approval.status == "pending":
+                now = time.time()
+                for existing in self.approvals.values():
+                    expires = _finite_number(
+                        existing.expires_at)
+                    if (existing.status == "pending"
+                            and existing.toggle == approval.toggle
+                            and existing.action == approval.action
+                            and existing.amount == approval.amount
+                            and existing.detail == approval.detail
+                            and existing.task_id == approval.task_id
+                            and existing.binding
+                            and approval.binding
+                            and expires is not None
+                            and expires > now):
+                        return existing
+                weaker = {
+                    exact_approval_binding(
+                        approval.action, approval.amount,
+                        approval.detail),
+                    exact_approval_binding(
+                        approval.action, approval.amount,
+                        approval.detail,
+                        toggle=approval.toggle),
+                    exact_approval_binding(
+                        approval.action, approval.amount,
+                        approval.detail,
+                        task_id=approval.task_id),
+                    exact_approval_binding(
+                        approval.action, approval.amount,
+                        approval.detail, toggle=approval.toggle,
+                        task_id=approval.task_id),
+                }
+                if approval.binding in weaker:
+                    approval.binding = exact_approval_binding(
+                        approval.action, approval.amount,
+                        approval.detail, toggle=approval.toggle,
+                        task_id=approval.task_id,
+                        approval_id=approval.id,
+                        expires_at=approval.expires_at,
+                        created_at=approval.created_at)
             self.approvals[approval.id] = approval
+            return approval
+
+    def resume_paused_tasks(self) -> int:
+        """Re-drive tasks queued by pause (daemon resume).
+
+        Only tasks carrying the paused_queued marker: they
+        were submitted for execution, claimed queued in
+        _begin_task_execution, and their executor thread
+        ended. No-surface and restart-loaded queued tasks
+        have no marker and stay queued honestly. Kill/paused
+        state is re-checked by _begin_task_execution on the
+        re-drive, so a kill racing resume still wins.
+        """
+        if _paused(self) or _paused_unknown(self) \
+                or _kill_blocked(self):
+            return 0
+        resumed = 0
+        for task in self._tasks_snapshot():
+            if task.status != "queued" or not isinstance(
+                    task.evidence, dict) or \
+                    task.evidence.get("paused_queued") is not True:
+                continue
+            # Marker stays until execution actually begins:
+            # if the paused executor thread is still exiting,
+            # this call single-flights away and its wrapper
+            # re-drives on exit instead of losing the task.
+            _execute_task(self, getattr(self, "_task_ctx", None),
+                          task)
+            resumed += 1
+        return resumed
 
     def _prune_inbox_locked(self) -> None:
         """Bound inbox growth. Caller holds _inbox_lock."""
@@ -1460,6 +1791,14 @@ class PanelState:
         notices, and returned for consequential callers to
         fail closed on.
         """
+        if getattr(self, "_inbox_quarantine_failed", False):
+            # A corrupt inbox could not be moved aside at load:
+            # writing now would destroy the only copy of that
+            # state. Fail honest until storage is fixed.
+            self._inbox_persist_error = (
+                "corrupt inbox could not be quarantined; "
+                "refusing to overwrite it")
+            return False
         try:
             with self._inbox_lock:
                 self._prune_inbox_locked()
@@ -1480,14 +1819,45 @@ class PanelState:
 
     def _load_inbox(self) -> None:
         path = self._inbox_path()
-        if not path.is_file():
+        if not path.is_file() and not path.is_symlink():
             return
         try:
+            if path.is_symlink():
+                # Like profile.toml: a symlinked inbox imports
+                # another profile's tasks/approvals (or a planted
+                # file) as this profile's own state.
+                raise ValueError(
+                    "inbox is a symlink; refusing to load "
+                    "state from outside the profile")
             from friday.bounded_io import read_text_capped
+
+            def _no_dupes(pairs):
+                obj = {}
+                for key, value in pairs:
+                    if key in obj:
+                        # Last-key-wins would silently hide a
+                        # whole task/approval list.
+                        raise ValueError(
+                            "duplicate JSON key in inbox")
+                    obj[key] = value
+                return obj
+
             data = json.loads(read_text_capped(
-                path, 8 * 1024 * 1024))
+                path, 8 * 1024 * 1024),
+                object_pairs_hook=_no_dupes)
             if not isinstance(data, dict):
                 raise ValueError("inbox is not an object")
+            # One key missing is an old shape (pre-approvals
+            # inboxes); neither key, or a non-list value, is a
+            # shape the writer never produces. Loading it as
+            # empty let the next persist wipe it silently.
+            if "tasks" not in data and "approvals" not in data:
+                raise ValueError(
+                    "inbox has neither tasks nor approvals")
+            for key in ("tasks", "approvals"):
+                if key in data and not isinstance(
+                        data[key], list):
+                    raise ValueError(f"inbox {key} is not a list")
             now = time.time()
             loaded_approvals = {}
             loaded_tasks = {}
@@ -1561,7 +1931,8 @@ class PanelState:
                 if status not in (
                         "queued", "running", "waiting_approval",
                         "done", "error", "denied", "killed",
-                        "unverified"):
+                        "unverified", "paused", "blocked",
+                        "cancelling"):
                     status = "error"
                 # NaN/inf evidence (Python json accepts the
                 # constants) must not round-trip back out as
@@ -1623,11 +1994,100 @@ class PanelState:
                     evidence if isinstance(evidence, dict) else {})
                 task.created_at = _finite_number(
                     item.get("created_at"), default=now)
+                # A paused-queued marker from before the
+                # restart must not let a later resume silently
+                # execute stale work: restart-queued tasks
+                # stay queued until re-issued. The result text
+                # must say exactly that -- "queued again, not
+                # lost" / "queued until resume" promised an
+                # execution that never happens on its own.
                 if task.status == "running":
                     task.status = "queued"
-                    task.result = ("interrupted by restart; queued "
-                                   "again, not lost")
+                    task.result = (
+                        "interrupted by restart; held for "
+                        "review, not run automatically -- "
+                        "re-issue it to run it again")
+                elif task.status in (
+                        "queued", "paused", "blocked",
+                        "cancelling"):
+                    task.status = "queued"
+                    task.result = (
+                        "held after restart for review, not "
+                        "run automatically -- re-issue it to "
+                        "run it again")
+                elif task.status == "waiting_approval":
+                    # Waiting is only a real state when a
+                    # pending approval is bidirectionally
+                    # linked to this task (approval.task_id ==
+                    # task.id and task.approval_id ==
+                    # approval.id, the only shape creation
+                    # writes). Anything else can never be
+                    # decided for this task: leaving it waiting
+                    # wedged it active forever, and deciding an
+                    # unlinked approval would execute/deny a
+                    # different task. Held queued is the safe
+                    # state -- never auto-run (no live grant),
+                    # never lost -- with wording that says what
+                    # happened to the approval.
+                    approval = loaded_approvals.get(
+                        task.approval_id) \
+                        if task.approval_id else None
+                    linked = approval is not None and \
+                        approval.task_id == task.id
+                    if linked and approval.status in (
+                            "denied", "expired"):
+                        task.status = "denied"
+                        task.result = (
+                            f"approval {approval.status} "
+                            "while JARVIS was down; not "
+                            "run -- re-issue it to ask "
+                            "again")
+                    elif linked and approval.status in (
+                            "approved", "always"):
+                        # Granted while down: the grant is
+                        # stale, so held, never auto-executed
+                        # -- but not still "waiting" either.
+                        task.status = "queued"
+                        task.result = (
+                            "approval was approved while "
+                            "JARVIS was down; held for "
+                            "review, not run automatically "
+                            "-- re-issue it to run it again")
+                    elif approval is None:
+                        task.status = "queued"
+                        task.result = (
+                            "approval record missing after "
+                            "restart; not approved and not "
+                            "run automatically -- re-issue "
+                            "it to ask again")
+                    elif not linked:
+                        task.status = "queued"
+                        task.result = (
+                            "approval record no longer "
+                            "linked to this task after "
+                            "restart; not run automatically "
+                            "-- re-issue it to ask again")
+                    # linked + pending: genuinely still
+                    # waiting; restored exactly.
+                if isinstance(task.evidence, dict):
+                    task.evidence.pop("paused_queued", None)
                 loaded_tasks[task.id] = task
+            # Reverse link: a pending approval naming a task
+            # that is not waiting on it is orphaned (its task
+            # was held/decided/killed before the restart).
+            # Leaving it decidable would let a decision execute
+            # a merely-queued task. Task-less approvals
+            # (terminal/repair/standing) carry no task_id and
+            # are untouched.
+            for approval in loaded_approvals.values():
+                if approval.status != "pending" or \
+                        not approval.task_id:
+                    continue
+                owner = loaded_tasks.get(approval.task_id)
+                if owner is None or \
+                        owner.status != "waiting_approval" or \
+                        owner.approval_id != approval.id:
+                    approval.status = "expired"
             # Commit only a fully parsed inbox: a corrupt
             # entry midway must not leave a partial inbox
             # behind a notice claiming it started empty.
@@ -1635,11 +2095,38 @@ class PanelState:
                 self.approvals.update(loaded_approvals)
                 self.tasks.update(loaded_tasks)
                 self._prune_inbox_locked()
+            self._inbox_quarantine_failed = False
         except Exception as exc:
+            # Quarantine, never wipe: starting empty in memory
+            # is recoverable, but the next persist used to
+            # overwrite the corrupt file -- the only copy of
+            # the lost approvals/tasks -- with no trace. Move
+            # it aside (unique name, like profile/DB
+            # quarantine); if even that fails, persist_inbox
+            # refuses to overwrite it.
+            quarantined = ""
+            try:
+                import uuid as _uuid
+                dest = path.with_name(
+                    f"{path.name}.corrupt-"
+                    f"{int(time.time())}-"
+                    f"{_uuid.uuid4().hex[:8]}")
+                from friday.atomic_io import replace_atomic
+                replace_atomic(path, dest)
+                quarantined = dest.name
+            except Exception as q_exc:
+                self._inbox_quarantine_failed = True
+                quarantined = (
+                    "could not be quarantined ("
+                    + _typed_error(q_exc)
+                    + "); refusing to overwrite it")
             self.degraded_notices.append(
                 "approvals/tasks inbox unreadable ("
                 + _typed_error(exc)
-                + "); started with empty inbox")
+                + "); started with empty inbox; corrupt file "
+                + (f"quarantined to {quarantined}"
+                   if not quarantined.startswith("could")
+                   else quarantined))
 
     def _wire_agents(self) -> None:
         import asyncio as _asyncio
@@ -2084,10 +2571,29 @@ class PanelState:
         return "\n".join(clean)[:4000]
 
     def wiring_status(self) -> dict:
+        # Readiness is derived, never labelled: escalation is
+        # ready only with its setting on and a vendor CLI
+        # actually present; repair only with its setting on;
+        # schedule/memory only with the real objects wired.
+        _settings = getattr(self.profile, "settings", None) or {}
+        _escalation_ready = False
+        if _setting_bool(_settings, "escalation.enabled",
+                         default=True):
+            _adapter = getattr(
+                getattr(self, "escalator", None), "adapter", None)
+            _available = getattr(_adapter, "available", None)
+            if callable(_available):
+                try:
+                    _escalation_ready = any(
+                        _available(service) is True
+                        for service in ("claude", "chatgpt",
+                                        "gemini", "copilot"))
+                except Exception:  # noqa: BLE001
+                    _escalation_ready = False
         return {
             "surface": self.surface_status,
             "operator": self.operator is not None,
-            "windows_operator": True,
+            "windows_operator": getattr(self, "windows_operator", None) is not None,
             "keyed_providers": self.router_adapter
             .keyed_providers(),
             "local_chat_providers": self.router_adapter
@@ -2097,7 +2603,15 @@ class PanelState:
             "voice": self.voice_components["files"],
             "voice_ready": self.voice_components["ready"],
             "escalation_lane": "sanctioned CLI handoff",
-            "agents": True, "repair": True,
+            "escalation_ready": _escalation_ready,
+            "schedule_ready": getattr(
+                self, "scheduler", None) is not None,
+            "memory_ready": getattr(
+                self, "memory", None) is not None,
+            "agents": getattr(self, "agents", None) is not None,
+            "repair": getattr(self, "repair", None) is not None
+            and _setting_bool(_settings, "repair.enabled",
+                              default=True),
             "kill_tripped": _kill_tripped(self),
             "chrome_profile": self.chrome_profile_summary(),
             "chrome_bridge": self.chrome_bridge is not None,
@@ -2145,17 +2659,6 @@ class PanelState:
                 getattr(self, "profile", None),
                 "assistant_name", "JARVIS") or "JARVIS")
 
-    def _answer_prompt(self, text: str):
-        from friday.conversation.answers import build_answer_prompt
-        from friday.conversation.parser import detect_language
-        personal = self.is_personal_question(text)
-        return build_answer_prompt(
-            text, language=detect_language(text),
-            memory_context=self.recall_context(text)
-            if personal else "",
-            assistant_name=getattr(
-                getattr(self, "profile", None),
-                "assistant_name", "JARVIS") or "JARVIS")
 
     def _model_answer_stream(self, text: str):
         messages, sensitivity, language = \
@@ -2209,12 +2712,16 @@ class PanelState:
             return None
         if _flag(plan.args.get("confirm_required"),
                  invalid="confirm_required" in plan.args):
-            # Explicit non-primary Chrome profile: approval
-            # inbox first, never launch another account free.
+            # Confirm-required plan (explicit non-primary
+            # Chrome profile, or a consequential form step --
+            # quantity/upload/submit, crazy58): approval inbox
+            # first, never run free.
             task = _submit_task(self, self._ctx, text,
                                 toggle=plan.toggle)
-            return {"answer": "That opens a different Chrome "
-                              "profile; it needs your approval "
+            _why = ("That opens a different Chrome profile; "
+                    if plan.routine == "open_chrome_profile"
+                    else "That changes something consequential; ")
+            return {"answer": _why + "it needs your approval "
                               "first and is in the approvals "
                               "inbox.",
                     "status": "waiting_approval",
@@ -3043,6 +3550,13 @@ class PanelState:
         return active is None or active == folder_name
 
     def save(self) -> None:
+        # Serialise with profile read-modify-write routes:
+        # an unrelated save must not persist a half-applied
+        # mutation another route is about to roll back.
+        with self._profile_mutation_lock():
+            self._save_locked()
+
+    def _save_locked(self) -> None:
         # Persist onboarded flag with the profile itself.
         self.profile.settings = dict(self.profile.settings or {})
         self.profile.settings["onboarded"] = \
@@ -3073,7 +3587,17 @@ class PanelState:
         self.store.save(self.profile,
                         set_active=self._claims_active(folder))
 
+    def _profile_mutation_lock(self):
+        lock = getattr(self, "_profile_lock", None)
+        if lock is None:  # panel double without __init__
+            lock = self._profile_lock = threading.RLock()
+        return lock
+
     def apply_profile_update(self, candidate) -> None:
+        with self._profile_mutation_lock():
+            self._apply_profile_update_locked(candidate)
+
+    def _apply_profile_update_locked(self, candidate) -> None:
         """Swap in an edited profile (wizard rename etc.).
 
         Refuses a name whose slug belongs to a different
@@ -3136,6 +3660,13 @@ class PanelState:
         people = getattr(self, "people_knowledge", None)
         if people is not None and hasattr(people, "self_name"):
             people.self_name = candidate.user_name
+        terminal = getattr(self, "terminal", None)
+        if terminal is not None and hasattr(
+                terminal, "set_protected_roots"):
+            # Profile swap must not leave the previous
+            # profile's protected roots live (crazy119).
+            terminal.set_protected_roots(
+                candidate.settings or {})
         self.invalidate_credential_presence()
 
     # -- settings registry: view / update / live apply ----------
@@ -3160,8 +3691,27 @@ class PanelState:
             if key in saved:
                 try:
                     value = registry.spec(key).validate(saved[key])
+                    if key == "terminal.protected_roots":
+                        # Hand-edited invalid roots protect
+                        # nothing at runtime; flag them here
+                        # instead of echoing them as live.
+                        from friday.protected_roots import (
+                            validate_protected_roots_setting)
+                        value = \
+                            validate_protected_roots_setting(
+                                value)
                 except ValueError as exc:
                     invalid[key] = _exc_detail(exc)
+                    value = entry["default"]
+            if isinstance(value, str) and value:
+                from friday.secrets_text import contains_secret
+                if entry.get("secret") or contains_secret(value):
+                    # A secret typed into a plain setting is
+                    # still a secret: never echo it back in
+                    # the settings API (export already strips
+                    # it). Saving the placeholder back keeps
+                    # the stored value (update_settings).
+                    value = "<redacted>"
             values[key] = value
             entries.append({**entry, "value": value})
         return {"settings": entries, "values": values,
@@ -3170,6 +3720,11 @@ class PanelState:
                     self, "settings_migration_notes", []))}
 
     def update_settings(self, updates: Dict[str, Any]) -> dict:
+        with self._profile_mutation_lock():
+            return self._update_settings_locked(updates)
+
+    def _update_settings_locked(
+            self, updates: Dict[str, Any]) -> dict:
         """Validate, persist, then apply live (no restart).
 
         Atomic validation: any unknown/invalid key rejects the
@@ -3204,7 +3759,38 @@ class PanelState:
         validated: Dict[str, Any] = {}
         for key, value in updates.items():
             if registry.has(key):
+                if value == "<redacted>":
+                    from friday.secrets_text import contains_secret
+                    saved_value = (self.profile.settings
+                                   or {}).get(key)
+                    if isinstance(saved_value, str) and \
+                            saved_value and (
+                                registry.spec(key).secret
+                                or contains_secret(saved_value)):
+                        # Settings UI saving the redacted
+                        # placeholder back must not clobber
+                        # the stored value with the marker:
+                        # merged already carries the placeholder
+                        # from updates, so restore the stored
+                        # value into the candidate explicitly.
+                        merged[key] = saved_value
+                        continue
+                    # The placeholder is not a value a user
+                    # can set; with nothing stored behind it
+                    # the whole batch rejects atomically.
+                    raise ValueError(
+                        f"{key}: '<redacted>' is a display "
+                        "placeholder, not a setting value")
                 validated[key] = registry.spec(key).validate(value)
+                if key == "terminal.protected_roots":
+                    # Strict canonicalisation at write time:
+                    # relative/ambiguous roots reject the whole
+                    # batch atomically, duplicates collapse.
+                    from friday.protected_roots import (
+                        validate_protected_roots_setting)
+                    validated[key] = \
+                        validate_protected_roots_setting(
+                            validated[key])
         # Cross-field guards that keep a saved profile usable.
         candidate = dict(merged)
         candidate.update(validated)
@@ -3354,6 +3940,16 @@ class PanelState:
                 surface, "apply_settings"):
             _apply("surface",
                    lambda: surface.apply_settings(settings))
+        terminal = getattr(self, "terminal", None)
+        if terminal is not None and hasattr(
+                terminal, "set_protected_roots"):
+            # Protected roots apply live: adding a root
+            # protects the panel terminal immediately, removing
+            # one never unprotects the install folder (the
+            # runner re-derives install + env). Count only in
+            # the applied echo, never the paths.
+            _apply("terminal_protected_roots", lambda: {
+                "count": terminal.set_protected_roots(settings)})
         # Desktop awareness toggle, live: off gates every pass
         # via the surface flag above (wake watcher included);
         # on after a disabled boot starts startup+watcher now
@@ -3406,7 +4002,23 @@ class PanelState:
             _apply("voice", _voice)
         if errors:
             applied["errors"] = errors
-        return applied
+        # Applied component echoes (preferred apps, surface
+        # status, ...) can carry a secret-shaped setting value
+        # back out; the settings API never echoes secrets.
+        from friday.secrets_text import contains_secret
+
+        def _redact(value, depth=0):
+            if depth > 6:
+                return None
+            if isinstance(value, dict):
+                return {k: _redact(v, depth + 1)
+                        for k, v in value.items()}
+            if isinstance(value, list):
+                return [_redact(v, depth + 1) for v in value]
+            if isinstance(value, str) and contains_secret(value):
+                return "<redacted>"
+            return value
+        return _redact(applied)
 
     def profile_view(self) -> dict:
         p = self.profile
@@ -3653,6 +4265,14 @@ class PanelState:
                            selection_text: str = "",
                            *, explicit_fallback: bool = False
                            ) -> dict:
+        with self._profile_mutation_lock():
+            return self._set_chrome_profile_locked(
+                mode, selection_text,
+                explicit_fallback=explicit_fallback)
+
+    def _set_chrome_profile_locked(
+            self, mode: str, selection_text: str = "",
+            *, explicit_fallback: bool = False) -> dict:
         """Validate + persist a Chrome profile selection to
         profile.toml. Raises ValueError on refusal (nothing saved)."""
         from friday.actions.chrome_profiles import (
@@ -3774,9 +4394,14 @@ class SettingsUpdate(BaseModel):
 
 
 class ToggleUpdate(BaseModel):
+    # Exactly one of enabled (simple switch) or level (per-toggle
+    # autonomy override 0=off..3=free, the same set_level the
+    # conversation lane uses); the route refuses both/neither.
+    # Strict: "2"/True/2.9 are never a level, "yes" never consent.
     model_config = ConfigDict(extra="forbid", strict=True,
                         validate_assignment=True)
-    enabled: bool
+    enabled: Optional[bool] = None
+    level: Optional[StrictInt] = Field(default=None, ge=0, le=3)
 
 
 class PresetUpdate(BaseModel):
@@ -3882,6 +4507,16 @@ class JobCreate(BaseModel):
     missed_policy: str = Field(default="run_once", max_length=32)
     weekday: Optional[StrictInt] = Field(default=None, ge=0, le=6)
     month_day: Optional[StrictInt] = Field(default=None, ge=1, le=31)
+    # yearly: month + month_day + daily_time (Feb 29 clamps in
+    # non-leap years; Feb 30 / Apr 31 are rejected by the
+    # scheduler's kind validation, surfaced as 422).
+    month: Optional[StrictInt] = Field(default=None, ge=1, le=12)
+    tz_name: str = Field(default="", max_length=128)
+    # Recurring bounds (crazy78), validated by scheduler.
+    ends_at: Optional[StrictNumber] = Field(
+        default=None, ge=0, allow_inf_nan=False)
+    max_runs: Optional[StrictInt] = Field(
+        default=None, ge=1, le=100000)
 
 
 class JobUpdate(BaseModel):
@@ -3899,6 +4534,14 @@ class JobUpdate(BaseModel):
         default=None, max_length=32)
     weekday: Optional[StrictInt] = Field(default=None, ge=0, le=6)
     month_day: Optional[StrictInt] = Field(default=None, ge=1, le=31)
+    month: Optional[StrictInt] = Field(default=None, ge=1, le=12)
+    # "" clears an explicit timezone back to the profile zone;
+    # None (omitted) leaves it unchanged.
+    tz_name: Optional[str] = Field(default=None, max_length=128)
+    ends_at: Optional[StrictNumber] = Field(
+        default=None, ge=0, allow_inf_nan=False)
+    max_runs: Optional[StrictInt] = Field(
+        default=None, ge=1, le=100000)
 
 
 class MemoryCreate(BaseModel):
@@ -4024,6 +4667,20 @@ class ProfileImport(BaseModel):
     overwrite: bool = False
 
 
+# Base64 transport cap for profile backup archives over the
+# panel API (~32 MiB archive); larger profiles back up to a
+# file through friday.hardening.backup_profile directly.
+_PROFILE_BACKUP_B64_MAX = 45_000_000
+
+
+class ProfileRestore(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True,
+                        validate_assignment=True)
+    content_base64: str = Field(
+        min_length=1, max_length=_PROFILE_BACKUP_B64_MAX)
+    on_collision: str = Field(default="refuse", max_length=10)
+
+
 class VoiceSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
     voice: str = Field(default="", max_length=60)
@@ -4094,19 +4751,6 @@ class RouterExplain(BaseModel):
         default=None, max_length=20)
 
 
-# Fast-path routines as human GUI steps: open the site in the real
-# browser like a person. No Gmail/Maps API anywhere in this path.
-_FAST_STEPS = {
-    "open_gmail": [RoutineStep("open", "https://mail.google.com",
-                               expect="Inbox")],
-    "open_maps": [RoutineStep("open", "https://maps.google.com",
-                              expect="Maps")],
-    "open_youtube": [RoutineStep("open", "https://www.youtube.com",
-                                 expect="YouTube")],
-}
-
-
-
 def _decide_approval(panel: PanelState, ctx, approval_id: str,
                      decision: str, cap=None) -> dict:
     """One approval-decide path for panel clicks and conversation.
@@ -4142,11 +4786,10 @@ def _decide_approval_locked(panel: PanelState, ctx,
     approval = panel.approvals.get(approval_id)
     if approval is None or approval.status != "pending":
         raise HTTPException(404, "no such pending approval")
-    expires = _finite_number(
-        getattr(approval, "expires_at", None), default=None)
-    if expires is None or expires <= 0 or expires < time.time():
-        # 0/None/corrupt expiry is expired, never forever:
-        # every real approval carries a finite future expiry.
+    if _approval_expired(approval):
+        # 0/None/corrupt/over-long expiry is expired, never
+        # forever: every real approval carries a finite
+        # future expiry within its 24h lifetime.
         approval.status = "expired"
         panel.persist_inbox()
         raise HTTPException(410, "approval expired; ask again")
@@ -4155,14 +4798,77 @@ def _decide_approval_locked(panel: PanelState, ctx,
         raise HTTPException(
             409, "approval action is corrupt; refusing")
     from friday.mechanisms import exact_approval_binding
+    # Full identity binding (crazy129): toggle/task/id and
+    # lifetime are part of what was approved, not mutable
+    # dressing around an action hash.
     expected = exact_approval_binding(
-        approval.action, approval.amount, approval.detail)
+        approval.action, approval.amount, approval.detail,
+        toggle=approval.toggle, task_id=approval.task_id,
+        approval_id=approval.id,
+        expires_at=approval.expires_at,
+        created_at=approval.created_at)
     task = panel.tasks.get(approval.task_id) \
         if approval.task_id else None
-    if approval.binding and approval.binding != expected:
+    if decision != "deny" and approval.binding \
+            and approval.binding != expected:
+        # Deny executes nothing and stays allowed: a mutated
+        # card must be clearable, not wedged pending forever.
         raise HTTPException(
             409, "approval binding mismatch: action changed since "
                  "approval was created; refusing")
+    if decision != "deny" and not approval.binding:
+        # Unbound (legacy/corrupt) approval: nothing proves
+        # this payload is what was created, so an execution-
+        # bearing decision refuses and leaves it pending.
+        # Deny stays allowed: clearing it executes nothing.
+        raise HTTPException(
+            409, "approval has no binding to its action; "
+                 "refusing to execute an unbound approval, "
+                 "ask again")
+    if approval.task_id and task is not None and \
+            getattr(task, "approval_id", "") != approval_id:
+        # Approval points at a task that does not point back
+        # (waiting on a different approval, or on none):
+        # deciding it would execute or deny the wrong task.
+        # Creation always writes the bidirectional link.
+        raise HTTPException(
+            409, "approval does not belong to that task; "
+                 "refusing")
+    if approval.task_id and task is None and decision != "deny":
+        raise HTTPException(
+            409, "approval's task no longer exists; refusing "
+                 "to fake-approve it, ask again")
+    if task is not None and decision != "deny" and \
+            getattr(task, "status", "") in _TERMINAL_TASK_STATUSES:
+        # Approve-after-cancel/kill/done: nothing can run, so
+        # consuming the approval and reporting "approved"
+        # (or minting a standing rule) is a lie. Refuse
+        # before consuming; deny still clears the card.
+        raise HTTPException(
+            409, "approval's task is already "
+                 + str(task.status)
+                 + "; nothing would run, so it was not "
+                   "approved (deny clears the card)")
+    if approval.task_id and decision != "deny":
+        # Progress-card terminal/cancel-requested is the
+        # same truth even when the panel task row lags
+        # (chat cancel kills the card first, crazy124):
+        # approving would execute/report a dead task.
+        try:
+            _card = panel.progress.get(approval.task_id)
+        except Exception:
+            _card = None
+        if isinstance(_card, dict) and (
+                str(_card.get("state")) in (
+                    "done", "error", "denied", "killed",
+                    "interrupted", "unverified", "completed",
+                    "cancelled", "canceled", "cancelling")
+                or _card.get("cancel_requested") is True):
+            raise HTTPException(
+                409, "approval's task is already "
+                     + str(_card.get("state"))
+                     + "; nothing would run, so it was not "
+                       "approved (deny clears the card)")
     if task is not None and approval.action.startswith("task:") \
             and task.goal != approval.detail:
         raise HTTPException(
@@ -4198,6 +4904,12 @@ def _decide_approval_locked(panel: PanelState, ctx,
             raise HTTPException(
                 409, "repair patch changed since approval was "
                      "created; refusing")
+        if _paused(panel) or _paused_unknown(panel):
+            return {"ok": False,
+                    "persisted": panel.persist_inbox(),
+                    "approval": approval.to_dict(),
+                    "detail": "daemon is paused; repair not "
+                              "promoted, approval left pending"}
         if not _setting_bool(panel.profile.settings or {},
                              "repair.enabled", default=True):
             return {"ok": False,
@@ -4206,6 +4918,18 @@ def _decide_approval_locked(panel: PanelState, ctx,
                     "detail": "self-repair is off "
                               "(repair.enabled); not promoting, "
                               "approval left pending"}
+    if decision == "once" and \
+            approval.action.startswith("terminal:") and \
+            (_paused(panel) or _paused_unknown(panel)):
+        # Global pause means nothing executes, terminal
+        # included (repair already refused this way): leave
+        # the approval pending for an honest decide after
+        # resume instead of running under pause.
+        return {"ok": False,
+                "persisted": panel.persist_inbox(),
+                "approval": approval.to_dict(),
+                "detail": "daemon is paused; terminal command "
+                          "not run, approval left pending"}
     if approval.action.startswith("repair:") and \
             decision == "always":
         # Self-repair promotion is exact + once-only, never a
@@ -4220,35 +4944,36 @@ def _decide_approval_locked(panel: PanelState, ctx,
     elif decision == "once":
         approval.status = "approved"
     elif decision == "always":
-        use_cap = cap if cap is not None else approval.amount
-        prior_rule_ids = {
-            id(r) for r in panel.profile.standing_rules}
-        try:
-            rule = panel.gate.approve_once(
-                approval.toggle, approval.action,
-                always=True, cap=use_cap)
-        except ValueError as exc:
-            raise HTTPException(422, _exc_detail(exc))
-        approval.status = "always"
-        try:
-            panel.save()
-        except Exception as exc:
-            # A standing rule that only exists in memory
-            # would silently vanish on restart while the
-            # approval looks decided.  Roll both back so
-            # the decision can be retried honestly.
-            if rule is not None \
-                    and id(rule) not in prior_rule_ids \
-                    and rule in panel.profile.standing_rules:
-                # Only a rule this decision created rolls
-                # back; a pre-existing duplicate stands.
-                panel.profile.standing_rules.remove(rule)
-            approval.status = "pending"
-            raise HTTPException(
-                503, "standing rule could not be saved ("
-                + _log_swallowed("standing rule save", exc)
-                + "); approval left pending, nothing "
-                "executed")
+        with panel._profile_mutation_lock():
+            use_cap = cap if cap is not None else approval.amount
+            prior_rule_ids = {
+                id(r) for r in panel.profile.standing_rules}
+            try:
+                rule = panel.gate.approve_once(
+                    approval.toggle, approval.action,
+                    always=True, cap=use_cap)
+            except ValueError as exc:
+                raise HTTPException(422, _exc_detail(exc))
+            approval.status = "always"
+            try:
+                panel.save()
+            except Exception as exc:
+                # A standing rule that only exists in memory
+                # would silently vanish on restart while the
+                # approval looks decided.  Roll both back so
+                # the decision can be retried honestly.
+                if rule is not None \
+                        and id(rule) not in prior_rule_ids \
+                        and rule in panel.profile.standing_rules:
+                    # Only a rule this decision created rolls
+                    # back; a pre-existing duplicate stands.
+                    panel.profile.standing_rules.remove(rule)
+                approval.status = "pending"
+                raise HTTPException(
+                    503, "standing rule could not be saved ("
+                    + _log_swallowed("standing rule save", exc)
+                    + "); approval left pending, nothing "
+                    "executed")
     if decision in ("once", "always") and \
             not panel.persist_inbox():
         # Fail closed: executing now and losing the
@@ -4359,6 +5084,22 @@ def build_router(ctx, auth) -> APIRouter:
     panel: PanelState = ctx.panel
     panel._ctx = ctx
 
+    def _profile_mutation(fn):
+        """Serialise profile read-modify-write routes.
+
+        Settings/profile updates already held the profile
+        lock; toggle/preset/voice/cloud/overlay/chrome/
+        onboarding/standing-rule routes mutated the same
+        profile unlocked, so a concurrent merge or rollback
+        could lose or resurrect another route's change."""
+        import functools
+
+        @functools.wraps(fn)
+        def wrapped(*args, **kwargs):
+            with panel._profile_mutation_lock():
+                return fn(*args, **kwargs)
+        return wrapped
+
     @router.get("/profile", dependencies=[Depends(auth)])
     def get_profile() -> dict:
         return panel.profile_view()
@@ -4392,6 +5133,7 @@ def build_router(ctx, auth) -> APIRouter:
             panel.doctor_view)}
 
     @router.put("/profile", dependencies=[Depends(auth)])
+    @_profile_mutation
     def update_profile(update: ProfileUpdate) -> dict:
         import copy as _copy
         candidate = _copy.deepcopy(panel.profile)
@@ -4411,6 +5153,7 @@ def build_router(ctx, auth) -> APIRouter:
         return panel.profile_view()
 
     @router.post("/onboarding/complete", dependencies=[Depends(auth)])
+    @_profile_mutation
     def onboarding_complete() -> dict:
         if not panel.profile.user_name or \
                 panel.profile.user_name == "default":
@@ -4436,11 +5179,24 @@ def build_router(ctx, auth) -> APIRouter:
         return panel.profile_view()
 
     @router.post("/toggles/{toggle}", dependencies=[Depends(auth)])
+    @_profile_mutation
     def set_toggle(toggle: str, update: ToggleUpdate) -> dict:
         if toggle not in TOGGLES:
             raise HTTPException(404, "unknown toggle")
+        if (update.enabled is None) == (update.level is None):
+            raise HTTPException(
+                422, "send exactly one of enabled or level")
         before = dict(panel.profile.toggle_levels)
-        panel.profile.set_enabled(toggle, update.enabled)
+        if update.level is not None:
+            # Explicit per-toggle level from the panel: same
+            # opt-in record semantics as the switch (for voice,
+            # level>0 is the user's own mic opt-in; preset alone
+            # never sets it, gate floors still apply downstream).
+            from friday.profile.model import AutonomyLevel
+            panel.profile.set_level(
+                toggle, AutonomyLevel(update.level))
+        else:
+            panel.profile.set_enabled(toggle, update.enabled)
         try:
             panel.save()
         except Exception as exc:
@@ -4458,6 +5214,7 @@ def build_router(ctx, auth) -> APIRouter:
         return view
 
     @router.post("/preset", dependencies=[Depends(auth)])
+    @_profile_mutation
     def set_preset(update: PresetUpdate) -> dict:
         before_preset = panel.profile.autonomy_preset
         before_levels = dict(panel.profile.toggle_levels)
@@ -4483,6 +5240,7 @@ def build_router(ctx, auth) -> APIRouter:
         return panel.chrome_profile_view()
 
     @router.post("/chrome-profile", dependencies=[Depends(auth)])
+    @_profile_mutation
     def set_chrome_profile(
             update: ChromeProfileUpdate) -> dict:
         try:
@@ -4505,6 +5263,7 @@ def build_router(ctx, auth) -> APIRouter:
 
     @router.delete("/standing-rules/{rule_id}",
                    dependencies=[Depends(auth)])
+    @_profile_mutation
     def delete_rule(rule_id: str) -> dict:
         before = list(panel.profile.standing_rules)
         panel.profile.standing_rules = [
@@ -4551,8 +5310,9 @@ def build_router(ctx, auth) -> APIRouter:
             uuid.uuid4().hex[:12], req.toggle, req.action,
             req.detail, req.amount,
             binding=exact_approval_binding(
-                req.action, req.amount, req.detail))
-        panel._add_approval(approval)
+                req.action, req.amount, req.detail,
+                toggle=req.toggle))
+        approval = panel._add_approval(approval)
         panel.orb_state = OrbState.WAITING
         persisted = panel.persist_inbox()
         result = {"decision": decision.to_dict(),
@@ -4987,7 +5747,8 @@ def build_router(ctx, auth) -> APIRouter:
                          "continue")
             if _paused(panel) or _paused_unknown(panel):
                 return panel.conversation.handle(
-                    text, session="chat", source="chat")
+                    text, session="chat", source="chat",
+                    progress_id=progress_id)
             from friday.secrets_text import redact as _redact_cmd
             try:
                 panel.memory.add_event(
@@ -5018,7 +5779,8 @@ def build_router(ctx, auth) -> APIRouter:
                 409, "kill switch is tripped; reset it to continue")
         if _conversational:
             result = panel.conversation.handle(
-                text, session="chat", source="chat")
+                text, session="chat", source="chat",
+                progress_id=progress_id)
             if result.get("status") == "killed" and \
                     _parsed.intent not in (
                         "kill", "kill_reset", "status", "pause",
@@ -5029,7 +5791,8 @@ def build_router(ctx, auth) -> APIRouter:
             return result
         if _paused(panel) and _parsed.intent == "operator_task":
             return panel.conversation.handle(
-                text, session="chat", source="chat")
+                text, session="chat", source="chat",
+                progress_id=progress_id)
         from friday.self_awareness import decide
         decision = decide(
             text, profile=panel.profile, memory=panel.memory,
@@ -5177,7 +5940,20 @@ def build_router(ctx, auth) -> APIRouter:
         # with blocked routes. Cleanup itself is blocking sync
         # work, so it runs in the threadpool under a timeout;
         # health/kill-reset stay responsive throughout.
-        panel.kill.trip()
+        _trip_result = panel.kill.trip()
+        from friday.api.dependencies import explicit_failure_value
+        # trip() returns False when the durable marker could
+        # not be written, but the in-memory trip stands: that
+        # is killed-now/not-durable, not "did not trip".
+        # Refused only when the switch is not actually tripped.
+        _trip_refused = not _kill_tripped(panel)
+        _trip_durable = not explicit_failure_value(_trip_result)
+        _trip_detail = "" if _trip_durable else (
+            "kill switch tripped in memory only; saving it "
+            "failed (" + str(getattr(
+                panel.kill, "last_persist_error", "") or
+                "unknown error") + "), so a restart would "
+            "clear it")
         panel.orb_state = OrbState.ERROR
 
         def _cleanup() -> list:
@@ -5229,15 +6005,41 @@ def build_router(ctx, auth) -> APIRouter:
             errors = await _asyncio.wait_for(
                 run_in_threadpool(_cleanup), timeout=5.0)
         except _asyncio.TimeoutError:
-            return {"killed": True, "cleanup_pending": True}
+            if _trip_refused:
+                raise HTTPException(
+                    503, "kill switch did not trip; cleanup "
+                         "still pending, state unknown")
+            return {"killed": True, "cleanup_pending": True,
+                    **({"durable": False,
+                        "detail": _trip_detail}
+                       if _trip_detail else {})}
+        if _trip_refused:
+            # Cleanup ran, but a switch that refused/no-oped
+            # is not a killed panel: governed work may still
+            # run and the response must say so.
+            raise HTTPException(
+                503, "kill switch did not trip; tasks were "
+                     "cleaned up but state is unknown")
         result = {"killed": True}
+        if _trip_detail:
+            result["durable"] = False
+            result["detail"] = _trip_detail
+            errors = [*errors, _trip_detail]
         if errors:
             result["cleanup_errors"] = errors
         return result
 
     @router.post("/kill/reset", dependencies=[Depends(auth)])
     async def kill_reset() -> dict:
-        panel.kill.reset()
+        _reset_result = panel.kill.reset()
+        from friday.api.dependencies import explicit_failure_value
+        if explicit_failure_value(_reset_result) \
+                or _kill_tripped(panel) or _kill_unknown(panel):
+            # A reset that did not land is not a reset: no
+            # idle orb, no killed=false claim.
+            raise HTTPException(
+                409, "kill switch did not reset; still "
+                     "tripped or state unknown")
         panel.orb_state = OrbState.IDLE
         return {"killed": False}
 
@@ -5251,15 +6053,35 @@ def build_router(ctx, auth) -> APIRouter:
             "always_visible": _setting_bool(
                 panel.profile.settings or {},
                 "ui.orb_always_visible", default=True),
+            # Shell settings the Tauri panel syncs from here:
+            # autostart + update check are opt-in Settings,
+            # not env vars the user cannot see. Corrupt values
+            # read as off (never consent).
+            "shell": {
+                "autostart": _setting_bool(
+                    panel.profile.settings or {},
+                    "shell.autostart", default=False),
+                "update_check": _setting_bool(
+                    panel.profile.settings or {},
+                    "shell.update_check", default=False)},
             "voice": panel.voice.status(),
             "daemon": panel.daemon.orb_status()})
 
     @router.post("/orb", dependencies=[Depends(auth)])
     def set_orb(update: OrbUpdate) -> dict:
         try:
-            panel.orb_state = OrbState(update.state)
+            state = OrbState(update.state)
         except ValueError:
             raise HTTPException(422, "unknown orb state")
+        if state is OrbState.LISTENING and not (
+                getattr(panel.voice, "enabled", False) is True):
+            # The avatar must never claim a live mic while
+            # voice listening is off; the voice pipeline
+            # itself sets listening when it really listens.
+            raise HTTPException(
+                409, "voice listening is off; the orb cannot "
+                     "claim to be listening")
+        panel.orb_state = state
         return {"state": _orb_aggregate(panel),
                 "foreground_state": _raw_orb_state(panel)}
 
@@ -5296,16 +6118,60 @@ def build_router(ctx, auth) -> APIRouter:
             deadline = time.time() + _span
             yield "event: snapshot\ndata: " + _json.dumps(
                 panel.progress.snapshot()) + "\n\n"
-            while time.time() < deadline:
-                batch = panel.progress.events_since(cursor_seq)
-                for event in batch["events"]:
-                    cursor_seq = event["seq"]
-                    yield "data: " + _json.dumps(event) + "\n\n"
-                if batch["gap"]:
-                    yield "event: snapshot\ndata: " + _json.dumps(
-                        panel.progress.snapshot()) + "\n\n"
-                yield ": heartbeat\n\n"
-                await _asyncio.sleep(0.5)  # SSE heartbeat pacing (legit)
+            # Event-driven tail (speed round): a tracker
+            # listener wakes the stream the instant an event
+            # lands; idle streams heartbeat every 10s instead
+            # of polling events_since + heartbeating every
+            # 0.5s.  Listener cap reached -> old 0.5s poll.
+            _loop = _asyncio.get_running_loop()
+            _wake = _asyncio.Event()
+
+            def _on_event(_event):
+                _loop.call_soon_threadsafe(_wake.set)
+
+            _listening = panel.progress.add_listener(
+                _on_event) is True
+            _last_heartbeat = time.time()
+            try:
+                while time.time() < deadline:
+                    _wake.clear()
+                    batch = panel.progress.events_since(
+                        cursor_seq)
+                    for event in batch["events"]:
+                        cursor_seq = event["seq"]
+                        yield "data: " + _json.dumps(
+                            event) + "\n\n"
+                    if batch["gap"]:
+                        yield ("event: snapshot\ndata: "
+                               + _json.dumps(
+                                   panel.progress.snapshot())
+                               + "\n\n")
+                        if not batch["events"]:
+                            # Cursor ahead of latest (daemon
+                            # restart reset seq): without
+                            # resetting, every poll gaps again
+                            # (snapshot spam) and live events
+                            # below the stale cursor never
+                            # arrive.
+                            cursor_seq = batch["latest_seq"]
+                    if batch["events"] or batch["gap"]:
+                        continue
+                    _remaining = deadline - time.time()
+                    if _remaining <= 0:
+                        break
+                    try:
+                        await _asyncio.wait_for(
+                            _wake.wait(),
+                            timeout=min(
+                                _remaining,
+                                10.0 if _listening else 0.5))
+                    except _asyncio.TimeoutError:
+                        if time.time() - _last_heartbeat >= 10.0:
+                            _last_heartbeat = time.time()
+                            yield ": heartbeat\n\n"
+            finally:
+                if _listening:
+                    panel.progress.remove_listener(_on_event)
 
         return StreamingResponse(
             gen(), media_type="text/event-stream",
@@ -5355,6 +6221,7 @@ def build_router(ctx, auth) -> APIRouter:
                 "progress": panel.progress.snapshot()}
 
     @router.put("/overlay/settings", dependencies=[Depends(auth)])
+    @_profile_mutation
     def put_overlay_settings(
             update: OverlaySettingsUpdate) -> dict:
         from friday.overlay import OverlaySettings
@@ -5452,11 +6319,23 @@ def build_router(ctx, auth) -> APIRouter:
         def foreground_after():
             from friday.windows.win32 import Win32Adapter
             return Win32Adapter().foreground_hwnd()
+        _snap_before = panel.focus_guard.snapshot()
+        cursor_before = (_snap_before.cursor
+                         if _snap_before is not None else None)
+
+        def cursor_after():
+            snap = panel.focus_guard.snapshot()
+            if snap is None:
+                raise RuntimeError("cursor snapshot unknown")
+            return snap.cursor
         result = panel.windows_operator.run(
             req.text, attempts,
             foreground_before=foreground_before,
             foreground_after=foreground_after
-            if foreground_before is not None else None)
+            if foreground_before is not None else None,
+            cursor_before=cursor_before,
+            cursor_after=cursor_after
+            if cursor_before is not None else None)
         response = {"route": decision.to_dict(),
                     # Attempted is not executed-successfully:
                     # a failed result must not read as done.
@@ -5570,7 +6449,9 @@ def build_router(ctx, auth) -> APIRouter:
                 interval_seconds=req.interval_seconds,
                 daily_time=req.daily_time, watch_path=req.watch_path,
                 missed_policy=req.missed_policy, weekday=req.weekday,
-                month_day=req.month_day))
+                month_day=req.month_day, month=req.month,
+                tz_name=req.tz_name, ends_at=req.ends_at,
+                max_runs=req.max_runs))
         except ValueError as exc:
             raise HTTPException(422, _exc_detail(exc))
         return {"job": job.to_dict()}
@@ -5630,9 +6511,14 @@ def build_router(ctx, auth) -> APIRouter:
         # surface returned/total so truncation is visible,
         # never mistaken for "that is all there is".
         if q:
-            results = panel.memory.search(q)
+            # Fetch one past the page so truncation is exact,
+            # not guessed from a full page.
+            found = panel.memory.search(q, limit=21)
+            found = found if isinstance(found, list) else []
+            results = found[:20]
             return {"results": results,
                     "returned": len(results),
+                    "truncated": len(found) > len(results),
                     "counts": panel.memory.counts()}
         if kind not in ("fact", "event", "preference"):
             raise HTTPException(422, "unknown memory kind")
@@ -6244,6 +7130,90 @@ def build_router(ctx, auth) -> APIRouter:
                 "stripped_authority": getattr(
                     profile, "import_stripped", [])}
 
+    @router.get("/profiles/backup", dependencies=[Depends(auth)])
+    def backup_profile_route() -> dict:
+        """Full secret-free backup archive of the booted
+        profile (memory/routines/settings; never credentials,
+        browser or runtime state), base64 for transport."""
+        import base64
+        import shutil
+        import tempfile
+        from friday.hardening.core import backup_profile
+        tmp = Path(tempfile.mkdtemp(
+            prefix="jarvis-profile-backup-"))
+        try:
+            dest = tmp / "profile-backup.zip"
+            # Booted profile folder, not the active pointer
+            # (same rule as export above).
+            try:
+                folder = panel.store._folder_for_identity(
+                    getattr(panel, "_profile_slug", None)
+                    or panel.profile.user_name)
+            except Exception:  # noqa: BLE001
+                folder = panel.profile_dir
+            try:
+                result = backup_profile(folder, dest)
+            except Exception as exc:
+                raise HTTPException(422, _exc_detail(
+                    exc, include_message=False))
+            if dest.stat().st_size > 32 * 1024 * 1024:
+                raise HTTPException(
+                    413, "backup archive over 32 MiB panel "
+                         "transport cap; back up to a file "
+                         "instead")
+            raw = dest.read_bytes()
+            return {
+                "content_base64": base64.b64encode(
+                    raw).decode("ascii"),
+                "filename": "jarvis-profile-backup.zip",
+                "profile_name": result["profile_name"],
+                "files": result["files"],
+                "bytes": result["bytes"],
+                "excluded": result["excluded"],
+                "warnings": result["warnings"],
+                "note": "secrets, credentials, browser and "
+                        "runtime state are excluded"}
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    @router.post("/profiles/restore", dependencies=[Depends(auth)])
+    def restore_profile_route(req: ProfileRestore) -> dict:
+        """Restore a backup archive as a new profile; never
+        overwrites a live profile or steals the active
+        pointer."""
+        import base64
+        import binascii
+        import shutil
+        import tempfile
+        from friday.hardening.core import restore_profile
+        if req.on_collision not in ("refuse", "rename"):
+            raise HTTPException(
+                422, 'on_collision must be "refuse" or "rename"')
+        try:
+            raw = base64.b64decode(
+                req.content_base64, validate=True)
+        except (binascii.Error, ValueError):
+            raise HTTPException(
+                422, "content_base64 is not valid base64")
+        tmp = Path(tempfile.mkdtemp(
+            prefix="jarvis-profile-restore-"))
+        try:
+            src = tmp / "profile-backup.zip"
+            src.write_bytes(raw)
+            try:
+                result = restore_profile(
+                    src, panel.store.root,
+                    on_collision=req.on_collision)
+            except FileExistsError as exc:
+                raise HTTPException(409, _exc_detail(
+                    exc, include_message=False))
+            except Exception as exc:
+                raise HTTPException(422, _exc_detail(
+                    exc, include_message=False))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        return result
+
     @router.post("/profiles/switch", dependencies=[Depends(auth)])
     def switch_profile(req: ProfileSwitch) -> dict:
         if req.name not in panel.store.list_profiles():
@@ -6371,6 +7341,7 @@ def build_router(ctx, auth) -> APIRouter:
         return panel.voice_loop.stop()
 
     @router.post("/voice/settings", dependencies=[Depends(auth)])
+    @_profile_mutation
     def voice_settings(req: VoiceSettings) -> dict:
         from friday.voice.interfaces import VOICE_BY_ID
         if req.voice and req.voice not in VOICE_BY_ID:
@@ -6550,9 +7521,10 @@ def build_router(ctx, auth) -> APIRouter:
                 approval = Approval(
                     id=uuid.uuid4().hex[:12], toggle="coding",
                     action=action, detail=detail,
-                    binding=exact_approval_binding(action, None,
-                                                   detail))
-                panel._add_approval(approval)
+                    binding=exact_approval_binding(
+                        action, None, detail,
+                        toggle="coding"))
+                approval = panel._add_approval(approval)
                 panel._repair_pending[approval.id] = {
                     "error_text": req.error_text,
                     "proposal": proposal}
@@ -6594,6 +7566,7 @@ def build_router(ctx, auth) -> APIRouter:
         return {"rolled_back": snapshot_id, "ok": True}
 
     @router.post("/cloud/settings", dependencies=[Depends(auth)])
+    @_profile_mutation
     def cloud_settings(req: CloudSettings) -> dict:
         if req.secret is not None and (
                 not isinstance(req.secret, str)
@@ -6792,15 +7765,66 @@ def build_router(ctx, auth) -> APIRouter:
                       else "refused")
             return {"status": status, "plan": plan.to_dict(),
                     "detail": "; ".join(plan.refusals)}
+        surface = getattr(panel.operator, "surface", None)
+        if surface is None or not callable(
+                getattr(surface, "observe", None)):
+            panel.observer_state = {
+                "running": False,
+                "last": "plan only; no observation was run "
+                        "(no surface attached)",
+                "mode": plan.mode}
+            return {"status": "plan_only",
+                    **panel.observer_state,
+                    "plan": plan.to_dict()}
+        # Live read (observer41): preview-only snapshot of the
+        # already-open messaging page, consent re-checked per
+        # chat, candidates to the review store, nothing sent.
+        # open_changed stays honest-off on this surface.
+        from friday.memory_import.observer import (
+            ObservationSurfaceAdapter, candidate_sink,
+            run_observation)
+
+        def _consent(platform=""):
+            live = panel.profile.settings or {}
+            if _execution_block_reason(panel):
+                return False
+            if not panel.profile.is_enabled("messaging"):
+                return False
+            if not _setting_bool(live, "people.learning_enabled"):
+                return False
+            if not _setting_bool(
+                    live, "people.gui_observation_risk_accepted"):
+                return False
+            if platform in ("whatsapp", "instagram") and \
+                    not _setting_bool(
+                        live, f"memory.domain_{platform}"):
+                return False
+            return True
+
+        if not panel._observer_lock.acquire(blocking=False):
+            return {"status": "already_running",
+                    "detail": "an observation run is already "
+                              "in progress",
+                    "plan": plan.to_dict()}
+        try:
+            panel.observer_state = {"running": True,
+                                    "last": None,
+                                    "mode": plan.mode}
+            result = run_observation(
+                surface=ObservationSurfaceAdapter(surface),
+                sink=candidate_sink(panel.memory_import),
+                consent=_consent, mode=plan.mode)
+        finally:
+            panel._observer_lock.release()
         panel.observer_state = {
-            "running": False,
-            # Plan-only endpoint: no observation ran, whatever
-            # surface is attached. Never claim threads seen.
-            "last": "plan only; no observation was run"
-                    + (" (no surface attached)"
-                       if panel.operator is None else ""),
-            "mode": plan.mode}
-        return {"status": "done", **panel.observer_state,
+            "running": False, "last": result["detail"],
+            "mode": plan.mode,
+            "chats_read": result["chats_read"],
+            "messages_read": result["messages_read"],
+            "platform": result["platform"]}
+        return {"status": result["status"],
+                **panel.observer_state,
+                "detail": result["detail"],
                 "plan": plan.to_dict()}
 
     @router.get("/benchmark/agent-desktop",
@@ -6969,8 +7993,9 @@ def build_router(ctx, auth) -> APIRouter:
                 uuid.uuid4().hex[:12], "coding", action,
                 req.command, None,
                 binding=exact_approval_binding(
-                    action, None, req.command))
-            panel._add_approval(approval)
+                    action, None, req.command,
+                    toggle="coding"))
+            approval = panel._add_approval(approval)
             panel.orb_state = OrbState.WAITING
             persisted = panel.persist_inbox()
             from friday.overlay.privacy import command_label
@@ -7118,6 +8143,10 @@ def _persist_task_state(panel: PanelState,
 def _execute_task(panel: PanelState, ctx, task: PanelTask,
                   *, preapproved: bool = False) -> None:
     preapproved = preapproved is True
+    if ctx is not None:
+        # Remembered so a paused-queued task can be re-driven
+        # on resume with the same bridge context.
+        panel._task_ctx = ctx
     bridge = getattr(ctx, "bridge", None)
     def run() -> None:
         # Atomic begin: a terminal task (killed by cleanup,
@@ -7127,6 +8156,14 @@ def _execute_task(panel: PanelState, ctx, task: PanelTask,
         if _begin == "terminal":
             return
         if _begin == "paused":
+            # Mark exactly this shape for resume re-drive:
+            # this executor thread is about to end, so
+            # without the marker (and daemon resume calling
+            # resume_paused_tasks) the task wedges queued
+            # forever. No-surface/restart-queued tasks carry
+            # no marker and are never silently executed.
+            if isinstance(task.evidence, dict):
+                task.evidence["paused_queued"] = True
             try:
                 panel.progress.note(
                     task.id, task.result, state="queued")
@@ -7145,6 +8182,8 @@ def _execute_task(panel: PanelState, ctx, task: PanelTask,
                     _log_swallowed("killed task progress", exc)
             _persist_task_state(panel, task)
             return
+        if isinstance(task.evidence, dict):
+            task.evidence.pop("paused_queued", None)
         try:
             panel.task_ledger.record(task.id, "running", task.goal)
         except Exception as exc:
@@ -7204,10 +8243,28 @@ def _execute_task(panel: PanelState, ctx, task: PanelTask,
                                 _tid,
                                 "Queued behind another task",
                                 state="queued")
+                        # Injected agents predating the
+                        # on_waiting callback must still run:
+                        # passing it unconditionally raised
+                        # TypeError before their body (and any
+                        # kill cleanup inside it) ever ran.
+                        import inspect as _inspect
+                        _run_goal = panel.agents.run_goal
+                        try:
+                            _params = _inspect.signature(
+                                _run_goal).parameters
+                            _accepts = "on_waiting" in _params \
+                                or any(
+                                    p.kind is
+                                    _inspect.Parameter.VAR_KEYWORD
+                                    for p in _params.values())
+                        except (TypeError, ValueError):
+                            _accepts = True
                         outcome = asyncio.run(
-                            panel.agents.run_goal(
+                            _run_goal(
                                 task.goal, task_id=task.id,
-                                on_waiting=_note_queued))
+                                **({"on_waiting": _note_queued}
+                                   if _accepts else {})))
                     finally:
                         _CURRENT_TASK_ID.reset(token)
                         panel._exec_ctx.task_id = ""
@@ -7393,6 +8450,18 @@ def _execute_task(panel: PanelState, ctx, task: PanelTask,
         finally:
             with _exec_lock:
                 panel._executing_tasks.discard(task.id)
+            # Resume raced this thread's paused-queued exit:
+            # the resume hook's re-drive was single-flighted
+            # away while the marker still stands and pause is
+            # now off, so re-drive here or the task wedges.
+            if task.status == "queued" and isinstance(
+                    task.evidence, dict) and \
+                    task.evidence.get("paused_queued") is True \
+                    and not _paused(panel) \
+                    and not _paused_unknown(panel) \
+                    and not _kill_blocked(panel):
+                _execute_task(panel, ctx, task,
+                              preapproved=preapproved)
 
     executor = getattr(panel, "_task_executor", None)
     if executor is None:  # panel double without __init__
@@ -7517,6 +8586,29 @@ def _submit_task(panel: PanelState, ctx, goal: str,
             # the same id returns the existing task instead
             # of overwriting it and executing twice.
             return existing
+    with panel._inbox_lock:
+        duplicate = next(
+            (t for t in panel.tasks.values()
+             if t.goal == goal and t.status in (
+                 "queued", "running", "waiting_approval",
+                 "paused", "blocked", "cancelling")
+             and t.id != task_id), None)
+    if duplicate is not None:
+        # Panel double-click / retry of the identical goal
+        # while it is still active: one task, not two queued
+        # copies that would both execute. A repeat after the
+        # first reaches a terminal state is a new task.
+        if task_id:
+            try:
+                panel.progress.task_error(
+                    task_id,
+                    error="duplicate of active task "
+                          + duplicate.id
+                          + "; not queued twice",
+                    state="denied")
+            except Exception as exc:
+                _log_swallowed("duplicate task progress", exc)
+        return duplicate
     task = PanelTask(task_id or uuid.uuid4().hex[:12], goal)
     task.toggle = toggle or _infer_toggle(panel, goal)
     panel._add_task(task)
@@ -7575,9 +8667,10 @@ def _submit_task(panel: PanelState, ctx, goal: str,
         approval = Approval(
             uuid.uuid4().hex[:12], task.toggle, f"task:{goal}",
             goal, _amount, task_id=task.id,
-            binding=exact_approval_binding(f"task:{goal}", _amount,
-                                           goal))
-        panel._add_approval(approval)
+            binding=exact_approval_binding(
+                f"task:{goal}", _amount, goal,
+                toggle=task.toggle, task_id=task.id))
+        approval = panel._add_approval(approval)
         task.approval_id = approval.id
         task.status = "waiting_approval"
         panel.orb_state = OrbState.WAITING

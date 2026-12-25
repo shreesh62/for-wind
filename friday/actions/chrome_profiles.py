@@ -31,7 +31,6 @@ import re
 import os
 import shutil
 import sys
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Dict, List, Mapping, Optional
@@ -929,23 +928,22 @@ def verify_cdp_is_real_chrome(
                 payload.decode("utf-8", "replace")
                 if isinstance(payload, (bytes, bytearray)) else payload)
         else:
-            with urllib.request.urlopen(url, timeout=timeout) as resp:
-                # Capped streaming read: a hostile/broken loopback
-                # endpoint must not stream an unbounded body into
-                # memory. /json/version is a few hundred bytes.
-                chunks, total = [], 0
-                while total <= 65536:
-                    chunk = resp.read(8192)
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    total += len(chunk)
-                if total > 65536:
-                    raise ChromeProfileError(
-                        f"CDP endpoint {endpoint} returned an "
-                        "oversized /json/version body; refusing.")
-                data = json.loads(b"".join(chunks).decode(
-                    "utf-8", "replace"))
+            # Pinned loopback fetch, no redirects: a squatter on
+            # the CDP port cannot redirect the probe to a LAN
+            # address, and the capped body cannot stream
+            # unbounded into memory. /json/version is small.
+            from friday.safety.web_fetch import pinned_fetch
+            result = pinned_fetch(
+                "GET", url, timeout=timeout, max_bytes=65537,
+                allow_loopback=True, max_redirects=0)
+            if result.status != 200 or result.truncated \
+                    or len(result.body) > 65536:
+                raise ChromeProfileError(
+                    f"CDP endpoint {endpoint} returned HTTP "
+                    f"{result.status} or an oversized "
+                    "/json/version body; refusing.")
+            data = json.loads(result.body.decode(
+                "utf-8", "replace"))
     except Exception as exc:
         from friday.exc_note import exc_note
         raise ChromeProfileError(

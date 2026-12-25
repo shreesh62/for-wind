@@ -1,7 +1,8 @@
 """Scheduler + watchers: proactive work through the same operator.
 
 Jobs live in the profile folder (SQLite). One-time, recurring
-interval, daily-at-time, and file-change watcher jobs. Missed jobs
+interval, daily/weekly/monthly/yearly-at-time, and file-change
+watcher jobs. Missed jobs
 (laptop was off/asleep) catch up once or skip, per job policy --
 never burst-fire ten missed runs at wake.
 
@@ -16,7 +17,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import math
 import re
 import sqlite3
 import threading
@@ -33,7 +33,7 @@ from friday.profile.model import TOGGLES
 log = logging.getLogger(__name__)
 
 JOB_KINDS = ("once", "interval", "daily", "weekly",
-             "monthly", "watch_file")
+             "monthly", "yearly", "watch_file")
 MISSED_POLICIES = ("run_once", "skip")
 
 # Plausible epoch window: ancient/negative epochs are data
@@ -48,114 +48,18 @@ _MAX_JOBS_PER_TICK = 50
 _DAILY_RE = re.compile(r"^([0-9]{1,2}):([0-9]{1,2})$")
 
 
-
-def _canon(value) -> str:
-    """Canonical verdict/key spelling: fullwidth, zero-width,
-    camelCase and separator variants are one identity."""
-    if not isinstance(value, str):
-        return ""
-    import re as _re
-    import unicodedata as _ud
-    text = "".join(ch for ch in _ud.normalize("NFKC", value)
-                   if _ud.category(ch) != "Cf")
-    text = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
-    return _re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+from friday.verdict import FAILURE_STATUSES as _FAILURE_STATUSES
+from friday.verdict import canon as _canon
+from friday.verdict import claim_ok as _claim_ok  # noqa: F401  re-exported
+from friday.verdict import flag_set as _flag_set
+from friday.verdict import record_failure as _record_failure_shared
+from friday.verdict import is_finite_number as _is_finite_number
 
 
-def _claim_ok(value) -> bool:
-    return value is True or (isinstance(value, int)
-                             and not isinstance(value, bool)
-                             and value == 1) or _canon(value) in (
-                                 "true", "yes", "on", "1", "ok",
-                                 "success", "done", "verified",
-                                 "completed", "passed", "finished",
-                                 "complete")
-
-
-def _flag_set(value) -> bool:
-    if value is None or value is False:
-        return False
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value != 0
-    if isinstance(value, str):
-        return _canon(value) not in (
-            "", "false", "no", "off", "0", "none", "error_free",
-            "no_error", "not_failed", "failure_free")
-    return True
-
-
-_FAILURE_STATUSES = frozenset({
-    "failed", "failure", "error", "denied", "killed",
-    "cancelled", "canceled", "partial", "incomplete", "unknown",
-    "timeout", "timed_out", "refused", "landed_unknown",
-    "needs_approval", "queued", "blocked", "paused",
-    "human_lane", "waiting", "not_completed", "not_done",
-    "pending", "running", "skipped", "unverified",
-    "not_started", "in_progress", "needs_choice", "incomplete",
-    "needs_choice", "awaiting_approval", "approval_needed"})
-
-
-def _record_failure(record) -> bool:
-    """Explicit failure evidence in a verdict record, under any
-    canonical key/status spelling. Benign error_free/error_code=0
-    and author/verification_status fields stay clean."""
-    if not isinstance(record, dict):
-        return True
-    for key, value in list(record.items())[:256]:
-        name = _canon(key)
-        if name in ("error", "errors", "failed", "is_failed", "has_failed",
-                    "truncated", "is_truncated", "landed_unknown",
-                    "needs_approval", "refusal", "refused",
-                    "blocked", "cancelled", "canceled"):
-            if _flag_set(value):
-                return True
-        elif name in ("error_code", "status_code", "http_status",
-                      "code"):
-            if isinstance(value, bool) or value is None:
-                if value is not None:
-                    return True
-            elif isinstance(value, (int, float)):
-                if value not in (0, 200, 201, 202, 204) and not (
-                        name == "code" and value == 0):
-                    # error_code=0 is benign; a bare code is only
-                    # failure evidence when it is an HTTP error.
-                    if name != "code" or value >= 400:
-                        return True
-            elif _canon(value) not in ("", "0", "ok", "success",
-                                       "none", "error_free"):
-                return True
-        elif name == "status":
-            if value is not None and not isinstance(value, str):
-                if isinstance(value, (int, float)) and not isinstance(
-                        value, bool):
-                    if value >= 400:
-                        return True
-                else:
-                    return True
-            elif _canon(value) in _FAILURE_STATUSES:
-                return True
-        elif name in ("ok", "success", "done", "verified",
-                      "completed", "passed", "finished",
-                      "complete", "is_done", "is_complete",
-                      "is_success", "succeeded"):
-            if not _claim_ok(value):
-                return True
-        elif name in ("finish_reason", "finishreason"):
-            if _canon(value) in ("length", "content_filter",
-                                 "error", "max_tokens", "refusal",
-                                 "incomplete", "failed"):
-                return True
-    return False
-
-def _is_finite_number(value) -> bool:
-    """math.isfinite that survives huge ints (10**400 raises
-    OverflowError in float conversion, crashing the caller)."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(float(value))
-    except OverflowError:
-        return False
+def _record_failure(record, _depth=0, _seen=None) -> bool:
+    return _record_failure_shared(
+        record, _FAILURE_STATUSES, nested=True,
+        _depth=_depth, _seen=_seen)
 
 
 def _check_epoch(value, name: str) -> float:
@@ -228,8 +132,8 @@ def _validate_job_fields(job: "Job") -> None:
         raise ValueError(
             "unknown missed policy: "
             f"{_safe_text(job.missed_policy, 64)!r}")
-    if job.status != "active":
-        raise ValueError("job status must be active")
+    if job.status not in ("active", "paused"):
+        raise ValueError("job status must be active or paused")
     if not isinstance(job.daily_time, str) \
             or len(job.daily_time) > 16:
         raise ValueError("daily_time must be HH:MM")
@@ -259,6 +163,12 @@ def _validate_job_fields(job: "Job") -> None:
             and not isinstance(job.month_day, bool)
             and 1 <= job.month_day <= 31):
         raise ValueError("month_day must be 1-31")
+    _month = getattr(job, "month", None)
+    if _month is not None and not (
+            isinstance(_month, int)
+            and not isinstance(_month, bool)
+            and 1 <= _month <= 12):
+        raise ValueError("month must be 1-12")
     if job.interval_seconds is not None and (
             isinstance(job.interval_seconds, bool)
             or not isinstance(job.interval_seconds, (int, float))
@@ -272,10 +182,33 @@ def _validate_job_fields(job: "Job") -> None:
             and not isinstance(job.weekday, bool)
             and 0 <= job.weekday <= 6):
         raise ValueError("weekday must be 0-6")
+    _tz_name = getattr(job, "tz_name", "")
+    if _tz_name:
+        _tz(_tz_name)  # raises on unknown/corrupt zone
     if isinstance(job.retry_count, bool) \
             or not isinstance(job.retry_count, int) \
             or not (0 <= job.retry_count <= 1_000_000):
         raise ValueError("retry_count is corrupt")
+    # Recurring bounds (crazy78): an end date / run count is
+    # part of the schedule, never silently dropped.  Bounds
+    # on a watcher (no occurrences) are a caller error.
+    _ends = getattr(job, "ends_at", None)
+    if _ends is not None:
+        _check_epoch(_ends, "job ends_at")
+    _max_runs = getattr(job, "max_runs", None)
+    if _max_runs is not None and (
+            isinstance(_max_runs, bool)
+            or not isinstance(_max_runs, int)
+            or not 1 <= _max_runs <= 100_000):
+        raise ValueError("max_runs must be 1..100000")
+    _runs_done = getattr(job, "runs_done", 0)
+    if isinstance(_runs_done, bool) \
+            or not isinstance(_runs_done, int) \
+            or not 0 <= _runs_done <= 1_000_000:
+        raise ValueError("runs_done is corrupt")
+    if job.kind == "watch_file" and (
+            _ends is not None or _max_runs is not None):
+        raise ValueError("watch_file jobs take no end/count bound")
 
 
 def _validate_kind_requirements(job: "Job") -> None:
@@ -300,6 +233,19 @@ def _validate_kind_requirements(job: "Job") -> None:
             raise ValueError(
                 "monthly job needs month_day + daily_time")
         _parse_daily_time(job.daily_time)
+    elif job.kind == "yearly":
+        if getattr(job, "month", None) is None or \
+                job.month_day is None:
+            raise ValueError(
+                "yearly job needs month + month_day + daily_time")
+        import calendar as _cal
+        # Feb 29 is a real yearly date (clamps in non-leap
+        # years); Feb 30 / Apr 31 never exist.
+        _max_day = 29 if job.month == 2 else \
+            _cal.monthrange(2027, job.month)[1]
+        if job.month_day > _max_day:
+            raise ValueError("yearly date does not exist")
+        _parse_daily_time(job.daily_time)
     elif job.kind == "watch_file":
         if not job.watch_path:
             raise ValueError("watch_file job needs watch_path")
@@ -319,13 +265,24 @@ class Job:
     next_run: Optional[float] = None
     last_run: Optional[float] = None
     last_status: str = ""
-    status: str = "active"                # active|cancelled|done
+    status: str = "active"                # active|paused|cancelled|done
     watch_state: str = ""                 # last seen file fingerprint
     created_at: float = field(default_factory=time.time)
     weekday: Optional[int] = None       # weekly: 0=Mon
     month_day: Optional[int] = None     # monthly: 1-31
     retry_count: int = 0
     retry_after: Optional[float] = None
+    # Explicit per-job timezone ("9am UTC" from an IST
+    # profile): recurring wall times resolve in this zone,
+    # never silently in the profile zone.
+    tz_name: str = ""
+    month: Optional[int] = None        # yearly: 1-12
+    paused_at: Optional[float] = None  # pause start (crazy45)
+    # Recurring bounds (crazy78): ends_at is inclusive (an
+    # occurrence at/before it fires); max_runs caps firings.
+    ends_at: Optional[float] = None
+    max_runs: Optional[int] = None
+    runs_done: int = 0
 
     def __repr__(self) -> str:
         return (f"Job(id={_safe_text(self.id, 128)!r}, "
@@ -367,6 +324,23 @@ class Job:
             "last_run": _epoch(self.last_run),
             "last_status": _safe_text(self.last_status, 200),
             "status": _safe_text(self.status, 64),
+            "month": self.month if isinstance(
+                getattr(self, "month", None), int)
+            and not isinstance(self.month, bool)
+            and 1 <= self.month <= 12 else None,
+            "tz_name": _safe_text(
+                getattr(self, "tz_name", ""), 128),
+            "paused_at": _epoch(
+                getattr(self, "paused_at", None)),
+            "ends_at": _epoch(getattr(self, "ends_at", None)),
+            "max_runs": self.max_runs if isinstance(
+                getattr(self, "max_runs", None), int)
+            and not isinstance(self.max_runs, bool)
+            and 1 <= self.max_runs <= 100000 else None,
+            "runs_done": self.runs_done if isinstance(
+                getattr(self, "runs_done", 0), int)
+            and not isinstance(self.runs_done, bool)
+            and 0 <= self.runs_done <= 1000000 else 0,
             "created_at": _epoch(self.created_at),
         }
 
@@ -376,6 +350,24 @@ def _tz(tz_name):
         return None
     if not isinstance(tz_name, str) or len(tz_name) > 128:
         raise ValueError("unknown timezone (corrupt value)")
+    # Fixed offsets are timezones too: "+05:30", "UTC+05:30",
+    # "GMT-05:00" (and bare utc/gmt in any case) must not
+    # quarantine a job or fall back to the profile zone.
+    _off = re.fullmatch(
+        r"(?:utc|gmt)?\s*([+-])([0-9]{1,2})(?::?([0-9]{2}))?",
+        tz_name.strip(), re.IGNORECASE)
+    if _off:
+        _hh, _mm = int(_off.group(2)), int(_off.group(3) or 0)
+        if _hh > 14 or _mm > 59 or (_hh == 14 and _mm):
+            raise ValueError(
+                f"unknown timezone {_safe_text(tz_name, 64)!r}")
+        from datetime import timezone as _timezone
+        _delta = timedelta(hours=_hh, minutes=_mm)
+        return _timezone(
+            _delta if _off.group(1) == "+" else -_delta)
+    if tz_name.strip().lower() in ("utc", "gmt", "z"):
+        from datetime import timezone as _timezone
+        return _timezone.utc
     try:
         from zoneinfo import ZoneInfo
         return ZoneInfo(tz_name)
@@ -487,6 +479,34 @@ def _next_monthly(month_day: int, daily_time: str, now: float,
     raise ValueError("no monthly occurrence found")
 
 
+def _next_yearly(month: int, month_day: int, daily_time: str,
+                 now: float, tz_name=None) -> float:
+    """Next yearly occurrence; Feb 29 clamps to Feb 28 in
+    non-leap years and returns to Feb 29 in leap years --
+    never skipped for four years, never Mar 1."""
+    import calendar as _cal
+    if isinstance(month, bool) or not isinstance(month, int) \
+            or not (1 <= month <= 12):
+        raise ValueError("month must be 1-12")
+    if isinstance(month_day, bool) \
+            or not isinstance(month_day, int) \
+            or not (1 <= month_day <= 31):
+        raise ValueError("month_day must be 1-31")
+    hour, minute = _parse_daily_time(daily_time)
+    tz = _tz(tz_name)
+    now = _check_epoch(now, "now")
+    base = datetime.fromtimestamp(now, tz)
+    for year in range(base.year, base.year + 3):
+        day = min(month_day, _cal.monthrange(year, month)[1])
+        cand = base.replace(year=year, month=month, day=day,
+                            hour=hour, minute=minute, second=0,
+                            microsecond=0)
+        ts = _resolve_wall(cand)
+        if ts > now:
+            return ts
+    raise ValueError("no yearly occurrence found")
+
+
 def _fingerprint(path: str) -> str:
     try:
         p = Path(path)
@@ -542,8 +562,13 @@ def _job_identity(job: "Job") -> tuple:
             job.missed_policy,
             job.next_run if job.kind == "once" else None,
             daily, job.weekday, job.month_day,
+            getattr(job, "month", None),
             job.interval_seconds,
-            job.watch_path or "")
+            job.watch_path or "",
+            getattr(job, "tz_name", "") or "",
+            # A bounded recurrence is not the unbounded one.
+            getattr(job, "ends_at", None),
+            getattr(job, "max_runs", None))
 
 
 class Scheduler:
@@ -618,7 +643,13 @@ class Scheduler:
                               ("retry_count","INTEGER DEFAULT 0"),
                               ("retry_after","REAL"),
                               ("claim_token","TEXT"),
-                              ("claim_until","REAL")):
+                              ("claim_until","REAL"),
+                              ("tz_name","TEXT"),
+                              ("month","INTEGER"),
+                              ("paused_at","REAL"),
+                              ("ends_at","REAL"),
+                              ("max_runs","INTEGER"),
+                              ("runs_done","INTEGER DEFAULT 0")):
                 if col not in cols:
                     conn.execute(
                         f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
@@ -672,14 +703,23 @@ class Scheduler:
             _check_epoch(job.next_run, "job next_run")
         elif job.kind == "daily":
             job.next_run = _next_daily(
-                job.daily_time, now, self.timezone_name)
+                job.daily_time, now,
+                getattr(job, "tz_name", "") or
+                self.timezone_name)
         elif job.kind == "weekly":
             job.next_run = _next_weekly(
                 job.weekday, job.daily_time, now,
+                getattr(job, "tz_name", "") or
                 self.timezone_name)
         elif job.kind == "monthly":
             job.next_run = _next_monthly(
                 job.month_day, job.daily_time, now,
+                getattr(job, "tz_name", "") or
+                self.timezone_name)
+        elif job.kind == "yearly":
+            job.next_run = _next_yearly(
+                job.month, job.month_day, job.daily_time, now,
+                getattr(job, "tz_name", "") or
                 self.timezone_name)
         elif job.kind == "watch_file":
             job.watch_state = _fingerprint(job.watch_path)
@@ -691,12 +731,20 @@ class Scheduler:
         _validate_job_fields(job)
         now = self._now()
         # Caller-supplied run state is not stored; reset it so
-        # the returned job matches the row exactly.
+        # the returned job matches the row exactly.  A job is
+        # born active; pause is a later explicit transition.
+        job.status, job.paused_at = "active", None
         job.retry_count, job.retry_after = 0, None
+        job.runs_done = 0
         job.last_run, job.last_status = None, ""
         if job.kind != "watch_file":
             job.watch_state = ""
         self._schedule_next(job, now)
+        if getattr(job, "ends_at", None) is not None and \
+                job.next_run is not None and \
+                job.next_run > job.ends_at:
+            raise ValueError(
+                "job ends before its first occurrence")
         # Dedupe identical active jobs (A-H4 duplicate schedule).
         with self._lock:
             return self._create_locked(job)
@@ -709,7 +757,8 @@ class Scheduler:
         # in SQL (daily_time normalises "9:5"->"09:05", so it
         # stays a Python check); _job_identity remains exact.
         existing_jobs = self._jobs(
-            "status='active' AND kind=? AND weekday IS ?"
+            "status IN ('active','paused') AND kind=? "
+            "AND weekday IS ?"
             " AND month_day IS ? AND interval_seconds IS ?"
             " AND COALESCE(watch_path,'')=?"
             " AND (?!='once' OR next_run IS ?)",
@@ -723,6 +772,34 @@ class Scheduler:
         return None
 
     def _create_locked(self, job: Job) -> Job:
+        # Cross-process create race (crazy110): the
+        # in-process lock cannot stop two JARVIS processes
+        # both passing the dedupe check and inserting the
+        # same job twice.  BEGIN IMMEDIATE takes the write
+        # lock before the check, so check+insert is one
+        # outcome.  busy_timeout lets the loser wait, then
+        # see the winner's row as its duplicate.
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        _began = False
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            _began = True
+        except sqlite3.Error as exc:
+            if not self._conn.in_transaction:
+                # Locked/closed/disk failure: proceeding
+                # without the write lock reopens the duplicate
+                # race BEGIN IMMEDIATE exists to close.
+                raise
+            log.warning("scheduler create inside existing "
+                        "transaction (%s)", type(exc).__name__)
+            _began = False  # already in a transaction
+        try:
+            return self._create_txn(job)
+        finally:
+            if _began and self._conn.in_transaction:
+                self._conn.rollback()
+
+    def _create_txn(self, job: Job) -> Job:
         duplicate = self._find_duplicate(job)
         if duplicate is not None:
             duplicate.duplicate = True  # type: ignore[attr-defined]
@@ -731,7 +808,8 @@ class Scheduler:
         # panel list materialise it. Duplicates above still
         # resolve at the cap; only genuinely new jobs refuse.
         row = self._conn.execute(
-            "SELECT COUNT(*) FROM jobs WHERE status='active'"
+            "SELECT COUNT(*) FROM jobs "
+            "WHERE status IN ('active','paused')"
         ).fetchone()
         if int(row[0] or 0) >= _MAX_ACTIVE_JOBS:
             raise ValueError(
@@ -743,14 +821,19 @@ class Scheduler:
                 "interval_seconds,daily_time,watch_path,missed_policy,"
                 "next_run,last_run,last_status,status,watch_state,"
                 "created_at,weekday,retry_count,retry_after,"
-                "month_day) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "month_day,tz_name,month,ends_at,max_runs,"
+                "runs_done) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (job.id, job.goal, job.toggle, job.kind, job.run_at,
                  job.interval_seconds, job.daily_time, job.watch_path,
                  job.missed_policy, job.next_run, job.last_run,
                  job.last_status, job.status, job.watch_state,
                  job.created_at, job.weekday, 0, None,
-                 job.month_day))
+                 job.month_day,
+                 getattr(job, "tz_name", "") or "",
+                 getattr(job, "month", None),
+                 getattr(job, "ends_at", None),
+                 getattr(job, "max_runs", None), 0))
             self._conn.commit()
         except sqlite3.IntegrityError as exc:
             self._conn.rollback()
@@ -759,7 +842,8 @@ class Scheduler:
 
     _UPDATABLE = ("goal", "toggle", "kind", "run_at",
                   "interval_seconds", "daily_time", "weekday",
-                  "month_day", "missed_policy", "watch_path")
+                  "month_day", "missed_policy", "watch_path",
+                  "tz_name", "month", "ends_at", "max_runs")
 
     def update(self, job_id: str, **fields) -> Optional[Job]:
         """Edit an active job in place (goal/time/kind/toggle).
@@ -767,9 +851,11 @@ class Scheduler:
         Unknown fields raise (a typo must not read as a
         successful edit); None means "leave unchanged" for
         caller compatibility. The whole read-modify-write is
-        under the lock with a status guard, and any in-flight
-        claim is invalidated so a finishing run cannot
-        overwrite the edit."""
+        under the lock with a status guard. An edit during a
+        run invalidates the runner's claim token (its outcome
+        lands as superseded, never overwriting the edit) but
+        keeps the claim lease, so the edited job cannot fire
+        again while the old run is still executing."""
         if len(fields) > 32:
             raise ValueError("too many job fields")
         unknown = set(fields) - set(self._UPDATABLE)
@@ -780,19 +866,58 @@ class Scheduler:
             return None
         with self._lock:
             job = self.get(job_id)
-            if job is None or job.status != "active":
+            if job is None or job.status not in (
+                    "active", "paused"):
                 return None
+            claim = self._conn.execute(
+                "SELECT claim_until FROM jobs WHERE id=?",
+                (job_id,)).fetchone()
+            claim_until = claim[0] if claim else None
+            live_lease = claim_until if (
+                isinstance(claim_until, (int, float))
+                and not isinstance(claim_until, bool)
+                and _is_finite_number(claim_until)
+                and claim_until > self._now()) else None
             schedule_fields = ("kind", "run_at",
                                "interval_seconds", "daily_time",
                                "weekday", "month_day",
-                               "watch_path")
+                               "watch_path", "tz_name", "month")
             before = tuple(getattr(job, k)
                            for k in schedule_fields)
+            _old_kind = job.kind
             for key in self._UPDATABLE:
                 if key in fields and fields[key] is not None:
                     setattr(job, key, fields[key])
+            if job.kind != _old_kind:
+                # A kind change drops schedule fields the new
+                # kind does not use (yearly -> daily kept
+                # month/month_day, polluting identity/dedupe
+                # against a fresh daily job). Fields the
+                # caller passed explicitly are kept; tz_name
+                # is a job preference and always survives.
+                _relevant = {
+                    "once": {"run_at"},
+                    "interval": {"interval_seconds", "run_at"},
+                    "daily": {"daily_time"},
+                    "weekly": {"daily_time", "weekday"},
+                    "monthly": {"daily_time", "month_day"},
+                    "yearly": {"daily_time", "month_day",
+                               "month"},
+                    "watch_file": {"watch_path"},
+                }.get(job.kind, set())
+                for _f in schedule_fields:
+                    if _f in ("kind", "tz_name") \
+                            or _f in _relevant \
+                            or fields.get(_f) is not None:
+                        continue
+                    setattr(job, _f, "" if _f in (
+                        "daily_time", "watch_path") else None)
             _validate_job_fields(job)
             _validate_kind_requirements(job)
+            if getattr(job, "max_runs", None) is not None and \
+                    job.max_runs <= getattr(job, "runs_done", 0):
+                raise ValueError(
+                    "max_runs already reached; cancel instead")
             if tuple(getattr(job, k)
                      for k in schedule_fields) != before:
                 # Only a schedule change reschedules: a
@@ -801,6 +926,11 @@ class Scheduler:
                 # clear backoff.
                 self._schedule_next(job, self._now())
                 job.retry_count, job.retry_after = 0, None
+            if getattr(job, "ends_at", None) is not None and \
+                    job.next_run is not None and \
+                    job.next_run > job.ends_at:
+                raise ValueError(
+                    "job ends before its next occurrence")
             if self._find_duplicate(job, exclude_id=job.id) \
                     is not None:
                 raise ValueError(
@@ -810,17 +940,148 @@ class Scheduler:
                 "interval_seconds=?,daily_time=?,watch_path=?,"
                 "missed_policy=?,next_run=?,weekday=?,watch_state=?,"
                 "month_day=?,retry_count=?,retry_after=?,"
-                "claim_token=NULL,claim_until=NULL "
-                "WHERE id=? AND status='active'",
+                "tz_name=?,month=?,ends_at=?,max_runs=?,"
+                "claim_token=NULL,claim_until=? "
+                "WHERE id=? AND status IN "
+                "('active','paused')",
                 (job.goal, job.toggle, job.kind, job.run_at,
                  job.interval_seconds, job.daily_time, job.watch_path,
                  job.missed_policy, job.next_run, job.weekday,
                  job.watch_state, job.month_day, job.retry_count,
-                 job.retry_after, job.id))
+                 job.retry_after,
+                 getattr(job, "tz_name", "") or "",
+                 getattr(job, "month", None),
+                 getattr(job, "ends_at", None),
+                 getattr(job, "max_runs", None),
+                 live_lease, job.id))
             self._conn.commit()
             if cur.rowcount == 0:
                 return None
             return job
+
+    def snooze(self, job_id: str,
+               delay_seconds: float) -> Optional[Job]:
+        """Delay the next occurrence, preserving the schedule.
+
+        Snoozing a recurring job shifts only its next_run;
+        converting it to a one-shot (the old conversation
+        behaviour) silently killed the recurrence after one
+        firing. _advance recomputes the following occurrence
+        from the unchanged schedule fields, so the cadence
+        resumes. Returns None for a missing/inactive job or
+        a watcher (no timed occurrence to delay)."""
+        if isinstance(delay_seconds, bool) \
+                or not isinstance(delay_seconds, (int, float)) \
+                or not _is_finite_number(delay_seconds) \
+                or not 1 <= float(delay_seconds) <= 366 * 86400:
+            raise ValueError("snooze delay out of range")
+        if not isinstance(job_id, str) or len(job_id) > 128:
+            return None
+        with self._lock:
+            job = self.get(job_id)
+            if job is None or job.status not in (
+                    "active", "paused") \
+                    or job.kind == "watch_file" \
+                    or job.next_run is None:
+                return None
+            claim = self._conn.execute(
+                "SELECT claim_until FROM jobs WHERE id=?",
+                (job_id,)).fetchone()
+            claim_until = claim[0] if claim else None
+            live_lease = claim_until if (
+                isinstance(claim_until, (int, float))
+                and not isinstance(claim_until, bool)
+                and _is_finite_number(claim_until)
+                and claim_until > self._now()) else None
+            # Extending a paused timer grows its frozen
+            # remaining time; max(now, ...) would erase it.
+            job.next_run = (job.next_run
+                            if job.status == "paused" else
+                            max(self._now(), job.next_run)) \
+                + float(delay_seconds)
+            _check_epoch(job.next_run, "job next_run")
+            if getattr(job, "ends_at", None) is not None and \
+                    job.next_run > job.ends_at:
+                raise ValueError(
+                    "snooze would pass the job's end date")
+            job.retry_count, job.retry_after = 0, None
+            if self._find_duplicate(job, exclude_id=job.id) \
+                    is not None:
+                raise ValueError(
+                    "snooze would duplicate another active job")
+            cur = self._conn.execute(
+                "UPDATE jobs SET next_run=?,retry_count=0,"
+                "retry_after=NULL,claim_token=NULL,"
+                "claim_until=? "
+                "WHERE id=? AND status IN "
+                "('active','paused')",
+                (job.next_run, live_lease, job.id))
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+            return job
+
+    def skip_next(self, job_id: str) -> Optional[Job]:
+        """Skip exactly the next occurrence (crazy78).
+
+        The recurrence, id and history survive; a skipped
+        occurrence is not a firing, so it does not consume
+        max_runs.  Skipping past ends_at (or a one-shot's
+        only occurrence) ends the job.  Paused/watcher jobs
+        have no live occurrence to skip."""
+        if not isinstance(job_id, str) or len(job_id) > 128:
+            return None
+        with self._lock:
+            job = self.get(job_id)
+            if job is None or job.status != "active" \
+                    or job.kind == "watch_file" \
+                    or job.next_run is None:
+                return None
+            _validate_job_fields(job)
+            _validate_kind_requirements(job)
+            claim = self._conn.execute(
+                "SELECT claim_until FROM jobs WHERE id=?",
+                (job_id,)).fetchone()
+            claim_until = claim[0] if claim else None
+            live_lease = claim_until if (
+                isinstance(claim_until, (int, float))
+                and not isinstance(claim_until, bool)
+                and _is_finite_number(claim_until)
+                and claim_until > self._now()) else None
+            tz = getattr(job, "tz_name", "") or self.timezone_name
+            if job.kind == "once":
+                job.status, job.next_run = "done", None
+            elif job.kind == "interval":
+                job.next_run = job.next_run + job.interval_seconds
+            elif job.kind == "daily":
+                job.next_run = _next_daily(
+                    job.daily_time, job.next_run, tz)
+            elif job.kind == "weekly":
+                job.next_run = _next_weekly(
+                    job.weekday, job.daily_time, job.next_run, tz)
+            elif job.kind == "monthly":
+                job.next_run = _next_monthly(
+                    job.month_day, job.daily_time, job.next_run, tz)
+            elif job.kind == "yearly":
+                job.next_run = _next_yearly(
+                    job.month, job.month_day, job.daily_time,
+                    job.next_run, tz)
+            if job.next_run is not None and (
+                    (getattr(job, "ends_at", None) is not None
+                     and job.next_run > job.ends_at)
+                    or (getattr(job, "max_runs", None) is not None
+                        and getattr(job, "runs_done", 0)
+                        >= job.max_runs)):
+                job.status, job.next_run = "done", None
+            job.retry_count, job.retry_after = 0, None
+            cur = self._conn.execute(
+                "UPDATE jobs SET next_run=?,status=?,"
+                "retry_count=0,retry_after=NULL,"
+                "claim_token=NULL,claim_until=? "
+                "WHERE id=? AND status='active'",
+                (job.next_run, job.status, live_lease, job.id))
+            self._conn.commit()
+            return job if cur.rowcount else None
 
     # Job dataclass field order; init migrates every column in,
     # so explicit selection is safe on old databases too.
@@ -828,7 +1089,7 @@ class Scheduler:
                  "daily_time,watch_path,missed_policy,id,next_run,"
                  "last_run,last_status,status,watch_state,"
                  "created_at,weekday,month_day,retry_count,"
-                 "retry_after")
+                 "retry_after,tz_name,month,paused_at,ends_at,max_runs,runs_done")
 
     @staticmethod
     def _row_text(value, cap: int) -> str:
@@ -858,7 +1119,8 @@ class Scheduler:
         (goal, toggle, kind, run_at, interval, daily, watch,
          missed, job_id, next_run, last_run, last_status, status,
          watch_state, created, weekday, month_day, retry_count,
-         retry_after) = row
+         retry_after, tz_name, month, paused_at, ends_at,
+         max_runs, runs_done) = row
         # Cosmetic fields coerce; identity/schedule fields keep
         # raw values so runnable-validation can quarantine a
         # corrupt row instead of silently rescheduling it.
@@ -881,7 +1143,13 @@ class Scheduler:
             self._row_text(status, 64),
             self._row_text(watch_state, 1024), created_at,
             weekday, month_day,
-            max(0, min(retry_count, 1_000_000)), retry_after)
+            max(0, min(retry_count, 1_000_000)), retry_after,
+            self._row_text(tz_name, 128), month,
+            self._row_epoch(paused_at),
+            self._row_epoch(ends_at), max_runs,
+            runs_done if isinstance(runs_done, int)
+            and not isinstance(runs_done, bool)
+            and 0 <= runs_done <= 1_000_000 else 0)
 
     def _jobs(self, where: str = "", params: tuple = (),
               order: str = "COALESCE(next_run, created_at)",
@@ -900,7 +1168,11 @@ class Scheduler:
     def list(self, *, include_done: bool = False) -> List[Job]:
         if include_done is True:
             return self._jobs(limit=5000)
-        return self._jobs("status='active'", limit=5000)
+        # Paused jobs are live (crazy45): hiding a paused
+        # timer from every list made it uncancellable and
+        # unresumable.  due() stays active-only.
+        return self._jobs(
+            "status IN ('active','paused')", limit=5000)
 
     def active_summary(self) -> dict:
         """Count/next/watchers for status polls in one aggregate
@@ -909,10 +1181,12 @@ class Scheduler:
         with self._lock:
             row = self._conn.execute(
                 "SELECT COUNT(*),"
-                " MIN(CASE WHEN typeof(next_run) IN"
+                " MIN(CASE WHEN status='active' AND "
+                "typeof(next_run) IN"
                 " ('integer','real') THEN next_run END),"
                 " COALESCE(SUM(kind='watch_file'), 0) FROM jobs"
-                " WHERE status='active'").fetchone()
+                " WHERE status IN ('active','paused')"
+            ).fetchone()
         next_run = row[1] if isinstance(row[1], (int, float)) \
             and not isinstance(row[1], bool) \
             and _is_finite_number(row[1]) \
@@ -936,17 +1210,20 @@ class Scheduler:
         limit = self._check_limit(terminal_limit,
                                   "terminal_limit", 0, 500)
         with self._lock:
-            active = self._jobs("status='active'")
+            active = self._jobs(
+                "status IN ('active','paused')")
             row = self._conn.execute(
                 "SELECT COUNT(*),"
-                " COALESCE(SUM(status='active'), 0) FROM jobs"
+                " COALESCE(SUM(status IN "
+                "('active','paused')), 0) FROM jobs"
             ).fetchone()
             total = int(row[0] or 0)
             active_total = int(row[1] or 0)
             terminal = []
             if limit:
                 sql = (f"SELECT {self._JOB_COLS} FROM jobs"
-                       " WHERE status!='active'"
+                       " WHERE status NOT IN "
+                       "('active','paused')"
                        " ORDER BY COALESCE(last_run, created_at)"
                        " DESC, rowid DESC LIMIT ?")
                 terminal = [self._row_job(r) for r in
@@ -983,10 +1260,88 @@ class Scheduler:
         with self._lock:
             cur = self._conn.execute(
                 "UPDATE jobs SET status='cancelled',"
-                " claim_token=NULL, claim_until=NULL"
-                " WHERE id=? AND status='active'", (job_id,))
+                " claim_token=NULL, claim_until=NULL,"
+                " paused_at=NULL"
+                " WHERE id=? AND status IN "
+                "('active','paused')", (job_id,))
             self._conn.commit()
             return cur.rowcount > 0
+
+    def pause(self, job_id: str) -> Optional[Job]:
+        """Pause a timed job (crazy45): it stops being due,
+        remaining time freezes at next_run - paused_at, and
+        resume shifts the occurrence by the paused span.
+        Watchers have no occurrence to freeze."""
+        if not isinstance(job_id, str):
+            return None
+        with self._lock:
+            job = self.get(job_id)
+            if job is None or job.status != "active" \
+                    or job.kind == "watch_file" \
+                    or job.next_run is None:
+                return None
+            job.status, job.paused_at = "paused", self._now()
+            cur = self._conn.execute(
+                "UPDATE jobs SET status='paused',paused_at=?,"
+                "claim_token=NULL,claim_until=NULL "
+                "WHERE id=? AND status='active'",
+                (job.paused_at, job.id))
+            self._conn.commit()
+            return job if cur.rowcount else None
+
+    def resume(self, job_id: str) -> Optional[Job]:
+        """Resume a paused job, shifting its next occurrence
+        (and a one-shot's run_at) by exactly the paused
+        span, so remaining time is preserved."""
+        if not isinstance(job_id, str):
+            return None
+        with self._lock:
+            job = self.get(job_id)
+            if job is None or job.status != "paused" \
+                    or job.next_run is None:
+                return None
+            now = self._now()
+            span = max(0.0, now - job.paused_at) \
+                if job.paused_at else 0.0
+            job.next_run += span
+            _check_epoch(job.next_run, "job next_run")
+            if job.kind in ("once", "interval") \
+                    and job.run_at is not None:
+                job.run_at += span
+            # Resuming past the end bound (crazy110): the
+            # job ends honestly instead of returning active
+            # with a next_run it may never fire at (snooze/
+            # update already refuse this; resume was the
+            # hole).  No firing, and the user is told.
+            if getattr(job, "ends_at", None) is not None \
+                    and job.next_run > job.ends_at:
+                job.status, job.paused_at = "done", None
+                job.next_run = None
+                job.last_run, job.last_status = now, "ended"
+                cur = self._conn.execute(
+                    "UPDATE jobs SET status='done',"
+                    "paused_at=NULL,next_run=NULL,last_run=?,"
+                    "last_status='ended' "
+                    "WHERE id=? AND status='paused'",
+                    (now, job.id))
+                self._conn.commit()
+                if cur.rowcount:
+                    self._notify_safe(
+                        f"Scheduled task ended: "
+                        f"{_safe_text(job.goal, 200)}",
+                        "resume time end date ke baad tha, "
+                        "isliye job khatam ho gaya, fire "
+                        "nahi hua")
+                    return job
+                return None
+            job.status, job.paused_at = "active", None
+            cur = self._conn.execute(
+                "UPDATE jobs SET status='active',"
+                "paused_at=NULL,next_run=?,run_at=? "
+                "WHERE id=? AND status='paused'",
+                (job.next_run, job.run_at, job.id))
+            self._conn.commit()
+            return job if cur.rowcount else None
 
     def _save(self, job: Job) -> bool:
         """Persist run state only if this tick still owns the
@@ -1000,24 +1355,26 @@ class Scheduler:
                 cur = self._conn.execute(
                     "UPDATE jobs SET next_run=?, last_run=?,"
                     " last_status=?, status=?, watch_state=?,"
-                    " retry_count=?, retry_after=?,"
+                    " retry_count=?, retry_after=?, runs_done=?,"
                     " claim_token=NULL, claim_until=NULL"
                     " WHERE id=? AND status='active'"
                     " AND claim_token=?",
                     (job.next_run, job.last_run, job.last_status,
                      job.status, job.watch_state, job.retry_count,
-                     job.retry_after, job.id, token))
+                     job.retry_after,
+                     getattr(job, "runs_done", 0), job.id, token))
             else:
                 cur = self._conn.execute(
                     "UPDATE jobs SET next_run=?, last_run=?,"
                     " last_status=?, status=?, watch_state=?,"
-                    " retry_count=?, retry_after=?,"
+                    " retry_count=?, retry_after=?, runs_done=?,"
                     " claim_token=NULL, claim_until=NULL"
                     " WHERE id=? AND status='active'"
                     " AND claim_token IS NULL",
                     (job.next_run, job.last_run, job.last_status,
                      job.status, job.watch_state, job.retry_count,
-                     job.retry_after, job.id))
+                     job.retry_after,
+                     getattr(job, "runs_done", 0), job.id))
             self._conn.commit()
             return cur.rowcount > 0
 
@@ -1259,13 +1616,23 @@ class Scheduler:
         # the runner already executed.
         if job.kind == "daily":
             _next_daily(job.daily_time, job.next_run,
+                        getattr(job, "tz_name", "") or
                         self.timezone_name)
         elif job.kind == "weekly":
             _next_weekly(job.weekday, job.daily_time,
-                         job.next_run, self.timezone_name)
+                         job.next_run,
+                         getattr(job, "tz_name", "") or
+                         self.timezone_name)
         elif job.kind == "monthly":
             _next_monthly(job.month_day, job.daily_time,
-                          job.next_run, self.timezone_name)
+                          job.next_run,
+                          getattr(job, "tz_name", "") or
+                          self.timezone_name)
+        elif job.kind == "yearly":
+            _next_yearly(job.month, job.month_day,
+                         job.daily_time, job.next_run,
+                         getattr(job, "tz_name", "") or
+                         self.timezone_name)
 
     def _run_due_locked(self, now: float) -> List[dict]:
         results: List[dict] = []
@@ -1287,6 +1654,13 @@ class Scheduler:
         if len(candidates) > _MAX_ACTIVE_JOBS:
             deferred = True
             candidates = candidates[:_MAX_ACTIVE_JOBS]
+        # One fingerprint per watched path per tick (crazy72):
+        # N watchers on one file each read+hashed its 64KiB
+        # prefix every tick.  The cache lives for this tick
+        # only, so a change mid-tick is seen next tick exactly
+        # as a watcher later in the same tick would have
+        # raced it before.
+        fingerprints: dict = {}
         for job in candidates:
             if handled >= _MAX_JOBS_PER_TICK:
                 deferred = True
@@ -1305,11 +1679,46 @@ class Scheduler:
                         f"invalid job ({type(exc).__name__})"))
                 handled += 1
                 continue
+            if job.kind != "watch_file" and (
+                    (getattr(job, "ends_at", None) is not None
+                     and job.next_run is not None
+                     and job.next_run > job.ends_at)
+                    or (getattr(job, "max_runs", None) is not None
+                        and getattr(job, "runs_done", 0)
+                        >= job.max_runs)):
+                # Bound already passed (legacy/edit race):
+                # end honestly, never fire past the bound.
+                if not self._claim(job, now):
+                    results.append(
+                        {"job": job.id,
+                         "goal": _safe_text(job.goal, 500),
+                         "status": "claimed_elsewhere"})
+                    continue
+                handled += 1
+                job.status, job.next_run = "done", None
+                job.last_run, job.last_status = now, "ended"
+                _saved = self._save(job)
+                if _saved:
+                    # Never a silent drop (crazy110).
+                    self._notify_safe(
+                        f"Scheduled task ended: "
+                        f"{_safe_text(job.goal, 200)}",
+                        "end/count bound pura ho gaya, "
+                        "aage fire nahi hoga")
+                results.append(
+                    {"job": job.id,
+                     "goal": _safe_text(job.goal, 500),
+                     "status": "ended" if _saved
+                     else "superseded"})
+                continue
             trigger = ""
             if job.kind == "watch_file":
                 if job.retry_after and job.retry_after > now:
                     continue  # backoff applies to watchers too
-                current = _fingerprint(job.watch_path)
+                if job.watch_path not in fingerprints:
+                    fingerprints[job.watch_path] = \
+                        _fingerprint(job.watch_path)
+                current = fingerprints[job.watch_path]
                 if current != job.watch_state:
                     trigger = "file changed"
                     # State is consumed only when the change is
@@ -1529,6 +1938,11 @@ class Scheduler:
         takeover, so callers report superseded honestly."""
         job.last_run = now
         job.last_status = status
+        # A firing consumes max_runs; a missed/duplicate skip
+        # consumes only that occurrence (crazy78).
+        if status in self._SUCCESS_STATUSES or \
+                status == "error (gave up)":
+            job.runs_done = getattr(job, "runs_done", 0) + 1
         pending = getattr(job, "_pending_watch_state", None)
         if pending is not None:
             # Consumed on every advance path (success, give-up,
@@ -1543,14 +1957,32 @@ class Scheduler:
             job.next_run = now + job.interval_seconds
         elif job.kind == "daily":
             job.next_run = _next_daily(
-                job.daily_time, now, self.timezone_name)
+                job.daily_time, now,
+                getattr(job, "tz_name", "") or
+                self.timezone_name)
         elif job.kind == "weekly":
             job.next_run = _next_weekly(
                 job.weekday, job.daily_time, now,
+                getattr(job, "tz_name", "") or
                 self.timezone_name)
         elif job.kind == "monthly":
             job.next_run = _next_monthly(
                 job.month_day, job.daily_time, now,
+                getattr(job, "tz_name", "") or
                 self.timezone_name)
+        elif job.kind == "yearly":
+            # Without this the fired yearly job kept its past
+            # next_run and refired on every tick forever.
+            job.next_run = _next_yearly(
+                job.month, job.month_day, job.daily_time, now,
+                getattr(job, "tz_name", "") or
+                self.timezone_name)
+        if job.kind != "once" and job.next_run is not None and (
+                (getattr(job, "ends_at", None) is not None
+                 and job.next_run > job.ends_at)
+                or (getattr(job, "max_runs", None) is not None
+                    and getattr(job, "runs_done", 0)
+                    >= job.max_runs)):
+            job.status, job.next_run = "done", None
         job.retry_count, job.retry_after = 0, None
         return self._save(job)

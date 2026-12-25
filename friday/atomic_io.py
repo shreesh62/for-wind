@@ -130,8 +130,15 @@ def write_text_atomic(path: Union[str, Path], text: str, *,
             f"text is {type(text).__name__}, not str")
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    # Bound the temp prefix: copying the full target name made
+    # legal long filenames (and multibyte names under the byte
+    # limit) fail with ENAMETOOLONG once mkstemp's random part
+    # and suffix were appended.  A short recognisable head is
+    # enough to identify stray temps.
+    head = path.name.encode("utf-8", "surrogatepass")[:32]
+    prefix = head.decode("utf-8", "ignore") + "."
     fd, tmp = tempfile.mkstemp(dir=str(path.parent),
-                               prefix=path.name + ".",
+                               prefix=prefix,
                                suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:

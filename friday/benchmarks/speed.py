@@ -15,12 +15,7 @@ from __future__ import annotations
 import json
 import math
 
-def _is_finite(value) -> bool:
-    """math.isfinite without OverflowError on huge ints."""
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import is_finite as _is_finite
 
 import statistics
 import struct
@@ -96,14 +91,23 @@ def _reps(value, default=40):
     return max(1, min(value, 1000))
 
 
-def _timeit(fn: Callable[[], object], reps: int) -> List[float]:
+def _timeit(fn: Callable[[], object], reps: int,
+            clock=time.perf_counter) -> List[float]:
+    """Sample fn() after one warmup call.
+
+    Pure-CPU stages pass ``clock=time.process_time``: their
+    targets are CPU budgets, and wall time under a loaded
+    test suite measures the scheduler, not the code (the
+    load flakes).  Stages that sleep/wait (synth, TTFT,
+    pacing, subprocess, HTTP) keep wall time, because
+    waiting is exactly what they measure."""
     reps = _reps(reps)
     fn()
     out = []
     for _ in range(reps):
-        t0 = time.perf_counter()
+        t0 = clock()
         fn()
-        out.append((time.perf_counter() - t0) * 1000.0)
+        out.append((clock() - t0) * 1000.0)
     return out
 
 
@@ -112,8 +116,10 @@ def _frame(amplitude: int = 8000, samples: int = 512) -> bytes:
             or not (0 <= amplitude <= 32767) or isinstance(samples, bool) \
             or not isinstance(samples, int) or not (0 < samples <= 100000):
         raise ValueError("invalid frame spec")
-    return struct.pack("<%dh" % samples,
-                       *([amplitude, -amplitude] * (samples // 2)))
+    values = [amplitude, -amplitude] * (samples // 2)
+    if samples % 2:
+        values.append(amplitude)
+    return struct.pack("<%dh" % samples, *values)
 
 
 def bench_voice_frontend(reps: int) -> Dict[str, dict]:
@@ -126,10 +132,10 @@ def bench_voice_frontend(reps: int) -> Dict[str, dict]:
     speech = _frame(8000)
     results = {}
     results["wake_frame_cpu"] = summarise(_timeit(
-        lambda: frame_energy(speech), reps * 4))
+        lambda: frame_energy(speech), reps * 4, clock=time.process_time))
     gate = BargeInGate()
     results["vad_frame_cpu"] = summarise(_timeit(
-        lambda: gate.feed(speech, True), reps * 4))
+        lambda: gate.feed(speech, True), reps * 4, clock=time.process_time))
     results["vad_endpoint_hangover"] = {
         "n": 1, "p50_ms": float(HANGOVER_FRAMES * FRAME_MS),
         "p95_ms": float(HANGOVER_FRAMES * FRAME_MS),
@@ -168,7 +174,7 @@ def bench_voice_frontend(reps: int) -> Dict[str, dict]:
 
     assert one_utterance() == "open gmail"
     results["vad_endpoint_pipeline_cpu"] = summarise(
-        _timeit(one_utterance, reps))
+        _timeit(one_utterance, reps, clock=time.process_time))
     return results
 
 
@@ -207,13 +213,13 @@ def bench_parser_fastpath(reps: int) -> Dict[str, dict]:
     router = FastPathRouter()
     return {
         "parser": summarise(_timeit(
-            lambda: [parse(c) for c in commands], reps)),
+            lambda: [parse(c) for c in commands], reps, clock=time.process_time)),
         "parser_per_command": summarise(_timeit(
-            lambda: parse(commands[2]), reps * 2)),
+            lambda: parse(commands[2]), reps * 2, clock=time.process_time)),
         "fastpath_route": summarise(_timeit(
-            lambda: [router.route(c) for c in commands], reps)),
+            lambda: [router.route(c) for c in commands], reps, clock=time.process_time)),
         "dm_macro_parse": summarise(_timeit(
-            lambda: parse_dm_command(commands[1]), reps * 2)),
+            lambda: parse_dm_command(commands[1]), reps * 2, clock=time.process_time)),
     }
 
 
@@ -411,18 +417,18 @@ def bench_snapshot(reps: int) -> Dict[str, dict]:
     obs = observation_from_dom(data)
     out = {
         "snapshot_300el": summarise(_timeit(
-            lambda: observation_from_dom(data), reps)),
+            lambda: observation_from_dom(data), reps, clock=time.process_time)),
         "layout_hash_300el": summarise(_timeit(
-            lambda: obs.layout_hash, reps)),
+            lambda: obs.layout_hash, reps, clock=time.process_time)),
         "find_exact": summarise(_timeit(
-            lambda: obs.find("Compose", role="button"), reps * 2)),
+            lambda: obs.find("Compose", role="button"), reps * 2, clock=time.process_time)),
         "find_substring_miss": summarise(_timeit(
-            lambda: obs.find("nonexistent thing"), reps)),
-        "summary_60": summarise(_timeit(lambda: obs.summary(), reps)),
+            lambda: obs.find("nonexistent thing"), reps, clock=time.process_time)),
+        "summary_60": summarise(_timeit(lambda: obs.summary(), reps, clock=time.process_time)),
     }
     if hasattr(obs, "candidates"):
         out["candidates_300el"] = summarise(_timeit(
-            lambda: obs.candidates("Item 12"), reps))
+            lambda: obs.candidates("Item 12"), reps, clock=time.process_time))
     return out
 
 
@@ -432,7 +438,7 @@ def bench_terminal(reps: int) -> Dict[str, dict]:
     with tempfile.TemporaryDirectory() as tmp:
         runner = TerminalRunner(Path(tmp))
         out = {"terminal_classify": summarise(_timeit(
-            lambda: runner.classify(["git", "status"]), reps * 2))}
+            lambda: runner.classify(["git", "status"]), reps * 2, clock=time.process_time))}
         try:
             result = runner.run_string("echo jarvis-bench")
             out["terminal_echo_run"] = summarise(_timeit(
@@ -451,12 +457,12 @@ def bench_memory(reps: int) -> Dict[str, dict]:
         brain = MemoryBrain(Path(tmp))
         for i in range(500):
             brain.remember(
-                f"Fact {i}: Shreesh likes electronics project {i} "
+                f"Fact {i}: the user likes electronics project {i} "
                 f"and robotics topic {i % 25}")
         hit = brain.recall("electronics robotics project")
         entry = summarise(_timeit(
             lambda: brain.recall("electronics robotics project"),
-            max(5, reps // 2)))
+            max(5, reps // 2), clock=time.process_time))
         entry["items_returned"] = len(hit.get("items", []))
         return {"memory_recall_500": entry}
 
@@ -471,10 +477,21 @@ def bench_panel(reps: int) -> Dict[str, dict]:
         return {"panel_profile_api": {
             "skipped": type(exc).__name__}}
     with tempfile.TemporaryDirectory() as tmp:
-        try:
-            panel = PanelState(profile_dir=Path(tmp))
-        except TypeError:
-            panel = PanelState()
+        # Hermetic panel: explicit tmp profile/store/broker.
+        # The old PanelState() fallback resolved whatever
+        # profile env a previous test left behind, so the
+        # stage measured (and touched) ambient state and
+        # flaked by test order.
+        from friday.profile import (
+            CredentialBroker, InMemoryBackend, Profile,
+            ProfileStore)
+        profile = Profile(user_name="Bench",
+                          autonomy_preset="limitless")
+        store = ProfileStore(Path(tmp))
+        store.create(profile)
+        panel = PanelState(
+            profile=profile, store=store,
+            broker=CredentialBroker(profile, InMemoryBackend()))
         import secrets as _secrets
         _bench_key = _secrets.token_urlsafe(32)
         app = create_jarvis_api(api_key=_bench_key, panel=panel)
@@ -522,8 +539,19 @@ def run_benchmarks(reps: int = 40) -> dict:
         entry = stages.get(name)
         if entry and "p95_ms" in entry and entry.get("n", 0):
             p95 = entry["p95_ms"]
-            ok = isinstance(p95, (int, float)) and not isinstance(
-                p95, bool) and _is_finite(p95) \
+            # A fast error is not a fast success: stage
+            # status/ok/error must agree it actually worked.
+            # Strict types: ok="false", items_returned="0"
+            # or status=True are corrupt, not success.
+            _status = entry.get("status", 200)
+            _items = entry.get("items_returned", 1)
+            stage_ok = entry.get("ok", True) is True \
+                and not entry.get("error") \
+                and not entry.get("skipped") \
+                and (type(_status) is int and _status == 200) \
+                and type(_items) is int and _items > 0
+            ok = stage_ok and isinstance(p95, (int, float)) \
+                and not isinstance(p95, bool) and _is_finite(p95) \
                 and 0 <= p95 <= target
             verdicts[name] = {
                 "target_p95_ms": target, "p95_ms": p95, "ok": ok}

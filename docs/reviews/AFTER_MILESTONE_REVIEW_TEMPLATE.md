@@ -1,5 +1,14 @@
 # After-Milestone Review — Template (mandatory for M15+)
 
+> **Historical / superseded — do not follow as current instructions.**
+> Dated snapshot from before the singular-JARVIS consolidation
+> (2026-12-20); it may describe the retired kernel, JSON memory
+> tiers, FRIDAY branding, Groq, Chromium or File Explorer paths
+> that are not current. Current truth: `README.md`,
+> `docs/QUICKSTART.md`, `docs/spec-compliance.md`,
+> `docs/legacy-quarantine.md`. Kept for history; not rewritten.
+
+
 Copy this file to `docs/reviews/REVIEW_<milestone-id>.md` and complete it **before** starting the next
 milestone. Per the approved governance rule, no milestone continues until it has demonstrated that
 FRIDAY's measured competence improved or held.

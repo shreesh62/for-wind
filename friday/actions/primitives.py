@@ -47,6 +47,26 @@ def _explicit_failure(result) -> Optional[str]:
         # legacy None/str no-verdict return (pinned).
         return "automation returned an empty/failure shape"
     if isinstance(result, dict):
+        # Key spelling is not a loophole: OK / isSuccess /
+        # errorCode name the same verdicts as ok / is_success.
+        from friday.actions.result import canonical_key as _ck
+        _canon = {}
+        for _k, _v in result.items():
+            _canon.setdefault(_ck(_k), []).append(_v)
+        result = {k: (v[0] if len(v) == 1 else
+                      (False if any(x is not True for x in v)
+                       and k in ("ok", "success", "succeeded",
+                                 "is_success", "successful",
+                                 "complete", "completed", "done")
+                       else v[-1]))
+                  for k, v in _canon.items()}
+        # Nested outcome dicts carry the real verdict.
+        for _nest in ("result", "data", "outcome", "response"):
+            _inner = result.get(_nest)
+            if isinstance(_inner, dict) and _inner:
+                _inner_failure = _explicit_failure(_inner)
+                if _inner_failure:
+                    return _inner_failure
         # A verdict key that is not exactly True ("false"/0/1/None)
         # is a failed/unknown verdict, never success. Dicts with
         # no verdict key keep the legacy no-verdict contract.
@@ -81,7 +101,7 @@ def _explicit_failure(result) -> Optional[str]:
                     False, "false", "no", "0"):
                 return f"automation reported {key} false"
         for key in ("error_code", "exit_code", "returncode",
-                    "return_code"):
+                    "return_code", "rc"):
             code = result.get(key)
             if code is True or (
                     isinstance(code, (int, float))
@@ -94,6 +114,10 @@ def _explicit_failure(result) -> Optional[str]:
             norm = status.strip().lower().replace(
                 "-", "_").replace(" ", "_")
             if norm in (
+                    "pending", "queued", "draft", "scheduled",
+                    "processing", "in_progress", "waiting",
+                    "awaiting", "not_sent", "undelivered",
+                    "needs_approval", "needs_repair",
                     "failed", "failure", "error", "errored",
                     "timeout", "timed_out", "cancelled", "canceled",
                     "refused", "blocked", "unknown", "partial",
@@ -109,6 +133,23 @@ def _explicit_failure(result) -> Optional[str]:
                 status, (bool, int, float, list, dict)):
             # A corrupt status beside ok is not a clean verdict.
             return "automation reported corrupt status"
+        for key in ("http_status", "status_code"):
+            code = result.get(key)
+            if code is not None and not (
+                    isinstance(code, (int, float))
+                    and not isinstance(code, bool)
+                    and 100 <= code < 400):
+                return f"automation reported {key} not success"
+        for key in ("state", "outcome", "verdict"):
+            value = result.get(key)
+            if isinstance(value, str) and value.strip().lower() \
+                    .replace("-", "_").replace(" ", "_") in (
+                    "failed", "failure", "error", "pending",
+                    "queued", "draft", "scheduled", "processing",
+                    "in_progress", "unknown", "partial",
+                    "blocked", "cancelled", "canceled",
+                    "not_sent", "undelivered", "incomplete"):
+                return f"automation reported {key} not success"
         # verified/settled False beside ok is the pinned
         # landed-unknown success shape (metadata carries
         # do-not-retry), not an explicit failure.

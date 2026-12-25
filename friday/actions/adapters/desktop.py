@@ -29,6 +29,34 @@ from friday.actions.adapters._validate import (
     valid_scroll, valid_typed_text)
 
 
+def _clipboard_has_nontext() -> bool:
+    """True when the clipboard holds non-text formats (image,
+    files) that a text snapshot cannot restore.  pyperclip
+    paste() returns "" for those, indistinguishable from an
+    empty clipboard -- restoring "" would destroy them.
+    Unreadable format inventory is treated as non-text
+    (fail closed) only when win32clipboard exists at all."""
+    try:
+        import win32clipboard
+    except Exception:
+        return False
+    try:
+        win32clipboard.OpenClipboard()
+        try:
+            fmt = win32clipboard.EnumClipboardFormats(0)
+            while fmt:
+                # CF_TEXT=1, CF_OEMTEXT=7, CF_UNICODETEXT=13,
+                # CF_LOCALE=16 are the text family.
+                if fmt not in (1, 7, 13, 16):
+                    return True
+                fmt = win32clipboard.EnumClipboardFormats(fmt)
+            return False
+        finally:
+            win32clipboard.CloseClipboard()
+    except Exception:
+        return True
+
+
 class DesktopAdapter:
     """Adapter for Windows desktop interaction via UIA element coordinates.
 
@@ -170,6 +198,35 @@ class DesktopAdapter:
     ) -> ActionResult:
         if not valid_typed_text(text):
             return invalid("type_text", "focused_element", "text")
+        if element is not None:
+            # A named element must be focused first: typing into
+            # whatever happens to be focused can put the text
+            # (or a secret) in the wrong field/window. Corrupt
+            # geometry refuses pre-dispatch, never types blind.
+            try:
+                x, y = self._center(element.raw_element) \
+                    if getattr(element, "raw_element", None) \
+                    else (_ for _ in ()).throw(ValueError("no raw"))
+            except Exception:
+                # ResolvedElement bbox is measured geometry too.
+                pt = valid_point(getattr(element, "bbox", None))
+                if pt is None:
+                    return geometry_invalid(
+                        "type_text", safe_text(element))
+                x, y = pt
+            try:
+                with pyautogui_pointer_return(
+                        pyautogui) as _guard:
+                    _guard.expect((x, y))
+                    await asyncio.to_thread(pyautogui.click, x, y)
+            except Exception as exc:
+                return ActionResult.failed(
+                    action="type_text", target=safe_text(element),
+                    error=exc_note(exc),
+                    error_category="adapter_failed",
+                    repair_hints=["re_observe", "click_target_first"],
+                    metadata={"landed_unknown": True,
+                              "do_not_retry": True})
         try:
             # Check if text is pure ASCII
             if all(ord(c) < 128 for c in text):
@@ -178,18 +235,62 @@ class DesktopAdapter:
                 # Unicode: clipboard paste, snapshot/restore so
                 # the user's clipboard (and the typed text, which
                 # may be secret) is not left behind.
+                from friday.secrets_text import contains_secret
+                if contains_secret(text):
+                    # Clipboard history (Win+V) retains the
+                    # transport copy even after restore: a
+                    # secret never rides the clipboard.
+                    raise ValueError(
+                        "refusing clipboard transport for "
+                        "secret-bearing text")
                 import pyperclip
                 original = await asyncio.to_thread(pyperclip.paste)
                 if isinstance(original, str) and len(original) > 100_000:
                     raise ValueError(
                         "clipboard too large to restore; refusing "
                         "to overwrite it")
+                if isinstance(original, str) and original and \
+                        contains_secret(original):
+                    # Restoring would re-copy the secret into
+                    # clipboard history (Win+V retains it).
+                    raise ValueError(
+                        "clipboard holds secret-bearing content; "
+                        "refusing clipboard transport")
+                if await asyncio.to_thread(
+                        _clipboard_has_nontext):
+                    # Text+rich/image/file formats: restoring
+                    # plain text would destroy the rest of the
+                    # payload, not just when text is empty.
+                    raise ValueError(
+                        "clipboard holds non-text content that "
+                        "cannot be restored; refusing to "
+                        "overwrite it")
                 try:
                     await asyncio.to_thread(pyperclip.copy, text)
+                    readback = await asyncio.to_thread(
+                        pyperclip.paste)
+                    if isinstance(readback, str) and \
+                            readback != text:
+                        # Clipboard changed under us (user copy
+                        # or failed write): pasting now would
+                        # insert the wrong payload. Abort and
+                        # leave the newer clipboard untouched.
+                        raise ValueError(
+                            "clipboard changed during transport; "
+                            "refusing to paste unverified payload")
                     await asyncio.to_thread(
                         pyautogui.hotkey, "ctrl", "v")
                 finally:
-                    if isinstance(original, str):
+                    # Restore only while the clipboard still
+                    # holds our transport text; a newer user
+                    # copy is theirs and must not be clobbered.
+                    try:
+                        current = await asyncio.to_thread(
+                            pyperclip.paste)
+                    except Exception:
+                        current = None
+                    if isinstance(original, str) and \
+                            current == text:
                         await asyncio.to_thread(
                             pyperclip.copy, original)
 
@@ -323,6 +424,13 @@ class DesktopAdapter:
             return geometry_invalid(
                 "drag",
                 f"{safe_text(source)} -> {safe_text(dest)}")
+        if (src_x, src_y) == (dst_x, dst_y):
+            # Same element/centre: a zero drag moves nothing
+            # and must not report a drop that never happened.
+            return invalid(
+                "drag",
+                f"{safe_text(source)} -> {safe_text(dest)}",
+                "drag source and destination are the same")
         try:
 
             dx = dst_x - src_x

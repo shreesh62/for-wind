@@ -1,5 +1,14 @@
 # Kernel Production Validation Plan
 
+> **Historical / superseded — do not follow as current instructions.**
+> Dated snapshot from before the singular-JARVIS consolidation
+> (2026-12-20); it may describe the retired kernel, JSON memory
+> tiers, FRIDAY branding, Groq, Chromium or File Explorer paths
+> that are not current. Current truth: `README.md`,
+> `docs/QUICKSTART.md`, `docs/spec-compliance.md`,
+> `docs/legacy-quarantine.md`. Kept for history; not rewritten.
+
+
 **Milestone:** M13 — Production Validation & Architecture v2.1 (Part 1)
 **Status:** Ready to execute on a real machine. **No production default is changed by this plan.**
 **Question this plan answers:** *Is the Cognitive Kernel production-ready?*

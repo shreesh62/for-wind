@@ -13,7 +13,11 @@ consumer product. The panel, operator, router, memory, scheduler,
 voice pipeline and Windows adapters are wired together in
 production code. Real desktop, Chrome, microphone and model
 behaviour still needs verification on the actual Windows PC; see
-`docs/pc-verify.md` for the exact checklist. Anything that cannot
+`docs/pc-verify.md` for the exact checklist. Last PC proof
+(2026-12-24): strict smoke passed 4/4 once, then the full
+T01-T20 text sequence was 3 PASS / 17 FAIL; overnight VM work
+since then is not PC-proven. T21 (the gated self-message) has
+not been sent, and voice is off and last, not proven working. Anything that cannot
 run on the current machine reports that honestly instead of
 claiming success.
 
@@ -89,9 +93,13 @@ of those services is not the escalation lane.
 
 Nine broad toggles, an approvals inbox with exact-action binding,
 standing rules, and a kill switch that stops queued and running
-work. Payments need exact approval, unless an explicit standing
-rule with a finite cap covers a known amount. CAPTCHA, 2FA
-and UAC pause for the human. Credential values are write-only and injected straight
+work and stays tripped across restarts until explicitly reset.
+Payments need exact approval, unless an explicit standing
+rule with a finite cap covers a known amount; the cap is also
+a rolling 24-hour cumulative budget, so splitting a batch
+cannot evade it. CAPTCHA, 2FA, UAC, permission prompts,
+save-password prompts and dangerous-download warnings pause
+for the human; Allow/Save/Keep are never clicked blind. Credential values are write-only and injected straight
 into login fields; the model never sees them.
 
 ## Memory
@@ -119,7 +127,8 @@ LiveKit WakeWord 2.1.2, Silero VAD v6.3 ONNX (64-sample context +
 setup) with STT tier auto-picked by specs (quantized
 base-q5_1 / small-q5_1 /
 large-v3-turbo-q5_0 pinned-hash tiers on CPU; full large-v3-turbo
-is an explicit quality choice, ~50s/utterance on a Ryzen 7520U),
+is an explicit quality choice, ~50s/utterance on a
+low-power laptop CPU),
 silence gated before decoding, and Kokoro-82M via
 kokoro-onnx 0.6.1 file loader, through a sounddevice loop. Piper
 (GPL), pvporcupine and edge-tts are dropped. Models download in

@@ -29,7 +29,9 @@ Gmail in your browser and does the job.
   unless you set a capped standing rule.
 
 When JARVIS asks and you approve with "always allow", that becomes a
-standing rule in your profile, so it never asks for that again.
+standing rule in your profile, so it stops asking for that
+within the rule's cap and expiry; the payment cap is also a
+rolling 24-hour cumulative budget.
 Approvals make JARVIS more autonomous over time, not less. Every
 standing rule is visible and revocable in Settings.
 
@@ -42,13 +44,16 @@ capability toggle off refuses its use.
 
 ## Guest profile
 
-Trying JARVIS, or a friend trying yours, uses an ephemeral guest
-profile that is deleted afterwards. Your profile is untouched.
+Not implemented: there is no ephemeral guest profile in the
+current code (the dead `GuestProfile` helper was retired
+2026-12-23). A friend trying JARVIS should create their own
+named profile; profiles are separate folders and switching
+profiles does not touch yours.
 
 ## For developers
 
 `friday/profile/` is stdlib-only: `model` (profile + toggles +
-presets), `store` (folder layout, atomic save, export/import, guest),
+presets), `store` (folder layout, atomic save, export/import),
 `registry` (modules declare typed settings; UI auto-renders them),
 `autonomy` (broad-toggle gateway + standing rules, integrates the
 existing ActionGate), `credentials` (broker + keychain backend),
@@ -78,8 +83,10 @@ VAD -> whisper.cpp final decode (language forced from profile;
 faster-whisper is only an optional fallback adapter, not a pinned
 dependency) -> Kokoro TTS (Piper is dropped, GPL), half-duplex
 with barge-in. All
-lazy-loaded, off unless the Voice listening toggle is on, models
-download once during onboarding (free, on-device). Credential API
+lazy-loaded, off unless the Voice listening toggle is on
+(voice is off by default and last in the verification
+sequence), models download once only after explicit consent
+in voice setup (free, on-device). Credential API
 returns handles and audit events only; values never leave the broker.
 
 ## Human operator (slice 3)

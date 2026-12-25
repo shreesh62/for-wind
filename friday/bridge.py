@@ -26,6 +26,7 @@ Usage in main.py:
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
 
@@ -60,7 +61,6 @@ def _run_async_bounded(coro_factory: Callable[[], Any], timeout: float = 45.0):
 class BridgeConfig:
     """Configuration for the bridge layer."""
 
-    allow_legacy_fallback: bool = False
     use_nvidia_primary: bool = True
     verify_actions: bool = True
     allow_unverified: bool = False
@@ -75,7 +75,6 @@ class BridgeConfig:
         # String/number "booleans" from config files must not
         # enable consequential lanes: only exact True enables,
         # and verification defaults back ON when malformed.
-        self.allow_legacy_fallback = self.allow_legacy_fallback is True
         self.use_nvidia_primary = self.use_nvidia_primary is True
         self.verify_actions = self.verify_actions is not False
         self.allow_unverified = self.allow_unverified is True
@@ -178,6 +177,11 @@ class FridayBridge:
         # the browser with empty settings. Provider = live.
         self._settings_snapshot = settings
         self._settings_provider = settings_provider
+        self._browser_controller = None
+        self._browser_controller_key = None
+        self._browser_lock = threading.Lock()
+        self._last_browser_error = ""
+        self.last_settings_error = ""
 
         # Initialize FRIDAY engine
         engine_config = EngineConfig(
@@ -248,6 +252,16 @@ class FridayBridge:
         ctx["state_cache"] = self._state_cache
         if not isinstance(command, str) or not command.strip():
             command = command if isinstance(command, str) else ""
+        if len(command) > 20000:
+            # Unbounded command text is a router/LLM DoS and
+            # silently truncating it would execute a different
+            # instruction than the one given. Refuse honestly.
+            return BridgeResult(
+                response="Not executed: command too long "
+                         "(20000 character limit)",
+                mode=RequestMode.JARVIS,
+                complexity=ComplexityLevel.SIMPLE_ACTION,
+                handled=False, metadata={})
 
         route_result = self._router.route(command, wake_word=wake_word, context=ctx)
 
@@ -341,7 +355,7 @@ class FridayBridge:
                             response, ignore=("verified",)) \
                         and _finish not in ("length", "content_filter",
                                             "error"):
-                    return _text[:200000]
+                    return _redacted(_text, 200000)
                 logger.warning("model router returned empty/non-text")
                 # fall through to legacy callable
             except Exception as exc:  # noqa: BLE001 — degrade to the legacy path
@@ -353,8 +367,11 @@ class FridayBridge:
         if self._llm_callable:
             try:
                 _out = self._llm_callable(text)
-                return _out[:200000] if isinstance(_out, str) \
-                    and _out.strip() \
+                # A conversational reply can echo a secret the
+                # user pasted; every other bridge lane redacts
+                # before returning, this one must too.
+                return _redacted(_out, 200000) \
+                    if isinstance(_out, str) and _out.strip() \
                     else "I couldn't produce a response."
             except Exception as exc:
                 # Type only: exception text can carry secrets.
@@ -645,7 +662,7 @@ class FridayBridge:
         _met = getattr(outcome, "requirements_met", 0)
         _counts_ok = isinstance(_total, int) and not isinstance(
             _total, bool) and isinstance(_met, int) and not isinstance(
-            _met, bool) and (_total == 0 or _met == _total)
+            _met, bool) and _total > 0 and _met == _total
         status = ("Completed"
                   if getattr(outcome, "completed", None) is True
                   and _counts_ok
@@ -688,18 +705,15 @@ class FridayBridge:
         enabled (JARVIS_ALLOW_DEDICATED_CHROME_FALLBACK=1) and is
         labelled in logs/errors.
         """
-        if getattr(self, '_browser_controller', None) is not None:
-            if getattr(self._browser_controller, "available",
-                       False) is True:
-                # Live settings: a profile-selection change must
-                # reach the persistent controller, not only a
-                # freshly built one.
-                live = self._profile_settings
-                if live is not None:
-                    self._browser_controller._profile_settings = live
-                self._last_browser_error = getattr(
-                    self._browser_controller, "last_error", None)
-                return self._browser_controller
+        # Serialised: two concurrent goals must not both launch
+        # Chrome / build controllers and race the cached slot.
+        # setdefault is atomic: a partially constructed bridge
+        # (no __init__ lock yet) still gets one shared lock.
+        with self.__dict__.setdefault(
+                "_browser_lock", threading.Lock()):
+            return self._get_browser_controller_locked(strategy)
+
+    def _get_browser_controller_locked(self, strategy=None):
 
         try:
             import os
@@ -722,7 +736,45 @@ class FridayBridge:
             choice = resolve_browser_choice(
                 settings=settings,
                 explicit_dedicated_fallback=explicit_dedicated)
+            # Cached controller reuse only when it is bound to
+            # the SAME profile identity the live settings now
+            # select. Updating _profile_settings on a controller
+            # attached to another profile silently operated the
+            # wrong logged-in session after a settings change.
+            # Identity is the user-data dir + dedicated flag:
+            # profile_directory inside the same UDD is
+            # re-resolved by the controller from the live
+            # settings refreshed below (pinned semantics).
+            choice_key = (choice.user_data_dir,
+                          choice.is_dedicated_fallback is True)
+            cached = getattr(self, "_browser_controller", None)
+            if cached is not None and getattr(
+                    cached, "available", False) is True:
+                # A controller with no recorded identity
+                # (injected/legacy) is adopted and bound to
+                # the current choice on first use; a recorded
+                # identity that differs is never reused.
+                if getattr(self, "_browser_controller_key",
+                           None) in (None, choice_key):
+                    self._browser_controller_key = choice_key
+                    if settings is not None:
+                        cached._profile_settings = settings
+                    self._last_browser_error = getattr(
+                        cached, "last_error", None)
+                    return cached
+                stop = getattr(cached, "stop", None)
+                if callable(stop):
+                    try:
+                        stop()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "stale browser controller stop "
+                            "failed: %s", type(exc).__name__)
+                self._browser_controller = None
+                self._browser_controller_key = None
             if choice.source == "none" and not explicit_dedicated:
+                # No launchable choice and no reusable cached
+                # controller (reuse above already returned).
                 self._last_browser_error = choice.label
                 return None
             launch = ensure_chrome_debug(
@@ -751,6 +803,7 @@ class FridayBridge:
             )
             if controller.start() is True:
                 self._browser_controller = controller
+                self._browser_controller_key = choice_key
                 self._last_browser_error = controller.last_error
                 return controller
             self._last_browser_error = controller.last_error
@@ -778,20 +831,6 @@ class FridayBridge:
         """
         return self._execute_multi_step(text, automation)
 
-    def _legacy_execute(self, text: str, automation) -> str:
-        """Retired legacy automation planner: never resurrect
-        the quarantined automation/ tree. Honest failure."""
-        if self._llm_callable:
-            _out = self._llm_callable(text)
-            # An LLM reply is not execution evidence.
-            if isinstance(_out, str) and _out.strip():
-                try:
-                    _out = _redacted(_out, 1000)
-                except Exception:  # noqa: BLE001
-                    _out = "legacy lane unavailable"
-                return f"Not executed: {_out}"
-        return "Could not execute command."
-
     def _dispatch_to_automation(self, text: str, automation) -> str:
         """Dispatch a simple action to system actions or browser session.
 
@@ -811,7 +850,15 @@ class FridayBridge:
         if re.search(r"\b(?:don'?t|do not|never|no longer|"
                      r"mat|nahi|nahin)\b", text_lower):
             return f"Not executed: negated command: {text[:120]}"
-        sys_actions = SystemActions()
+        from friday.human.desktop_routines import \
+            preferred_apps_from_settings
+        try:
+            _settings = self._profile_settings
+        except Exception:  # noqa: BLE001 - unknown settings
+            _settings = None
+        sys_actions = SystemActions(
+            preferred_apps=preferred_apps_from_settings(
+                _settings))
 
         def _outcome(result) -> str:
             if getattr(result, "is_success", None) is True:
@@ -842,11 +889,23 @@ class FridayBridge:
                 if opened is not True:
                     return f"Open unconfirmed for {url}"
                 return f"Opened {url} (unconfirmed)"
-            for app in ["chrome", "spotify", "notepad", "terminal",
-                        "explorer", "edge", "firefox", "calculator",
-                        "vscode", "settings", "paint"]:
-                if re.search(r"\b" + app + r"\b", text_lower):
-                    return _outcome(sys_actions.launch_app(app))
+            _apps = ["chrome", "spotify", "notepad", "terminal",
+                     "explorer", "edge", "firefox", "calculator",
+                     "vscode", "settings", "paint"]
+            _mentioned = sorted(
+                (m.start(), app) for app in _apps
+                for m in [re.search(r"\b" + app + r"\b",
+                                    text_lower)] if m)
+            if len(_mentioned) > 1:
+                # One simple lane cannot open two apps (or
+                # settings-in-chrome) and claim the whole
+                # command done after launching the first.
+                return ("Not executed: multiple apps in one "
+                        "simple command: "
+                        + ", ".join(a for _pos, a in _mentioned))
+            if _mentioned:
+                return _outcome(
+                    sys_actions.launch_app(_mentioned[0][1]))
             return f"Not executed: no known app in: {text[:120]}"
 
         # Screenshot
@@ -859,7 +918,20 @@ class FridayBridge:
                             f"{type(exc).__name__}")
                 return _shot if isinstance(_shot, str) and _shot.strip() \
                     else "Screenshot outcome unknown"
-            return "Not executed: no screenshot path"
+            # No automation screenshot path: capture the real
+            # screen as scoped evidence instead of refusing a
+            # plain screenshot request outright.
+            from friday.verification.screenshot_evidence import (
+                capture_screenshot)
+            _shot = capture_screenshot(label="bridge_screenshot")
+            if getattr(_shot, "captured", False) is True \
+                    and isinstance(getattr(_shot, "path", None), str) \
+                    and _shot.path.strip():
+                return ("Screenshot captured: "
+                        + str(_shot.path).replace("\\", "/")
+                        .rsplit("/", 1)[-1])
+            _err = getattr(_shot, "error", "") or "unknown"
+            return f"Screenshot failed/unknown: {_err}"
 
         # Focus window
         _focus = re.match(r"^(?:focus|switch to)\s+(.+)$", text_lower)

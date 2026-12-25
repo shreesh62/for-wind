@@ -1,5 +1,14 @@
 # After-Milestone Review — M17 Skill Evolution Pipeline
 
+> **Historical / superseded — do not follow as current instructions.**
+> Dated snapshot from before the singular-JARVIS consolidation
+> (2026-12-20); it may describe the retired kernel, JSON memory
+> tiers, FRIDAY branding, Groq, Chromium or File Explorer paths
+> that are not current. Current truth: `README.md`,
+> `docs/QUICKSTART.md`, `docs/spec-compliance.md`,
+> `docs/legacy-quarantine.md`. Kept for history; not rewritten.
+
+
 > Governance gate. Delivers **A2.5 Skill evolution pipeline** (previously *Partial*
 > in the v2.1 traceability matrix) additively as one kernel-attached **coordinator**
 > over the mechanisms that already exist. It formalizes the eight-stage FAS §A2.5.1

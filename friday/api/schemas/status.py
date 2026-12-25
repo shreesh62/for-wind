@@ -15,7 +15,13 @@ class HealthResponse(BaseModel):
                     "validate_assignment": True}
 
     status: str = Field("ok", max_length=64,
-                        description="Service status")
+                        description="Service status: ok only "
+                                    "when actually healthy; "
+                                    "degraded/paused/killed/"
+                                    "unknown otherwise")
+    degraded: StrictBool = Field(
+        False, description="True when a subsystem is "
+                           "degraded or state is unknown")
     version: str = Field(..., max_length=64,
                          description="FRIDAY version")
     uptime: float = Field(..., ge=0.0, allow_inf_nan=False,

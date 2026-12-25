@@ -8,8 +8,8 @@
 - `friday/escalation/` — capability self-assessment with thresholds
   (image/video gen, critical reasoning, long research, code beyond
   local); escalate only on a real gap, honest reason either way.
-  GUI human-like delegation adapters for ChatGPT/Claude/Gemini/Muse
-  in real Chrome via operator/background-lane abstractions (fakes in
+  GUI human-like delegation adapters for ChatGPT/Claude/Gemini
+  (fakes in
   tests, no real login). **Superseded:** consumer-web GUI automation
   is demoted (account-terms risk); the sanctioned escalation lane is
   now the vendor CLIs (Claude/Codex/Gemini) when installed and

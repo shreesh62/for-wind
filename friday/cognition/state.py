@@ -7,8 +7,8 @@ background-cognition state, and mode (idle / exploration / execution /
 conversation) — as first-class state any subsystem can query via ``snapshot()``
 and consult via ``should_interrupt()`` / ``suggested_thinking_depth()``.
 
-Isolation (Req 6.2): this module imports ONLY ``friday.events`` and standard
-library. It never imports goals/world/deliberation modules and never calls other
+Isolation (Req 6.2): this module imports ONLY ``friday.events``, the
+stdlib-only ``friday.verdict`` leaf, and standard library. It never imports goals/world/deliberation modules and never calls other
 subsystems directly — it is updated purely from the kernel event stream (Ch 52).
 Kernel-attached handlers read payloads defensively and never raise into the tick
 loop (Req 5.5), and ``reasoning_budget`` is always clamped to ``[0, 1]``
@@ -20,14 +20,8 @@ from __future__ import annotations
 import logging
 
 import dataclasses
-import math
 
-def _is_finite(value) -> bool:
-    """math.isfinite without OverflowError on huge ints."""
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import strict_number as _strict_number
 
 from dataclasses import dataclass
 from enum import Enum
@@ -53,17 +47,6 @@ class ThinkingDepth(str, Enum):
     DEEP = "deep"
 
 
-def _strict_number(value: Any) -> Optional[float]:
-    """Finite int/float only; bool/str/None/NaN/inf are unknown, not numbers."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        number = float(value)
-    except OverflowError:  # huge int is corrupt, not a crash
-        return None
-    return number if _is_finite(number) else None
-
-
 def _clamp01(value: Any) -> float:
     """Clamp into [0, 1]; non-finite/non-numeric is 0, never 1."""
     number = _strict_number(value)
@@ -77,6 +60,10 @@ def _clean_id(value: Any) -> Optional[str]:
     if not isinstance(value, str) or not value.strip() \
             or len(value) > 512:
         return None
+    # Surrounding whitespace is not identity: " goal-1 "
+    # must be the same goal as "goal-1", or a terminal
+    # event for one never clears focus on the other.
+    value = value.strip()
     try:
         from friday.secrets_text import redact
         if redact(value) != value:
@@ -185,9 +172,13 @@ class CognitiveStateManager:
         goal_id = _clean_id(goal_id)
         self._state.focus = goal_id
         self._state.active_goal = goal_id
-        self._state.attention = _clamp01(attention)
+        # No focus (cleared or unknown id) commits no
+        # attention and carries no load; a phantom full
+        # load would block interruption/deep thinking.
+        committed = _clamp01(attention) if goal_id else 0.0
+        self._state.attention = committed
         # load reflects committed attention (higher attention ⇒ higher load).
-        self._state.cognitive_load = _clamp01(attention)
+        self._state.cognitive_load = committed
 
     def set_load(self, value: float) -> None:
         """Set cognitive_load, always clamped to [0, 1] (Req 2.1 / 2.3)."""

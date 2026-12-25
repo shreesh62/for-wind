@@ -10,14 +10,8 @@ recorded.
 from __future__ import annotations
 
 import json
-import math
 
-def _is_finite(value) -> bool:
-    """math.isfinite without OverflowError on huge ints."""
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import is_finite as _is_finite
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -121,7 +115,20 @@ class CompetenceRatchet:
         try:
             if path.stat().st_size > 1_000_000:
                 raise ValueError("baseline file too large")
-            data = json.loads(path.read_text(encoding="utf-8"))
+            def _no_duplicates(pairs):
+                obj = {}
+                for key, value in pairs:
+                    if key in obj:
+                        raise ValueError("duplicate baseline key")
+                    obj[key] = value
+                return obj
+            # Duplicate keys (last-wins) and NaN/Infinity
+            # constants are corrupt, not a lower gate.
+            data = json.loads(
+                path.read_text(encoding="utf-8"),
+                object_pairs_hook=_no_duplicates,
+                parse_constant=lambda c: (_ for _ in ()).throw(
+                    ValueError(f"non-finite constant {c}")))
             if not isinstance(data, dict):
                 raise ValueError("baseline root is not an object")
         except Exception as exc:  # noqa: BLE001 - never blocks
@@ -138,8 +145,16 @@ class CompetenceRatchet:
                 if isinstance(score, bool) or not isinstance(
                         score, (int, float)) or not _is_finite(score) or not (0.0 <= score <= 1.0):
                     continue  # corrupt score stays unmeasured
-                result[d] = DomainScore(
+                incoming = DomainScore(
                     d, float(score), entry.get("measured") is True)
+                existing = result.get(d)
+                # High-water mark: an overlay never lowers a
+                # measured baseline or un-measures it.
+                if existing is not None and existing.measured \
+                        and (not incoming.measured or
+                             incoming.score < existing.score):
+                    continue
+                result[d] = incoming
 
     def load(self) -> Dict[str, DomainScore]:
         """Load baselines: all-unmeasured defaults, then the committed seed, then

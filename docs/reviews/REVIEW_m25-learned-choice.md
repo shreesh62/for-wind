@@ -1,5 +1,14 @@
 # After-Milestone Review — M25 Learned Choice & Preference Resolution
 
+> **Historical / superseded — do not follow as current instructions.**
+> Dated snapshot from before the singular-JARVIS consolidation
+> (2026-12-20); it may describe the retired kernel, JSON memory
+> tiers, FRIDAY branding, Groq, Chromium or File Explorer paths
+> that are not current. Current truth: `README.md`,
+> `docs/QUICKSTART.md`, `docs/spec-compliance.md`,
+> `docs/legacy-quarantine.md`. Kept for history; not rewritten.
+
+
 > Governance gate. Implements **A2.15 Learned Choice & Preference Resolution** —
 > the first post-v2.1 amendment (previously *planned* in the v2.1 traceability
 > matrix). Introduces `friday/deliberation/decision_point.py` (`DecisionPoint`

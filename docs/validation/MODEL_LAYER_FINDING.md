@@ -1,5 +1,14 @@
 # Critical Finding — the model layer was entirely non-functional
 
+> **Historical / superseded — do not follow as current instructions.**
+> Dated snapshot from before the singular-JARVIS consolidation
+> (2026-12-20); it may describe the retired kernel, JSON memory
+> tiers, FRIDAY branding, Groq, Chromium or File Explorer paths
+> that are not current. Current truth: `README.md`,
+> `docs/QUICKSTART.md`, `docs/spec-compliance.md`,
+> `docs/legacy-quarantine.md`. Kept for history; not rewritten.
+
+
 Found while gathering live product-path evidence for the kernel-default decision.
 It invalidates the latency numbers in earlier validation runs, so it is recorded
 separately rather than folded quietly into a verdict.

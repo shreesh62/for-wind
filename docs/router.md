@@ -1,7 +1,7 @@
 # Model router: free keys in, smart routing out
 
 JARVIS thinks with free-tier models from many providers plus a
-local model. You paste a key per provider in Settings -> Providers,
+local model. You paste a key per provider in the panel's Model providers section,
 press Test, and it works. No model picking required; Advanced
 allows pinning a model per role, and a pin is respected until that
 model dies.
@@ -140,11 +140,13 @@ merged to `master` or a release is published; see `NOTICE.md`.
 
 ## What needs a human (exact asks)
 
-Nothing in this slice was tested with real keys or real accounts;
-all tests use a fake transport. Before live use on the PC, the
+NVIDIA seeds were live-verified 2026-12-20 (see the provider
+table); Gemini/Cloudflare/SambaNova seeds and OpenRouter's
+free quota are not yet live-verified, and the test suite uses
+a fake transport. Before live use on the PC, the
 user must, per provider they want: create/sign in to the provider
-account, generate a free API key, and paste it in Settings ->
-Providers, then press Test. Specifically: NVIDIA
+account, generate a free API key, and paste it in the panel's Model providers
+section, then press Test. Specifically: NVIDIA
 (build.nvidia.com, Developer Program, phone verification, key
 starts `nvapi-`), Gemini (Google AI
 Studio), Cloudflare (dashboard; also copy the account id into

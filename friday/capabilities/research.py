@@ -28,7 +28,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Dict, List
 
 from friday.verification.evidence_law import ExecutionEvidence
-from friday.verification.screenshot_evidence import is_blocked_page, capture_screenshot
+from friday.verification.screenshot_evidence import (
+    capture_browser_screenshot, is_blocked_page)
 
 if TYPE_CHECKING:
     from friday.world.belief import Belief
@@ -70,7 +71,8 @@ def _canonical_url(url) -> str:
     query = urlencode(sorted(
         parse_qsl(parts.query, keep_blank_values=True)),
         quote_via=quote)
-    return (f"{parts.scheme.lower()}://{host}"
+    shown_host = f"[{host}]" if ":" in host else host
+    return (f"{parts.scheme.lower()}://{shown_host}"
             f"{':' + str(port) if port else ''}{path}"
             f"{'?' + query if query else ''}")
 
@@ -104,7 +106,7 @@ class ResearchResult:
                 and isinstance(self.source_urls, list)
                 and len(self.source_urls) >= 1
                 and len(set(_canon)) == len(_canon)
-                and self.sources_read <= 2 * len(set(_canon))
+                and self.sources_read <= len(set(_canon))
                 and all(_landed_url_ok(u)
                         for u in self.source_urls)
                 and isinstance(self.gathered_text, str)
@@ -225,7 +227,8 @@ def research(
     if is_blocked_page(search_text, search_url):
         result.blocked = True
         result.error = "Search page is blocked (captcha/verification)"
-        shot = capture_screenshot(label="research_search_blocked")
+        shot = capture_browser_screenshot(
+            browser_controller, label="research_search_blocked")
         if (getattr(shot, 'is_real', False) is True
                 and isinstance(getattr(shot, 'path', None), str)
                 and bool(shot.path.strip())
@@ -264,7 +267,8 @@ def research(
             _note_unknown(f"link discovery unknown: {discover_err}")
 
     for url in urls_to_read:
-        if not url or url in result.source_urls:
+        if not url or _canonical_url(url) in {
+                _canonical_url(u) for u in result.source_urls}:
             continue
 
         try:
@@ -302,7 +306,7 @@ def research(
         if note:
             _note_unknown(f"read {landed_url} {note}")
             continue
-        if not page_text or not page_text.strip():
+        if not isinstance(page_text, str) or not page_text.strip():
             continue
 
         # Block detection on this page
@@ -331,7 +335,8 @@ def research(
         result.error = "unknown: " + "; ".join(result.unknown[:4])
 
     # Screenshot after research
-    shot = capture_screenshot(label="research_complete")
+    shot = capture_browser_screenshot(
+        browser_controller, label="research_complete")
     if (getattr(shot, 'is_real', False) is True
                 and isinstance(getattr(shot, 'path', None), str)
                 and bool(shot.path.strip())
@@ -566,7 +571,6 @@ def _select_best_links(links: List[Dict[str, str]], limit: int) -> List[str]:
     domains match the domain or a subdomain of it (not a substring
     of a lookalike), preference suffixes match the real suffix.
     """
-    import ipaddress
     from urllib.parse import urlsplit
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         return []
@@ -589,7 +593,7 @@ def _select_best_links(links: List[Dict[str, str]], limit: int) -> List[str]:
         href = _decode_ddg_redirect(href)
         try:
             parts = urlsplit(href)
-            port = parts.port
+            parts.port  # access validates port range
         except ValueError:
             continue
         domain = (parts.hostname or "").lower().rstrip(".")

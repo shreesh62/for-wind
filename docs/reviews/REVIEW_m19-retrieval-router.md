@@ -1,5 +1,14 @@
 # After-Milestone Review — M19 Retrieval Router
 
+> **Historical / superseded — do not follow as current instructions.**
+> Dated snapshot from before the singular-JARVIS consolidation
+> (2026-12-20); it may describe the retired kernel, JSON memory
+> tiers, FRIDAY branding, Groq, Chromium or File Explorer paths
+> that are not current. Current truth: `README.md`,
+> `docs/QUICKSTART.md`, `docs/spec-compliance.md`,
+> `docs/legacy-quarantine.md`. Kept for history; not rewritten.
+
+
 > Governance gate. Delivers **A2.7 Retrieval Router** (previously *Absent* in the v2.1
 > traceability matrix) as one general mechanism over the existing uniform retrieval
 > surface — no duplicate memory system, tier selection is data (not code branches),

@@ -22,9 +22,9 @@ quietly billing someone.
 from __future__ import annotations
 
 import asyncio
-import math
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -33,17 +33,7 @@ from typing import Any, Dict, Optional
 from friday.models.router import ModelCapability, ModelResponse, ModelRouter
 from friday.profile.model import Profile
 from friday.exc_note import exc_note
-
-
-def _is_finite_number(value) -> bool:
-    """math.isfinite that survives huge ints (10**400 raises
-    OverflowError in float conversion, crashing the caller)."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(float(value))
-    except OverflowError:
-        return False
+from friday.verdict import is_finite_number as _is_finite_number
 
 
 class PrivacyClass(str, Enum):
@@ -187,6 +177,14 @@ def classify_privacy(goal: str) -> PrivacyClass:
         except Exception:
             return PrivacyClass.PERSONAL
     text = " " + goal.strip().lower() + " "
+    # A street address / where-I-live statement is personal
+    # content even without the word "address".
+    if _re0.search(
+            r"\b(i live|i stay|my home|home is|residing|"
+            r"i reside)\b|\b\d{1,6}[a-z]?\s+(?:[\w]+\s+){0,4}"
+            r"(?:road|street|lane|nagar|marg|avenue|society|"
+            r"apartment|flat|building|chowk|wadi)\b", text):
+        return PrivacyClass.PERSONAL
     if any(h in text for h in _PERSONAL_HINTS):
         # Generic how-to about a personal-domain topic ("how do
         # I write an email", "how to change a password") carries
@@ -342,10 +340,16 @@ def slots_from_profile(profile: Profile) -> Dict[PrivacyClass, ProviderSlot]:
             return _re.sub(r"[^a-z0-9]+", "_",
                            text.lower()).strip("_")
         target = _fold(wanted)
-        for k, v in s.items():
-            if _fold(k) == target:
-                return True, v
-        return False, None
+        found = [v for k, v in s.items() if _fold(k) == target]
+        if not found:
+            return False, None
+        if any(v != found[0] for v in found[1:]):
+            # Two spellings pinning different values: ambiguous
+            # pin, never silently honour the first.
+            return True, _AMBIGUOUS
+        return True, found[0]
+
+    _AMBIGUOUS = object()
 
     def _slot(privacy: PrivacyClass):
         keys = SLOT_SETTING_KEYS[privacy]
@@ -355,8 +359,11 @@ def slots_from_profile(profile: Profile) -> Dict[PrivacyClass, ProviderSlot]:
         provider = raw_provider.strip().lower()[:128] \
             if isinstance(raw_provider, str) else ""
         _mp, raw_model = _lookup(keys["model"])
-        model = raw_model.strip()[:256] \
-            if isinstance(raw_model, str) else ""
+        if raw_model is _AMBIGUOUS:
+            model = "ambiguous-model-pin"
+        else:
+            model = raw_model.strip()[:256] \
+                if isinstance(raw_model, str) else ""
         _qp, raw_quota = _lookup(keys["daily_quota"])
         return ProviderSlot(
             privacy, provider,
@@ -378,14 +385,22 @@ class QuotaLedger:
     def __init__(self, profile_dir: Path) -> None:
         self.path = Path(profile_dir) / "brain.db"
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         from friday.sqlite_guard import open_resilient
         def _init(conn):
             conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=5000")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS quota_usage ("
                 " day TEXT, provider TEXT, requests INTEGER DEFAULT 0,"
                 " tokens INTEGER DEFAULT 0, PRIMARY KEY(day, provider))")
+            # In-flight slot reservations, persisted so a second
+            # process sharing the profile sees the claim against
+            # the daily slot cap before the call records.
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS quota_reservations ("
+                " token TEXT PRIMARY KEY, day TEXT, slot_key TEXT,"
+                " quota_key TEXT, ts REAL)")
             conn.commit()
         self._conn, _q, _p = open_resilient(self.path, _init)
         self.quarantined = getattr(self, 'quarantined', None) or _q
@@ -469,6 +484,61 @@ class QuotaLedger:
                 f"({slot.daily_quota}/day); resets tomorrow or "
                 "raise the quota in profile settings")
 
+    def reserve_slot(self, slot: ProviderSlot,
+                     quota_key: Optional[str] = None,
+                     now: Optional[float] = None) -> Optional[str]:
+        """Atomically claim one in-flight slot request, or None.
+
+        BEGIN IMMEDIATE serialises check+insert across
+        processes; stale reservations (>1h, crashed caller)
+        are pruned and never hold the slot forever."""
+        day = self._day(now)
+        ts = time.time() if now is None else float(now)
+        slot_key = self.slot_key(slot.privacy)
+        with self._lock:
+            began = False
+            try:
+                if not self._conn.in_transaction:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    began = True
+                self._conn.execute(
+                    "DELETE FROM quota_reservations WHERE "
+                    "typeof(ts) NOT IN ('integer','real') OR ts<=?",
+                    (ts - 3600.0,))
+                row = self._conn.execute(
+                    "SELECT count(*) FROM quota_reservations "
+                    "WHERE day=? AND slot_key=? AND ts>?",
+                    (day, slot_key, ts - 3600.0)).fetchone()
+                reserved = int(row[0]) if row else 0
+                quota = _quota_value(
+                    getattr(slot, "daily_quota", None), 0)
+                used = self.slot_used_today(slot, now, quota_key)
+                if quota <= 0 or used + reserved >= quota:
+                    if began:
+                        self._conn.rollback()
+                    return None
+                token = uuid.uuid4().hex
+                self._conn.execute(
+                    "INSERT INTO quota_reservations VALUES "
+                    "(?,?,?,?,?)",
+                    (token, day, slot_key,
+                     self._key(quota_key or ""), ts))
+                self._conn.commit()
+                return token
+            except Exception:
+                if began and self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
+
+    def release_reservation(self, token) -> None:
+        if not isinstance(token, str) or not token:
+            return
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM quota_reservations WHERE token=?",
+                (token[:128],))
+            self._conn.commit()
+
     def _record_keys(self, keys, tokens: int,
                      now: Optional[float] = None) -> None:
         if isinstance(tokens, bool) or not isinstance(
@@ -535,6 +605,10 @@ class PrivacyRouter:
         self.profile = profile
         self.ledger = ledger
         self._inflight: Dict[str, int] = {}
+        # complete() runs on multiple loops/threads
+        # (complete_sync spawns one): the quota check and the
+        # in-flight claim must be one atomic step.
+        self._inflight_lock = threading.Lock()
         self.last_ledger_error = ""
 
     @property
@@ -617,15 +691,45 @@ class PrivacyRouter:
         # mint a fresh daily allowance. The provider/auto key
         # is recorded alongside for the quota view.
         quota_key = provider or f"auto-{privacy.value}"
-        self.ledger.check(slot, quota_key=quota_key)
         inflight_key = QuotaLedger.slot_key(privacy)
-        if self.ledger.remaining(slot, quota_key=quota_key) \
-                <= self._inflight.get(inflight_key, 0):
-            raise QuotaExceeded(
-                f"daily free quota spent for the {privacy.value} "
-                "slot (in-flight calls included)")
-        self._inflight[inflight_key] = \
-            self._inflight.get(inflight_key, 0) + 1
+        # Persisted reservation first: an in-memory in-flight
+        # count is invisible to a second process sharing the
+        # profile, which could spend the same last slot.
+        # Ledger doubles without reserve_slot keep the local
+        # in-flight claim.
+        reserve_slot = getattr(self.ledger, "reserve_slot", None)
+        reservation = None
+        if callable(reserve_slot):
+            reservation = reserve_slot(slot, quota_key=quota_key)
+            if reservation is None:
+                raise QuotaExceeded(
+                    f"daily free quota spent for the "
+                    f"{privacy.value} slot (in-flight calls "
+                    "included)")
+        else:
+            with self._inflight_lock:
+                self.ledger.check(slot, quota_key=quota_key)
+                if self.ledger.remaining(
+                        slot, quota_key=quota_key) \
+                        <= self._inflight.get(inflight_key, 0):
+                    raise QuotaExceeded(
+                        f"daily free quota spent for the "
+                        f"{privacy.value} slot (in-flight calls "
+                        "included)")
+                self._inflight[inflight_key] = \
+                    self._inflight.get(inflight_key, 0) + 1
+
+        def _release_claim():
+            if reservation is not None:
+                release = getattr(
+                    self.ledger, "release_reservation", None)
+                if callable(release):
+                    try:
+                        release(reservation)
+                    except Exception as exc:  # noqa: BLE001
+                        self.last_ledger_error = exc_note(exc)
+            else:
+                self._release_inflight(inflight_key)
         try:
             response = await self.router.complete(
                 prompt, capability=capability,
@@ -634,10 +738,10 @@ class PrivacyRouter:
                 system_prompt=system_prompt,
                 sensitivity=privacy.value)
         except BrainSlotError:
-            self._inflight[inflight_key] -= 1
+            _release_claim()
             raise
         except BaseException as exc:
-            self._inflight[inflight_key] -= 1
+            _release_claim()
             if not isinstance(exc, Exception):
                 raise
             if provider or model:
@@ -655,7 +759,6 @@ class PrivacyRouter:
                 kind="no_eligible_provider",
                 privacy=privacy.value, provider=provider,
                 model=model) from exc
-        self._inflight[inflight_key] -= 1
         text = getattr(response, "text", None)
         tokens = getattr(response, "tokens_used", 0)
         if isinstance(tokens, bool) or not isinstance(
@@ -671,6 +774,11 @@ class PrivacyRouter:
             # failure as a call failure invites a duplicate
             # retry. Record it visibly, return the response.
             self.last_ledger_error = exc_note(exc)
+        finally:
+            # Record before releasing the claim: releasing
+            # first opened a window where a concurrent call
+            # saw neither the reservation nor the usage.
+            _release_claim()
         if not isinstance(text, str) or not text.strip():
             raise BrainSlotError(
                 f"{privacy.value} provider returned an empty "
@@ -718,6 +826,11 @@ class PrivacyRouter:
                 privacy=privacy.value, provider=provider,
                 model=model)
         return response
+
+    def _release_inflight(self, inflight_key: str) -> None:
+        with self._inflight_lock:
+            self._inflight[inflight_key] = max(
+                0, self._inflight.get(inflight_key, 0) - 1)
 
     def complete_sync(self, prompt: str, *,
                       timeout_s: float = 600.0,

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from pathlib import Path
 from typing import Iterable, Optional, Union
 
@@ -156,6 +157,8 @@ class FileTool:
 
     def __init__(self, output_dir: Optional[Union[str, Path]] = None,
                  allowed_roots: Optional[
+                     Iterable[Union[str, Path]]] = None,
+                 protected_roots: Optional[
                      Iterable[Union[str, Path]]] = None) -> None:
         if output_dir is not None and not isinstance(
                 output_dir, (str, Path)):
@@ -193,6 +196,15 @@ class FileTool:
             if resolved not in seen:
                 seen.add(resolved)
                 self._roots.append(resolved)
+        # Protected canonical roots (crazy119): install folder
+        # by default + caller/profile roots + env. Writes and
+        # deletes inside refuse even approved; reads stay.
+        from friday.protected_roots import collect_protected_roots
+        _extra = [p for p in protected_roots
+                  if isinstance(p, (str, Path)) and str(p)] \
+            if isinstance(protected_roots, (list, tuple)) else []
+        self._protected_roots = collect_protected_roots(
+            extra=_extra)
         # Files this instance created: revising its own fresh
         # output is part of creating it, not clobbering a
         # pre-existing user file. In-memory only; a new process
@@ -211,6 +223,46 @@ class FileTool:
             return False
         return (st.st_dev, st.st_ino) == ident
 
+    @staticmethod
+    def _sibling_twin(path: Path):
+        """Existing sibling that is a case/normalisation twin
+        of ``path`` (files25): case-insensitive filesystems and
+        normalisation-insensitive tools treat the twin as the
+        same file, so creating it is a collision, not a new
+        file. Exact-name existence is the caller's check."""
+        parent = path.parent
+        if not parent.is_dir():
+            return None
+        folded = unicodedata.normalize(
+            "NFC", path.name).casefold()
+        try:
+            entries = parent.iterdir()
+        except OSError:
+            return None
+        for count, entry in enumerate(entries):
+            if count > 20000:
+                break  # bounded scan; exact checks still apply
+            if entry.name != path.name and unicodedata.normalize(
+                    "NFC", entry.name).casefold() == folded:
+                return entry
+        return None
+
+    @staticmethod
+    def _snapshot(path: Path):
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+    @staticmethod
+    def _is_readonly(path: Path) -> bool:
+        try:
+            return path.is_file() and not (
+                path.stat().st_mode & 0o222)
+        except OSError:
+            return False
+
     def _mark_created(self, path: Path) -> None:
         try:
             st = path.stat()
@@ -227,6 +279,16 @@ class FileTool:
     def _inside_roots(self, candidate: Path) -> bool:
         return any(candidate == root or root in candidate.parents
                    for root in self._roots)
+
+    @property
+    def protected_roots(self) -> tuple:
+        return tuple(getattr(self, "_protected_roots", []) or [])
+
+    def _refuse_protected(self, path: Path, what: str) -> None:
+        from friday.protected_roots import (
+            is_protected, protected_refusal)
+        if is_protected(path, self.protected_roots):
+            raise ValueError(protected_refusal(what))
 
     @staticmethod
     def _check_write_size(content: str) -> None:
@@ -264,11 +326,14 @@ class FileTool:
                 file. Without it, an existing target is left
                 untouched and the result asks for approval.
         """
+        claimed = None
+        claimed_path = None
         with ActionTimer() as timer:
             try:
                 self._check_write_size(content)
                 path = self._resolve_path(
                     filename, refuse_final_symlink=True)
+                self._refuse_protected(path, "writing a file")
                 if path.is_dir():
                     raise ValueError(
                         f"refusing to overwrite a directory: "
@@ -285,9 +350,37 @@ class FileTool:
                         started_at=timer.started_at,
                         duration_ms=timer.duration_ms,
                     )
-                self._refuse_hardlink(path, "overwrite")
                 existed = os.path.lexists(path)
+                if not existed:
+                    twin = self._sibling_twin(path)
+                    if twin is not None:
+                        raise ValueError(
+                            f"refusing to create {path.name!r}: "
+                            f"it collides with existing "
+                            f"{twin.name!r} (case/normalisation "
+                            "twin)")
+                if self._is_readonly(path):
+                    raise ValueError(
+                        f"{path.name} is read-only; refusing "
+                        "to overwrite it (clear the read-only "
+                        "attribute first if that is intended)")
+                self._refuse_hardlink(path, "overwrite")
                 path.parent.mkdir(parents=True, exist_ok=True)
+                if not existed:
+                    # Claim the new file exclusively (files25):
+                    # a victim appearing after the existence
+                    # check is preserved, not truncated by the
+                    # format writers below.
+                    try:
+                        with path.open("xb"):
+                            pass
+                    except FileExistsError:
+                        raise ValueError(
+                            f"{path.name} appeared during "
+                            "creation; refusing to overwrite "
+                            "it without exact approval") from None
+                    claimed_path = path
+                    claimed = self._snapshot(path)
 
                 self._format_note = ""
                 ext = path.suffix.lower()
@@ -313,7 +406,12 @@ class FileTool:
                 return ActionResult.success(
                     action="create_file",
                     target=str(path),
-                    message=f"Created {path.name} ({size} bytes) at {path}",
+                    message=(
+                        f"Created {path.name} ({size} bytes) "
+                        f"at {path}"
+                        + (f" ({self._format_note})"
+                           if getattr(self, "_format_note", "")
+                           else "")),
                     evidence=ActionEvidence(
                         state_changed=True,
                         raw={"path": str(path), "size": size, "exists": exists, "format_note": getattr(self, "_format_note", "")},
@@ -322,9 +420,21 @@ class FileTool:
                     duration_ms=timer.duration_ms,
                 )
             except Exception as exc:
+                _leftover = ""
+                if claimed_path is not None and claimed is not None \
+                        and self._snapshot(claimed_path) == claimed:
+                    try:
+                        claimed_path.unlink()
+                    except OSError as cleanup_exc:
+                        # The claimed file we created is still
+                        # there; the failure must say so.
+                        _leftover = (
+                            "; cleanup failed, created file "
+                            f"left at {claimed_path}: "
+                            f"{exc_note(cleanup_exc)}")
                 return ActionResult.failed(
                     action="create_file",
-                    error=exc_note(exc),
+                    error=exc_note(exc) + _leftover,
                     target=filename,
                     error_category="file_error",
                     started_at=timer.started_at,
@@ -413,24 +523,57 @@ class FileTool:
                 self._check_write_size(content)
                 path = self._resolve_path(
                     filename, refuse_final_symlink=True)
+                self._refuse_protected(path, "appending to a file")
                 if path.is_dir():
                     raise ValueError(
                         f"refusing to append to a directory: "
                         f"{filename!r}")
                 if not content:
                     raise ValueError("append content is empty")
+                snapshot = self._snapshot(path)
                 if path.is_file() and path.stat().st_nlink > 1:
                     # Appending writes through every hardlink
                     # name; the other name may be a secret file
                     # (the read lane already refuses hardlinks).
                     raise ValueError(
                         "refusing to append to a hardlinked file")
+                if not os.path.lexists(path):
+                    twin = self._sibling_twin(path)
+                    if twin is not None:
+                        raise ValueError(
+                            f"refusing to create {path.name!r}: "
+                            f"it collides with existing "
+                            f"{twin.name!r} (case/normalisation "
+                            "twin)")
+                if self._is_readonly(path):
+                    raise ValueError(
+                        f"{path.name} is read-only; refusing "
+                        "to append to it")
                 existed = os.path.lexists(path)
                 if existed and path.is_file() and \
                         path.stat().st_size + len(
                             content.encode("utf-8")) > MAX_WRITE_BYTES:
                     raise ValueError("append would exceed write cap")
                 path.parent.mkdir(parents=True, exist_ok=True)
+                if snapshot is not None and not existed:
+                    raise ValueError(
+                        f"{path.name} vanished during append "
+                        "preparation; refusing to recreate it")
+                if existed:
+                    if self._snapshot(path) != snapshot:
+                        raise ValueError(
+                            f"{path.name} changed during "
+                            "append preparation; refusing to "
+                            "append to a different file")
+                else:
+                    try:
+                        with path.open("xb"):
+                            pass
+                    except FileExistsError:
+                        raise ValueError(
+                            f"{path.name} appeared during "
+                            "append; refusing to append to "
+                            "an unapproved file") from None
                 with open(path, "a", encoding="utf-8") as f:
                     f.write(content)
                 if not existed:
@@ -460,6 +603,7 @@ class FileTool:
             try:
                 path = self._resolve_path(
                     filename, refuse_final_symlink=True)
+                self._refuse_protected(path, "deleting a file")
                 if path.is_dir():
                     raise ValueError(
                         f"refusing to recycle a directory: "

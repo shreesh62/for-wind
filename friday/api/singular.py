@@ -51,6 +51,7 @@ class SingularMemory:
     def __init__(self, panel: Any):
         self.panel = panel
         self._active_goal: Optional[str] = None
+        self._working_turns: list = []
 
     # -- recall -------------------------------------------------
     def get_context(self, query: str) -> _Context:
@@ -140,53 +141,172 @@ class SingularMemory:
         return memory.add_fact(
             content, source=f"legacy-api:{category}")
 
-    # -- retrieval-router tier adapters ---------------------------
-    # build_retrieval_router registers <tier>._store.retrieve;
-    # these adapters expose the profile store through that seam
-    # so kernel retrieval reads the singular memory, not a
-    # second FridayMemory.
-    def _tier_store(self, kind):
-        panel_memory = getattr(self.panel, "memory", None)
+    # -- tier views over the singular store ---------------------
+    # The retired JSON tier stores (friday.memory.episodic /
+    # semantic / procedural / working) duplicated ProfileMemory
+    # kinds + MemoryBrain's own tiers, so the tiers live here as
+    # views: episodic=event, semantic=fact, procedural=
+    # preference, working=volatile goal/turns. One store, so
+    # store/recall/scoped-forget/forget-everything, the secret
+    # screen and profile persistence all cover every tier, and
+    # build_retrieval_router registers <tier>._store.retrieve
+    # over the same rows. Brain content is NOT read here: its
+    # per-domain consent gate stays on the brain recall lane.
+    def _tier_hits(self, kind, query, top_k):
+        top_k = strict_int(top_k, lo=1, hi=50) or 5
+        memory = getattr(self.panel, "memory", None)
+        if memory is None or not isinstance(query, str) \
+                or not query:
+            return []
+        hits = memory.search(query, limit=500) or []
+        return [h for h in islice(
+            hits, 500) if isinstance(h, dict)
+            and h.get("kind") == kind
+            and isinstance(h.get("text"), str)][:top_k]
+
+    def _tier_view(self, kind, tier_name):
+        owner = self
+
         class _Store:
             def retrieve(self, query, top_k=5):
-                top_k = strict_int(top_k, lo=1, hi=50) or 5
                 from friday.memory.interfaces import (
                     MemoryEntry, MemoryTier)
-                tier = {"event": MemoryTier.EPISODIC,
-                        "fact": MemoryTier.SEMANTIC,
-                        "preference": MemoryTier.PROCEDURAL}[kind]
-                if panel_memory is None:
-                    return []
                 return [
                     MemoryEntry(
                         content=redact_text_bounded(
                             h.get("text"), limit=4000),
-                        tier=tier,
+                        tier=MemoryTier(tier_name),
+                        timestamp=h.get("ts") or 0.0,
                         entry_id=clean_str(h.get("id"),
                                            limit=200),
                         metadata={"store": "profile"})
-                    for h in islice(
-                        panel_memory.search(
-                            query, limit=500) or [], 500)
-                    if isinstance(h, dict)
-                    and h.get("kind") == kind][:top_k]
-        return SimpleNamespace(_store=_Store())
+                    for h in owner._tier_hits(kind, query, top_k)]
+
+        class _View:
+            _store = _Store()
+
+            def recall(self, query, top_k=5):
+                return [SimpleNamespace(
+                    user_text=redact_text_bounded(
+                        h.get("text"), limit=4000),
+                    assistant_response="",
+                    content=redact_text_bounded(
+                        h.get("text"), limit=4000),
+                    timestamp=h.get("ts") or 0.0,
+                    mode=clean_str(h.get("source"), limit=64)
+                    or tier_name,
+                    action_type="", action_success=None,
+                    category=clean_str(h.get("source"),
+                                       limit=64) or "general",
+                    confidence=1.0)
+                    for h in owner._tier_hits(kind, query, top_k)]
+
+            search = recall
+
+            def recent(self, limit=10):
+                limit = strict_int(limit, lo=0, hi=100)
+                if limit is None:
+                    limit = 10
+                memory = getattr(owner.panel, "memory", None)
+                if memory is None or limit == 0:
+                    return []
+                items = memory.list_items(kind, limit=limit) or []
+                return [SimpleNamespace(
+                    user_text=redact_text_bounded(
+                        i.get("text"), limit=4000),
+                    assistant_response="",
+                    content=redact_text_bounded(
+                        i.get("text"), limit=4000),
+                    timestamp=i.get("ts") or 0.0,
+                    mode=clean_str(i.get("source"), limit=64)
+                    or tier_name,
+                    action_type="", action_success=None,
+                    category="general", confidence=1.0)
+                    for i in islice(items, limit)
+                    if isinstance(i, dict)]
+
+            def record(self, episode=None, **kw):
+                # Episodic write: ProfileMemory redacts
+                # secret-bearing events itself.
+                owner.record_episode(episode, **kw)
+
+            def add_fact(self, content, category="general"):
+                # Semantic write: raises on secret-bearing text.
+                if kind != "fact":
+                    raise ValueError(
+                        "add_fact is the semantic tier write")
+                return owner.remember_fact(content, category)
+
+            def record_preference(self, key, value):
+                # Procedural write: set_preference refuses
+                # secret keys/values.
+                if kind != "preference":
+                    raise ValueError(
+                        "record_preference is the procedural "
+                        "tier write")
+                memory = getattr(owner.panel, "memory", None)
+                if memory is None:
+                    raise RuntimeError(
+                        "profile memory not available")
+                memory.set_preference(
+                    key, value, source="legacy-api:procedural")
+
+            def clear(self):
+                """Scoped forget for this tier only; returns the
+                number of rows actually deleted."""
+                memory = getattr(owner.panel, "memory", None)
+                if memory is None:
+                    return 0
+                deleted = 0
+                # Bounded batches: list_items caps at 1000.
+                for _ in range(100):
+                    items = memory.list_items(
+                        kind, limit=1000) or []
+                    batch = [i for i in islice(items, 1000)
+                             if isinstance(i, dict)
+                             and isinstance(i.get("id"), str)
+                             and i["id"]]
+                    if not batch:
+                        break
+                    progressed = 0
+                    for item in batch:
+                        if memory.delete(kind, item["id"]):
+                            deleted += 1
+                            progressed += 1
+                    if not progressed:
+                        break
+                return deleted
+
+            @property
+            def total(self):
+                memory = getattr(owner.panel, "memory", None)
+                if memory is None:
+                    return 0
+                counts = memory.counts()
+                value = counts.get(kind) \
+                    if isinstance(counts, dict) else None
+                return value if isinstance(value, int) \
+                    and not isinstance(value, bool) \
+                    and value >= 0 else 0
+
+        return _View()
 
     @property
     def episodic(self):
-        return self._tier_store("event")
+        return self._tier_view("event", "episodic")
 
     @property
     def semantic(self):
-        return self._tier_store("fact")
+        return self._tier_view("fact", "semantic")
 
     @property
     def procedural(self):
-        return self._tier_store("preference")
+        return self._tier_view("preference", "procedural")
 
-    # -- status ---------------------------------------------------
+    # -- working view (volatile; no second persistent store) ----
     @property
     def working(self):
+        owner = self
         panel = self.panel
         active = None
         tasks = getattr(panel, "tasks", None)
@@ -204,7 +324,43 @@ class SingularMemory:
             active = SimpleNamespace(
                 text=self._active_goal, steps_total=0,
                 steps_completed=0, status="running")
-        return SimpleNamespace(active_goal=active)
+
+        class _Working:
+            active_goal = active
+
+            @property
+            def recent_turns(self):
+                return list(owner._working_turns)
+
+            @property
+            def turn_count(self):
+                return len(owner._working_turns)
+
+            def add_turn(self, user, assistant, mode="jarvis"):
+                from friday.secrets_text import contains_secret
+                user = clean_str(user, limit=4000)
+                assistant = clean_str(assistant, limit=4000)
+                if contains_secret(user) \
+                        or contains_secret(assistant):
+                    user = assistant = "[redacted]"
+                owner._working_turns.append(SimpleNamespace(
+                    user=user, assistant=assistant,
+                    mode=clean_str(mode, limit=64) or "jarvis"))
+                del owner._working_turns[:-20]
+
+            def set_goal(self, goal):
+                text = goal if isinstance(goal, str) else \
+                    getattr(goal, "text", None)
+                owner.set_active_goal(text or "")
+
+            def clear_goal(self):
+                owner.complete_goal()
+
+            def reset(self):
+                owner.complete_goal()
+                owner._working_turns.clear()
+
+        return _Working()
 
     def set_active_goal(self, goal: str) -> None:
         self._active_goal = clean_str(goal, limit=1000) or None
@@ -276,7 +432,23 @@ def _explicit_false(value) -> bool:
             and not isinstance(value, bool):
         return value == 0 or value != value
     return isinstance(value, str) and \
-        value.strip().lower() in ("false", "failed", "error")
+        value.strip().lower() in (
+            "false", "failed", "error", "no", "off", "none",
+            "never", "not_done", "unverified")
+
+
+def _benign_error_value(value) -> bool:
+    if value in (None, "", [], {}):
+        return True
+    if isinstance(value, str):
+        import re as _re
+        norm = _re.sub(r"[^a-z0-9]+", "_",
+                       value.strip().lower()).strip("_")
+        return norm in ("false", "no", "none", "0",
+                        "no_error", "no_errors", "error_free",
+                        "not_failed", "no_failure",
+                        "no_failures", "failure_free")
+    return False
 
 
 _FAILED_STATUSES = ("error", "failed", "killed", "refused",
@@ -322,6 +494,8 @@ def execute_text(ctx, text: str, *, wake_word=None,
 
 def _execute_text(ctx, text, *, wake_word=None, metadata=None,
                   session="legacy-api") -> dict:
+    session = clean_str(session, limit=64,
+                        default="legacy-api") or "legacy-api"
     text = (text or "").strip() if isinstance(text, str) else ""
     if not text:
         return {"ok": False, "text": "", "error": "empty command",
@@ -364,8 +538,11 @@ def _execute_text(ctx, text, *, wake_word=None, metadata=None,
             if isinstance(status, str) else ""
         raw_error = redact_text_bounded(result.get("error"),
                                         limit=2000)
-        contradictory = bool(result.get("error")) \
-            or bool(result.get("errors")) \
+        if _benign_error_value(result.get("error")):
+            raw_error = ""
+        contradictory = not _benign_error_value(
+                result.get("error")) \
+            or not _benign_error_value(result.get("errors")) \
             or any(explicit_true_value(result.get(key))
                    for key in ("truncated", "partial",
                                "failed", "failure", "refused",
@@ -398,8 +575,9 @@ def _execute_text(ctx, text, *, wake_word=None, metadata=None,
                               default="jarvis") or "jarvis",
             "complexity": 0 if result.get("path") == "answer"
             else 2,
-            "handled": result.get("handled") is not False
-            and bool(status or answer),
+            "handled": (strict_bool(result.get("handled"))
+                        is True if "handled" in result
+                        else bool(status or answer)),
             "verified": strict_bool(result.get("verified")),
             "intent": clean_str(result.get("intent"), limit=128),
             "status": status,
@@ -439,7 +617,8 @@ def _execute_text(ctx, text, *, wake_word=None, metadata=None,
     error = getattr(result, "error", None)
     if error and not isinstance(error, str):
         error = "bridge reported an error"
-    error = error if isinstance(error, str) and error else None
+    error = error if isinstance(error, str) and error \
+        and not _benign_error_value(error) else None
     if error:
         from friday.secrets_text import contains_secret
         if contains_secret(error):

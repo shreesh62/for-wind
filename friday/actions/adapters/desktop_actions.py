@@ -33,6 +33,23 @@ from friday.actions.adapters._validate import (
     valid_scroll, valid_typed_text)
 
 
+def _semantic_hint(target) -> bool:
+    try:
+        return getattr(target, "has_semantic_hint", False) is True
+    except Exception:  # noqa: BLE001 - unreadable is unknown
+        return True  # fail closed: not an OS-level generic
+
+
+def _title_matches(window, title) -> bool:
+    """The returned window must still be the named window:
+    a stale/changed title is a different window, however the
+    inventory query matched it a moment ago."""
+    actual = getattr(window, "title", None)
+    return isinstance(actual, str) and isinstance(title, str) \
+        and bool(title.strip()) \
+        and title.strip().lower() in actual.strip().lower()
+
+
 class DesktopActionsAdapter:
     """OS-level desktop interaction adapter.
 
@@ -65,7 +82,7 @@ class DesktopActionsAdapter:
 
         # OS-level action: target has no semantic hint (text/role/selector/automation_id)
         # This means it's likely a hotkey or generic desktop action
-        if not target.has_semantic_hint:
+        if not _semantic_hint(target):
             return True
 
         return False
@@ -124,6 +141,9 @@ class DesktopActionsAdapter:
                              and w.title.strip().lower()
                              == title.strip().lower()]
                     windows = exact if len(exact) == 1 else []
+                if len(windows) == 1 and not _title_matches(
+                        windows[0], title):
+                    windows = []
                 if windows:
                     win = windows[0]
                     return ResolvedElement(
@@ -145,7 +165,7 @@ class DesktopActionsAdapter:
             except Exception as exc:
                 self.last_resolve_error = type(exc).__name__
 
-            if target.has_semantic_hint:
+            if _semantic_hint(target):
                 # A semantic target may still resolve via a
                 # later adapter; a placeholder must not block it.
                 return None
@@ -159,7 +179,7 @@ class DesktopActionsAdapter:
 
         # OS-level action (no semantic hint, no coordinates, no window_title)
         # Return a generic element so hotkeys/keyboard can proceed
-        if not target.has_semantic_hint:
+        if not _semantic_hint(target):
             return ResolvedElement(
                 text=target_text(target, "text") or "os_action",
                 source=PerceptionSource.UIA,
@@ -495,6 +515,12 @@ class DesktopActionsAdapter:
                         repair_hints=["re_observe"])
                 windows = exact
             window = windows[0]
+            if not _title_matches(window, title):
+                return ActionResult.failed(
+                    action="focus_window",
+                    error="window title changed; refusing focus",
+                    target=title, error_category="window_not_found",
+                    repair_hints=["re_observe"])
             # Activate the window
             await asyncio.to_thread(self._activate_window, window)
 
