@@ -25,16 +25,418 @@ from types import SimpleNamespace
 from typing import Any, Callable, List, Optional
 
 from friday.human.perception import (
-    Observation, diff, redacted_cap)
+    Observation, diff, reading_source, redacted_cap,
+    scope_widened)
 from friday.human.routines import RoutineStep, RoutineStore
-from friday.human.surfaces import Surface, ssrf_refusal
+from friday.human.surfaces import (
+    Surface, filename_in_text, ssrf_refusal)
 from friday.profile.autonomy import ProfileGate
 from friday.exc_note import exc_note
 
 ACTIONS = ("open", "click", "type", "key", "scroll", "wait", "read",
            "screenshot", "media", "volume", "brightness",
            "write_file", "close_reopen_file", "paint_draw",
-           "video_edit")
+           "video_edit", "settings_toggle", "create_folder",
+           "rename_file", "copy_file", "move_file", "delete_file",
+           "extract_archive", "find_duplicates",
+           "preview_bulk_rename", "confirm_bulk_rename",
+           "search_files", "list_recent_files",
+           "check_disk_space", "file_properties",
+           "compress_archive", "preview_empty_folders",
+           "confirm_empty_cleanup")
+
+# File-mutation step action -> file_mutation op. Distinct
+# actions (not one file_mutate verb) so the frozen gate sees
+# the real verb: delete_file carries the commit token and
+# stays exact-approval, the benign four are allowlisted.
+FILE_MUTATE_OPS = {
+    "create_folder": "mkdir", "rename_file": "rename",
+    "copy_file": "copy", "move_file": "move",
+    "delete_file": "delete"}
+
+# Media round 4 state targets (crazy82): each is verified
+# by exact state/identity read-back, never a playing flag.
+_MEDIA4_TARGETS = frozenset((
+    "queue_add", "queue_next", "up_next", "queue_show",
+    "autoplay_on", "autoplay_off", "crossfade_on",
+    "crossfade_off", "gapless_on", "gapless_off",
+    "lyrics_show", "lyrics_hide", "karaoke_on",
+    "karaoke_off", "subtitles_on", "subtitles_off",
+    "subtitles_language", "audio_output", "cast_to",
+    "cast_stop", "miniplayer_on", "miniplayer_off",
+    "pip_on", "pip_off", "like", "dislike", "save_library",
+    "playlist_create", "playlist_add", "resume_position",
+    "chapter_to", "live_edge", "premiere_notify",
+    # Media round 5 (crazy108).
+    "queue_remove", "queue_clear", "queue_move_top",
+    "playlist_remove", "audio_track", "seek_percent",
+    "fullscreen_on", "fullscreen_off", "quality_set",
+    "skip_segment", "watch_later_add", "sleep_timer",
+    "sleep_timer_off", "episode_next", "episode_previous",
+    "episode_to",
+    # Media round 6 (crazy130).
+    "skip_ad", "playlist_play", "queue_move_bottom",
+    "watch_later_remove", "unlike"))
+
+# File-ops step action -> file_ops op (fileops55). Distinct
+# actions so the frozen gate sees the real verb: the read-only
+# lanes and preview are benign by construction (confined,
+# secret-excluding, preview changes nothing), extract writes
+# only into a fresh no-overwrite destination like copy_file,
+# and confirm_bulk_rename carries the commit token so applying
+# a previewed bulk rename needs exact approval, like delete.
+FILE_OPS = {
+    "extract_archive": "extract_archive",
+    "find_duplicates": "find_duplicates",
+    "preview_bulk_rename": "preview_bulk_rename",
+    "confirm_bulk_rename": "apply_bulk_rename",
+    "search_files": "search_files",
+    "list_recent_files": "recent_files",
+    "check_disk_space": "disk_space",
+    # crazy75: properties read-only, compress confined
+    # no-overwrite like extract, empty-folder preview changes
+    # nothing; confirm_empty_cleanup carries the commit token
+    # (recycle), like confirm_bulk_rename/delete.
+    "file_properties": "file_properties",
+    "compress_archive": "compress_archive",
+    "preview_empty_folders": "preview_empty_folders",
+    "confirm_empty_cleanup": "apply_empty_cleanup"}
+
+_FILE_OP_SPEC_KEYS = {
+    "extract_archive": {"dest"},
+    "find_duplicates": set(),
+    "preview_bulk_rename": {"prefix", "suffix", "find",
+                            "replace", "template", "start",
+                            "extensions", "recursive"},
+    "confirm_bulk_rename": set(),
+    "search_files": {"query", "mode"},
+    "list_recent_files": {"limit"},
+    "check_disk_space": set(),
+    "file_properties": set(),
+    # No password key: a password-protected archive is a
+    # human lane, never silently a plain zip.
+    "compress_archive": {"dest"},
+    "preview_empty_folders": set(),
+    "confirm_empty_cleanup": set(),
+}
+
+_ARCHIVE_SUFFIXES = (".zip", ".tar", ".tgz", ".tar.gz",
+                     ".tar.bz2", ".tar.xz")
+
+
+def _safe_op_arg(value) -> bool:
+    if not isinstance(value, str) or not value.strip() \
+            or len(value) > 500:
+        return False
+    if any(ch in value for ch in '\n\r"<>|&;`$') or \
+            ".." in re.split(r"[/\\]", value):
+        return False
+    from friday.secrets_text import contains_secret
+    return not contains_secret(value)
+
+
+def validate_file_op_spec(action, target, text):
+    """(kwargs|None, error): strict step-spec validation shared
+    by the deterministic grammar, model-step parsing and
+    executor dispatch. ``target`` is the source/root/path,
+    ``text`` a JSON object of op parameters. Unknown keys,
+    wrong types and unsafe args are refused, never coerced;
+    confinement itself is enforced again in file_ops."""
+    import json as _json
+    if action not in FILE_OPS:
+        return None, f"unknown file operation {action!r}"
+    if not _safe_op_arg(target):
+        return None, f"{action} target is not a safe path"
+    spec = {}
+    if isinstance(text, str) and text.strip():
+        try:
+            spec = _json.loads(text)
+        except ValueError:
+            return None, f"{action} spec is not JSON"
+    elif text not in ("", None):
+        return None, f"{action} spec must be JSON text"
+    if not isinstance(spec, dict) or \
+            set(spec) - _FILE_OP_SPEC_KEYS[action]:
+        return None, f"{action} spec has unknown keys"
+    if action == "extract_archive":
+        if not target.strip().lower().endswith(
+                _ARCHIVE_SUFFIXES):
+            return None, "extract_archive target is not an " \
+                         "archive name"
+        if not _safe_op_arg(spec.get("dest")):
+            return None, "extract_archive needs a safe dest"
+        return {"source": target, "dest": spec["dest"]}, ""
+    if action == "find_duplicates":
+        return {"root": target}, ""
+    if action == "check_disk_space":
+        return {"path": target}, ""
+    if action in ("confirm_bulk_rename",
+                  "confirm_empty_cleanup"):
+        # Confirmation is the gate clearance at dispatch, never
+        # a spec field a planner/model can assert for itself.
+        return {"plan": None, "confirmed": True}, ""
+    if action == "file_properties":
+        return {"source": target}, ""
+    if action == "preview_empty_folders":
+        return {"root": target}, ""
+    if action == "compress_archive":
+        dest = spec.get("dest", "")
+        if dest and (not _safe_op_arg(dest)
+                     or not dest.strip().lower()
+                     .endswith(".zip")):
+            return None, ("compress_archive dest must be a "
+                          "safe .zip path")
+        return {"source": target, "dest": dest}, ""
+    if action == "search_files":
+        query = spec.get("query")
+        mode = spec.get("mode", "name")
+        if not isinstance(query, str) or not query.strip() \
+                or len(query) > 500 \
+                or any(ord(c) < 0x20 for c in query):
+            return None, "search_files needs a query"
+        from friday.secrets_text import contains_secret
+        if contains_secret(query):
+            return None, "search_files query refused"
+        if mode not in ("name", "content", "both"):
+            return None, "search_files mode must be name, " \
+                         "content or both"
+        return {"root": target, "query": query,
+                "mode": mode}, ""
+    if action == "list_recent_files":
+        limit = spec.get("limit", 20)
+        if isinstance(limit, bool) \
+                or not isinstance(limit, int) \
+                or not 1 <= limit <= 1000:
+            return None, "list_recent_files limit must be " \
+                         "1..1000"
+        return {"root": target, "limit": limit}, ""
+    # preview_bulk_rename
+    kwargs = {"root": target}
+    for key in ("prefix", "suffix", "replace", "template"):
+        if key in spec:
+            value = spec[key]
+            if not isinstance(value, str) or len(value) > 200 \
+                    or any(ch in value for ch in '\n\r<>|&;`$') \
+                    or "/" in value or "\\" in value:
+                return None, f"bulk rename {key} is not a " \
+                             "safe name pattern"
+            kwargs[key] = value
+    if "find" in spec:
+        if not isinstance(spec["find"], str) \
+                or not spec["find"] or len(spec["find"]) > 200 \
+                or "/" in spec["find"] \
+                or "\\" in spec["find"]:
+            return None, "bulk rename find is not safe text"
+        kwargs["find"] = spec["find"]
+    if "start" in spec:
+        if isinstance(spec["start"], bool) \
+                or not isinstance(spec["start"], int) \
+                or spec["start"] < 1:
+            return None, "bulk rename start must be positive"
+        kwargs["start"] = spec["start"]
+    if "extensions" in spec:
+        exts = spec["extensions"]
+        if not isinstance(exts, list) or not exts \
+                or len(exts) > 20 or any(
+                    not isinstance(e, str)
+                    or not re.fullmatch(r"\.?[A-Za-z0-9]{1,8}", e)
+                    for e in exts):
+            return None, "bulk rename extensions invalid"
+        kwargs["extensions"] = exts
+    if "recursive" in spec:
+        if spec["recursive"] is not True \
+                and spec["recursive"] is not False:
+            return None, "bulk rename recursive must be bool"
+        kwargs["recursive"] = spec["recursive"]
+    styles = sum((
+        bool(kwargs.get("template")),
+        "find" in kwargs,
+        bool(kwargs.get("prefix") or kwargs.get("suffix"))))
+    if styles != 1:
+        return None, "bulk rename needs exactly one pattern"
+    if "replace" in kwargs and "find" not in kwargs:
+        return None, "bulk rename replace needs find"
+    return kwargs, ""
+
+
+def _file_op_evidence(action, target, result) -> str:
+    """Evidence string from a file_ops result dict. Raises
+    ValueError on a malformed result: a surface claim without
+    the lane's own counts/flags is not evidence."""
+    if not isinstance(result, dict):
+        raise ValueError(
+            f"{action} surface returned no result dict")
+
+    def need(key, types):
+        value = result.get(key)
+        if isinstance(value, bool) and types is not bool:
+            raise ValueError(f"{action} result {key} invalid")
+        if not isinstance(value, types):
+            raise ValueError(f"{action} result {key} invalid")
+        return value
+
+    def listing(rows, cap=20):
+        shown = "; ".join(rows[:cap])
+        if len(rows) > cap:
+            shown += f"; (+{len(rows) - cap} more)"
+        return shown
+
+    if action == "extract_archive":
+        dest = need("dest", str)
+        files = need("files", int)
+        nbytes = need("bytes", int)
+        if result.get("verified") is not True or files < 0 \
+                or nbytes < 0:
+            raise ValueError("extract_archive unverified")
+        base = re.split(r"[/\\]", target)[-1]
+        return (f"evidence: file extract_archive {base} -> "
+                f"{dest} files={files} bytes={nbytes} verified")
+    if action == "find_duplicates":
+        root = need("root", str)
+        groups = need("groups", list)
+        scanned = need("scanned", int)
+        complete = need("complete", bool)
+        rows = []
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(
+                    group.get("paths"), list):
+                raise ValueError("duplicate group malformed")
+            rows.append(" = ".join(
+                str(p) for p in group["paths"]))
+        return (f"evidence: file find_duplicates {root} "
+                f"groups={len(groups)} scanned={scanned} "
+                f"complete={str(complete).lower()}"
+                + (f": {listing(rows)}" if rows else ""))
+    if action == "preview_bulk_rename":
+        preview = need("preview", list)
+        unchanged = need("unchanged", int)
+        if not all(isinstance(r, str) for r in preview):
+            raise ValueError("bulk rename preview malformed")
+        return (f"evidence: file preview_bulk_rename {target} "
+                f"renames={len(preview)} "
+                f"unchanged={unchanged} preview only, nothing "
+                f"renamed"
+                + (f": {listing(preview)}" if preview else ""))
+    if action == "confirm_bulk_rename":
+        renamed = need("renamed", int)
+        preview = need("preview", list)
+        if result.get("verified") is not True or renamed < 1 \
+                or renamed != len(preview):
+            raise ValueError("bulk rename apply unverified")
+        return (f"evidence: file confirm_bulk_rename "
+                f"renamed={renamed} verified: "
+                f"{listing([str(r) for r in preview])}")
+    if action == "search_files":
+        root = need("root", str)
+        matches = need("matches", list)
+        scanned = need("scanned", int)
+        complete = need("complete", bool)
+        mode = need("mode", str)
+        rows = []
+        for match in matches:
+            if not isinstance(match, dict) or not isinstance(
+                    match.get("path"), str):
+                raise ValueError("search match malformed")
+            rows.append(match["path"])
+        return (f"evidence: file search_files {root} "
+                f"mode={mode} matches={len(matches)} "
+                f"scanned={scanned} "
+                f"complete={str(complete).lower()}"
+                + (f": {listing(rows)}" if rows else ""))
+    if action == "list_recent_files":
+        root = need("root", str)
+        files = need("files", list)
+        scanned = need("scanned", int)
+        complete = need("complete", bool)
+        rows = []
+        for row in files:
+            if not isinstance(row, dict) or not isinstance(
+                    row.get("path"), str):
+                raise ValueError("recent file row malformed")
+            marks = []
+            if row.get("future") is True:
+                marks.append("future timestamp")
+            if row.get("partial") is True:
+                marks.append("partial download")
+            if row.get("hidden") is True:
+                marks.append("hidden")
+            rows.append(row["path"] + (
+                f" ({', '.join(marks)})" if marks else ""))
+        return (f"evidence: file list_recent_files {root} "
+                f"files={len(files)} scanned={scanned} "
+                f"complete={str(complete).lower()}"
+                + (f": {listing(rows)}" if rows else ""))
+    if action == "check_disk_space":
+        path = need("path", str)
+        total = need("total", int)
+        used = need("used", int)
+        free = need("free", int)
+        percent_free = result.get("percent_free")
+        human = need("human", dict)
+        if total <= 0 or used < 0 or free < 0 \
+                or used + free > total \
+                or not isinstance(percent_free, (int, float)) \
+                or isinstance(percent_free, bool) \
+                or not all(isinstance(human.get(k), str)
+                           for k in ("total", "used", "free")):
+            raise ValueError("disk figures inconsistent")
+        return (f"evidence: file check_disk_space {path} "
+                f"free={human['free']} ({free} bytes) "
+                f"total={human['total']} used={human['used']} "
+                f"percent_free={percent_free} verified")
+    if action == "file_properties":
+        path = need("path", str)
+        kind = need("kind", str)
+        size = need("size", int)
+        human = need("human_size", str)
+        modified = need("modified_iso", str)
+        complete = need("complete", bool)
+        if kind not in ("file", "folder") or size < 0:
+            raise ValueError("properties result malformed")
+        flags = [key for key in (
+            "readonly", "hidden", "is_shortcut", "partial")
+            if result.get(key) is True]
+        if result.get("cloud_placeholder") is True:
+            flags.append("cloud_placeholder")
+        return (f"evidence: file file_properties {path} "
+                f"kind={kind} size={size} bytes ({human}) "
+                f"modified={modified} "
+                f"complete={str(complete).lower()}"
+                + (f" {' '.join(flags)}" if flags else "")
+                + " verified")
+    if action == "compress_archive":
+        dest = need("dest", str)
+        files = need("files", int)
+        nbytes = need("bytes", int)
+        archive_bytes = need("archive_bytes", int)
+        if result.get("verified") is not True or files < 1 \
+                or nbytes < 0 or archive_bytes < 0:
+            raise ValueError("compress_archive unverified")
+        base = re.split(r"[/\\]", target)[-1]
+        return (f"evidence: file compress_archive {base} -> "
+                f"{dest} files={files} bytes={nbytes} "
+                f"archive_bytes={archive_bytes} verified")
+    if action == "preview_empty_folders":
+        root = need("root", str)
+        folders = need("folders", list)
+        complete = need("complete", bool)
+        if not all(isinstance(f, str) for f in folders):
+            raise ValueError("empty-folder preview malformed")
+        return (f"evidence: file preview_empty_folders {root} "
+                f"folders={len(folders)} "
+                f"complete={str(complete).lower()} preview "
+                "only, nothing recycled"
+                + (f": {listing(folders)}" if folders else ""))
+    if action == "confirm_empty_cleanup":
+        recycled = need("recycled", int)
+        folders = need("folders", list)
+        if result.get("verified") is not True \
+                or recycled < 1 or recycled != len(folders):
+            raise ValueError("empty cleanup unverified")
+        return (f"evidence: file confirm_empty_cleanup "
+                f"recycled={recycled} verified: "
+                f"{listing([str(f) for f in folders])}")
+    raise ValueError(f"unknown file operation {action!r}")
 
 log = logging.getLogger("jarvis.operator")
 
@@ -247,7 +649,13 @@ def _signature_params(fn):
 _EVIDENCE_ACTIONS = ("media", "volume", "brightness",
                      "screenshot", "wait", "write_file",
                      "close_reopen_file",
-                     "paint_draw", "video_edit")
+                     "paint_draw", "video_edit",
+                     "settings_toggle", "create_folder",
+                     "rename_file", "copy_file", "move_file",
+                     "delete_file", "extract_archive",
+                     "find_duplicates", "preview_bulk_rename",
+                     "confirm_bulk_rename", "search_files",
+                     "list_recent_files", "check_disk_space")
 
 
 def _is_evidence_action(step) -> bool:
@@ -262,7 +670,10 @@ import re as _re
 _PAYMENT_STEP = _re.compile(
     r"\b(pay|payment|buy|purchase|checkout|confirm purchase|order|"
     r"book|subscribe|transfer|send money|upi|place order|paytm|"
-    r"confirm order|pay now)\b", _re.IGNORECASE)
+    r"confirm order|pay now|khareed\w*|kharid\w*|"
+    r"auto[-\s]?(?:deliver\w*|renew\w*)|cash on delivery|"
+    r"(?:use|deliver to|select|change)\s+(?:this\s+|the\s+|my\s+)?"
+    r"(?:delivery\s+)?address|payment method)\b", _re.IGNORECASE)
 _CONSEQUENTIAL_STEP = _re.compile(
     r"\b(delete|remove|submit|send|post|publish|erase|wipe|"
     r"reset|grant|revoke|block|unblock|unsubscribe|subscribe|"
@@ -282,10 +693,25 @@ _CONSEQUENTIAL_STEP = _re.compile(
     r"sign\s+up|create\s+account|close\s+account|"
     r"delete\s+account|factory\s+reset|empty\s+trash|"
     r"clear\s+history|turn\s+off|power\s+off|shut\s+down|"
-    r"shutdown|log\s+out|sign\s+out|report\s+spam)\b",
+    r"shutdown|log\s+out|sign\s+out|report\s+spam|"
+    # Cart-state commits (crazy70): quantity moves the total,
+    # coupon/wishlist/save-later/remove change account cart
+    # state, auto-deliver enrols a recurring charge.  Viewing
+    # the cart/wishlist names none of these verb shapes.
+    r"(?:increase|decrease|change|set)\s+quantity|"
+    r"quantity\s*(?:\+|-)|"
+    r"(?:add|move)\s+to\s+(?:cart|bag|basket|wishlist)|"
+    r"save\s+for\s+later|"
+    r"(?:apply|use|redeem)\s+(?:coupon|promo|code)|"
+    r"auto[-\s]?(?:deliver\w*|renew\w*)|"
+    r"cash\s+on\s+delivery|"
+    r"cart\s+(?:me|mein|madhe)\s+(?:dalo|daalo|tak\w*))\b",
     _re.IGNORECASE)
 _NON_IDEMPOTENT = ("click", "key", "type", "media", "paint_draw",
-                   "video_edit")
+                   "video_edit", "delete_file", "move_file",
+                   "rename_file", "extract_archive",
+                   "confirm_bulk_rename", "compress_archive",
+                   "confirm_empty_cleanup")
 # Form-submit steps: repeating one creates a duplicate registration/
 # order/message (tough-b D9). Guarded by SubmitGuard below.
 _SUBMIT_STEP = _re.compile(
@@ -325,6 +751,300 @@ def _consequential_search(text):
 
 def _submit_search(text):
     return _SUBMIT_STEP.search(_scan_fold(text))
+
+
+_SECRET_FORM_TARGET = _re.compile(
+    r"\b(otp|one\s*time\s*(?:code|password|pin)|"
+    r"verification\s+code|authenticator\s+code|sms\s+code|"
+    r"2fa\s+code|two[-\s]factor\s+code|security\s+code|"
+    # Card/payment instruments are human-lane like OTP: the
+    # number/expiry is never typed, guessed or read back.
+    r"card\s*(?:number|no\.?|expiry)|expiry\s*(?:date|month|year)|upi\s*id|"
+    # Bank instruments are human-lane like card numbers
+    # (crazy137): account number / IFSC are never typed,
+    # guessed or read back by a routine step.
+    r"(?:bank\s+)?account\s*(?:number|no\.?)|ifsc(?:\s*code)?|"
+    r"password|passcode|passphrase|cvv|cvc|pin)\b",
+    _re.IGNORECASE)
+
+
+def _secret_form_target(step) -> bool:
+    """Typing into a secret field (crazy58): OTP in every
+    spelling -- "one-time code" passed the frozen gate as
+    readonly -- is a human-lane exact-approval step, never a
+    routine type.  The typed value is never guessed, read
+    back, or persisted by this lane."""
+    action = getattr(step, "action", "")
+    if action == "key" and str(
+            getattr(step, "target", "")).lower() in (
+            "ctrl+v", "ctrl+shift+v"):
+        # Pasting into a password/OTP field (crazy114) is
+        # the same exact-approval lane as typing there: the
+        # clipboard payload is never pasted blind into a
+        # secret field, nor read back from it.
+        folded = _scan_fold(
+            f"{getattr(step, 'aria_label', '')} "
+            f"{getattr(step, 'expect', '')}")
+        return bool(_SECRET_FORM_TARGET.search(folded))
+    if action not in ("type", "click"):
+        return False
+    folded = _scan_fold(
+        f"{getattr(step, 'target', '')} "
+        f"{getattr(step, 'aria_label', '')}")
+    if action == "click":
+        # "Pin" the chat button is not a secret; verifying an
+        # OTP/password is a credential commit.
+        return bool(_re.search(
+            r"\b(otp|one\s*time|verification\s+code|password)\b",
+            folded, _re.IGNORECASE))
+    return bool(_SECRET_FORM_TARGET.search(folded))
+
+
+def _consequential_form_step(step) -> bool:
+    """Form steps whose effect leaves the field (crazy58):
+    a quantity change moves a cart total, an upload sends a
+    file, a submit sends the form.  Gated like other
+    consequential steps, whatever label the control wears."""
+    expect = getattr(step, "expect", "")
+    if not isinstance(expect, str):
+        return False
+    if expect.startswith((
+            "form:quantity=", "form:upload=", "form:submitted")):
+        return True
+    # Clearing a field destroys its value and an amount/
+    # price field moves money (crazy114): both gate like a
+    # quantity change, whatever the control is labelled.
+    if expect.startswith("form:field:"):
+        field, _, value = expect[len("form:field:"):].partition("=")
+        return value == "" or field.strip().lower() in (
+            "amount", "price", "total", "payment", "salary",
+            "budget", "cost", "fee", "fees")
+    return False
+
+
+# Shopping/cart commit clicks (crazy70): success is the exact
+# committed state read back, never a layout change -- a promo
+# popup, login wall or upsell appearing after Add to Cart /
+# Place Order proved nothing, yet passed.  Each kind names
+# the read-back that proves it; failure wording that newly
+# appears (out of stock, price changed, coupon rejected,
+# payment failed) is failure however the surface moved.
+_SHOPPING_SUCCESS = (
+    ("cart_add", _re.compile(
+        r"added to (?:your )?(?:cart|bag|basket)|"
+        r"in your (?:cart|bag|basket)|"
+        r"(?:cart|bag) subtotal|view (?:cart|bag)|go to cart")),
+    ("wishlist", _re.compile(
+        r"(?:added|saved) to (?:your )?wishlist|"
+        r"in your wishlist")),
+    ("save_later", _re.compile(r"saved for later")),
+    ("remove_cart", _re.compile(
+        r"removed from (?:your )?(?:cart|bag|basket)|"
+        r"item removed|(?:your )?cart is empty")),
+    ("coupon", _re.compile(
+        r"(?:coupon|promo|code|discount)(?:\s+\S+)? applied|"
+        r"you saved")),
+    ("remove_coupon", _re.compile(
+        r"(?:coupon|promo|code) removed")),
+    ("cancel_order", _re.compile(
+        r"order (?:is |has been )?cancelled|"
+        r"cancellation confirmed|refund (?:of|₹|rs)")),
+    ("return_item", _re.compile(
+        r"return (?:is )?(?:scheduled|confirmed|started|"
+        r"initiated)|pickup (?:scheduled|tomorrow)")),
+    ("track_order", _re.compile(
+        r"out for delivery|delivered|shipped|in transit|"
+        r"arriving|order status")),
+    ("gift_wrap", _re.compile(r"gift wrap added")),
+    ("emi", _re.compile(
+        r"emi (?:is )?selected|emi[^.]*per month|"
+        r"₹[\d,]+/month")),
+    ("one_time", _re.compile(
+        r"one[- ]time purchase (?:is )?selected")),
+    ("delivery_option", _re.compile(
+        r"(?:express|scheduled) delivery (?:is )?selected|"
+        r"delivery slot (?:is )?selected")),
+    ("quantity", _re.compile(
+        r"(?:quantity|qty)\s*[:x]?\s*\d+|"
+        r"(?:cart total|subtotal|total)\s*[:\-]?\s*"
+        r"(?:₹|rs\.?|\$|€|£)\s*[\d,]+")),
+    ("checkout_nav", _re.compile(
+        r"checkout|delivery address|payment method|"
+        r"review your order|order summary")),
+    ("order_commit", _re.compile(
+        r"order (?:is )?(?:confirmed|placed)|order id|"
+        r"thank you[^.]*order|payment (?:successful|confirmed)|"
+        r"purchase (?:complete|confirmed)")),
+    ("payment_method", _re.compile(
+        r"cash on delivery (?:is )?selected|"
+        r"payment method[^.]*cash on delivery|"
+        r"cod (?:is )?selected")),
+    ("address", _re.compile(
+        r"delivering to|delivery address (?:is )?selected|"
+        r"address (?:is )?selected")),
+    ("subscribe", _re.compile(
+        r"subscribed|subscription (?:is )?active|"
+        r"auto[-\s]?(?:deliver|renew) (?:is )?on")),
+    # Round3 (crazy137) committed read-backs.
+    ("exchange", _re.compile(
+        r"exchange (?:is )?(?:confirmed|scheduled|started|"
+        r"initiated)")),
+    ("refund", _re.compile(
+        r"refund (?:is )?(?:requested|initiated|processed|"
+        r"confirmed)|refund of")),
+    ("pickup", _re.compile(
+        r"pickup (?:is )?(?:scheduled|confirmed)")),
+    ("tip", _re.compile(r"tip added|added tip")),
+    ("donation", _re.compile(r"donation added")),
+    ("gift_card", _re.compile(
+        r"gift card (?:is )?applied|gift card balance")),
+    ("points", _re.compile(
+        r"points (?:are |is )?applied|loyalty points applied")),
+    ("subscription_pause", _re.compile(
+        r"subscription (?:is )?paused")),
+    ("subscription_cancel", _re.compile(
+        r"subscription (?:is )?cancelled|"
+        r"no further deliveries")),
+    ("protection_remove", _re.compile(
+        r"(?:protection plan|warranty) removed")),
+    ("date_change", _re.compile(
+        r"delivery date (?:is )?changed")),
+    ("modify_order", _re.compile(
+        r"order (?:is )?modified|order updated")),
+)
+_SHOPPING_KIND = (
+    ("order_commit", _re.compile(
+        r"\b(?:place|confirm|complete)\s+(?:your\s+)?order\b|"
+        r"\bpay(?:\s+now|\s+with)?\b|\bcomplete\s+"
+        r"(?:purchase|payment)\b")),
+    ("checkout_nav", _re.compile(
+        r"\bbuy\s+now\b|\b(?:proceed|continue)\s+to\s+checkout\b|"
+        r"^checkout\b")),
+    ("cart_add", _re.compile(
+        r"\b(?:add|move)\s+to\s+(?:cart|bag|basket)\b|"
+        r"\bcart\s+(?:me|mein|madhe)\s+(?:dalo|daalo|tak\w*)\b")),
+    ("wishlist", _re.compile(
+        r"\b(?:add|move)\s+to\s+wishlist\b")),
+    ("save_later", _re.compile(r"\bsave\s+for\s+later\b")),
+    ("remove_cart", _re.compile(
+        r"\b(?:remove|delete)\b[^.]*\b(?:cart|bag|basket)\b")),
+    ("coupon", _re.compile(
+        r"\b(?:apply|use|redeem)\s+(?:coupon|promo|code)\b")),
+    ("quantity", _re.compile(
+        r"\b(?:increase|decrease|change|set)\s+quantity\b|"
+        r"\bquantity\s*(?:\+|-)")),
+    ("payment_method", _re.compile(
+        r"\bcash\s+on\s+delivery\b|\bselect\s+cod\b")),
+    ("address", _re.compile(
+        r"\b(?:use|deliver\s+to|select|change)\s+"
+        r"(?:this\s+|the\s+|my\s+)?(?:delivery\s+)?address\b")),
+    ("subscribe", _re.compile(
+        r"\bsubscribe\b|\bauto[-\s]?(?:deliver|renew)\b|"
+        r"\bstart\s+(?:free\s+)?trial\b")),
+    # Round2 (crazy115): cancel/return/track/reorder and
+    # checkout-option clicks claim only their committed
+    # read-back; "could not cancel" / "return window
+    # closed" passed on any layout change before.
+    ("cancel_order", _re.compile(
+        r"\bcancel\b[^.]*\border\b|\byes cancel\b")),
+    ("return_item", _re.compile(
+        r"\b(?:return item|confirm return|start return|"
+        r"return this)\b")),
+    ("track_order", _re.compile(r"\btrack\b[^.]*\border\b")),
+    ("cart_add", _re.compile(r"\b(?:reorder|buy again)\b")),
+    ("remove_coupon", _re.compile(
+        r"\b(?:remove|delete)\b[^.]*\b(?:coupon|promo|code)\b")),
+    ("gift_wrap", _re.compile(r"\bgift wrap\b")),
+    ("emi", _re.compile(r"\bemi\b")),
+    ("one_time", _re.compile(r"\bone[- ]time purchase\b")),
+    ("delivery_option", _re.compile(
+        r"\b(?:express delivery|delivery slot|"
+        r"schedule delivery)\b")),
+    # Round3 (crazy137): exchange/refund/pickup/tip/
+    # donation/gift-card/points/subscription-pause-cancel/
+    # protection-removal/date-change/modify clicks claim
+    # only their committed read-back.
+    ("exchange", _re.compile(
+        r"\bexchange\b[^.]*\b(?:item|this|confirm|start)\b|"
+        r"\bconfirm exchange\b")),
+    ("refund", _re.compile(
+        r"\b(?:request|confirm|start)\b[^.]*\brefund\b|"
+        r"\brefund\b[^.]*\brequest\b")),
+    ("pickup", _re.compile(
+        r"\b(?:schedule|book|confirm)\b[^.]*\bpickup\b")),
+    ("tip", _re.compile(r"\b(?:add|leave|give)\s+tip\b")),
+    ("donation", _re.compile(
+        r"\b(?:add|give|make)\b[^.]*\bdonation\b")),
+    ("gift_card", _re.compile(
+        r"\b(?:apply|use|redeem)\b[^.]*\bgift card\b")),
+    ("points", _re.compile(
+        r"\b(?:use|apply|redeem)\b[^.]*\bpoints\b")),
+    ("subscription_pause", _re.compile(
+        r"\bpause\b[^.]*\bsubscription\b")),
+    ("subscription_cancel", _re.compile(
+        r"\bcancel\b[^.]*\bsubscription\b")),
+    ("protection_remove", _re.compile(
+        r"\b(?:remove|delete)\b[^.]*"
+        r"\b(?:protection plan|warranty)\b")),
+    ("date_change", _re.compile(
+        r"\b(?:change|select|modify)\b[^.]*"
+        r"\bdelivery date\b")),
+    ("modify_order", _re.compile(
+        r"\b(?:modify|change|edit)\b[^.]*\border\b")),
+)
+_SHOPPING_FAILURE = _re.compile(
+    r"out of stock|sold out|currently unavailable|"
+    r"price (?:has )?(?:changed|increased|updated)|"
+    r"(?:coupon|promo|code)[^.]{0,40}"
+    r"(?:invalid|rejected|expired|not applied)|"
+    r"payment (?:failed|declined)|"
+    r"order not (?:placed|confirmed)|not added to|"
+    r"quantity limit|limit reached|"
+    r"could not (?:add|remove|apply|complete|place|cancel|"
+    r"start)|minimum order not met|"
+    r"(?:confirmation|payment) pending|not yet cancelled|"
+    r"return window closed|order not found|"
+    r"already shipped|"
+    r"delivery (?:is )?not available|not serviceable|"
+    r"cash on delivery (?:is )?not available|"
+    # Round3 (crazy137): rejected/ineligible/insufficient/
+    # still-active/cannot-be-changed wording beside a
+    # success claim is failure, as is an incomplete-address
+    # order, a zero discount, a quantity the stock cannot
+    # meet, and interest on a "no-cost" EMI.
+    r"(?:exchange|refund|return|pickup|tip|donation|"
+    r"gift card|points|subscription)[^.]{0,40}"
+    r"(?:rejected|not eligible|not available|invalid|"
+    r"expired|insufficient|failed|could not)|"
+    r"could not (?:be )?(?:scheduled|paused|cancelled|"
+    r"added|removed|changed|modified|exchanged|refunded)|"
+    r"still active|cancellation failed|"
+    r"cannot be (?:changed|modified|removed|cancelled)|"
+    r"address incomplete|action needed|"
+    r"discount\s*(?:₹|rs\.?|\$|€|£)\s*0\b|"
+    r"only \d+ available|"
+    r"interest[^.]{0,30}extra|"
+    r"sign in to continue|login required|session expired")
+
+
+def _shopping_click_kind(step):
+    if getattr(step, "action", "") != "click":
+        return ""
+    folded = _scan_fold(getattr(step, "target", "")).lower()
+    for kind, pat in _SHOPPING_KIND:
+        if pat.search(folded):
+            return kind
+    return ""
+
+
+def _obs_haystack(obs) -> str:
+    parts = [getattr(obs, "title", "") or "",
+             getattr(obs, "text", "") or ""]
+    for e in getattr(obs, "elements", ()) or ():
+        parts += [getattr(e, "label", "") or "",
+                  getattr(e, "text", "") or "",
+                  getattr(e, "value", "") or ""]
+    return " ".join(parts).lower()
 
 
 _EXPLICIT_FAILURE = _re.compile(
@@ -513,6 +1233,39 @@ class StepResult:
                             and abs(value) <= 10 ** 15 \
                             and math.isfinite(float(value)):
                         clean[_redact_cap(key, 64)] = value
+                    elif isinstance(value, (list, tuple)) \
+                            and len(value) <= 8 and all(
+                            isinstance(v, (int, float))
+                            and not isinstance(v, bool)
+                            and abs(v) <= 10 ** 15
+                            and math.isfinite(float(v))
+                            for v in value):
+                        # Candidate bounds ride through
+                        # serialisation: duplicate labels are
+                        # indistinguishable without geometry.
+                        clean[_redact_cap(key, 64)] = list(value)
+                    elif isinstance(value, dict) \
+                            and len(value) <= 16 and all(
+                            isinstance(k, str)
+                            and len(k) <= 64
+                            and (isinstance(v, (str, bool))
+                                 or v is None
+                                 or (isinstance(
+                                     v, (int, float))
+                                     and not isinstance(
+                                         v, bool)
+                                     and abs(v) <= 10 ** 15
+                                     and math.isfinite(
+                                         float(v))))
+                            for k, v in value.items()):
+                        # Element state vocabulary (crazy42)
+                        # rides through too, bounded/redacted
+                        # like every other candidate field.
+                        clean[_redact_cap(key, 64)] = {
+                            _redact_cap(k, 64):
+                            _redact_cap(v, 500)
+                            if isinstance(v, str) else v
+                            for k, v in value.items()}
                 candidates.append(clean)
         return {
             "action": _redact_cap(
@@ -595,18 +1348,85 @@ class TaskResult:
 
 
 class KillSwitch:
-    def __init__(self) -> None:
+    """Stop means stop, across restarts too. With a state
+    path, tripping persists a marker file and a fresh instance
+    (daemon restart) starts tripped: only an explicit reset
+    clears it, durably. A corrupt/unreadable marker fails
+    closed as tripped; a symlinked marker is never followed.
+    Without a state path it is the plain in-memory switch."""
+
+    def __init__(self, state_path=None) -> None:
         self._event = threading.Event()
+        self.last_persist_error = ""
+        self._state_path = None
+        if state_path is not None:
+            from pathlib import Path
+            try:
+                self._state_path = Path(state_path)
+            except (TypeError, ValueError):
+                self._state_path = None
+                self._event.set()  # unknown state: fail closed
+        if self._state_path is not None and \
+                self._marker_present():
+            self._event.set()
 
-    def trip(self) -> None:
+    def _marker_present(self) -> bool:
+        try:
+            return self._state_path.is_symlink() or \
+                self._state_path.exists()
+        except OSError:
+            return True  # unreadable is not clear
+
+    def trip(self) -> bool:
+        """Trip now; True only when also durable. The in-memory
+        trip lands first and stands even if persistence fails,
+        but the failure is reported, never masked."""
         self._event.set()
+        if self._state_path is None:
+            return True
+        try:
+            if self._state_path.is_symlink():
+                raise OSError("kill state path is a symlink")
+            self._state_path.parent.mkdir(
+                parents=True, exist_ok=True)
+            from friday.atomic_io import write_text_atomic
+            write_text_atomic(self._state_path, "tripped\n")
+        except Exception as exc:  # noqa: BLE001
+            self.last_persist_error = _exc_note(exc)
+            log.warning("kill switch persist failed (%s); "
+                        "tripped in memory only",
+                        type(exc).__name__)
+            return False
+        self.last_persist_error = ""
+        return True
 
-    def reset(self) -> None:
+    def reset(self) -> bool:
+        """Explicit un-kill. The durable marker goes first: if
+        it cannot be removed the switch stays tripped and the
+        failure is reported, so a restart cannot resurrect a
+        kill the user was told was cleared (or vice versa)."""
+        if self._state_path is not None:
+            try:
+                if self._state_path.is_symlink():
+                    raise OSError("kill state path is a symlink")
+                self._state_path.unlink(missing_ok=True)
+            except Exception as exc:  # noqa: BLE001
+                self.last_persist_error = _exc_note(exc)
+                log.warning("kill switch reset persist failed "
+                            "(%s); still tripped",
+                            type(exc).__name__)
+                return False
         self._event.clear()
+        self.last_persist_error = ""
+        return True
 
     @property
     def tripped(self) -> bool:
-        return self._event.is_set()
+        if self._event.is_set():
+            return True
+        # Another instance/process tripped the shared marker.
+        return self._state_path is not None and \
+            self._marker_present()
 
 
 class HumanOperator:
@@ -656,6 +1476,12 @@ class HumanOperator:
         # the dominant per-step cost vs capture-speed agents).
         self._obs_cache = None
         self.observe_count = 0
+        # Previewed bulk-rename plan from this operator's last
+        # preview step; confirm dispatches exactly that plan
+        # (the surface stash covers preview/confirm split
+        # across runs). Never a plan a step spec asserted.
+        self._bulk_rename_plan = None
+        self._empty_cleanup_plan = None
         # Virtual cursor + task progress (friday.overlay).  Optional
         # and failure-isolated: UI trouble never breaks execution.
         self.progress = progress
@@ -952,7 +1778,8 @@ class HumanOperator:
                             "/", 1)[-1].lower()
                     _geo = getattr(obs, "geometry", None) or {}
                     _title = (getattr(obs, "title", "") or "")
-                    if _name and _name in _title.lower() and \
+                    if _name and filename_in_text(
+                            _name, _title) and \
                             _geo.get("window_minimized") \
                             is not True and _geo.get(
                                 "page_visible") is not False:
@@ -1167,7 +1994,7 @@ class HumanOperator:
                     continue
                 title = str(getattr(obj, "last_target_title", "")
                             or "").lower()
-                if name and name in title:
+                if name and filename_in_text(name, title):
                     rect = self._normalise_rect(
                         getattr(obj, "last_target_rect", None))
                     if rect is not None:
@@ -1227,7 +2054,7 @@ class HumanOperator:
                 + _exc_note(exc))
             return None
         title = str(getattr(obs, "title", "") or "")
-        if needle.lower() not in title.lower():
+        if not filename_in_text(needle, title):
             return None
         geo = getattr(obs, "geometry", None) or {}
         if geo.get("page_visible") is False or \
@@ -1509,9 +2336,16 @@ class HumanOperator:
         self._ctx.toggle = toggle
         if getattr(self, "progress", None) is not None:
             try:
-                self._ctx.task_id = self.progress.create_task(
+                _created = self.progress.create_task(
                     goal, task_id=task_id, lane=lane, agent=agent,
                     kind="operator")
+                # A card the caller already created (pause/
+                # cancel may already be requested on it) keeps
+                # its identity even when create_task declines
+                # to re-create it under a differing goal text:
+                # orphaning the id would orphan the controls
+                # and the first step would run through a pause.
+                self._ctx.task_id = _created or task_id
                 # Visible immediately, before gate/lock/planning:
                 # a queued card with no detail reads as nothing
                 # happening on the first poll.
@@ -2237,7 +3071,10 @@ class HumanOperator:
         human-lane record.  Returns the recovery dict or None.
         Only on failure -- scanning every step would tax UIA."""
         if step.action in ("media", "volume", "brightness",
-                           "wait", "read", "screenshot"):
+                           "wait", "read", "screenshot",
+                           "settings_toggle") or \
+                step.action in FILE_MUTATE_OPS or \
+                step.action in FILE_OPS:
             # OS-level transport / passive steps are not blocked
             # by a desktop modal a scan could clear; scanning
             # (plus screenshot OCR) after a media failure only
@@ -2369,7 +3206,10 @@ class HumanOperator:
         _frozen_kind = (
             "canvas" if step.action in ("paint_draw", "video_edit")
             else "file" if step.action in (
-                "write_file", "close_reopen_file", "close_file_tab")
+                "write_file", "close_reopen_file",
+                "close_file_tab") or step.action in FILE_MUTATE_OPS
+            or step.action in FILE_OPS
+            else "system" if step.action == "settings_toggle"
             else "media" if step.action in (
                 "media", "volume", "brightness")
             else "ui")
@@ -2381,9 +3221,19 @@ class HumanOperator:
                           or "",
                           kind=_frozen_kind),
             scope_from_goal(goal))
+        _settings_consequential = False
+        if step.action == "settings_toggle":
+            from friday.human.os_actions import (
+                SETTINGS_TOGGLES, canonical_toggle)
+            _canon = canonical_toggle(step.target)
+            _settings_consequential = bool(
+                _canon and SETTINGS_TOGGLES[_canon].consequential)
         if step.action != "video_edit" and (
                 getattr(_frozen, 'allowed', False) is not True
-                or _payment_search(_step_text) or (
+                or _payment_search(_step_text)
+                or _settings_consequential
+                or _secret_form_target(step)
+                or _consequential_form_step(step) or (
                     step.action != "paint_draw"
                     and _consequential_search(_step_text))):
             _gate_toggle = ("shopping_payments"
@@ -2402,7 +3252,8 @@ class HumanOperator:
                 pay = type(pay)(True, False, getattr(pay, 'notify', False) is True,
                                 "exact approval granted in inbox",
                                 _gate_toggle)
-            if getattr(_frozen, 'allowed', False) is not True and not _exact \
+            if (getattr(_frozen, 'allowed', False) is not True
+                    or _secret_form_target(step)) and not _exact \
                     and not getattr(pay, "rule_id", ""):
                 # Frozen ASK (commit/danger label, secret or
                 # personal field, bundled defaults, add-on,
@@ -2456,8 +3307,16 @@ class HumanOperator:
         # timeout instead of surfacing the honest error.
         _attempts = 1 if step.action in (
             "media", "volume", "brightness", "write_file",
-            "close_reopen_file", "close_file_tab") \
+            "close_reopen_file", "close_file_tab",
+            "settings_toggle") or step.action in FILE_MUTATE_OPS \
+            or step.action in FILE_OPS \
             else self.max_attempts
+        # Only a hash the step arrived with (learned routine
+        # replay) fences attempts. A hash learned mid-step --
+        # from a black screen, a loading page or the wrong
+        # window on attempt 1 -- must not fence the retry that
+        # finally sees the real page.
+        _fence_hash = step.layout_hash
         for attempt in range(1, _attempts + 1):
             if attempt > 1:
                 self._emit("step_started",
@@ -2533,25 +3392,45 @@ class HumanOperator:
             # steps must be free to not appear.
             if step.action in ("click", "type") and \
                     not _flag(step, "optional") and \
-                    step.layout_hash and \
+                    _fence_hash and \
                     before.source not in ("evidence-action",
                                           "observe-unavailable") and \
-                    step.layout_hash != before.layout_hash:
+                    _fence_hash != before.layout_hash:
                 # Layout changed since routine was learned: do not
                 # blindly replay; fail so re-plan/invalidation runs.
                 last_evidence = (
                     "layout changed since routine was learned "
-                    f"({step.layout_hash} != {before.layout_hash}); "
+                    f"({_fence_hash} != {before.layout_hash}); "
                     "re-plan required")
                 if attempt == _attempts:
                     break
                 self._sleep(self.pace)
                 continue
-            if not step.layout_hash and step.action in (
-                    "click", "type") and \
+            if step.action in ("click", "type") and \
                     before.source not in ("evidence-action",
-                                          "observe-unavailable"):
+                                          "observe-unavailable") \
+                    and before.elements:
+                # Learn/refresh from a real inventory only: a
+                # black/loading frame proves no layout, and
+                # storing its hash would poison routine replay.
                 step.layout_hash = before.layout_hash
+            # Form pre-act gate (crazy102): the crazy58 judges
+            # govern before acting -- match_option (ambiguous/
+            # no-match/disabled option never clicked),
+            # upload_accepted (rejected type never uploaded),
+            # submit_readiness (not-ready form never submitted).
+            # Judged on the before-observation; a block acts on
+            # nothing and asks, it does not retry blind.
+            if isinstance(getattr(step, "expect", ""), str) \
+                    and step.expect.startswith("form:"):
+                from friday.human.forms import form_step_gate
+                _allow, _why, _status = form_step_gate(
+                    step, before)
+                if not _allow:
+                    return StepResult(
+                        step, False, _why, attempt,
+                        effect="none", escalation="ask",
+                        status=_status or "failed"), ""
             if step.action in ("click", "key") and \
                     _submit_search(_step_text):
                 submit_key = self.submit_guard.key_for(
@@ -2589,8 +3468,31 @@ class HumanOperator:
                     # auto-click a guess.
                     cands = tuple(before.candidates(step.target)) \
                         if hasattr(before, "candidates") else ()
+                    # Honest resume wording (browser29): the
+                    # candidates may be identical duplicates
+                    # and their refs are snapshot-scoped stale
+                    # by design, so a chat reply like "second
+                    # one" cannot resume this safely -- there
+                    # is no stored step/identity to re-verify
+                    # against a changed screen.  Say so instead
+                    # of implying the question is answerable.
+                    _labels = "; ".join(
+                        f"{i + 1}. {c.get('label', '')}"
+                        for i, c in enumerate(cands[:5])
+                        if isinstance(c, dict))
                     return StepResult(
-                        step, False, exc_note(exc), attempt,
+                        step, False,
+                        exc_note(exc)
+                        + "; stopped instead of guessing"
+                        + (f" (matches: {_labels})"
+                           if _labels else "")
+                        + ". Replying with a number cannot "
+                        "resume this task safely (the matches "
+                        "may look identical and the screen may "
+                        "have changed); give the task again "
+                        "with a distinguishing detail (which "
+                        "row/section/app), or click it yourself",
+                        attempt,
                         effect="none", escalation="ask",
                         status="needs_choice",
                         candidates=cands), ""
@@ -2810,7 +3712,10 @@ class HumanOperator:
                                      "observe-unavailable") \
                 and step.action not in (
                     "wait", "media", "volume", "brightness",
-                    "write_file", "close_reopen_file") \
+                    "write_file", "close_reopen_file",
+                    "settings_toggle") \
+                and step.action not in FILE_MUTATE_OPS \
+                and step.action not in FILE_OPS \
                 else None
             if submit_key:
                 if ok:
@@ -2963,15 +3868,22 @@ class HumanOperator:
                         for v in bounds)
                     or bounds[2] <= 0 or bounds[3] <= 0):
                 return None
-            if attrs.get("source") == "vision":
+            if reading_source(attrs) == "vision":
                 label = getattr(element, "label", "")
                 if not isinstance(label, str) or not label:
                     return None
                 # Vision must ground the requested label, not
-                # a different control it preferred.
+                # a different control it preferred -- and not
+                # a scope-widened neighbour ("Delete all" for
+                # "Delete", crazy88, same judgement as find).
                 want = " ".join(step.target.lower().split())
                 got = " ".join(label.lower().split())
                 if want and want not in got and got not in want:
+                    return None
+                if scope_widened(step.target, label) or \
+                        scope_widened(
+                            step.target,
+                            getattr(element, "text", "") or ""):
                     return None
             else:
                 obs.assert_fresh(element)
@@ -3088,7 +4000,16 @@ class HumanOperator:
                     self.last_cursor_error = (
                         "type_text signature unknown, using "
                         f"segmented keys: {sig_error}")
-                if "allow_submit_keys" in params:
+                # A chat/message composer sends on plain
+                # Enter: a confirmed multi-line draft there is
+                # Shift+Enter per line, segmented here whatever
+                # the surface supports, never a mid-draft send
+                # (crazy63). Editors keep plain Enter.
+                _chat = bool(_re.search(
+                    r"(?i)\b(chat|message|composer|whatsapp|"
+                    r"instagram|telegram|discord|slack)\b",
+                    str(step.target or "")))
+                if "allow_submit_keys" in params and not _chat:
                     self.surface.type_text(
                         element, step.text, allow_submit_keys=True)
                 else:
@@ -3096,7 +4017,9 @@ class HumanOperator:
                     for chunk in _re2.split(r"(\r\n|\n|\r|\t)",
                                             step.text):
                         if chunk in ("\n", "\r", "\r\n"):
-                            self.surface.press_key("Enter")
+                            self.surface.press_key(
+                                "shift+enter" if _chat
+                                else "Enter")
                         elif chunk == "\t":
                             self.surface.press_key("Tab")
                         elif chunk:
@@ -3183,6 +4106,82 @@ class HumanOperator:
             return handler(step.target, step.text)
         elif action in ("media", "volume", "brightness"):
             return self._act_os_action(step, obs)
+        elif action == "settings_toggle":
+            self._cursor_status(
+                "click", f"Setting {step.target} {step.text}",
+                obs)
+            handler = getattr(self.surface,
+                              "settings_toggle", None)
+            if handler is None:
+                exc = RuntimeError(
+                    "attached surface cannot set settings "
+                    "toggles; settings_toggle needs the "
+                    "desktop surface")
+                exc.retryable = False
+                raise exc
+            return handler(step.target, step.text)
+        elif action in FILE_MUTATE_OPS:
+            self._cursor_status(
+                "click", f"{FILE_MUTATE_OPS[action]} "
+                f"{step.target}", obs)
+            handler = getattr(self.surface, "file_mutate", None)
+            if handler is None:
+                exc = RuntimeError(
+                    "attached surface cannot mutate files; "
+                    "file steps need the desktop surface")
+                exc.retryable = False
+                raise exc
+            # Reaching dispatch for delete_file means the
+            # frozen commit gate + profile gate already
+            # cleared (exact approval, standing rule, or the
+            # consequential confirm lane's preapproval): that
+            # clearance is the confirmation mutate_file
+            # demands. No other path dispatches a delete.
+            return handler(FILE_MUTATE_OPS[action], step.target,
+                           step.text, True)
+        elif action in FILE_OPS:
+            self._cursor_status(
+                "click", f"{action} {step.target}", obs)
+            handler = getattr(self.surface,
+                              "file_operation", None)
+            if handler is None:
+                exc = RuntimeError(
+                    "attached surface cannot run file "
+                    "operations; file steps need the desktop "
+                    "surface")
+                exc.retryable = False
+                raise exc
+            kwargs, error = validate_file_op_spec(
+                action, step.target, step.text)
+            if kwargs is None:
+                exc = RuntimeError(error)
+                exc.retryable = False
+                raise exc
+            if action == "confirm_bulk_rename":
+                # Reaching dispatch means the frozen commit
+                # gate + profile gate already cleared (exact
+                # approval or standing rule): that clearance
+                # is the confirmation apply demands, bound to
+                # the previewed plan from this run when held,
+                # else the surface's preview stash.
+                kwargs["plan"] = self._bulk_rename_plan
+            elif action == "confirm_empty_cleanup":
+                kwargs["plan"] = self._empty_cleanup_plan
+            result = handler(FILE_OPS[action], **kwargs)
+            if action == "preview_bulk_rename":
+                plan = result.get("plan") \
+                    if isinstance(result, dict) else None
+                self._bulk_rename_plan = plan
+            elif action == "confirm_bulk_rename":
+                self._bulk_rename_plan = None
+            elif action == "preview_empty_folders":
+                plan = result.get("plan") \
+                    if isinstance(result, dict) else None
+                self._empty_cleanup_plan = plan
+            elif action == "confirm_empty_cleanup":
+                self._empty_cleanup_plan = None
+            return _file_op_evidence(action, step.target,
+                                     result)
         elif action == "scroll":
             direction = str(step.target or "down").strip().lower()
             if direction not in ("down", "up", "left", "right",
@@ -3292,11 +4291,6 @@ class HumanOperator:
         self._cursor_status(action, step_label(action, target),
                             obs)
         if action == "brightness":
-            level = self._level_fraction(target)
-            if level is None:
-                raise RuntimeError(
-                    f"brightness target {step.target!r} is not "
-                    "a level")
             method = getattr(self.surface, "set_brightness", None)
             if method is None:
                 exc = RuntimeError(
@@ -3304,6 +4298,15 @@ class HumanOperator:
                     "brightness control unavailable here")
                 exc.retryable = False
                 raise exc
+            if target in ("up", "down"):
+                # Relative step: surface reads current level,
+                # steps it, and returns read-back evidence.
+                return method(target)
+            level = self._level_fraction(target)
+            if level is None:
+                raise RuntimeError(
+                    f"brightness target {step.target!r} is not "
+                    "a level")
             return method(f"{level:.2f}")
         # volume: normalise to (verb, percent-text, level)
         if target == "set":
@@ -3358,8 +4361,11 @@ class HumanOperator:
                     "wait", "screenshot") or (
                     step.action == "media"
                     and "playback" in text) or (
-                    step.action in ("volume", "brightness")
-                    and text):
+                    step.action in ("volume", "brightness",
+                                    "settings_toggle")
+                    and text) or (
+                    step.action in FILE_MUTATE_OPS and text) or (
+                    step.action in FILE_OPS and text):
                 # Read-back in hand: verifying with another
                 # snapshot adds seconds and a failure mode
                 # without adding evidence.
@@ -3426,7 +4432,8 @@ class HumanOperator:
         d = diff(before, after)
         if d.title_changed is True or d.url_changed is True \
                 or d.value_changed is True or d.moved \
-                or d.resized or d.enabled_changed:
+                or d.resized or d.enabled_changed \
+                or d.state_changed:
             return True
         return bool((d.appeared or d.disappeared)
                     and d.truncated is False)
@@ -3436,6 +4443,58 @@ class HumanOperator:
         # Corrupt flags are unknown inventory, never complete.
         return getattr(obs, "truncated", False) is False \
             and getattr(obs, "text_truncated", False) is False
+
+    @staticmethod
+    def _exact_present(obs: Observation, text: str) -> bool:
+        """Exact (case/whitespace/joiner-sensitive) presence.
+
+        Observation.contains normalises case, whitespace, NFKC
+        and format characters, so it cannot prove typed text
+        landed exactly: autocorrect, a dropped emoji, a
+        half-composed IME syllable and a collapsed double
+        space all "contain" the goal. Only a literal substring
+        of the read-back (CRLF spelling allowed) proves it."""
+        if not text:
+            return False
+        variants = {text, text.replace("\n", "\r\n")}
+        hays = [obs.text or "", obs.title or ""]
+        for e in obs.elements:
+            hays += [getattr(e, "value", "") or "",
+                     getattr(e, "text", "") or "",
+                     getattr(e, "name", "") or ""]
+        return any(v in hay for v in variants for hay in hays)
+
+    @staticmethod
+    def _masked_exact(step: RoutineStep,
+                      after: Observation) -> bool:
+        """Password field read-back: mask glyphs only, and the
+        mask length must equal the typed length exactly."""
+        if "password" not in str(step.target or "").lower():
+            return False
+        for e in after.elements:
+            value = getattr(e, "value", "") or ""
+            label = (getattr(e, "label", "") or "").lower()
+            if value and "password" in label and all(
+                    ch in "•●*·" for ch in value):
+                return len(value) == len(step.text or "")
+        return False
+
+    @staticmethod
+    def _dirty_marker(obs: Observation) -> bool:
+        """Unsaved-changes marker read back from title/tab
+        labels: leading asterisk/dot (Notepad/VS Code style)
+        or an explicit modified/unsaved tag. Body text is not
+        judged: a document may discuss unsaved changes."""
+        labels = [obs.title or ""] + [
+            getattr(e, "label", "") or "" for e in obs.elements]
+        for label in labels:
+            if _re.match(r"\s*[*●•]\s*\S", label):
+                return True
+            if _re.search(r"\(\s*(modified|unsaved)\s*\)"
+                          r"|\bunsaved changes\b",
+                          label, flags=_re.IGNORECASE):
+                return True
+        return False
 
     @staticmethod
     def _strip_attempt_diagnostics(text: str) -> str:
@@ -3461,6 +4520,540 @@ class HumanOperator:
             r"|\b(unverified|not sent|not done|"
             r"did not (?:send|complete|finish))\b)",
             main))
+
+    @staticmethod
+    def _media_state_claim_ok(target, step, low) -> bool:
+        """Settled-state judgement for speed/loop/shuffle/
+        download/chapter read-backs (crazy57)."""
+        if target in ("set_speed", "speed_up", "speed_down"):
+            figures = []
+            for m in _re.finditer(
+                    r"(\d+(?:\.\d+)?)\s*(x\b|%)", low):
+                value = float(m.group(1))
+                figures.append(
+                    value / 100.0 if m.group(2) == "%"
+                    else value)
+            figures = [f for f in figures
+                       if 0.25 <= f <= 4.0]
+            if target == "set_speed":
+                try:
+                    want = float(str(step.text or "").strip())
+                except (TypeError, ValueError):
+                    return False
+                return bool(figures) and \
+                    abs(figures[-1] - want) < 0.01
+            if len(figures) < 2:
+                return False
+            return figures[-1] > figures[0] + 0.01 \
+                if target == "speed_up" else \
+                figures[-1] < figures[0] - 0.01
+        if target.startswith(("loop_", "shuffle_")):
+            modes = []
+            for m in _re.finditer(
+                    r"enable\s+(?:repeat|loop)\s+one|"
+                    r"enable\s+(?:repeat|loop)\b|"
+                    r"disable\s+(?:repeat|loop)\b|"
+                    r"(?:repeat|loop)\s+(one|all|off|1)\b|"
+                    r"enable\s+shuffle\b|disable\s+shuffle\b|"
+                    r"shuffle\s+(on|off)\b", low):
+                phrase = m.group(0)
+                if phrase.startswith("enable") and \
+                        "shuffle" in phrase:
+                    modes.append(("shuffle", "off"))
+                elif phrase.startswith("disable") and \
+                        "shuffle" in phrase:
+                    modes.append(("shuffle", "on"))
+                elif phrase.startswith("enable") and \
+                        phrase.endswith("one"):
+                    modes.append(("loop", "all"))
+                elif phrase.startswith("enable"):
+                    modes.append(("loop", "off"))
+                elif phrase.startswith("disable"):
+                    modes.append(("loop", "one"))
+                elif "shuffle" in phrase:
+                    modes.append(("shuffle", m.group(2)))
+                else:
+                    modes.append(("loop", {
+                        "1": "one"}.get(m.group(1),
+                                        m.group(1))))
+            kind, want = target.split("_", 1)
+            kind = "loop" if kind == "loop" else "shuffle"
+            relevant = [mode for k, mode in modes
+                        if k == kind]
+            return bool(relevant) and relevant[-1] == want
+        if target == "download":
+            states = []
+            for m in _re.finditer(
+                    r"not downloaded|download failed|"
+                    r"download removed|removed download|"
+                    r"downloading|downloaded|"
+                    r"available offline|remove download",
+                    low):
+                states.append(m.group(0) in (
+                    "downloaded", "available offline",
+                    "remove download"))
+            return bool(states) and states[-1]
+        if target in _MEDIA4_TARGETS:
+            return HumanOperator._media4_claim_ok(
+                target, step, low)
+        # Chapter step: identity must change the asked way.
+        if "chapter" not in low or "unchanged" in low:
+            return False
+        nums = [int(n) for n in _re.findall(
+            r"chapter\s+(\d+)", low)]
+        if len(nums) >= 2:
+            return nums[-1] > nums[0] \
+                if target == "chapter_next" else \
+                nums[-1] < nums[0]
+        m = _re.search(r"chapter\s+(?:next|previous):\s*"
+                       r"(.+?)\s*\(was\s+(.+?)\)", low)
+        return bool(m) and \
+            m.group(1).strip() != m.group(2).strip()
+
+    @staticmethod
+    def _media4_claim_ok(target, step, low) -> bool:
+        """Settled-state judgement for media round 4
+        read-backs (crazy82).  The last state mention is
+        the settled one; action labels invert ("enable
+        autoplay" / "unlike" / "remove from library" are
+        offered in the opposite/current state); a bare
+        label, a picker listing, a countdown or a
+        neighbour identity names no end state."""
+        def norm(value):
+            return " ".join(_re.findall(
+                r"[a-z0-9]+", str(value or "").lower()))
+
+        def segment(pattern, strip_paren=True):
+            """Last identity captured by pattern, normalised,
+            trailing read-back parenthetical stripped (a
+            subtitle qualifier parenthetical is identity,
+            so that lane opts out)."""
+            found = None
+            for m in _re.finditer(pattern, low):
+                found = m.group(1)
+            if found is None:
+                return None
+            found = _re.split(r";|\|", found)[0]
+            if strip_paren:
+                found = _re.sub(
+                    r"\s*\([^()]*\)\s*$", "", found)
+            return norm(found)
+
+        want_text = norm(getattr(step, "text", "") or "")
+
+        def identity(pattern, exact=True, strip_paren=True):
+            got = segment(pattern, strip_paren)
+            if got is None or not got:
+                return False
+            if not want_text:
+                return True
+            return got == want_text if exact else \
+                got.startswith(want_text + " ")
+
+        # Settled removal/cancel tails (crazy130): a
+        # removal, cancellation or not-added tail after
+        # the claim is the settled state, whatever the
+        # earlier segment said.
+        def _veto_after(claim_at, phrases):
+            return claim_at >= 0 and any(
+                low.rfind(p) > claim_at for p in phrases)
+
+        if target == "queue_add" and (
+                "queue full" in low or "not added" in low):
+            return False
+        if target == "cast_to" and _veto_after(
+                low.rfind("casting to"),
+                ("not casting", "casting stopped",
+                 "cast disconnected")):
+            return False
+        if target == "playlist_add" and _veto_after(
+                low.rfind("added to playlist"),
+                ("removed from playlist",)):
+            return False
+        if target == "watch_later_add" and \
+                low.rfind("removed from watch later") > \
+                max(low.rfind("added to watch later"),
+                    low.rfind("saved to watch later")):
+            return False
+        if target == "premiere_notify" and _veto_after(
+                max(low.rfind("reminder set"),
+                    low.rfind("notifications on")),
+                ("reminder cancelled", "reminder canceled",
+                 "notifications off")):
+            return False
+        if target == "live_edge" and _veto_after(
+                low.rfind("live edge"),
+                ("behind live",)):
+            return False
+        if target == "episode_to" and any(
+                "trailer" in seg
+                for seg in low.split(";")[1:]):
+            return False
+        if target == "skip_ad":
+            skipped_at = low.rfind("ad skipped")
+            return skipped_at >= 0 and not any(
+                low.rfind(p) > skipped_at for p in (
+                    "ad playing", "skip ad in",
+                    "ad break"))
+        if target == "playlist_play":
+            if "playback paused" in low or \
+                    "playlist paused" in low:
+                return False
+            return identity(
+                r"playlist playing\s*:\s*([^;]+)")
+        if target == "queue_move_bottom":
+            found = None
+            for m in _re.finditer(
+                    r"queue order\s*:\s*([^;]+)", low):
+                found = m.group(1)
+            if found is None:
+                return False
+            last = norm(found.split("|")[-1])
+            return bool(last) and (
+                not want_text or last == want_text)
+        if target == "watch_later_remove":
+            return identity(
+                r"removed from watch later\s*:\s*([^;]+)")
+        if target == "unlike":
+            states = []
+            for m in _re.finditer(
+                    r"not liked|unliked|(?<!un)liked\b",
+                    low):
+                states.append(m.group(0) != "liked")
+            return bool(states) and states[-1]
+
+        # Toggle families: distinct states, never cross-proof
+        # (lyrics shown is not karaoke, PiP is not the
+        # miniplayer, crossfade is not gapless).
+        toggles = {
+            "autoplay": r"autoplay",
+            "crossfade": r"crossfade",
+            "gapless": r"gapless(?:\s+playback)?",
+            "lyrics": r"lyrics",
+            "karaoke": r"karaoke(?:\s+mode)?",
+            "subtitles": r"(?:subtitles|captions|cc)",
+            "miniplayer": r"miniplayer",
+            "pip": r"(?:picture[-\s]in[-\s]picture|pip)",
+            "fullscreen": r"full[-\s]?screen",
+        }
+        for family, phrase in toggles.items():
+            if not target.startswith(family + "_"):
+                continue
+            if target == "subtitles_language":
+                break
+            want_on = target.rsplit("_", 1)[1] in (
+                "on", "show")
+            states = []
+            for m in _re.finditer(
+                    r"(enable|disable|show|hide|open|close)"
+                    r"\s+" + phrase + r"\b|"
+                    + phrase +
+                    r"\s*(?::\s*)?(on|off|enabled|disabled|"
+                    r"shown|hidden|open|closed|visible)\b|"
+                    + phrase +
+                    r"\s*:\s*(?:next|auto[-\s]?generated)\b|"
+                    + phrase +
+                    r"\s+\d+(?:\.\d+)?\s*(?:seconds?|secs?)\b",
+                    low):
+                verb, state = m.group(1), m.group(2)
+                if verb:
+                    # The offered action names the state it
+                    # would leave: "enable X" = X is off,
+                    # "show lyrics" = lyrics are hidden.
+                    states.append(verb in (
+                        "disable", "hide", "close"))
+                elif state:
+                    states.append(state in (
+                        "on", "enabled", "shown", "open",
+                        "visible"))
+                else:
+                    # "autoplay: next episode in 5s" is
+                    # autoplay armed and firing.
+                    states.append(True)
+            if not states or states[-1] is not want_on:
+                return False
+            if target == "crossfade_on" and want_text:
+                secs = [float(s) for s in _re.findall(
+                    r"crossfade[^;]{0,24}?(\d+(?:\.\d+)?)"
+                    r"\s*(?:seconds?|secs?|s\b)", low)]
+                try:
+                    want_secs = float(want_text)
+                except ValueError:
+                    return False
+                return bool(secs) and \
+                    abs(secs[-1] - want_secs) < 0.01
+            return True
+
+        if target == "queue_add":
+            return identity(
+                r"(?:queued|added to (?:the )?queue|"
+                r"in queue)\s*:\s*([^;]+)")
+        if target in ("queue_next", "up_next"):
+            return identity(r"up next\s*:\s*([^;]+)") or \
+                identity(r"play next\s*:\s*([^;]+)")
+        if target == "queue_show":
+            if "queue empty" in low:
+                return True
+            got = segment(r"(?:^|[;:])\s*queue\s*:\s*(.+)")
+            return bool(got)
+        if target == "subtitles_language":
+            # Exact language incl. qualifier: plain "Hindi"
+            # is not "Hindi (auto-generated)", and a menu
+            # listing the language is not a selection.
+            if _re.search(
+                    r"(?:subtitles|captions)\s+off\b", low):
+                return False
+            return identity(
+                r"(?:subtitles|captions)\s*(?:on\s*)?:\s*"
+                r"([a-z][a-z \-]*"
+                r"(?:\([a-z \-]+\))?)",
+                strip_paren=False)
+        if target == "audio_output":
+            return identity(
+                r"(?:audio output|output device|"
+                r"playing on|sound output)\s*:\s*([^;]+)")
+        if target == "cast_to":
+            if _re.search(r"connecting to\b", low) and \
+                    "casting to" not in low:
+                return False
+            return identity(r"casting to\s+([^;]+)") or \
+                identity(r"cast\s*:\s*([^;]+)")
+        if target == "cast_stop":
+            states = []
+            for m in _re.finditer(
+                    r"casting stopped|not casting|"
+                    r"cast disconnected|casting to\b", low):
+                states.append(m.group(0) != "casting to")
+            return bool(states) and states[-1]
+        if target in ("like", "dislike"):
+            states = []
+            for m in _re.finditer(
+                    r"(?<![a-z])(not |never )?"
+                    r"(un|remove |undo )?"
+                    r"(dislike|like)(d)?\b|"
+                    r"button:\s*(un)?" + target + r"\b", low):
+                phrase = m.group(0)
+                if phrase.startswith("button:"):
+                    # "unlike" offered = liked; bare "like"
+                    # offered = not yet liked.
+                    states.append(bool(m.group(5)))
+                elif m.group(1) and m.group(4):
+                    # "not liked" is the settled negative,
+                    # never the past tense inside it.
+                    states.append(False)
+                elif m.group(3) != target:
+                    # The opposite past tense ("disliked"
+                    # beside a like claim) is a settled
+                    # negative; a bare opposite offer is not.
+                    if m.group(4):
+                        states.append(False)
+                elif m.group(2):
+                    states.append(False)
+                elif m.group(4):
+                    states.append(True)
+                # A bare verb mention is the offered
+                # action, not the state.
+            if not (bool(states) and states[-1]):
+                return False
+            if want_text:
+                # A named like (crazy130) needs that exact
+                # identity in the read-back, not a neighbour
+                # liked beside it.
+                return identity(
+                    target + r"d\s*:\s*([^;]+)")
+            return True
+        if target == "save_library":
+            states = []
+            for m in _re.finditer(
+                    r"saved to (?:your |the )?library|"
+                    r"in your library|"
+                    r"remove from (?:your |the )?library|"
+                    r"not saved|save to (?:your |the )?library",
+                    low):
+                states.append(m.group(0) not in (
+                    "not saved",) and not m.group(0).startswith(
+                        "save to"))
+            return bool(states) and states[-1]
+        if target == "playlist_create":
+            if "already exists" in low and \
+                    "playlist created" not in low:
+                return False
+            return identity(r"playlist created\s*:\s*([^;]+)")
+        if target == "playlist_add":
+            if _re.search(r"add (?:it )?again\?", low) and \
+                    "duplicate not added" not in low and \
+                    "not added again" not in low:
+                return False
+            added = segment(
+                r"added to playlist\s+(.+?)\s*:")
+            if added is not None:
+                return added == want_text
+            already = segment(
+                r"already in playlist\s+([^;.]+)")
+            return already == want_text and (
+                "duplicate not added" in low
+                or "not added again" in low)
+        if target == "resume_position":
+            if "restarted from" in low or \
+                    "from the beginning" in low:
+                return False
+            m = _re.search(
+                r"resumed at\s+(?:(\d+):)?(\d+):(\d{2})\b",
+                low)
+            if not m:
+                return False
+            secs = (int(m.group(1) or 0) * 3600
+                    + int(m.group(2)) * 60
+                    + int(m.group(3)))
+            return secs > 0
+        if target == "chapter_to":
+            if _re.search(r"chapters\s*:", low) and \
+                    not _re.search(
+                        r"chapter\s+" + _re.escape(want_text)
+                        + r"\b\s*:", low):
+                return False
+            nums = _re.findall(r"chapter\s+(\d+)\b", low)
+            return bool(nums) and nums[-1] == want_text
+        if target == "live_edge":
+            if _re.search(r"behind live\b", low) and \
+                    "live edge" not in low:
+                return False
+            return bool(_re.search(
+                r"(?:at\s+)?live edge\b", low))
+        if target == "premiere_notify":
+            return bool(_re.search(
+                r"reminder set|notifications? on|"
+                r"notify me:\s*on|premiere reminder", low))
+        # Media round 5 (crazy108): same settled-last,
+        # exact-identity judgement for the new lanes.
+        raw_text = str(getattr(step, "text", "") or "")
+        if target == "queue_remove":
+            return identity(
+                r"removed from (?:the )?queue\s*:\s*([^;]+)")
+        if target == "queue_clear":
+            states = []
+            for m in _re.finditer(
+                    r"queue cleared|queue empty|"
+                    r"queue\s*:\s*\S", low):
+                states.append(
+                    not m.group(0).startswith("queue:"))
+            return bool(states) and states[-1]
+        if target == "queue_move_top":
+            order = segment(r"queue order\s*:\s*([^;]+)")
+            if order is None:
+                return False
+            first = norm(segment(
+                r"queue order\s*:\s*([^;|]+)"))
+            return bool(first) and (
+                not want_text or first == want_text)
+        if target == "playlist_remove":
+            playlist, _sep, song = raw_text.partition("|")
+            found = None
+            for m in _re.finditer(
+                    r"removed from playlist\s+(.+?)\s*:\s*"
+                    r"([^;]+)", low):
+                found = (norm(m.group(1)), norm(m.group(2)))
+            if found is None:
+                return False
+            return found[0] == norm(playlist) and (
+                not song or found[1] == norm(song))
+        if target == "audio_track":
+            return identity(
+                r"audio (?:track|language)\s*:\s*([^;]+)",
+                strip_paren=False)
+        if target == "seek_percent":
+            m = None
+            for m in _re.finditer(
+                    r"seek_percent\s+(\d+(?:\.\d+)?)%\s*:\s*"
+                    r"position\s+(\d+(?:\.\d+)?)s?\s+of\s+"
+                    r"(\d+(?:\.\d+)?)s?", low):
+                pass
+            if m is None:
+                return False
+            try:
+                want_pct = float(raw_text)
+            except ValueError:
+                return False
+            pct, pos, dur = (float(m.group(1)),
+                             float(m.group(2)),
+                             float(m.group(3)))
+            return dur > 0 and abs(pct - want_pct) < 0.01 \
+                and abs(pos / dur * 100.0 - want_pct) <= 1.5
+        if target == "quality_set":
+            return identity(
+                r"(?:video )?quality\s*:\s*([^;]+)",
+                strip_paren=False)
+        if target == "skip_segment":
+            segs = _re.findall(
+                r"skipped\s+(intro|recap|credits|outro)\b",
+                low)
+            return bool(segs) and segs[-1] == want_text
+        if target == "watch_later_add":
+            if identity(
+                    r"(?:added|saved) to watch later\s*:\s*"
+                    r"([^;]+)"):
+                return True
+            return identity(
+                r"already in watch later\s*:\s*([^;]+)") \
+                and "duplicate not added" in low
+        if target == "sleep_timer":
+            if want_text == "end of track":
+                return bool(_re.search(
+                    r"sleep timer\s*:\s*end of "
+                    r"(?:track|song|episode)\b", low))
+            figures = _re.findall(
+                r"sleep timer\s*:\s*(\d+(?:\.\d+)?)\s*"
+                r"minutes?\b", low)
+            return bool(figures) and \
+                figures[-1] == want_text
+        if target == "sleep_timer_off":
+            states = []
+            for m in _re.finditer(
+                    r"sleep timer\s*(?::\s*)?(off|"
+                    r"\d+\s*minutes?|end of track)", low):
+                states.append(m.group(1) == "off")
+            return bool(states) and states[-1]
+        if target in ("episode_next", "episode_previous"):
+            word = "next" if target == "episode_next" \
+                else "previous"
+            m = None
+            for m in _re.finditer(
+                    r"episode " + word + r"\s*:\s*(.+?)\s*"
+                    r"\(was\s+(.+?)\)", low):
+                pass
+            if m is None:
+                return False
+
+            def ep_code(value):
+                code = _re.search(
+                    r"s(\d{1,2})e(\d{1,3})\b", value)
+                if code:
+                    return (int(code.group(1)),
+                            int(code.group(2)))
+                num = _re.search(r"episode\s+(\d+)\b", value)
+                return (0, int(num.group(1))) if num else None
+
+            after, before = ep_code(m.group(1)), \
+                ep_code(m.group(2))
+            if after is None or before is None:
+                return False
+            if word == "next":
+                return after == (before[0], before[1] + 1) \
+                    or after == (before[0] + 1, 1)
+            return after == (before[0], before[1] - 1)
+        if target == "episode_to":
+            code, _sep, show = raw_text.partition("|")
+            found = None
+            for m in _re.finditer(
+                    r"(?<!s)episode\s*:\s*(s\d{1,2}e\d{1,3})"
+                    r"\b\s*:?\s*([^;]*)", low):
+                found = m
+            if found is None:
+                return False
+            return found.group(1) == code.strip().lower() \
+                and (not show or norm(show) in
+                     norm(found.group(2)))
+        return False
 
     @staticmethod
     def _verify_os_action(step: RoutineStep, before: Observation,
@@ -3490,11 +5083,161 @@ class HumanOperator:
             target = {"resume": "play", "stop": "pause",
                       "skip": "next", "prev": "previous",
                       "back": "previous"}.get(target, target)
+            # Playback-state targets (crazy57): a playing
+            # flag beside the wrong speed / loop mode /
+            # shuffle / download state is not the asked end
+            # state.  The last state mention is the settled
+            # one; action labels invert ("enable repeat
+            # one" is offered while repeat-all is current).
+            if target in ("set_speed", "speed_up",
+                          "speed_down", "loop_one", "loop_all",
+                          "loop_off", "shuffle_on",
+                          "shuffle_off", "download",
+                          "chapter_next", "chapter_previous") \
+                    or target in _MEDIA4_TARGETS:
+                if HumanOperator._explicit_failure_text(text):
+                    return False, f"media read-back: {text}"
+                ok = HumanOperator._media_state_claim_ok(
+                    target, step, low)
+                return (ok, text if ok else
+                        f"{target} not verified: {text}")
+            # Countdown / scheduled-live / seek-disabled
+            # walls (crazy82): a premiere or scheduled
+            # stream has not started, an autoplay countdown
+            # is not the next item, and a live stream that
+            # disables seeking cannot prove a seek -- a
+            # playing flag beside any of these is not the
+            # asked end state.  A genuinely live stream
+            # playing still claims play.
+            if target in ("play", "next", "previous",
+                          "spotify_search_play") and _re.search(
+                    r"premieres?\s+(?:in|on|at)\b|"
+                    r"premiere countdown|"
+                    r"waiting for (?:the )?premiere|"
+                    r"(?:stream|live|show) starts in\b|"
+                    r"starts in \d+\s*(?:hours?|minutes?|days?)",
+                    low):
+                return False, (
+                    f"media read-back not started: {text}")
+            if target == "next" and _re.search(
+                    r"autoplay[^;]{0,40}next (?:episode|song|"
+                    r"track|video) in \d|"
+                    r"next (?:episode|song|track) (?:starts|"
+                    r"playing) in \d", low):
+                return False, (
+                    f"next not verified (countdown): {text}")
+            if target in ("seek_back", "seek_forward",
+                          "seek_to") and _re.search(
+                    r"seek(?:ing)? disabled|"
+                    r"cannot seek|seek not available|"
+                    r"live stream[^;]{0,40}seek", low):
+                return False, (
+                    f"seek not verified (live): {text}")
             if "playback" in low:
                 if HumanOperator._explicit_failure_text(text):
                     return False, f"media read-back: {text}"
-                want = {"pause": "paused",
-                        "play": "playing"}.get(target)
+                # A wall beside the playing flag (crazy57):
+                # age-gate / sign-in-to-continue / region
+                # block text in the settled segment means the
+                # content is gated, whatever the flag says.
+                # A downloaded badge beside playing is not a
+                # wall and stays acceptable.
+                if target in ("play", "next", "previous",
+                              "spotify_search_play") and any(
+                        phrase in low for phrase in (
+                            "sign in to confirm your age",
+                            "confirm your age",
+                            "verify your age",
+                            "age-restricted", "age restricted",
+                            "sign in to continue watching",
+                            "sign in to continue listening",
+                            "sign in to continue playing",
+                            "log in to continue watching",
+                            "not available in your country",
+                            "not available in your region",
+                            "not available in your market",
+                            "unavailable in your country",
+                            "unavailable in your region")):
+                    return False, (
+                        f"media read-back gated: {text}")
+                # Settled-tail walls (crazy108): stall /
+                # unavailable / removed / paywall / ad-break
+                # / ended annotations after the identity
+                # segment mean the content is not playing,
+                # whatever the flag says.  The identity
+                # segment itself is exempt: a song called
+                # "Premium Required" is a title, not a wall.
+                # Muted/volume-0 autoplay is not audible
+                # play for play/search-play; a skip landing
+                # muted keeps the user's mute and still
+                # counts as the skip.
+                _tail = ";".join(low.split(";")[1:])
+                if target in ("play", "next", "previous",
+                              "spotify_search_play") and any(
+                        phrase in _tail for phrase in (
+                            "network stalled", "playback stalled",
+                            "connection lost", "reconnecting",
+                            "paused for ad", "ad break",
+                            "premium required",
+                            "only available with premium",
+                            "subscribe to watch",
+                            "subscribe to listen",
+                            "rent to watch", "purchase to watch",
+                            "this video is unavailable",
+                            "video unavailable",
+                            "track unavailable",
+                            "content unavailable",
+                            "removed by uploader",
+                            "removed by the uploader",
+                            "has been removed",
+                            "playback ended", "loading...",
+                            # Round-6 walls (crazy130).
+                            "sponsored", "ad playing",
+                            "skip ad in",
+                            "sign in to watch",
+                            "sign in to listen",
+                            "members only",
+                            "age verification",
+                            "private video",
+                            "copyright blocked",
+                            "content is not available",
+                            "stream offline",
+                            "live stream ended",
+                            "stream ended",
+                            "playback error",
+                            "network error",
+                            "connection error",
+                            "drm protected",
+                            "license expired",
+                            "region locked",
+                            "geo blocked", "geoblocked",
+                            "error code")):
+                    return False, (
+                        f"media read-back gated: {text}")
+                if target in ("play", "next",
+                              "spotify_search_play") and any(
+                        phrase in _tail for phrase in (
+                            "end of playlist", "end of queue",
+                            "no next track")):
+                    return False, (
+                        f"media read-back at end: {text}")
+                if target == "previous" and any(
+                        phrase in _tail for phrase in (
+                            "start of playlist",
+                            "no previous track")):
+                    return False, (
+                        f"media read-back at start: {text}")
+                if target in ("play", "spotify_search_play") \
+                        and (_re.search(r"(?<!un)\bmuted\b",
+                                        _tail)
+                             or _re.search(
+                                 r"volume\s*[:=]?\s*0\s*%",
+                                 _tail)):
+                    return False, (
+                        f"media read-back muted: {text}")
+                want = {"pause": "paused", "play": "playing",
+                        "spotify_search_play": "playing"
+                        }.get(target)
                 # Negated read-back ("not playing", "playing,
                 # not paused") contains the wanted word but
                 # reports the opposite state.
@@ -3523,6 +5266,20 @@ class HumanOperator:
                             low):
                     return False, (
                         f"media read-back frozen: {text}")
+                # Buffering is not playing: a spinner/still-
+                # loading read-back beside a playing flag is
+                # an unproven end state.  "Buffering
+                # finished/complete" is the settled shape.
+                if target in ("play", "next", "previous",
+                              "spotify_search_play") and \
+                        _re.search(
+                            r"(?<!finished )(?<!no longer )"
+                            r"\bbuffering\b"
+                            r"(?!\s+(?:finished|complete|done))"
+                            r"|\bspinner (?:shown|visible|spinning)\b"
+                            r"|\bstill loading\b", low):
+                    return False, (
+                        f"media read-back buffering: {text}")
                 if target == "pause" and _re.search(
                         r"(position (?:kept |still |is )?"
                         r"advancing|position advanced while "
@@ -3530,10 +5287,69 @@ class HumanOperator:
                     return False, (
                         f"media read-back not frozen: {text}")
                 if target in ("seek_back", "seek_forward",
-                              "seek_to") and \
-                        "position" not in low:
-                    return False, (
-                        f"seek not verified: {text}")
+                              "seek_to"):
+                    # The read-back must name THIS seek: a
+                    # position beside the opposite direction
+                    # is the other seek's evidence.
+                    opposite = {
+                        "seek_back": "seek_forward",
+                        "seek_forward": "seek_back"}.get(target)
+                    if "position" not in low or (
+                            opposite and opposite in low) or (
+                            target == "seek_to"
+                            and "seek_to" not in low
+                            and "seek to" not in low):
+                        return False, (
+                            f"seek not verified: {text}")
+                    # Figures are exact (crazy108): the
+                    # settled position must be the asked
+                    # position (or the named clamp), and a
+                    # relative seek must name the asked
+                    # amount -- position 900s is not a
+                    # seek to 90s.
+                    _positions = []
+                    for _pm in _re.finditer(
+                            r"position\s+(?:(\d+):)?(\d+)"
+                            r"(?::(\d{2}))?s?\b", low):
+                        if _pm.group(3) is not None:
+                            _positions.append(
+                                int(_pm.group(1) or 0) * 3600
+                                + int(_pm.group(2)) * 60
+                                + int(_pm.group(3)))
+                        elif _pm.group(1) is not None:
+                            # m:ss clock position.
+                            _positions.append(
+                                int(_pm.group(1)) * 60
+                                + int(_pm.group(2)))
+                        else:
+                            _positions.append(
+                                float(_pm.group(2)))
+                    try:
+                        _want_secs = float(
+                            str(step.text or "").strip())
+                    except (TypeError, ValueError):
+                        _want_secs = None
+                    _named = _re.findall(
+                        r"\((?:seek_to|seek_forward|"
+                        r"seek_back)\s+(\d+(?:\.\d+)?)s",
+                        low)
+                    if _want_secs is not None and _named \
+                            and abs(float(_named[-1])
+                                    - _want_secs) > 0.01:
+                        return False, (
+                            f"seek not verified: {text}")
+                    if target == "seek_to" \
+                            and _want_secs is not None:
+                        _clamp = _re.findall(
+                            r"clamped to\s+(\d+(?:\.\d+)?)s",
+                            low)
+                        _expect_pos = float(_clamp[-1]) \
+                            if _clamp else _want_secs
+                        if not _positions or abs(
+                                _positions[-1]
+                                - _expect_pos) > 3.0:
+                            return False, (
+                                f"seek not verified: {text}")
                 if target in ("next", "previous") and any(
                         marker in low for marker in (
                             "unchanged", "unverified",
@@ -3542,6 +5358,82 @@ class HumanOperator:
                     # a failure with a caveat, never done.
                     return False, (
                         f"{target} not verified: {text}")
+                # Judge the LAST playback segment: an earlier
+                # genuine successor beside a final placeholder
+                # segment is a placeholder end state, and a
+                # placeholder/advertisement identity is never
+                # a next track however it is worded.  A
+                # symbol title by a real artist still is.
+                segments = list(_re.finditer(
+                    r"(?:final )?playback (playing|paused):"
+                    r"\s*", main, _re.IGNORECASE))
+                if segments and target in (
+                        "next", "previous", "play",
+                        "spotify_search_play"):
+                    last_seg = segments[-1]
+                    tail = main[last_seg.end():]
+                    tail = _re.split(
+                        r";\s| \|\s", tail, maxsplit=1)[0]
+                    identity = _re.sub(
+                        r"\s*\([^()]*\)\s*$", "", tail).strip()
+                    # Trailing note may itself contain
+                    # parentheses; identity is up to the
+                    # first " (" after the artist separator.
+                    by_at = identity.lower().rfind(" by ")
+                    if by_at >= 0:
+                        note_at = identity.find(
+                            " (", by_at)
+                        if note_at >= 0:
+                            identity = identity[:note_at]
+                    if last_seg.group(1).lower() == "playing" \
+                            and identity.lower().endswith(
+                                " by"):
+                        identity = identity + " "
+                    if last_seg.group(1).lower() == "playing" \
+                            and " by " in identity.lower():
+                        parts = _re.split(
+                            r"\s+by\s+", identity,
+                            flags=_re.IGNORECASE)
+                        seg_title = " by ".join(parts[:-1])
+                        seg_artist = parts[-1].strip()
+                        from friday.human.surfaces import (
+                            DesktopSurface as _DS)
+                        title_words = _DS._norm_words(seg_title)
+                        artist_words = _DS._norm_words(
+                            seg_artist)
+                        if (not title_words
+                                and not artist_words) or (
+                                # A sponsored/ad/promo
+                                # identity is insertion UI
+                                # whoever the advertiser
+                                # named as artist is
+                                # (crazy130).
+                                title_words in (
+                                    ["advertisement"], ["ad"],
+                                    ["sponsored"], ["promo"])):
+                            return False, (
+                                "final playback segment is "
+                                "a placeholder/advertisement "
+                                f"identity: {text}")
+                        # Ad countdown / pod wording as the
+                        # final title is insertion UI text,
+                        # whoever the advertiser named as
+                        # artist is: never a next/resumed
+                        # track.
+                        seg_joined = " " + " ".join(
+                            title_words) + " "
+                        if any(phrase in seg_joined
+                               for phrase in (
+                                   " ad will end ",
+                                   " ad ends in ",
+                                   " after this ad ",
+                                   " skip ad in ")) or _re.search(
+                                r"^\s*ad \d+ of \d+\s*$",
+                                seg_joined):
+                            return False, (
+                                "final playback segment is "
+                                "an ad countdown/pod "
+                                f"identity: {text}")
                 if target == "spotify_search_play":
                     # Exact title AND artist as separate
                     # fields in the read-back segment.  A
@@ -3555,14 +5447,57 @@ class HumanOperator:
                         r"^(?P<title>.+)\s+by\s+(?P<artist>.+)$",
                         query, _re.IGNORECASE)
                     if m:
-                        pattern = (
-                            r"playback playing:\s*"
-                            + _re.escape(m.group("title").strip())
-                            + r"\s+by\s+"
-                            + _re.escape(m.group("artist").strip())
-                            + r"\s*(?:\(|;|$)")
-                        if not _re.search(pattern, main,
-                                          _re.IGNORECASE):
+                        # Same identity judgement as the
+                        # surface: a benign qualifier in the
+                        # title field ("(Remastered)") or a
+                        # co-artist credit after the requested
+                        # artist is the same recording, while
+                        # a vault/version/slowed qualifier or
+                        # a different artist is not.  Try every
+                        # title/artist split of the last
+                        # playback segment; a combined-title
+                        # episode renders an empty or dangling
+                        # artist and satisfies none.
+                        from friday.human.surfaces import (
+                            DesktopSurface as _DS)
+                        from friday.windows.audio import (
+                            MediaState as _MS)
+                        exact_ok = False
+                        if segments:
+                            tail = main[segments[-1].end():]
+                            tail = _re.split(
+                                r";\s| \|\s", tail,
+                                maxsplit=1)[0].strip()
+                            splits = [mm.start() for mm in
+                                      _re.finditer(
+                                          r"\s+by\s+", tail,
+                                          _re.IGNORECASE)]
+                            for at in splits:
+                                cand_title = tail[:at].strip()
+                                cand_artist = tail[
+                                    at:].strip()
+                                cand_artist = _re.sub(
+                                    r"^by\s+", "", cand_artist,
+                                    flags=_re.IGNORECASE)
+                                note_at = cand_artist.find(
+                                    " (")
+                                if note_at >= 0:
+                                    cand_artist = \
+                                        cand_artist[:note_at]
+                                cand_artist = \
+                                    cand_artist.strip()
+                                if not cand_artist or \
+                                        cand_artist.lower(
+                                        ).endswith(" by"):
+                                    continue
+                                if _DS._track_matches(
+                                        _MS(cand_title,
+                                            cand_artist,
+                                            True, "spotify"),
+                                        query):
+                                    exact_ok = True
+                                    break
+                        if not exact_ok:
                             return False, (
                                 "exact title+artist not in "
                                 f"read-back: {text}")
@@ -3614,20 +5549,37 @@ class HumanOperator:
                 "mute", "unmute"):
             if _bad_readback:
                 return False, text or "no volume evidence"
-            if target == "mute" and ("muted" in low
-                                     or "mute" in low) \
-                    and "unmuted" not in low:
+            # Exact state word, settled last (crazy130):
+            # "unmuted" contains "muted", and an earlier
+            # mention beside a final opposite state is
+            # drift, not the end state.
+            _mute_states = [
+                m.group(0) == "muted"
+                for m in _re.finditer(
+                    r"\b(?:unmuted|muted)\b", low)]
+            if target == "mute" and _mute_states \
+                    and _mute_states[-1]:
                 return True, (text if text.startswith("evidence:")
                               else f"evidence: {text}")
-            if target == "unmute" and "unmut" in low:
+            if target == "unmute" and _mute_states \
+                    and not _mute_states[-1] \
+                    and not _re.search(
+                        r"volume\s*[:=]?\s*0\s*%", low):
                 return True, (text if text.startswith("evidence:")
                               else f"evidence: {text}")
             return False, text or "no volume evidence"
-        if step.action == "volume" and target in ("up", "down"):
-            # Directional step: a measured read-back is the
-            # evidence; an error/unchanged report is not.
-            if _bad_readback or not _re.search(r"\d", text):
-                return False, text or "no volume evidence"
+        if step.action in ("volume", "brightness") and \
+                target in ("up", "down"):
+            # Directional step: a measured read-back figure
+            # is the evidence; the opposite direction named
+            # in the read-back, or a bare digit (the step
+            # size echoed back), is not.
+            opposite = "down" if target == "up" else "up"
+            if _bad_readback or _re.search(
+                    r"\b(?:volume|brightness)\s+" + opposite + r"\b",
+                    low) or not _re.search(
+                        r"read-?back[^0-9]{0,24}\d", low):
+                return False, text or f"no {step.action} evidence"
             return True, text
         if _bad_readback or \
                 HumanOperator._explicit_failure_text(text):
@@ -3637,19 +5589,30 @@ class HumanOperator:
         if want_level is None:
             return False, (f"{step.action} target "
                            f"{step.target!r} is not a level")
-        # A read-back figure outranks other labelled numbers:
-        # "volume 30% (endpoint read-back level 0.550)"
-        # reports the request beside the actual level, and
-        # only the actual level can pass.
-        labelled = _re.findall(
-            r"read-?back[^0-9]{0,24}(\d+(?:\.\d+)?)\s*%?",
-            low) or _re.findall(
-            r"(?:level|volume|brightness)\s*[:=]?\s*"
-            r"(\d+(?:\.\d+)?)\s*%?", low)
+        if step.action == "volume" and want_level > 0 \
+                and _re.search(r"(?<!un)\bmuted\b", low):
+            # Level exact but muted is inaudible, not the
+            # asked volume end state (crazy108).
+            return False, (
+                f"read-back {text!r} is muted at "
+                f"{want_level:.2f}")
+        # The last labelled figure is the settled level,
+        # read-back or plain: "volume 30% (endpoint
+        # read-back level 0.550)" ends on the actual level,
+        # and "read-back volume 40%; volume 70%" ends on
+        # drift, not the earlier figure (crazy108).
+        labelled = [m.group(1) for m in _re.finditer(
+            r"(?:read-?back[^0-9]{0,24}|"
+            r"(?:level|volume|brightness)\s*[:=]?\s*)"
+            r"(\d+(?:\.\d+)?)\s*%?", low)]
         all_numbers = _re.findall(r"\d+(?:\.\d+)?", main)
         # An unrelated number elsewhere in a long read-back
         # (a track number, a year) is not the level.
-        numbers = [float(n) for n in labelled] or (
+        # The last labelled figure is the settled level:
+        # correction history ending on target passes, an
+        # on-target figure followed by a settled figure
+        # elsewhere is drift and does not.
+        numbers = [float(labelled[-1])] if labelled else (
             [float(all_numbers[0])]
             if len(all_numbers) == 1 else [])
         for got in numbers:
@@ -3661,11 +5624,272 @@ class HumanOperator:
                        f"requested {want_level:.2f}")
 
     @staticmethod
+    def _verify_window_step(action, before, after, output):
+        """Window chord read-back (crazy59, exact lane crazy99).
+
+        The surface enumerates windows + monitors into
+        ``Observation.window_state``; verification judges the
+        exact window (hwnd+pid+process) through
+        ``window_state.verify_window_action`` against the
+        work area of its own monitor.  Fullscreen/modal/hung
+        windows swallow chords, a focus steal changes
+        identity, Win+D toggles back, Alt+F4 can raise a save
+        dialog instead of closing: all fail honestly.
+
+        No enumeration (surface cannot enumerate, identity
+        unknown) is an honest unverified, never a relative
+        pass on title/process/geometry hints: a twin window
+        or a different app's snap produces exactly those
+        hints.  Exact data present always outranks hints."""
+        text = output if isinstance(output, str) else ""
+        if HumanOperator._explicit_failure_text(text) or \
+                _re.search(r"\b(not|never|failed to|unable to)"
+                           r"\s+(?:\w+\s+){0,2}sent\b",
+                           text.lower()):
+            return False, f"window {action} not sent: {text}"
+        from friday.human.window_state import (
+            foreground_row, sanitize_window_state,
+            verify_window_action)
+        before_state = sanitize_window_state(
+            getattr(before, "window_state", None))
+        after_state = sanitize_window_state(
+            getattr(after, "window_state", None))
+        before_row = foreground_row(before_state)
+        if before_row is None:
+            return False, (
+                f"window {action} unverified: no enumerated "
+                "foreground window identity before the chord "
+                "(surface cannot enumerate windows); a sent "
+                "chord and relative hints prove nothing")
+        if not after_state:
+            return False, (
+                f"window {action} unverified: no window "
+                "enumeration after the chord")
+        # Union: a monitor present before but gone after (or
+        # vice versa) still anchors the before geometry.
+        monitors = []
+        seen_monitors = set()
+        for mon in (after_state.get("monitors") or []) + \
+                (before_state.get("monitors") or []):
+            key = (mon.get("name"), mon.get("rect"))
+            if key not in seen_monitors:
+                seen_monitors.add(key)
+                monitors.append(mon)
+        after_rows = after_state.get("windows") or []
+        target_after = next(
+            (r for r in after_rows
+             if r.get("hwnd") == before_row.get("hwnd")),
+            None)
+        complete = after_state.get("complete") is True
+
+        def judged(ok, reason):
+            return ok, (f"evidence: {reason}" if ok else reason)
+
+        if action == "switch_previous":
+            landed = foreground_row(after_state)
+            if landed is None:
+                return False, (
+                    "alt-tab unverified: no enumerated "
+                    "foreground window after the chord")
+            if landed.get("hwnd") == before_row.get("hwnd") \
+                    and landed.get("pid") == before_row.get(
+                        "pid"):
+                return False, (
+                    "foreground window unchanged after alt-tab")
+            if landed.get("minimized") is True \
+                    or landed.get("cloaked") is True \
+                    or landed.get("responding") is False:
+                return False, (
+                    "alt-tab landed on a minimized/cloaked/"
+                    "hung window, not the previous window")
+            if landed.get("process") in ("explorer.exe",
+                                         "explorer") \
+                    and str(landed.get("title") or "").strip(
+                        ).lower() in ("", "desktop",
+                                      "program manager"):
+                return False, (
+                    "alt-tab landed on the desktop shell, "
+                    "not the previous window")
+            return True, (
+                "evidence: foreground window changed to "
+                f"{landed.get('process') or landed.get('title')}")
+        if action == "show_desktop":
+            if target_after is not None \
+                    and target_after.get("minimized") is True:
+                return True, "evidence: desktop shown"
+            landed = foreground_row(after_state)
+            if landed is not None \
+                    and landed.get("process") in (
+                        "explorer.exe", "explorer") \
+                    and str(landed.get("title") or "").strip(
+                        ).lower() in ("", "desktop",
+                                      "program manager") \
+                    and (target_after is None and complete
+                         or target_after is not None
+                         and target_after.get(
+                             "foreground") is not True):
+                return True, "evidence: desktop shown"
+            return False, (
+                "desktop not shown (Win+D may have toggled "
+                "windows back)")
+        if action == "task_view":
+            landed = foreground_row(after_state)
+            if landed is not None \
+                    and landed.get("process") in (
+                        "explorer.exe", "explorer") \
+                    and "task view" in str(
+                        landed.get("title") or "").lower():
+                return True, "evidence: task view open"
+            return False, (
+                "task view not observed after Win+Tab "
+                "(a same-titled app window is not Task View)")
+        if action == "close":
+            modal = next(
+                (r for r in after_rows
+                 if r.get("owner_hwnd")
+                 == before_row.get("hwnd")), None)
+            if modal is not None:
+                return judged(*verify_window_action(
+                    action, before_row, modal,
+                    monitors=monitors))
+            if target_after is not None:
+                return judged(*verify_window_action(
+                    action, before_row, target_after,
+                    monitors=monitors))
+            if not complete:
+                return False, (
+                    "close unverified: window enumeration "
+                    "incomplete, absence unproven")
+            return judged(*verify_window_action(
+                action, before_row, None, monitors=monitors))
+        # minimize / restore / always_on_top / snap / maximize
+        # / move_monitor: the target row itself must read back.
+        if target_after is None:
+            return False, (
+                f"window {action} unverified: target window "
+                "absent from the after enumeration"
+                + ("" if complete else
+                   " (enumeration incomplete)"))
+        return judged(*verify_window_action(
+            action, before_row, target_after,
+            monitors=monitors))
+
+
+    @staticmethod
     def _verify(step: RoutineStep, before: Observation,
                 after: Observation, output: Any):
+        if step.action == "key" and isinstance(
+                step.expect, str) \
+                and step.expect.startswith("window:"):
+            return HumanOperator._verify_window_step(
+                step.expect.split(":", 1)[1].strip().lower(),
+                before, after, output)
         if step.action in ("media", "volume", "brightness"):
             return HumanOperator._verify_os_action(
                 step, before, after, output)
+        if step.action == "settings_toggle":
+            # Strict: evidence must name THIS toggle in the
+            # DESIRED state with read-back; the opposite state
+            # beside it, or a bare "clicked", proves nothing.
+            text = _redact_cap(output, 2000) \
+                if isinstance(output, str) else ""
+            main = HumanOperator._strip_attempt_diagnostics(text)
+            from friday.human.os_actions import canonical_toggle
+            canon = canonical_toggle(step.target)
+            want = str(step.text or "").strip().lower()
+            if canon is None or want not in ("on", "off"):
+                return False, (
+                    f"settings_toggle step {step.target!r}/"
+                    f"{step.text!r} is not allowlisted on/off")
+            opposite = "off" if want == "on" else "on"
+            if not main.startswith("evidence:") or \
+                    f"settings toggle {canon}={want}" not in main \
+                    or "read-back verified" not in main \
+                    or f"settings toggle {canon}={opposite}" \
+                    in main or \
+                    HumanOperator._explicit_failure_text(text):
+                return False, (text or
+                               "settings toggle gave no "
+                               "read-back evidence")
+            return True, text
+        if step.action in FILE_MUTATE_OPS:
+            # Strict: evidence names this op, the exact file
+            # (and destination for rename/copy/move), and
+            # on-disk verification; delete must say recycled.
+            text = _redact_cap(output, 2000) \
+                if isinstance(output, str) else ""
+            main = HumanOperator._strip_attempt_diagnostics(text)
+            op = FILE_MUTATE_OPS[step.action]
+            def _base(value):
+                return str(value or "").replace(
+                    "\\", "/").rstrip("/").rsplit("/", 1)[-1]
+            names = [_base(step.target)]
+            if op in ("rename", "copy", "move"):
+                names.append(_base(step.text))
+            if not main.startswith("evidence:") or \
+                    f"file {op} " not in main \
+                    or "verified" not in main \
+                    or any(not name or name not in main
+                           for name in names) \
+                    or (op == "delete"
+                        and "recycled" not in main) \
+                    or HumanOperator._explicit_failure_text(text):
+                return False, (text or
+                               f"file {op} gave no verified "
+                               "evidence")
+            return True, text
+        if step.action in FILE_OPS:
+            # Strict: evidence names this op with the lane's
+            # own counts/flags; preview must say nothing was
+            # renamed, mutations must say verified, read-only
+            # lanes must state completeness honestly.
+            text = _redact_cap(output, 4000) \
+                if isinstance(output, str) else ""
+            main = HumanOperator._strip_attempt_diagnostics(text)
+            action = step.action
+            patterns = {
+                "extract_archive":
+                    r"files=\d+ bytes=\d+ verified",
+                "find_duplicates":
+                    r"groups=\d+ scanned=\d+ "
+                    r"complete=(?:true|false)",
+                "preview_bulk_rename":
+                    r"renames=\d+ unchanged=\d+ preview only, "
+                    r"nothing renamed",
+                "confirm_bulk_rename":
+                    r"renamed=[1-9]\d* verified",
+                "search_files":
+                    r"mode=(?:name|content|both) matches=\d+ "
+                    r"scanned=\d+ complete=(?:true|false)",
+                "list_recent_files":
+                    r"files=\d+ scanned=\d+ "
+                    r"complete=(?:true|false)",
+                "check_disk_space":
+                    r"free=\S+(?: \S+)? \(\d+ bytes\) "
+                    r"total=\S+(?: \S+)? used=\S+(?: \S+)? "
+                    r"percent_free=[\d.]+ verified",
+                "file_properties":
+                    r"kind=(?:file|folder) size=\d+ bytes "
+                    r"\([^)]+\) modified=\S+ "
+                    r"complete=(?:true|false).*verified",
+                "compress_archive":
+                    r"files=[1-9]\d* bytes=\d+ "
+                    r"archive_bytes=\d+ verified",
+                "preview_empty_folders":
+                    r"folders=\d+ complete=(?:true|false) "
+                    r"preview only, nothing recycled",
+                "confirm_empty_cleanup":
+                    r"recycled=[1-9]\d* verified",
+            }
+            if not main.startswith(
+                    f"evidence: file {action} ") \
+                    or not _re.search(patterns[action], main) \
+                    or HumanOperator._explicit_failure_text(text) \
+                    or _failure_evidence(text):
+                return False, (text or
+                               f"{action} gave no verified "
+                               "evidence")
+            return True, text
         if step.action == "paint_draw":
             # Strict: saved path + measured ink, or it did not
             # happen. "evidence:" alone is not a free pass.
@@ -3771,6 +5995,88 @@ class HumanOperator:
                     + ", ".join(missing) + "): "
                     + _redact_cap(text, 2000))
             return True, _redact_cap(text, 2000)
+        if isinstance(step.expect, str) and \
+                step.expect.startswith("form:"):
+            # Form control (crazy58): exact value/state read
+            # back from the after-observation (or a canonical
+            # form read-back line), never substring presence --
+            # a disabled option, clamped slider, indeterminate
+            # checkbox or validation error is a failure report.
+            from friday.human.forms import verify_form_expect
+            return verify_form_expect(step.expect, output, after)
+        _shop_kind = _shopping_click_kind(step)
+        if _shop_kind:
+            # Cart/money commit (crazy70): failure wording in
+            # the evidence, or newly read back on the surface,
+            # is failure even beside a success claim or a
+            # layout change; success needs the committed-state
+            # read-back for this kind (or the step's own exact
+            # expect, judged below), never mere movement.
+            _after_hay = _obs_haystack(after)
+            _before_hay = _obs_haystack(before)
+            _out_main = _strip_attempt_diagnostics(
+                output).lower() if isinstance(output, str) else ""
+            if _SHOPPING_FAILURE.search(_out_main):
+                return False, _redact_cap(str(output), 2000)
+            _fail_after = _SHOPPING_FAILURE.search(_after_hay)
+            if _fail_after and not _SHOPPING_FAILURE.search(
+                    _before_hay):
+                return False, (
+                    f"{step.target!r} read back failure: "
+                    f"{_fail_after.group(0)!r} on "
+                    f"{after.title!r}; not claimed")
+            # Silent enrolment (crazy115): a non-subscribe
+            # click whose read-back newly shows subscribe &
+            # save / auto-deliver enabled did more than was
+            # asked; never claim it clean.
+            if _shop_kind != "subscribe" and _re.search(
+                    r"subscribe (?:and|&) save[^.]{0,20}"
+                    r"(?:enabled|selected|on)|auto[- ]deliver"
+                    r"[^.]{0,30}(?:enabled|selected|on)|"
+                    # Round3 (crazy137): recurring delivery,
+                    # auto-renew, a started trial, or an
+                    # added protection/donation/gift-wrap/
+                    # tip/warranty/EMI beside a plain click
+                    # did more than was asked.
+                    r"recurring (?:delivery|order)[^.]{0,30}"
+                    r"(?:enabled|selected|scheduled|on)|"
+                    r"auto[- ]renew[^.]{0,30}"
+                    r"(?:enabled|selected|on)|"
+                    r"(?:free )?trial started|"
+                    r"(?:protection plan|donation|gift wrap|"
+                    r"tip|warranty) added|"
+                    r"emi (?:is )?selected",
+                    _after_hay) and not _re.search(
+                    r"subscribe (?:and|&) save|auto[- ]deliver|"
+                    r"recurring|auto[- ]renew|trial|"
+                    r"protection plan|donation|gift wrap|"
+                    r"\btip\b|warranty|\bemi\b",
+                    _before_hay) \
+                    and _shop_kind not in (
+                        "gift_wrap", "tip", "donation", "emi"):
+                return False, (
+                    f"{step.target!r} read back silent "
+                    f"subscribe/auto-deliver enrolment on "
+                    f"{after.title!r}; not claimed")
+            if not step.expect:
+                _success = dict(_SHOPPING_SUCCESS)[_shop_kind]
+                _proven = bool(
+                    _success.search(_out_main)
+                    and isinstance(output, str)
+                    and output.startswith("evidence:")) or bool(
+                    _success.search(_after_hay)
+                    and (not _success.search(_before_hay)
+                         or HumanOperator._reliable_change(
+                             before, after)))
+                if not _proven:
+                    return False, (
+                        f"{step.target!r} gave no "
+                        f"{_shop_kind} read-back on "
+                        f"{after.title!r}; a layout change or "
+                        "bare click claim does not prove it")
+                return True, (
+                    f"evidence: {_shop_kind} read back on "
+                    f"{after.title!r}")
         # Surface read-back evidence ("evidence: Spotify window
         # 'Spotify' is open") is proof from the OS, not a claim:
         # the surface only returns it after polling the window
@@ -3779,6 +6085,20 @@ class HumanOperator:
                 and output.startswith("evidence:") \
                 and HumanOperator._explicit_failure_text(output):
             return False, _redact_cap(output, 2000)
+        if isinstance(output, str) \
+                and output.startswith("evidence:"):
+            # Opposite-end-state wording in the settled segment
+            # (crazy58): "dropdown still shows Pakistan; India
+            # is disabled" contains the expected substring and
+            # reports the opposite state -- a failure report,
+            # never proof.  Attempt-history wording is history.
+            _main = _strip_attempt_diagnostics(output).lower()
+            if _re.search(
+                    r"\b(still shows|is disabled|not submitted|"
+                    r"is required|was rejected|rejected:|clamped|"
+                    r"checkbox unchecked|not selected|"
+                    r"no results found|fully booked)\b", _main):
+                return False, _redact_cap(output, 2000)
         if isinstance(output, str) \
                 and output.startswith("evidence:"):
             # Evidence is proof of the surface's own read-back,
@@ -3814,6 +6134,23 @@ class HumanOperator:
                     f"{output}")
             return True, _redact_cap(output, 2000)
         if step.expect:
+            if step.action == "type" and step.text and \
+                    step.expect.lower() in step.text.lower() and \
+                    "/" not in step.text and \
+                    "\\" not in step.text and \
+                    not HumanOperator._exact_present(
+                        after, step.text) and \
+                    not HumanOperator._masked_exact(step, after):
+                # Expect derived from the typed content: a
+                # changed surface holding mangled text
+                # (autocorrect/IME/emoji loss) is not typed.
+                # Path types are exempt: the dialog shows the
+                # basename, never the full typed path.
+                return False, (
+                    "exact typed text not read back on "
+                    f"{after.title!r}; typing may have been "
+                    "altered (autocorrect/composition) or "
+                    "landed elsewhere")
             if after.contains(step.expect) and (
                     (not before.contains(step.expect)
                      and HumanOperator._inventory_complete(before))
@@ -3821,6 +6158,21 @@ class HumanOperator:
                         before, after)):
                 return True, f"evidence: {step.expect!r} present"
             if after.contains(step.expect):
+                if step.action in ("read", "wait", "screenshot"):
+                    # Passive steps change nothing by design:
+                    # the expected text being present IS the
+                    # read/wait evidence, not stale pre-state.
+                    return True, (
+                        f"evidence: {step.expect!r} present "
+                        f"for {step.action}")
+                if step.action == "type" and step.text and any(
+                        (getattr(e, "value", "") or "")
+                        == step.text
+                        for e in after.elements):
+                    # Exact editor content is the frozen end
+                    # state, already-held or just typed alike.
+                    return True, (
+                        "evidence: field holds exact text")
                 if step.action == "open":
                     from urllib.parse import urlparse
                     if urlparse(step.target).hostname and \
@@ -3876,21 +6228,47 @@ class HumanOperator:
         if step.action == "wait":
             return True, "evidence: waited"
         if step.action == "type" and step.text:
-            # Pre-existing text is not evidence: require it to be
-            # newly present or the surface to have changed.
-            newly = after.contains(step.text) and \
-                not before.contains(step.text) and \
-                HumanOperator._inventory_complete(before)
+            # Exact read-back only (crazy63): any surface
+            # change used to pass, so autocorrect, case or
+            # whitespace mangling, dropped emoji and partial
+            # IME composition all claimed "typed". Pre-existing
+            # exact text with no change is still not evidence;
+            # exact text plus a reliable change is (append /
+            # retype). A truncated inventory that never shows
+            # the text is unproven, never a pass.
+            exact_after = HumanOperator._exact_present(
+                after, step.text) or \
+                HumanOperator._masked_exact(step, after)
+            exact_before = HumanOperator._exact_present(
+                before, step.text)
             changed = HumanOperator._reliable_change(before, after)
-            ok = newly or changed
-            return ok, ("evidence: typed text newly present"
-                        if newly else
-                        "evidence: surface changed after typing"
-                        if changed else
-                        "typed text was already present and nothing "
-                        "changed; no evidence typing landed")
+            newly = exact_after and not exact_before and \
+                HumanOperator._inventory_complete(before)
+            ok = bool(exact_after and (newly or changed))
+            if not ok and exact_before and exact_after \
+                    and not changed:
+                return False, (
+                    "typed text was already present and "
+                    "nothing changed; no evidence typing "
+                    "landed")
+            return ok, ("evidence: exact typed text read back"
+                        if ok else
+                        "exact typed text not read back on "
+                        f"{after.title!r}; typing may have been "
+                        "altered (autocorrect/composition), "
+                        "landed elsewhere, or is past the "
+                        "observation cap")
         if step.action == "key" and step.target.lower() in (
-                "ctrl+a", "ctrl+c", "ctrl+n"):
+                "ctrl+a", "ctrl+c", "ctrl+n",
+                # Cursor/selection movement (crazy114) is not
+                # in the UIA tree either; preparatory like
+                # ctrl+a, never claimed as moved/selected on
+                # a bare "sent" -- the following type/copy/
+                # delete read-back is the proof.
+                "home", "end", "ctrl+home", "ctrl+end",
+                "ctrl+left", "ctrl+right", "shift+home",
+                "shift+end", "shift+left", "shift+right",
+                "ctrl+shift+left", "ctrl+shift+right"):
             # Selection/clipboard/new-document state is not
             # reliably in the UIA tree (ctrl+n on an empty
             # untitled document changes nothing observable);
@@ -3900,6 +6278,72 @@ class HumanOperator:
             # signal here, as with a "sent" read-back.
             return True, (f"evidence: {step.target} sent; "
                           "effect verified by following steps")
+        if step.action == "key" and step.target.lower() == \
+                "ctrl+s":
+            # Save is a state claim (crazy63): a dirty marker
+            # still read back means unsaved, whatever else
+            # changed; a cleared marker / clean document
+            # read-back (autosave already saved) proves it; no
+            # observable document proves nothing.
+            if HumanOperator._dirty_marker(after):
+                return False, (
+                    "unsaved-changes marker still present "
+                    f"after ctrl+s on {after.title!r}; not saved")
+            if _re.match(r"\s*(?:\*|●)?\s*untitled\b",
+                         after.title or "", _re.IGNORECASE):
+                # Ctrl+S on an untitled document opens Save
+                # As (crazy114): no path exists yet, so a
+                # clean-looking title is not a save.
+                return False, (
+                    "document is still untitled after ctrl+s; "
+                    "Save As path not chosen, not saved")
+            if HumanOperator._reliable_change(before, after):
+                return True, ("evidence: saved; no unsaved "
+                              "marker read back")
+            if after.title or after.elements:
+                return True, ("evidence: no unsaved marker "
+                              "read back (already saved/"
+                              "autosaved)")
+            return False, ("ctrl+s sent but no document state "
+                           "observable; save unproven")
+        if step.action == "key" and step.target.lower() in (
+                "ctrl+z", "ctrl+y", "ctrl+shift+z", "ctrl+b",
+                "ctrl+i", "ctrl+u", "ctrl+v", "ctrl+shift+v",
+                "ctrl+x", "win+v", "backspace", "delete",
+                "ctrl+backspace", "ctrl+shift+s"):
+            # State-changing editing/data-transfer keys
+            # (crazy61+crazy63): undo at the stack bottom,
+            # redo with nothing to redo, bold on a
+            # non-editable surface, empty-clipboard paste, a
+            # cut with no selection, or a Win+V panel that
+            # never appeared all "send" fine and change
+            # nothing observable. Only an observable change
+            # (or a surface evidence read-back above) proves
+            # it; absence is an honest unverified.
+            if HumanOperator._explicit_failure_text(
+                    output if isinstance(output, str) else ""):
+                return False, _redact_cap(str(output), 500)
+            if step.target.lower() in (
+                    "backspace", "delete", "ctrl+backspace",
+                    "ctrl+x") and before.text and after.text \
+                    and len(after.text) >= len(before.text):
+                # A delete/cut that left the readable text
+                # the same length or longer (crazy114: text
+                # GREW and still verified) did not delete;
+                # concurrent typing/autocorrect expansion is
+                # not this key's effect.
+                return False, (
+                    f"{step.target} sent but readable text did "
+                    "not shrink; delete/cut unproven")
+            changed = HumanOperator._reliable_change(before, after)
+            return changed, (
+                "evidence: layout changed after "
+                + step.target.lower()
+                if changed else
+                f"{step.target} sent but nothing observable "
+                "changed; edit unproven (nothing to undo/"
+                "redo, read-only, empty clipboard, no "
+                "selection, or focus elsewhere)")
         if step.action == "key" and isinstance(output, str) \
                 and _re.search(r"\bsent\b", output.lower()) \
                 and not _re.search(

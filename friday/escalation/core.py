@@ -1,8 +1,7 @@
 """Big-AI escalation + memory bridge (slice 8).
 
-JARVIS escalates to a big AI (ChatGPT / Claude / Gemini / Muse in
-real Chrome, operated like a human through the operator/background
-lane abstractions) ONLY when its own models realistically cannot do
+JARVIS escalates to a big AI (ChatGPT / Claude / Gemini via
+their sanctioned vendor CLIs) ONLY when its own models realistically cannot do
 the task: image/video generation it lacks, critical reasoning well
 above its own ceiling, long research beyond its context/source
 budget, or code beyond local ability. Everything else stays home:
@@ -10,10 +9,12 @@ escalation costs latency, quota and privacy, so the assessment is
 threshold-based, cost/latency aware, and always gives an honest
 reason either way.
 
-Delegation is GUI-human-like, never a connector/API: an adapter
-receives a minimal, privacy-filtered prompt packet and drives the
-service surface (open, check sign-in, paste, wait, extract,
-download). Tests use fakes; no real login happens here. If sign-in
+Delegation is the sanctioned CLI handoff, never consumer-web GUI
+automation and never a connector/API: an adapter receives a
+minimal, privacy-filtered prompt packet and runs the vendor CLI
+already signed in by the user. There is no Muse/meta.ai lane (no
+sanctioned CLI exists for it), so it is not listed as a service.
+Tests use fakes; no real login happens here. If sign-in
 is needed the state is reported explicitly (flagged for a WhatsApp
 message to the user) and the fallback chain tries the next big AI;
 the result is never blank. Results are verified before JARVIS
@@ -23,14 +24,8 @@ in the memory bridge with provenance.
 from __future__ import annotations
 
 import hashlib
-import math
 
-def _is_finite(value) -> bool:
-    """math.isfinite without OverflowError on huge ints."""
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import is_finite as _is_finite
 
 import re
 import threading
@@ -86,23 +81,18 @@ SERVICES: Dict[str, BigAIService] = {
         "chatgpt", "ChatGPT", "https://chatgpt.com",
         {"image_gen": 95, "video_gen": 70, "critical_reasoning": 92,
          "long_research": 90, "code": 90, "general": 90},
-        "Sign in to ChatGPT in the JARVIS Chrome window", 75.0),
+        "Sign in to the Codex CLI (ChatGPT) on this machine", 75.0),
     "claude": BigAIService(
         "claude", "Claude", "https://claude.ai",
         {"image_gen": 20, "video_gen": 10, "critical_reasoning": 95,
          "long_research": 88, "code": 96, "general": 92},
-        "Sign in to Claude in the JARVIS Chrome window", 70.0),
+        "Sign in to the Claude CLI on this machine", 70.0),
     "gemini": BigAIService(
         "gemini", "Gemini", "https://gemini.google.com",
         {"image_gen": 90, "video_gen": 95, "critical_reasoning": 88,
          "long_research": 94, "code": 85, "general": 88},
-        "Sign in to Gemini (Google account) in the JARVIS Chrome window",
+        "Sign in to the Gemini CLI on this machine",
         65.0),
-    "muse": BigAIService(
-        "muse", "Muse", "https://www.meta.ai",
-        {"image_gen": 85, "video_gen": 80, "critical_reasoning": 85,
-         "long_research": 84, "code": 82, "general": 86},
-        "Sign in to Muse in the JARVIS Chrome window", 60.0),
 }
 
 
@@ -186,7 +176,21 @@ CODE_FLOOR = 75
 
 def assess(req: EscalationRequest,
            own: Optional[OwnCapabilities] = None) -> Assessment:
-    own = own or OwnCapabilities()
+    # Sanitisation happens on copies: assess() must never
+    # mutate the caller's request/capabilities (a normalised
+    # sensitivity or coerced flag written back would change
+    # what later layers believe the caller asked for).
+    from dataclasses import replace as _replace
+    if isinstance(req, EscalationRequest):
+        req = _replace(
+            req,
+            context=list(req.context)
+            if isinstance(req.context, list) else req.context,
+            verify_terms=list(req.verify_terms)
+            if isinstance(req.verify_terms, list)
+            else req.verify_terms)
+    own = _replace(own) if isinstance(
+        own, OwnCapabilities) else OwnCapabilities()
     # Sanitise capability claims: only real True / finite scores count.
     own.image_gen = own.image_gen is True
     own.video_gen = own.video_gen is True
@@ -340,17 +344,14 @@ def service_order(kind: str,
     health = health if isinstance(health, dict) else {}
     if isinstance(preferred, str):
         preferred = [preferred]
-    # Muse has no sanctioned CLI: never waste a deadline slot.
     raw_preferred = list(preferred)[:20] if isinstance(
         preferred, (list, tuple)) else []
     ids = []
     for sid in raw_preferred:
-        if isinstance(sid, str) and sid in SERVICES and sid != "muse" \
+        if isinstance(sid, str) and sid in SERVICES \
                 and sid not in ids:
             ids.append(sid)
     for sid in SERVICES:
-        if sid == "muse":
-            continue
         if sid not in ids:
             ids.append(sid)
     penalty = {"ok": 0, "unknown": 5, "slow": 25,
@@ -406,23 +407,8 @@ _SECRET_KEY_PARTS = ("password", "passwd", "secret", "token", "api_key",
 
 
 def _is_secret_key(key: Any) -> bool:
-    if not isinstance(key, str):
-        return True
-    # Normalise camelCase / separators so authToken,
-    # my_password_value and clientSecretValue cannot slip a
-    # plain secret past the credential-key redaction.
-    import re as _re
-    spaced = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key.strip())
-    norm = _re.sub(r"[^a-z0-9]+", "_", spaced.lower()).strip("_")
-    compact = norm.replace("_", "")
-    strong = ("password", "passwd", "secret", "token", "apikey",
-              "privatekey", "credential", "authorization", "cookie",
-              "sessionid", "otp", "cvv", "passphrase", "bearer",
-              "signingkey", "encryptionkey", "accesskey", "sshkey")
-    if any(part in compact for part in strong):
-        return True
-    return any(part == norm or norm.endswith("_" + part)
-               or norm.startswith(part + "_") for part in _SECRET_KEY_PARTS)
+    from friday.secrets_text import secret_key_by_parts
+    return secret_key_by_parts(key, _SECRET_KEY_PARTS)
 
 
 def redact(text: str) -> str:
@@ -719,6 +705,82 @@ class CliDelegationAdapter:
             return False
         return bool((self._which or shutil.which)(cmd[0]))
 
+    @staticmethod
+    def _run_cli(cmd, prompt, deadline_s, kill):
+        """Run the vendor CLI in its own process group/tree.
+
+        subprocess.run(timeout=) kills only the direct child
+        and never polls the kill switch, so a CLI that spawned
+        helpers kept working (and spending quota) after a
+        kill/deadline. Here the whole group is reaped.
+        Returns (text, returncode) or ("", "killed"|"timeout").
+        """
+        import os
+        import signal
+        import subprocess
+        kwargs = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            kwargs["start_new_session"] = True
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+            encoding="utf-8", errors="replace", **kwargs)
+
+        def _reap():
+            try:
+                if os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid),
+                         "/T", "/F"], capture_output=True,
+                        timeout=10)
+                else:
+                    os.killpg(os.getpgid(proc.pid),
+                              signal.SIGKILL)
+            except Exception:  # noqa: BLE001 - already gone
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        deadline = time.monotonic() + max(
+            0.05, _num(deadline_s, 60, 0, 3600))
+        data = prompt
+        while True:
+            if kill is not None:
+                try:
+                    tripped = kill()
+                except Exception:  # noqa: BLE001
+                    tripped = True
+                if tripped:
+                    _reap()
+                    try:
+                        proc.communicate(timeout=5)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return "", "killed"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _reap()
+                try:
+                    proc.communicate(timeout=5)
+                except Exception:  # noqa: BLE001
+                    pass
+                return "", "timeout"
+            try:
+                out, err = proc.communicate(
+                    input=data, timeout=min(0.05, remaining))
+                data = None
+                text = out or ""
+                if proc.returncode != 0 and not text.strip():
+                    text = err or ""
+                return text, proc.returncode
+            except subprocess.TimeoutExpired:
+                data = None
+                continue
+
     def submit(self, packet: PromptPacket, *, deadline_s: float,
                kill: Optional[Callable[[], bool]] = None
                ) -> AdapterResult:
@@ -743,13 +805,16 @@ class CliDelegationAdapter:
                 text, code = (out if isinstance(out, tuple)
                               else (str(out), 0))
             else:
-                import subprocess
-                proc = subprocess.run(
-                    cmd, input=packet.prompt, capture_output=True,
-                    text=True, timeout=max(1.0, _num(deadline_s, 60, 0, 3600)), encoding="utf-8", errors="replace")
-                text, code = proc.stdout, proc.returncode
-                if code != 0 and not text.strip():
-                    text = proc.stderr
+                text, code = self._run_cli(
+                    cmd, packet.prompt, deadline_s, kill)
+                if isinstance(code, str):
+                    # "killed"/"timeout" sentinel from _run_cli.
+                    return AdapterResult(
+                        code,
+                        detail=("kill switch tripped"
+                                if code == "killed" else
+                                "CLI exceeded deadline"),
+                        elapsed_s=time.monotonic() - started)
         except Exception as exc:
             return AdapterResult(
                 "timeout" if "Timeout" in type(exc).__name__

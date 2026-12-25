@@ -10,6 +10,7 @@ re-validated here before anything executes (engine enforces).
 """
 from __future__ import annotations
 
+import logging
 import re
 import unicodedata
 
@@ -25,6 +26,8 @@ except Exception:
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone as _dt_timezone
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 INTENTS = (
     "schedule_create", "schedule_list", "schedule_cancel", "schedule_edit",
@@ -202,6 +205,7 @@ _WORD_NUM = {
     "panch": 5, "chhe": 6, "saat": 7, "aath": 8, "nau": 9, "das": 10,
     "pandrah": 15, "bees": 20, "tees": 30, "chaalis": 40,
     "don": 2, "paach": 5, "saha": 6, "sahaa": 6, "daha": 10, "akra": 11,
+    "eka": 1, "baara": 12, "pachvis": 25, "vees": 20,
     "gyarah": 11, "barah": 12, "terah": 13, "chaudah": 14,
     "solah": 16, "satrah": 17, "atharah": 18, "unnis": 19,
     "pachis": 25, "paintees": 35, "paintalis": 45,
@@ -240,6 +244,48 @@ for _toggle, _names in {
 }.items():
     for _n in _names:
         TOGGLE_ALIASES[_n] = _toggle
+# Longest-alias-first priority, patterns compiled once,
+# lazily (speed28): _toggle_in used to re-sort and rebuild
+# 67 regexes on every call, up to 4 calls per parse, but
+# compiling 335 patterns at import would tax startup for
+# commands that never touch a toggle.
+_TOGGLE_PATTERNS = None
+_TOGGLE_BOUND_PATTERNS: Dict[str, tuple] = {}
+
+
+def _toggle_patterns():
+    global _TOGGLE_PATTERNS
+    if _TOGGLE_PATTERNS is None:
+        _TOGGLE_PATTERNS = tuple(
+            (alias, re.compile(
+                rf"(?<![a-z]){re.escape(alias)}(?![a-z])"))
+            for alias in sorted(TOGGLE_ALIASES, key=len,
+                                reverse=True))
+    return _TOGGLE_PATTERNS
+
+
+def _toggle_bound_patterns(alias):
+    patterns = _TOGGLE_BOUND_PATTERNS.get(alias)
+    if patterns is None:
+        patterns = (
+            re.compile(
+                rf"\b(enable|disable|turn on|turn off|switch on|"
+                rf"switch off|start|stop)"
+                rf"\s+(the\s+)?{re.escape(alias)}\b"),
+            re.compile(
+                rf"\b{re.escape(alias)}\s+"
+                rf"(on|off|band|bandh|chalu)\b"),
+            re.compile(
+                rf"\b(on|off)\s+(the\s+)?{re.escape(alias)}\b"),
+            re.compile(
+                rf"\b(turn|switch)\s+(the\s+)?{re.escape(alias)}"
+                rf"\s+(on|off)\b"),
+            re.compile(
+                rf"\b{re.escape(alias)}\b[^.]*\b(kar do|karo|kara|"
+                r"band|bandh|chalu|enable|disable|set)\b"),
+        )
+        _TOGGLE_BOUND_PATTERNS[alias] = patterns
+    return patterns
 
 PROVIDER_ALIASES = {
     "nvidia": "nvidia", "nim": "nvidia", "openrouter": "openrouter",
@@ -249,8 +295,25 @@ PROVIDER_ALIASES = {
     "local": "local-llamacpp", "ollama": "local-ollama",
     "llama": "local-llamacpp", "llamacpp": "local-llamacpp",
 }
+_PROVIDER_PATTERNS = None
+
+
+def _provider_patterns():
+    # Lazily compiled once (crazy104), same shape as
+    # _toggle_patterns: rebuilding 13 alias regexes per
+    # parse thrashed the re cache.
+    global _PROVIDER_PATTERNS
+    if _PROVIDER_PATTERNS is None:
+        _PROVIDER_PATTERNS = tuple(
+            (re.compile(rf"\b{re.escape(k)}\b"), v)
+            for k, v in PROVIDER_ALIASES.items())
+    return _PROVIDER_PATTERNS
+
+
 _WEEKDAYS = {"monday": 0, "tuesday": 1, "wednesday": 2,
              "thursday": 3, "friday": 4, "saturday": 5, "sunday": 6,
+             "mon": 0, "tue": 1, "tues": 1, "wed": 2, "thu": 3,
+             "thur": 3, "thurs": 3, "fri": 4, "sat": 5, "sun": 6,
              "somvar": 0, "somvaar": 0, "somwar": 0, "somvari": 0,
              "mangalvar": 1, "mangalvaar": 1, "mangalwar": 1,
              "mangalvari": 1,
@@ -273,7 +336,17 @@ _CONSEQUENTIAL = re.compile(
     # all queued ungated).  Read-only neighbours ("bill kitna
     # hai", "call history dikhao", "recording sunao") carry no
     # commit verb and stay ungated.
-    r"\b(?:bill|recharge)\b[^.]*\b(?:bhar|pay|kar)\s*(?:do|karo)?\b"
+    # Shell-shaped destructive commands are consequential in
+    # their literal form too ("rm -rf / chalao", "del /f /s *",
+    # "format c:", "shutdown /s", "taskkill /f"): the terminal
+    # classifier refuses them, but the operator gate must
+    # confirm first, never queue them ungated.  Read-only
+    # neighbours ("file format batao") carry no command shape.
+    r"\b(?:rm\s+-[a-z]*[rf]|del\s+/|erase\s+/|rd\s+/s|"
+    r"rmdir\s+/s|format\s+[a-z]:|shutdown\s+/|taskkill\b|"
+    r"reg\s+(?:delete|add)\b|dd\s+if=|mkfs(?:\.[a-z0-9]+)?\b|"
+    r"diskpart\b)"
+    r"|\b(?:bill|recharge)\b[^.]*\b(?:bhar|pay|kar)\s*(?:do|karo)?\b"
     r"|\b(?:bhar|pay)\s+(?:do|karo)\b[^.]*\bbill\b"
     r"|\bsubscription\b[^.]*\b(?:cancel|band)\b"
     # Round46: renew/unlock/factory-reset/format/restore/
@@ -353,6 +426,42 @@ _CONSEQUENTIAL = re.compile(
     r"\b(?:install|uninstall|update|upgrade)\b"
     r"|\b(?:2\s*factor|two\s*factor|2fa)\b[^.]*"
     r"\b(?:on|enable|chalu|lagao)\b"
+    # crazy106: security surfaces commit in either direction
+    # (disable 2FA, show/generate recovery codes, change
+    # security settings or recovery contacts, passkeys, vault/
+    # credential export, reveal API key, remove a card).
+    # Read-only neighbours ("security settings guide padho",
+    # "recovery codes kya hote hain") carry no commit verb.
+    r"|\b(?:2fa|two\s*factor|two[- ]step(?:\s+verification)?|"
+    r"2[- ]step(?:\s+verification)?|authenticator|"
+    r"recovery\s+codes?|"
+    r"backup\s+codes?|passkeys?|security\s+settings|"
+    r"recovery\s+(?:email|phone)|credentials?|vault|"
+    r"api\s+key|secret\s+key|login\s+alerts)\b[^.]*"
+    r"\b(?:disable|off|band|change|update|add|remove|"
+    r"generate|dikhao|show|reveal|export|enable|on|reset|"
+    r"hata|kar\s+do|karo)\b"
+    r"|\b(?:disable|change|update|add|remove|generate|"
+    r"export|reveal|show)\b[^.]*"
+    r"\b(?:2fa|two\s*factor|two[- ]step(?:\s+verification)?|"
+    r"2[- ]step(?:\s+verification)?|authenticator|"
+    r"recovery\s+codes?|"
+    r"backup\s+codes?|passkeys?|security\s+settings|"
+    r"recovery\s+(?:email|phone)|credentials?|vault|"
+    r"api\s+key|secret\s+key|login\s+alerts)\b"
+    # Devanagari security surfaces (crazy129): the same
+    # noun+verb commit in Hindi/Marathi script gates exactly
+    # like its Hinglish spelling.
+    r"|(?:पासकी|रिकवरी कोड|रिकव्हरी कोड|कार्ड|पासवर्ड|"
+    r"दो-चरण सत्यापन|दोन-टप्पी पडताळणी|गुप्त कोड)[^.]*"
+    r"(?:बंद|जोड़ो|जोडा|दिखाओ|हटाओ|काढून|काढा|दाखवा|दाखव|"
+    r"करो|कर|band|karo|kar\\s+do)"
+    r"|(?:बंद|जोड़ो|जोडा|दिखाओ|हटाओ|काढून|काढा|दाखवा|दाखव)"
+    r"[^.]*"
+    r"(?:पासकी|रिकवरी कोड|रिकव्हरी कोड|कार्ड|पासवर्ड|"
+    r"दो-चरण सत्यापन|दोन-टप्पी पडताळणी|गुप्त कोड)"
+    r"|\b(?:card|payment\s+method)\b[^.]*"
+    r"\b(?:remove|hata)\s*(?:kar\s+do|karo)?\b"
     r"|\b(pay|payment|buy|order|book|purchase|delete|remove all|"
     r"send|transfer|submit|apply|checkout|paytm|upi|"
     r"bhej (do|dena|dijiye)|bhejo|bhej do|book kar|order kar|"
@@ -365,15 +474,25 @@ _CONSEQUENTIAL = re.compile(
     # ("pc band karo abhi", "screen lock karo", "shut down").
     r"|\b(?:restart|reboot|shutdown|shut\s+down|power\s+off)\b"
     r"[^.]*\b(?:pc|laptop|computer|system|windows|machine|"
-    r"karo|kar\s+do|now|abhi)\b"
+    r"karo|kara|kar\s+do|now|abhi)\b"
+    # Bare/Marathi power verbs and conditional/exception
+    # clauses gate the same way (crazy136): "shutdown kara",
+    # "sleep karo", "log off karo", "download zala ki
+    # shutdown kara" and "restart except downloads" queued
+    # ungated while the karo spellings confirmed.
+    r"|\b(?:shutdown|restart|reboot|hibernate|sleep|"
+    r"log\s*off|sign\s*out)\s+(?:karo|kara|kar\s+do)\b"
+    r"|\b(?:shutdown|restart|reboot)\b[^.]*\b(?:except|"
+    r"agar|if|zala\s+ki|asel\s+tar|complete)\b"
+    r"|\b(?:agar|if)\b[^.]*\b(?:shutdown|restart|reboot)\b"
     r"|\b(?:pc|laptop|computer|system|machine|phone|mobile)\b"
     r"[^.]*"
     r"\b(?:restart|reboot|shutdown|shut\s+down|band\s+karo|"
-    r"band\s+kar\s+do|off\s+karo|lock\s+karo)\b"
+    r"band\s+kar\s+do|off\s+karo|lock\s+(?:karo|kara))\b"
     r"|\b(?:screen|pc|laptop|computer)\s+lock\s+"
-    r"(?:karo|kar\s+do)\b"
+    r"(?:karo|kara|kar\s+do)\b"
     r"|\block\s+(?:the\s+)?(?:screen|pc|laptop|computer)\b"
-    r"|\block\s+(?:karo|kar\s+do)\b"
+    r"|\block\s+(?:karo|kara|kar\s+do)\b"
     r"(?:\s+(?:the\s+)?(?:screen|pc|laptop|computer))?\b"
     # Public posting: post/publish/upload on a social surface
     # (or of a photo/video/reel/story) confirms like a send.
@@ -789,6 +908,106 @@ _CONSEQUENTIAL = re.compile(
     r"|\b(?:daalo|dalo|daal\s+(?:hi\s+|bhi\s+)?do|dal\s+(?:hi\s+|bhi\s+)?do|daal\s+dena)\b"
     r"[^.]*\b(?:group|cart|bag|basket|wishlist|channel|"
     r"server|community|playlist|board|collection)\b"
+    # Shopping cart-state shapes in every language order
+    # (crazy70): Marathi madhe/madhun tak/kadha, Hinglish
+    # hatao/khali/coupon lagao/quantity, COD/address/
+    # auto-deliver selection, save-for-later and wishlist
+    # moves change cart/money state like add-to-cart.
+    # Viewing/asking shapes name no commit verb and stay
+    # ordinary ("cart me kya hai", "price kitna hai").
+    r"|\b(?:cart|bag|basket|wishlist)\b[^.]*"
+    r"\b(?:madhe|madhun|me|mein)\b[^.]*"
+    r"\b(?:tak|taka|tako|kadha|kadho|hatao|hata\s+do)\b"
+    r"|\b(?:tak|taka|kadha|kadho)\b[^.]*"
+    r"\b(?:cart|bag|basket|wishlist)\b"
+    r"|\bcart\b[^.]*\b(?:se|madhun|madhe)\b[^.]*"
+    r"\b(?:hatao|hata\s+do|kadha|kadho|remove)\b"
+    r"|\bremove\b[^.]*\b(?:cart|bag|basket|wishlist)\b"
+    r"|\b(?:cart|bag|basket)\b[^.]*"
+    r"\b(?:khali|empty|clear)\b"
+    r"|\b(?:coupon|promo\s+code|promo)\b[^.]*"
+    r"\b(?:lagao|lagana|apply|use|redeem)\b"
+    r"|\b(?:apply|use|redeem)\b[^.]*\b(?:coupon|promo)\b"
+    r"|\bquantity\b[^.]*"
+    r"\b(?:badhao|badao|kam|ghatao|karo|kar\s+do|set|"
+    r"change|increase|decrease|\d+)\b"
+    r"|\b(?:ek|one|1)\s+quantity\b"
+    r"|\bauto[-\s]?(?:deliver\w*|renew\w*)\b"
+    r"|\bcash\s+on\s+delivery\b[^.]*"
+    r"\b(?:select|chuno|karo|kar\s+do|lagao)\b"
+    r"|\bdelivery\s+address\b[^.]*"
+    r"\b(?:change|badlo|badal|select|chuno|karo)\b"
+    r"|\bsave\s+for\s+later\b"
+    r"|\bmove\s+to\s+(?:cart|bag|basket|wishlist)\b"
+    # Round2 (crazy115): returns, reorders, coupon removal,
+    # wishlist/buy-later parking, bare address selection,
+    # EMI/gift-wrap/express selection and Devanagari order
+    # shapes change cart/money/delivery state like the
+    # shapes above; status/price questions name none.
+    r"|\breturn\b[^.]*\b(?:karo|kar\s+do|item|this)\b"
+    r"|\breorder\b"
+    r"|\b(?:coupon|promo(?:\s+code)?)\b[^.]*"
+    r"\b(?:hatao|hata\s+do|remove|kadha)\b"
+    r"|\b(?:hatao|hata\s+do|remove)\b[^.]*"
+    r"\b(?:coupon|promo)\b"
+    r"|\b(?:wishlist|buy\s+later)\b[^.]*"
+    r"\b(?:rakho|rakh\s+do|dalo|daalo|dal\s+do|me|mein)\b"
+    r"|\baddress\b[^.]*\b(?:select|chuno|change|badlo)\b"
+    r"|\b(?:select|chuno)\b[^.]*\baddress\b"
+    r"|\baddress\s+par\s+deliver\b"
+    r"|\bemi\b[^.]*\b(?:select|chuno|karo|kar\s+do|pe|par)\b"
+    r"|\b(?:select|chuno)\b[^.]*\bemi\b"
+    r"|\bgift\s+wrap\b[^.]*\b(?:add|karo|lagao)\b"
+    r"|\bexpress\s+delivery\b[^.]*"
+    r"\b(?:select|chuno|karo|kar\s+do)\b"
+    r"|ऑर्डर\s+(?:karo|करो|रद्द)"
+    r"|कार्ट\s+(?:me|mein|में)\s+(?:डालो|dalo|daalo)"
+    r"|कूपन\s+(?:लगाओ|lagao)"
+    # Round3 (crazy137): exchange/refund/pickup/tip/
+    # warranty/protection/address-add/subscription-pause/
+    # preorder/price-match and Devanagari/Marathi return,
+    # cancel, cart-empty, wishlist, COD and address shapes
+    # commit money/delivery state like the shapes above;
+    # policy/status/price questions name no commit verb.
+    r"|\bexchange\b[^.]*\b(?:karo|kar\s+do|item|this|size)\b"
+    r"|\brefund\b[^.]*\b(?:mango|maango|request|karo|"
+    r"kar\s+do|chahiye)\b"
+    r"|\b(?:request|mango|maango)\b[^.]*\brefund\b"
+    r"|\bpickup\b[^.]*\b(?:schedule|book|karo|kar\s+do)\b"
+    r"|\b(?:schedule|book)\b[^.]*\bpickup\b"
+    r"|\bdelivery\s+slot\b[^.]*"
+    r"\b(?:chuno|select|karo|kar\s+do|book)\b"
+    r"|\b(?:chuno|select)\b[^.]*\bdelivery\s+slot\b"
+    r"|\btip\b[^.]*\b(?:add|do|karo|kar\s+do|lagao)\b"
+    r"|\badd\b[^.]*\btip\b"
+    r"|\b(?:protection\s+plan|warranty|insurance)\b[^.]*"
+    r"\b(?:add|hatao|hata\s+do|remove|le\s+lo|karo|lagao)\b"
+    r"|\b(?:add|remove|hatao)\b[^.]*"
+    r"\b(?:protection\s+plan|warranty)\b"
+    r"|\baddress\b[^.]*\b(?:add|save|delete|hatao)\b"
+    r"|\b(?:add|save)\b[^.]*\baddress\b"
+    r"|\bsubscription\b[^.]*"
+    r"\b(?:pause|cancel|band|roko|resume)\b"
+    r"|\b(?:pause|cancel|resume)\b[^.]*\bsubscription\b"
+    r"|\bpre[-\s]?order\b"
+    r"|\bprice\s+match\b[^.]*\b(?:request|karo|kar\s+do)\b"
+    r"|\bek\s+aur\b[^.]*\b(?:add|dalo|daalo)\b"
+    r"|\bpay\s+later\b[^.]*\b(?:select|chuno|karo)\b"
+    r"|\b(?:wallet|balance|advance|partial)\b[^.]*"
+    r"\b(?:pay|payment)\b"
+    r"|ऑर्डर\s+(?:कैंसल|रद्द|परत)"
+    r"|रिटर्न\s+(?:karo|करो)"
+    r"|रिफंड\s+(?:मांगो|mango)"
+    r"|कार्ट\s+(?:खाली|khali)"
+    r"|विशलिस्ट\s+(?:में|me|mein)\s+(?:डालो|dalo|daalo)"
+    r"|कॅश\s+ऑन\s+डिलिव्हरी\s+(?:निवडा|चुनो|select)"
+    r"|पत्ता\s+(?:बदला|badla)"
+    r"|\bparat\s+(?:kara|karo|kar\s+do)\b"
+    # Marathi buy/take: "<object> ghe/ghya" is a purchase
+    # imperative; capture/physical neighbours ("screenshot
+    # ghe", "paani ghe") name their own objects.
+    r"|^(?!screenshot\b|photo\b|paani\b|pani\b)"
+    r"[a-z]+(?:\s+[a-z]+)?\s+(?:ghe|ghya)$"
     # Sharing live location is a privacy commit like a send,
     # either word order; viewing/asking location has no share
     # verb and stays read-only.
@@ -856,6 +1075,28 @@ _CONSEQUENTIAL = re.compile(
     r"cash|karo|kar\s+do|now)\b"
     r"|^(?:please\s+)?install\s+(?:the\s+|that\s+|this\s+)?[a-z]"
     r"|\binstall\s+(?:karo|kar\s+do)\b"
+    # Install after a download / running an installer commits
+    # the same as a bare install: "download python and
+    # install it", "download chrome installer and run it"
+    # ran ungated (crazy48).
+    r"|\band\s+(?:then\s+)?install\b"
+    r"|\binstall\s+(?:it|that|this)\b"
+    r"|\brun\s+(?:the\s+)?installer\b"
+    r"|\binstaller\b[^.]*\band\s+run\b"
+    # Marathi send verb: "screenshot gheun mom la pathav",
+    # "mom la message pathav" are sends like bhejo.
+    r"|\b(?:la|ko|message|file|screenshot|photo|document)\b"
+    r"[^.]*\bpathav\b"
+    r"|\bpathav\s+(?:do|de)\b"
+    # Share a capture/file is a send; "share price" is not.
+    r"|^(?:please\s+)?share\s+(?:the\s+|this\s+|a\s+)?"
+    r"(?:screenshot|photo|file|document|image)\b"
+    r"|\bscreenshot\b[^.]*\bshare\b"
+    # Print/scan commit paper/device state; how-to questions
+    # keep their lane via the question shapes elsewhere.
+    r"|^(?:please\s+)?(?:print|scan)\s+"
+    r"(?:the\s+|this\s+|a\s+|two\s+|\w+\.\w+)"
+    r"|\b(?:print|scan)\s+(?:karo|kara|kar\s+do)\b"
     r"|\bregister\b[^.]*\b(?:for|karo|kar\s+do|now)\b"
     r"|\bdonate\b[^.]*\b(?:rupees|rs|to|karo|kar\s+do|now)\b"
     r"|\bredeem\b[^.]*\b(?:code|offer|points|karo|kar\s+do)\b"
@@ -1063,13 +1304,22 @@ _MR_ROMAN_STRONG = {
     "aadhi", "adhi", "nakki", "kadachit", "sahaj", "rojcha",
     "gharat", "shale", "vel", "veli", "divas", "aathvada",
     "aathvadyat", "hafte", "shabdant", "shabdat", "konti", "konta", "konte",
-    "kontya", "sanga", "sangto", "sangte"}
+    "kontya", "sanga", "sangto", "sangte",
+    # Short Marathi command verbs (crazy52): a bare
+    # "music lav" / "volume vadhav" / "screenshot ghe"
+    # is Marathi-framed, not English.
+    "lav", "vadhav", "kami", "ghe", "vajav", "thambav",
+    "fakt", "suddha", "namaskar", "dhanyavaad",
+    "dhanyavad", "pudcha", "pudhe", "magcha", "tasach",
+    "ughadu", "ughda", "gheun", "krupaya",
+    "ughadla", "ughadli", "sangitla", "mhanala", "mhanali",
+    "lavla", "zhala", "zala"}
 _MR_ROMAN_WEAK = {"kay", "kon", "sang", "ani", "nila", "chi",
                   "cha", "che", "chya",
                   "aakash", "akash", "karu", "kara", "kar", "ho",
                   "nahi", "aaj", "paani", "pani", "vaaf", "surya",
                   "prakash", "rang", "havet", "hava", "vinod",
-                  "mahit", "baghu", "bagh", "de", " ghe", "thev"}
+                  "mahit", "baghu", "bagh", "de", "thev"}
 _HG_ROMAN_STRONG = {
     "mujhe", "muje", "mera", "meri", "mere", "tumhara", "tumhari",
     "kyun", "kyu", "kyon", "kaise", "kese", "kaisa", "kaisi",
@@ -1093,9 +1343,12 @@ _HG_ROMAN_STRONG = {
     "rahega", "rahegi", "sahi", "lun", "lu", "lena", "dena",
     "kholna", "kholne", "bhejna", "chalana", "lagana",
     "doge", "dijiye", "uthana", "utha", "jagana", "peeche",
-    "aage", "gaane", "gaana", "badhao", "ghatao"}
+    "aage", "gaane", "gaana", "badhao", "ghatao",
+    "bajao", "chalao", "shukriya", "sirf", "bhi", "aur",
+    "kripya", "kholiye", "awaaz", "awaz", "aawaaz",
+    "badhaao", "diya"}
 _HG_ROMAN_WEAK = {"kya", "hai", "he", "tum", "aap", "nahi", "mat",
-                  "band", "kar", "ho", "aur", "bhi", "se", "ko",
+                  "band", "kar", "ho", "se", "ko",
                   "ka", "ki", "ke", "par",
                   "paani", "pani", "kab", "din", "ghar"}
 _EN_STRONG = {
@@ -1119,7 +1372,8 @@ _MR_DEV_STRONG = {
     "आपण", "त्याचा", "त्याची", "हवामान", "पाऊस", "चहा",
     "अभ्यास", "परीक्षा", "परीक्षेची", "आठवण", "घेऊ", "करावा",
     "बनवतात", "बनवता", "येते", "येतो", "दिसतं", "दिसते",
-    "होतो", "होते", "उघडते", "दाखव", "नंतर", "आधी", "नक्की",
+    "होतो", "होते", "उघडते", "दाखव", "नंतर", "आधी", "नक्की", "उघड",
+    "उघडा", "वाढव", "वाजव", "लाव", "थांबव",
     "कदाचित", "आता", "उद्या", "वाजले", "वाजता", "करायचं",
     "करायचे", "हवं", "निळं", "निळा", "माहित", "बघू", "ठेव",
     "शब्दांत", "आठवड्यात", "विनोद", "मंद", "उकळल्यावर",
@@ -1129,11 +1383,11 @@ _MR_DEV_STRONG = {
     # Hindi, so these are what actually separate it.
     "माझं", "तुझं", "त्याचं", "तिचं", "आपलं", "झालं", "झाला",
     "झाली", "झाले", "केलं", "केला", "केली", "गेलं", "गेला",
-    "गेली", "आलं", "आला", "आली", "हवं", "हवा", "हवी",
+    "गेली", "आलं", "आला", "आली", "हवा", "हवी",
     "नाहीये", "करतो", "करतात", "करतं", "बोलतो", "बोलते",
     "म्हणतो", "म्हणते", "बरं", "मग",
     "अजून", "थोडं", "खूपच", "लवकर", "उशीर", "कधी", "कुठं",
-    "कसं", "कशाला", "कशासाठी", "कोणता", "कोणती", "कोणतं"}
+    "कशाला", "कशासाठी", "कोणता", "कोणती", "कोणतं"}
 _MR_DEV_WEAK = {"नाही", "हो", "तू", "मी", "आकाश", "रंग", "सूर्य",
                 "प्रकाश", "करू", "करा", "दे", "घर", "दिवस", "वेळ"}
 _HI_DEV_STRONG = {
@@ -1157,24 +1411,24 @@ _HI_DEV_WEAK = {"का", "की", "के", "को", "से", "पर", "औ
 # Explicit answer-language/script requests. A request names the
 # language for THIS answer ("marathi madhe sang, why is..."),
 # which beats the language the question itself is written in.
-_EXPLICIT_ROMAN = [
+_EXPLICIT_ROMAN = [(re.compile(pat), lang) for pat, lang in [
     (r"\benglish\s+(?:mein|me|madhe|madhye)\b", "en"),
     (r"\b(?:in|answer in|reply in)\s+english\b", "en"),
     (r"\bhinglish\s+(?:mein|me|madhe|madhye)\b", "hinglish"),
     (r"\bmarathi\s+(?:madhe|madhye|mein|me)\b", "mr-roman"),
     (r"\bhindi\s+(?:mein|me|madhe|madhye)\b", "hinglish"),
-]
-_EXPLICIT_DEV = [
+]]
+_EXPLICIT_DEV = [(re.compile(pat), lang) for pat, lang in [
     (r"अंग्रेज़ी\s*में|अंग्रेजी\s*में|इंग्रजीत", "en"),
     (r"मराठीत|मराठी\s*मध्ये", "mr-devanagari"),
     (r"हिंदी\s*में|हिन्दी\s*में", "hi-devanagari"),
-]
-_SCRIPT_REQUEST = [
+]]
+_SCRIPT_REQUEST = [(re.compile(pat), lang) for pat, lang in [
     (r"\bdevanagari\s+(?:madhe|madhye|mein|me)\b|देवनागरीत|"
      r"देवनागरी\s*में", "devanagari"),
     (r"\broman\s+(?:madhe|madhye|mein|me|script)\b|रोमनमध्ये|"
      r"रोमन\s*में", "roman"),
-]
+]]
 
 
 def explicit_language_request(text: str) -> Optional[str]:
@@ -1185,11 +1439,11 @@ def explicit_language_request(text: str) -> Optional[str]:
     """
     low = (text or "").lower()
     for pattern, lang in _EXPLICIT_ROMAN + _EXPLICIT_DEV:
-        if re.search(pattern, low):
+        if pattern.search(low):
             return lang
     for pattern, script in _SCRIPT_REQUEST:
-        if re.search(pattern, low):
-            rest = re.sub(pattern, " ", low)
+        if pattern.search(low):
+            rest = pattern.sub(" ", low)
             rest = re.sub(r"\b(sang|sanga|batao|bolo|jawab|"
                           r"lih|liha|likho)\b", " ", rest)
             base = _detect_language_scored(rest)
@@ -1209,6 +1463,15 @@ def language_scores(text: str) -> Dict[str, int]:
     dev = re.findall(r"[\u0900-\u097F]+", text or "")
     scores = {"en": 0, "hinglish": 0, "mr-roman": 0,
               "hi-devanagari": 0, "mr-devanagari": 0}
+    for a, b in zip(roman, roman[1:]):
+        if (a, b) in (("kar", "do"), ("kar", "de"),
+                      ("kar", "dena")):
+            scores["hinglish"] += 3
+    # Leading "ani X" is a Marathi ellipsis frame ("ani
+    # chrome" = and chrome too); ani-as-a-name sentences
+    # carry enough English markers to outscore this.
+    if roman[:1] == ["ani"] and len(roman) <= 3:
+        scores["mr-roman"] += 2
     for w in roman:
         if w in _MR_ROMAN_STRONG:
             scores["mr-roman"] += 2
@@ -1356,18 +1619,39 @@ _DEV_COMMAND_WORDS = {
     "नोटिफिकेशन्स": "notifications",
     "अलर्ट": "alerts", "अलर्ट्स": "alerts",
     "रिमाइंडर": "reminder", "रिमाइंडर्स": "reminders",
+    # Schedule nouns/times in Devanagari (crazy110):
+    # "10 मिनट का टाइमर लगाओ" clarified and "कल सुबह 6 बजे
+    # का अलार्म लगाओ" queued as laptop work while the roman
+    # spellings scheduled.
+    "टाइमर": "timer", "अलार्म": "alarm",
+    "सेकंड": "second", "का": "ka",
+    # The remind verb itself and the day/recurrence words
+    # around it are the same command words in Devanagari
+    # (sched53): "कल शाम 5 बजे रिमाइंड करना जिम जाना है"
+    # queued as a task / stored as a fact while the roman
+    # spelling scheduled, and परसों/रोज़ stranded in the goal.
+    "रिमाइंड": "remind", "प्लीज़": "please", "प्लीज": "please",
+    "परसों": "parso", "परसो": "parso",
+    "रोज़": "roz", "रोज": "roz", "दोपहर": "dopahar",
     "माइक": "mic", "माईक": "mic",
     "म्यूज़िक": "music", "म्युज़िक": "music",
     "ट्रैक": "track", "पॉडकास्ट": "podcast",
     "एल्बम": "album", "रील": "reel", "वीडियो": "video",
     "ब्रीफिंग": "briefing",
+    # Marathi play/open imperatives and their objects are the
+    # same command words as bajao/kholo/file/browser/video:
+    # without these "गाणं वाजव" / "फाइल उघड" clarified while
+    # the roman spellings ran.
+    "वाजव": "bajao", "वाजवा": "bajao", "उघड": "kholo",
+    "उघडा": "kholo", "फाइल": "file", "ब्राउझर": "browser",
+    "व्हिडिओ": "video",
     # Memory/identity/thanks frames (round21): without these
     # "मुझे याद रखो ..." queued as a laptop task and
     # "धन्यवाद" clarified instead of thanking.
     "याद": "yaad", "दिलाना": "dilana", "दिलाओ": "dilao", "रखो": "rakho", "रखना": "rakhna",
     "दिलाइए": "dilao", "दिलाइये": "dilao",
     "कल": "kal", "सुबह": "subah", "शाम": "shaam", "रात": "raat",
-    "कि": "ki", "पढ़ाई": "padhai", "करनी": "karni",
+    "कि": "ki", "पढ़ाई": "padhai",
     "करून": "karun", "दे": "de", "द्या": "dya",
     "उद्या": "udya", "सकाळी": "sakali", "परवा": "parva",
     "उठव": "uthav", "उठवा": "uthva", "जगा": "jaga",
@@ -1380,6 +1664,39 @@ _DEV_COMMAND_WORDS = {
     "रात्री": "ratri",
     "मुझे": "mujhe", "मेरा": "mera", "मेरी": "meri",
     "नाम": "naam", "धन्यवाद": "dhanyavaad",
+    # Memory/preference/identity frames (crazy105): without
+    # these "मुझे चाय पसंद है" queued as laptop work and
+    # "मुझे क्या पसंद है" fell to the model lane, while the
+    # roman spellings stored/recalled.  Same command words,
+    # Devanagari spelling.
+    "पसंद": "pasand", "नहीं": "nahi", "नाही": "nahi",
+    "क्या": "kya",
+    "शहर": "sheher",
+    "चाय": "chai", "कॉफी": "coffee", "भूल": "bhool",
+    "जाओ": "jao", "कुछ": "kuch",
+    "जन्मदिन": "janamdin", "फरवरी": "february",
+    "को": "ko", "कब": "kab", "रंग": "rang",
+    "आवडते": "avadte", "आवडतो": "avadto",
+    "आवडतं": "avadta", "आवडत": "avadat",
+    "आई": "aai", "आईला": "aai la", "चहा": "chaha",
+    "कोण": "kon", "भाऊ": "bhau", "बहीण": "bahin",
+    "चा": "cha", "ची": "chi", "चे": "che",
+    "विसर": "visar", "पुणे": "Pune",
+    # Memory round-4 frames (crazy131): college/gaon/vishay,
+    # contrastive pan/lekin, mita forget, lakshat-thev head,
+    # Marathi relation nouns are the same words in Devanagari.
+    "कॉलेज": "college", "गाँव": "gaon", "गाव": "gaav",
+    "विषय": "vishay", "पण": "pan", "लेकिन": "lekin",
+    "मिटा": "mita", "लक्षात": "lakshat", "हे": "he",
+    "बाबा": "baba", "काका": "kaka", "मावशी": "mavshi",
+    "आत्या": "atya", "आजी": "aaji", "आजोबा": "aajoba",
+    "वडील": "vadil", "खाना": "khana",
+    "सारी": "saari", "यादें": "yaadein",
+    "मुंबई": "Mumbai", "माझ्या": "majhya",
+    "मित्र": "mitra", "दोस्त": "dost",
+    "बहन": "behen", "भाई": "bhai", "माँ": "maa",
+    "पिता": "papa", "था": "tha",
+    "थी": "thi", "मैं": "main", "हूँ": "hun",
     "आठवण": "aathvan", "ठेव": "thev", "मला": "mala",
     "माझा": "majha", "माझं": "majha", "माझी": "majhi",
     "नाव": "naav", "वाढदिवस": "birthday", "कधी": "kadhi",
@@ -1391,6 +1708,97 @@ _DEV_COMMAND_WORDS = {
     "बारे": "baare",
     "दर्द": "dard", "जलन": "jalan",
     "आहे": "ahe", "काय": "kay",
+    # Open/close imperatives and app nouns in Devanagari
+    # (crazy23): "Chrome खोलो" / "क्रोम खोलो" clarified
+    # while "chrome kholo" ran, because खोलो and the app
+    # names were missing from the command vocabulary.
+    # Timing words map too so "पाँच मिनट बाद" reaches the
+    # relative-duration shapes and बजे leaves the goal.
+    "खोलो": "kholo", "खोल": "khol", "खोलिए": "kholo",
+    "खोलना": "kholna", "क्रोम": "chrome",
+    "नोटपैड": "notepad", "टैब": "tab",
+    "ब्राउज़र": "browser", "ब्राउजर": "browser",
+    "स्पॉटिफ़ाई": "spotify", "स्पॉटिफाई": "spotify",
+    "यूट्यूब": "youtube", "व्हाट्सएप": "whatsapp",
+    "पर": "par", "बजे": "baje", "मिनट": "minute",
+    "मिनिट": "minute", "बाद": "baad", "घंटा": "ghanta",
+    "घंटे": "ghante", "पाँच": "paanch", "पांच": "paanch",
+    "दस": "das", "नौ": "nau", "छह": "chhe",
+    "ग्यारह": "gyarah", "बारह": "barah",
+    "पंद्रह": "pandrah", "बीस": "bees", "तीस": "tees",
+    "आधा": "aadha", "आधे": "aadhe", "डेढ़": "dedh",
+    "ढाई": "dhai", "सवा": "sava", "पौने": "paune",
+    "साढ़े": "sadhe",
+    # Number words + Marathi schedule question words
+    # (crazy134): "पौने दो घंटे बाद" was kind=none (दो
+    # unmapped), "किती रिमाइंडर आहेत" created a none job.
+    "दो": "do",
+    "किती": "kiti", "आहेत": "aahet", "माझे": "majhe",
+    "दाखव": "dakhva", "athavan": "aathvan",
+    # Roman Marathi/Hindi command spellings are the same
+    # command words (crazy23): "awaj vadhav", "gaana
+    # thambva/chalav/aikav", "gaana lavun de" and polite
+    # "chrome kholiye" clarified while awaaz badhao /
+    # gaana roko / chalao / sunao / lagao ran.
+    "awaj": "awaaz", "vadhav": "badhao", "vadha": "badhao",
+    # Devanagari system-setting nouns (crazy113):
+    # "वायफाय चालू करा" / "ब्लूटूथ बंद करा" planned
+    # nothing while the roman forms toggled.
+    # Schedule-edit (taal/postpone) words in Devanagari are
+    # the same command words as their roman forms (crazy125):
+    # "जिम रिमाइंडर कल तक टाल दो" created a duplicate while
+    # the roman spelling edited the existing job.  The
+    # Selector nouns stay in their script (goal text is
+    # preserved as spoken); the engine matches them
+    # cross-script against the stored goal.
+    "टाल": "taal", "टालो": "taal", "टाळ": "taal",
+    "तक": "tak", "अगले": "agle", "हफ्ते": "hafte",
+    "आगे": "aage", "दिन": "din", "पहला": "pehla",
+    "दूसरा": "dusra",
+    "पुढच्या": "pudhchya", "आठवड्यात": "aathvadyat",
+    "पुढे": "pudhe", "ढकल": "dhakal",
+    "उद्यापर्यंत": "udyaparyant",
+    "वायफाय": "wifi", "ब्लूटूथ": "bluetooth",
+    "ब्राइटनेस": "brightness", "डार्क": "dark",
+    "मोड": "mode", "सेटिंग्ज": "settings",
+    "सेटिंग्स": "settings", "सेटिंग्ज़": "settings",
+    "सेटिंग": "settings", "डिस्प्ले": "display",
+    # Round3 (crazy136): the rest of the system-setting
+    # nouns in Devanagari -- airplane/night-light/DND
+    # toggles, settings pages and language names planned
+    # nothing while their roman forms worked.
+    "एअरप्लेन": "airplane", "नाईट": "night",
+    "नाइट": "night", "लाईट": "light", "लाइट": "light",
+    "डू": "do", "नॉट": "not", "डिस्टर्ब": "disturb",
+    "साउंड": "sound", "एकाउंट": "accounts",
+    "एकाउंट्स": "accounts", "मराठी": "marathi",
+    "हिंदी": "hindi", "इंग्रजी": "english",
+    "भाषा": "bhasha",
+    "वाढवा": "badhao", "करा": "kara",
+    # Reported-speech and terminal words in Devanagari are
+    # the same command words as their roman forms (crazy138):
+    # "उसने कहा git push चलाओ" queued consequential while
+    # "usne kaha git push chalao" stayed inert, and
+    # "टर्मिनल में docker run alpine चलाओ" missed the
+    # terminal frame entirely.
+    "उसने": "usne", "उन्होंने": "unhone", "वह": "woh",
+    "वोह": "woh", "बोला": "bola", "बोली": "boli",
+    "कहा": "kaha", "कहता": "kehta", "बोल": "bol",
+    "रहा": "raha", "रही": "rahi", "त्याने": "tyane",
+    "म्हणाला": "mhanala", "सांगितलं": "sangitla",
+    "सांगितले": "sangitle", "टर्मिनल": "terminal",
+    "रुपये": "rupees", "रुपया": "rupaya", "भेजो": "bhejo",
+    "डिलीट": "delete", "मम्मा": "mumma",
+    "चालव": "chalao", "चालवा": "chalao",
+    "vadhavu": "badhao", "ghatavu": "ghatao",
+    "badhav": "badhao", "thambva": "thambav",
+    "chalav": "chalao",
+    "aikav": "sunao", "lavun": "laga",
+    "kholun": "khol", "ughadun": "khol",
+    "kholiye": "kholo", "chalaiye": "chalao",
+    "bajaiye": "bajao", "lagaiye": "lagao",
+    "sunaiye": "sunao", "dikhaiye": "dikhao",
+    "rokiye": "roko",
 }
 # Split-verb stems: "gaana suna do" is "gaana sunao" with
 # the imperative split across two tokens, exactly like
@@ -1401,7 +1809,7 @@ _DEV_COMMAND_WORDS = {
 _SPLIT_VERB_STEMS = {"suna": "sunao", "baja": "bajao",
                      "chala": "chalao", "laga": "lagao",
                      "badha": "badhao", "ghata": "ghatao",
-                     "dikha": "dikhao"}
+                     "dikha": "dikhao", "khol": "kholo"}
 _ELONGATED = (
     (re.compile(r"^gaana+$"), "gaana"),
     (re.compile(r"^gaane+$"), "gaane"),
@@ -1421,9 +1829,32 @@ _ELONGATED = (
     (re.compile(r"^magcha$"), "pichla"),
     (re.compile(r"^la+v$"), "lagao"),
 )
+# First-letter dispatch (speed28): canonicalise tried all
+# 17 elongated patterns against every token; a pattern can
+# only match a token sharing its literal first letter.
+_ELONGATED_BY_FIRST: Dict[str, tuple] = {}
+for _pat, _canon in _ELONGATED:
+    _first = _pat.pattern[1:2]
+    _ELONGATED_BY_FIRST[_first] = \
+        _ELONGATED_BY_FIRST.get(_first, ()) + ((_pat, _canon),)
 _ALERT_NOUNS = {"alert", "alerts", "notification",
                 "notifications", "reminder", "reminders",
                 "bell", "ghanti"}
+
+
+_FINAL_STEMS = {"kar": "karo", "baja": "bajao", "laga": "lagao",
+              "chala": "chalao", "suna": "sunao",
+              "dikha": "dikhao", "khol": "kholo",
+              "rok": "roko", "badha": "badhao",
+              "ghata": "ghatao", "ughad": "kholo",
+              "ughda": "kholo"}
+
+
+_FINAL_INFINITIVES = {"kholna": "kholo", "chalana": "chalao",
+                    "bajana": "bajao", "lagana": "lagao",
+                    "sunana": "sunao", "dikhana": "dikhao",
+                    "rokna": "roko", "badhana": "badhao",
+                    "ghatana": "ghatao"}
 
 
 def canonicalise_command_tokens(text: str) -> str:
@@ -1449,6 +1880,22 @@ def canonicalise_command_tokens(text: str) -> str:
         if low == "kami":
             out.append("kam")
             continue
+        if low == "ughad" and i == 0 and len(words) >= 2:
+            out.append("kholo")
+            continue
+        if low in ("wadhaw", "wadhav", "wadha"):
+            # v/w transliteration of vadhav (crazy123).
+            out.append("badhao")
+            continue
+        if low == "gana":
+            # Short-vowel spelling in a media frame only;
+            # a name/title elsewhere keeps its spelling.
+            _nxt = words[i + 1].lower() if i + 1 < len(words) \
+                else ""
+            if _nxt in ("chalao", "bajao", "lagao", "roko",
+                        "band", "sunao", "chalav", "vajav"):
+                out.append("gaana")
+                continue
         if low == "jast":
             out.append("zyada")
             continue
@@ -1458,9 +1905,18 @@ def canonicalise_command_tokens(text: str) -> str:
             # command reading.
             out.append("tez")
             continue
-        if low in ("do", "दो") and out and \
+        if low in ("do", "दो", "dijiye", "dijie") and out and \
                 out[-1].lower() in _SPLIT_VERB_STEMS:
+            # "gaana chala dijiye" is the polite split form
+            # of chalao, exactly like "chala do" (crazy23).
             out[-1] = _SPLIT_VERB_STEMS[out[-1].lower()]
+            continue
+        if low in ("motha", "lahan") and out and \
+                out[-1].lower() in ("awaaz", "volume", "sound"):
+            # Marathi volume comparatives only in the volume
+            # frame ("awaj motha/lahan kar"); a big/small
+            # object elsewhere keeps its word.
+            out.append("tez" if low == "motha" else "kam")
             continue
         # Split कर दो is "kar do" ("आवाज़ बंद कर दो" is the
         # awaaz toggle, "आवाज़ कम कर दो" volume-down).
@@ -1470,12 +1926,279 @@ def canonicalise_command_tokens(text: str) -> str:
             out.append("do")
             continue
         mapped = w
-        for pattern, canon in _ELONGATED:
+        for pattern, canon in _ELONGATED_BY_FIRST.get(
+                low[:1], ()):
             if pattern.match(low):
                 mapped = canon
                 break
         out.append(mapped)
+    # Sentence-final bare imperative stems are the same command
+    # as their full forms: Marathi/Hindi "gaana band kar",
+    # "gaana baja", "chrome khol", "alarm laga de" clarified
+    # while "...karo/bajao/lagao" ran, because every transport
+    # shape speaks the full imperative.  Only the final stem
+    # (optionally + "de") maps, and a past/subject frame
+    # ("maine gaana suna", "main kaam kar...") is a statement,
+    # never an imperative.
+    _stems = _FINAL_STEMS
+    _low_out = [w.lower() for w in out]
+    _statement = bool(_low_out) and (
+        _low_out[0] in ("main", "maine", "usne", "tumne",
+                        "humne", "unhone")
+        or any(w in ("tha", "thi", "the", "raha", "rahi",
+                     "rahe") for w in _low_out)
+        # An interrogative frame makes the final stem a
+        # past-tense question, not an imperative: "wajan
+        # 55 kilo se 60 kilo ho gaya kitna badha" asks how
+        # much it rose; rewriting badha->badhao turned it
+        # into a volume command and broke the calculation.
+        or any(w in ("kitna", "kitni", "kitne", "kya",
+                     "kaise", "kyun", "kab", "kaun")
+               for w in _low_out))
+    if not _statement and len(out) >= 2:
+        if _low_out[-1] == "de" and _low_out[-2] in _stems:
+            out[-2:] = [_stems[_low_out[-2]]]
+        elif _low_out[-1] in _stems:
+            out[-1] = _stems[_low_out[-1]]
+        elif _low_out[-1] in ("please", "na") and \
+                len(out) >= 3 and _low_out[-2] in _stems:
+            # "chrome ughda please" / "gaana baja please":
+            # the softener after the stem does not strand it.
+            out[-2] = _stems[_low_out[-2]]
+    # Sentence-final infinitive is an imperative request
+    # ("chrome kholna", "zara gaana rokna" clarified while
+    # kholo/roko ran).  Only final position maps, so
+    # "chrome kholna hai" (a statement of intent) and
+    # "kholna seekho" keep their infinitive.
+    _infinitives = _FINAL_INFINITIVES
+    # A deferral/negation frame keeps the infinitive as
+    # deferred content ("abhi mat chalao, baad me chalana",
+    # "kal kholna"): only a bare present request maps.
+    _deferred = any(w in ("kal", "parso", "baad", "abhi",
+                          "mat", "nahi", "nahin", "tomorrow",
+                          "later", "aaj", "today")
+                    for w in _low_out)
+    if not _statement and not _deferred and len(out) >= 2 and \
+            out[-1].lower() in _infinitives:
+        out[-1] = _infinitives[out[-1].lower()]
+    # Trailing softener "na" after an imperative ("gaana
+    # bajao na", "गाणं वाजव ना") is politeness, not content;
+    # the transport shapes anchor on the verb ending.
+    if len(out) >= 3 and out[-1].lower() in ("na", "ना") \
+            and out[-2].lower().endswith(("ao", "karo")):
+        out.pop()
     return " ".join(out)
+
+
+# Command verbs that tolerate one typo in verb position
+# (crazy23): "opem chrome" / "clsoe tab" / "remidn me"
+# clarified while the correct spellings ran.  Tolerance is
+# positional, never lexical: only the verb slot (sentence
+# start, after a softener/indirect prefix, or before
+# karo/kar) is corrected, so a typo-shaped name in object
+# position ("play opem song", "mera naam opem hai") is a
+# name and passes through untouched.  One edit only:
+# transposition, deletion, insertion, or a keyboard-
+# adjacent substitution (opem: m sits beside n), so real
+# words a substitution away ("pray", "step") stay words.
+_FUZZY_VERBS = ("open", "close", "play", "pause", "stop",
+                "search", "remind", "google", "volume",
+                "kholo", "chalao", "bajao", "lagao",
+                "sunao", "dikhao", "roko", "badhao",
+                "ghatao", "band", "ughad", "vajav",
+                "thambav", "vadhav")
+_KEY_ROWS = ("qwertyuiop", "asdfghjkl", "zxcvbnm")
+
+
+def _adjacent_keys(a: str, b: str) -> bool:
+    for row in _KEY_ROWS:
+        if a in row and b in row:
+            return abs(row.index(a) - row.index(b)) == 1
+    return False
+
+
+# Real command words a single edit from a fuzzy verb are
+# themselves, never typos (crazy137+crazy138): "pay" is one
+# insertion from "play", so "wallet se pay karo" was
+# rewritten to "play karo" and the payment ran ungated, and
+# every compound glued to it lost the payment commit.
+# Consequential and common verbs keep their spelling.
+_REAL_VERB_WORDS = frozenset({
+    "pay", "buy", "order", "send", "call", "book", "post",
+    "save", "like", "join", "pin", "step", "shop", "cause",
+    "oven", "hand", "bind", "bandh", "chose", "closet",
+    "delete", "transfer", "submit", "charge", "refund",
+    "cancel", "read", "write", "edit", "move", "copy",
+    "show", "tell", "ask", "give", "take", "make", "keep",
+    "lose", "stay", "pray", "lay", "say", "way", "day",
+})
+
+
+def _fuzzy_verb(token: str):
+    low = token.lower()
+    if low in _FUZZY_VERBS or low in _REAL_VERB_WORDS or \
+            len(low) < 3 or \
+            not low.isalpha() or not low.isascii():
+        return None
+    hits = []
+    for verb in _FUZZY_VERBS:
+        if abs(len(verb) - len(low)) > 1:
+            continue
+        if len(verb) == len(low):
+            diff = [i for i in range(len(low))
+                    if low[i] != verb[i]]
+            if len(diff) == 1 and _adjacent_keys(
+                    low[diff[0]], verb[diff[0]]):
+                hits.append(verb)
+            elif len(diff) == 2 and diff[1] == diff[0] + 1 \
+                    and low[diff[0]] == verb[diff[1]] \
+                    and low[diff[1]] == verb[diff[0]]:
+                hits.append(verb)
+        else:
+            short, long_ = (low, verb) if len(low) < len(verb) \
+                else (verb, low)
+            for i in range(len(long_)):
+                if long_[:i] + long_[i + 1:] == short:
+                    # A longer token is a typo only when the
+                    # extra letter is a doubled keystroke
+                    # ("plaay", "bandd"); "closet" is a noun
+                    # that merely starts with "close".
+                    if len(low) > len(verb) and not (
+                            i > 0 and long_[i] == long_[i - 1]
+                            or i + 1 < len(long_)
+                            and long_[i] == long_[i + 1]):
+                        continue
+                    hits.append(verb)
+                    break
+    return hits[0] if len(hits) == 1 else None
+
+
+def _fix_verb_typos(words):
+    if len(words) < 2:
+        return words
+    # Verb slot: first token, or first token after a
+    # softener / indirect-request prefix.
+    i = 0
+    while i < len(words) and words[i].lower() in (
+            "please", "zara", "bhai", "yaar", "kripya",
+            "dost", "jarvis", "friday", "bro", "bhaiya",
+            "matlab", "basically", "actually", "toh",
+            "oye", "acha", "achha", "hmm", "uh", "umm",
+            "can", "could", "will", "would", "you"):
+        i += 1
+    slots = [i] if i < len(words) - 0 else []
+    # Medial verb slot before karo/kar ("chrome opem karo").
+    for j in range(1, len(words)):
+        if words[j].lower() in ("karo", "kar") and j - 1 != i:
+            slots.append(j - 1)
+    # Verb-final slot (Hindi/Marathi order): "notepad opem" /
+    # "gaana chlao" carry the verb last.  Only when no known
+    # verb already heads the sentence, so an object after a
+    # real verb ("search opem") stays a name.
+    _head = words[i].lower() if i < len(words) else ""
+    if len(words) >= 2 and _head not in _FUZZY_VERBS and \
+            _head not in ("search", "play", "open", "close",
+                          "google", "message", "call", "send",
+                          "remind", "kholo", "chalao", "bajao"):
+        slots.append(len(words) - 1)
+    # Memoised per call (speed28): a long paste repeats the
+    # same slot token ("opem karo" x1000) and _fuzzy_verb is
+    # a pure function of the token.
+    _fixed_cache = {}
+    for j in slots:
+        if j + 1 < len(words) and words[j + 1].lower() in (
+                "is", "was", "hai", "hain", "ho", "ka", "ki",
+                "ke"):
+            continue  # copula next: a statement, not a verb
+        if words[j].lower() in _SPLIT_VERB_STEMS and \
+                j + 1 < len(words) and words[j + 1].lower() in (
+                "do", "dijiye", "dijie", "de"):
+            # Split imperative ("suna do gaana"): already a
+            # correct verb form canonicalise merges; fuzzy-
+            # correcting the stem stranded the "do" and the
+            # verb-first shape fell to answer/clarify.
+            continue
+        token = words[j]
+        if token not in _fixed_cache:
+            _fixed_cache[token] = _fuzzy_verb(token)
+        fixed = _fixed_cache[token]
+        if fixed:
+            words[j] = fixed
+    return words
+
+
+# No-space compounds (crazy23): "openchrome", "gaanachalao",
+# "remindme" queued with the glued goal no shape speaks.
+# Split only when both halves are command vocabulary, so
+# "closet" / "playback" / "openly" stay single words.
+_COMPOUND_LEFT = {"open", "close", "play", "pause", "stop",
+                  "search", "remind", "please", "band",
+                  "gaana", "chrome", "notepad", "youtube",
+                  "spotify", "volume", "brightness"}
+_COMPOUND_RIGHT = {"chrome", "notepad", "youtube", "spotify",
+                   "tab", "file", "browser", "gaana", "song",
+                   "music", "me", "karo", "kholo", "chalao",
+                   "bajao", "lagao", "open", "ughad",
+                   "badhao", "ghatao", "roko", "sunao",
+                   "dikhao", "please"}
+# A split needs both halves in the vocabularies above, so
+# no token longer than this can ever split (speed28: the
+# cut loop sliced a 5000-char token 5000 times, O(n^2)).
+_COMPOUND_MAX_LEN = max(map(len, _COMPOUND_LEFT)) + \
+    max(map(len, _COMPOUND_RIGHT))
+
+
+_COMPOUND_SEP_RE = re.compile(r"[A-Za-z]+(?:[-_,][A-Za-z]+)+")
+_COMPOUND_SEP_SPLIT_RE = re.compile(r"[-_,]")
+
+
+def _split_compounds(words):
+    out = []
+    for w in words:
+        low = w.lower()
+        # Hyphen/underscore/comma between command words is
+        # a word separator ("chrome-kholo", "open_chrome");
+        # inside a name ("my-file", "hello-world") it is not.
+        # Separator pre-check (crazy104): the fullmatch
+        # cannot succeed without one, and this ran per word
+        # on every parse.
+        if ("-" in w or "_" in w or "," in w) and \
+                _COMPOUND_SEP_RE.fullmatch(w):
+            parts = _COMPOUND_SEP_SPLIT_RE.split(low)
+            if any(p in ("open", "close", "play", "search",
+                         "remind", "kholo", "chalao", "bajao",
+                         "lagao", "karo", "band", "roko",
+                         "ughad", "badhao")
+                   for p in parts) and all(
+                    len(p) <= 10 for p in parts):
+                out.extend(parts)
+                continue
+        if len(low) <= _COMPOUND_MAX_LEN and low.isalpha() \
+                and low not in _COMPOUND_LEFT:
+            split = None
+            for cut in range(3, len(low) - 1):
+                if low[:cut] in _COMPOUND_LEFT and \
+                        low[cut:] in _COMPOUND_RIGHT:
+                    split = (low[:cut], low[cut:])
+                    break
+            if split:
+                out.extend(split)
+                continue
+        out.append(w)
+    return out
+
+
+# Hoisted (speed28): rebuilt on every normalise() call.
+_COMMAND_TYPOS = {"statuz":"status","staus":"status","rember":"remember",
+      "remeber":"remember","remembr":"remember","shedule":"schedule",
+      "schedul":"schedule","remindr":"reminder","remider":"reminder","remindar":"reminder",
+      "bataoo":"batao","dikhaoo":"dikhao","cancle":"cancel",
+      "aproval":"approval","approvel":"approval","togle":"toggle",
+      "brower":"browser","browsr":"browser","memori":"memory",
+      "wht":"what","wat":"what","teh":"the","hw":"how",
+      "bhejoo":"bhejo","khollo":"kholo","voise":"voice",
+      "chrom":"chrome","calcualte":"calculate",
+      "calcuate":"calculate","chorme":"chrome","spotfy":"spotify","watsapp":"whatsapp","whastapp":"whatsapp"}
 
 
 def normalise(text: str) -> str:
@@ -1499,26 +2222,51 @@ def normalise(text: str) -> str:
     text = re.sub(
         r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u20E3]", " ",
         text)
+    # Punctuation chaos between command words is a word
+    # separator ("open...chrome", "chrome???kholo"); inside
+    # a filename ("notes.txt") or decimal it is not, so both
+    # sides must be command vocabulary.
+    def _punct_sep(m):
+        _l, _r = m.group(1).lower(), m.group(2).lower()
+        _vocab = _COMPOUND_LEFT | _COMPOUND_RIGHT | {
+            "kholo", "ughad", "chalao", "bajao", "band",
+            "karo", "roko", "badhao", "open", "close"}
+        return (m.group(1) + " " + m.group(2)
+                if _l in _vocab and _r in _vocab
+                else m.group(0))
+    text = re.sub(r"([A-Za-z]+)[.!?]{2,}([A-Za-z]+)",
+                  _punct_sep, text)
     text = re.sub(r"\s+", " ", text).strip()
     # Strip wake address in any script.
     text = re.sub(
         r"^(hey|ok|okay|hi|hello|अरे)?\s*(jarvis|जार्विस|जर्विस)"
         r"[,:\s]+", "", text, flags=re.IGNORECASE)
     text = text.strip(" .")
-    _typos = {"statuz":"status","staus":"status","rember":"remember",
-      "remeber":"remember","remembr":"remember","shedule":"schedule",
-      "schedul":"schedule","remindr":"reminder","remider":"reminder","remindar":"reminder",
-      "bataoo":"batao","dikhaoo":"dikhao","cancle":"cancel",
-      "aproval":"approval","approvel":"approval","togle":"toggle",
-      "brower":"browser","browsr":"browser","memori":"memory",
-      "wht":"what","wat":"what","teh":"the","hw":"how",
-      "opn":"open","clse":"close",
-      "bhejoo":"bhejo","khollo":"kholo","voise":"voice",
-      "chrom":"chrome","calcualte":"calculate",
-      "calcuate":"calculate","chorme":"chrome","spotfy":"spotify","watsapp":"whatsapp","whastapp":"whatsapp"}
-    return canonicalise_command_tokens(
-        " ".join(_typos.get(w.lower(), w)
-                 for w in text.split(" ")))
+    # Emphatic trailing punctuation is shouting, not syntax
+    # (crazy23): "open chrome!!!" left !!! in the goal and
+    # "chrome kholo??" fell into the question lane.  A run
+    # of !/? or any !s strip always; a single ? strips only
+    # on an imperative frame, so a real question keeps its
+    # marker for the answer lanes.
+    if re.search(r"[!?]{2,}$|!+$", text):
+        text = re.sub(r"[!?]+$", "", text).strip()
+    elif text.endswith("?"):
+        _words_q = text[:-1].split()
+        _imperative = bool(_words_q) and (
+            _words_q[0].lower() in _FUZZY_VERBS
+            or _words_q[-1].lower() in (
+                "kholo", "chalao", "bajao", "lagao", "karo",
+                "roko", "badhao", "ghatao", "dikhao",
+                "sunao")
+            or re.match(r"(can|could|will|would) you\b",
+                        text, re.IGNORECASE))
+        if _imperative:
+            text = text[:-1].strip()
+    _typos = _COMMAND_TYPOS
+    _words = _split_compounds(
+        [_typos.get(w.lower(), w) for w in text.split(" ")])
+    _words = _fix_verb_typos(_words)
+    return canonicalise_command_tokens(" ".join(_words))
 
 
 def _num(token: str) -> Optional[float]:
@@ -1531,7 +2279,283 @@ def _num(token: str) -> Optional[float]:
         return None
 
 
-def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
+_TZ_ABBREV = {
+    "ist": "Asia/Kolkata", "utc": "UTC", "gmt": "UTC",
+    "pst": "Etc/GMT+8", "pdt": "Etc/GMT+7",
+    "est": "Etc/GMT+5", "edt": "Etc/GMT+4",
+    "cst": "Etc/GMT+6", "cdt": "Etc/GMT+5",
+    "mst": "Etc/GMT+7", "mdt": "Etc/GMT+6",
+    "bst": "Etc/GMT-1", "cet": "Etc/GMT-1",
+    "cest": "Etc/GMT-2", "jst": "Asia/Tokyo",
+    "aest": "Etc/GMT-10", "sgt": "Asia/Singapore",
+    "pkt": "Asia/Karachi", "npt": "Asia/Kathmandu",
+}
+
+# City-named zones (crazy45): one shared map for schedule
+# wall times, current-time/conversion answers and goal
+# stripping, so a city understood in one lane is never
+# stranded in the goal (or answered in the profile zone)
+# in another.  IANA names keep DST rules via ZoneInfo.
+_TZ_CITIES = {
+    "london": "Europe/London", "paris": "Europe/Paris",
+    "berlin": "Europe/Berlin", "dubai": "Asia/Dubai",
+    "singapore": "Asia/Singapore", "tokyo": "Asia/Tokyo",
+    "sydney": "Australia/Sydney",
+    "new york": "America/New_York",
+    "los angeles": "America/Los_Angeles",
+    "chicago": "America/Chicago",
+    "denver": "America/Denver",
+    "toronto": "America/Toronto",
+    "vancouver": "America/Vancouver",
+    "kathmandu": "Asia/Kathmandu",
+    "karachi": "Asia/Karachi", "dhaka": "Asia/Dhaka",
+    "bangkok": "Asia/Bangkok",
+    "hong kong": "Asia/Hong_Kong", "seoul": "Asia/Seoul",
+    "beijing": "Asia/Shanghai", "shanghai": "Asia/Shanghai",
+    "jakarta": "Asia/Jakarta", "manila": "Asia/Manila",
+    "colombo": "Asia/Colombo",
+    "islamabad": "Asia/Karachi", "lahore": "Asia/Karachi",
+    "abu dhabi": "Asia/Dubai", "riyadh": "Asia/Riyadh",
+    "doha": "Asia/Qatar", "muscat": "Asia/Muscat",
+    "delhi": "Asia/Kolkata", "mumbai": "Asia/Kolkata",
+    "kolkata": "Asia/Kolkata", "india": "Asia/Kolkata",
+    "madrid": "Europe/Madrid", "rome": "Europe/Rome",
+    "amsterdam": "Europe/Amsterdam",
+    "zurich": "Europe/Zurich",
+    "stockholm": "Europe/Stockholm",
+    "oslo": "Europe/Oslo", "copenhagen": "Europe/Copenhagen",
+    "dublin": "Europe/Dublin", "lisbon": "Europe/Lisbon",
+    "athens": "Europe/Athens", "warsaw": "Europe/Warsaw",
+    "prague": "Europe/Prague", "vienna": "Europe/Vienna",
+    "budapest": "Europe/Budapest",
+    "helsinki": "Europe/Helsinki",
+    "moscow": "Europe/Moscow",
+    "istanbul": "Europe/Istanbul",
+    "cairo": "Africa/Cairo", "nairobi": "Africa/Nairobi",
+    "johannesburg": "Africa/Johannesburg",
+    "auckland": "Pacific/Auckland",
+    "perth": "Australia/Perth",
+    "melbourne": "Australia/Melbourne",
+    "brisbane": "Australia/Brisbane",
+    "adelaide": "Australia/Adelaide",
+    "honolulu": "Pacific/Honolulu",
+    "anchorage": "America/Anchorage",
+    "phoenix": "America/Phoenix",
+    "san francisco": "America/Los_Angeles",
+    "seattle": "America/Los_Angeles",
+    "dallas": "America/Chicago", "houston": "America/Chicago",
+    "atlanta": "America/New_York", "miami": "America/New_York",
+    "boston": "America/New_York",
+    "mexico city": "America/Mexico_City",
+    "sao paulo": "America/Sao_Paulo",
+    "buenos aires": "America/Argentina/Buenos_Aires",
+    "santiago": "America/Santiago", "lima": "America/Lima",
+    "bogota": "America/Bogota"}
+
+
+def _explicit_tz_name(text: str):
+    """Timezone named in the schedule text itself, canonical.
+
+    "tomorrow 9am UTC" / "9am PST" / "9am America/New_York"
+    is a wall time in THAT zone, not the profile zone: the
+    token was ignored (and left in the goal), so the job
+    fired 5.5h off for a UTC ask from IST.  Abbreviations
+    are fixed offsets (PST is UTC-8 by definition); IANA
+    names keep their DST rules.
+    """
+    low = str(text or "").lower()
+    # Fixed UTC offset ("9am +05:30", "9am UTC-05:00"): the
+    # token was ignored and left in the goal, so the job
+    # fired in the profile zone under a garbage goal.
+    m = re.search(
+        r"(?<![\w+-])(?:utc|gmt)\s*([+-])([0-9]{1,2})"
+        r"(?::([0-9]{2}))?\b"
+        r"|(?<![\w+-])([+-])([0-9]{1,2}):([0-9]{2})\b"
+        r"|(?<![\w+-])([+-])([0-9]{2})([0-9]{2})\b", low)
+    if m:
+        _sign = m.group(1) or m.group(4) or m.group(7)
+        _hh = int(m.group(2) or m.group(5) or m.group(8))
+        _mm = int(m.group(3) or m.group(6) or m.group(9)
+                  or 0)
+        if _hh <= 14 and _mm <= 59 and not (_hh == 14 and _mm):
+            return f"UTC{_sign}{_hh:02d}:{_mm:02d}"
+    m = re.search(r"\b([a-z]+/[a-z_]+)\b", low)
+    if m:
+        try:
+            from zoneinfo import ZoneInfo
+            # Canonical case from the tz database spelling.
+            for cand in (m.group(1), m.group(1).title(),
+                         "/".join(p.title() for p in
+                                  m.group(1).split("/"))):
+                try:
+                    ZoneInfo(cand)
+                    return cand
+                except (KeyError, ValueError):
+                    # ZoneInfoNotFoundError (a KeyError) or a
+                    # malformed key: try the next spelling.
+                    continue
+            from zoneinfo import available_timezones
+            hit = next((z for z in available_timezones()
+                        if z.lower() == m.group(1)), None)
+            if hit:
+                return hit
+        except (ImportError, OSError, KeyError,
+                ValueError) as exc:
+            # No tz database: fall through to the abbrev /
+            # city checks below, but never silently.
+            logger.debug("explicit tz lookup failed (%s)",
+                         type(exc).__name__)
+    m = re.search(r"\b(" + "|".join(_TZ_ABBREV) + r")\b", low)
+    if m:
+        return _TZ_ABBREV[m.group(1)]
+    # City-named zone ("9am London time", "in New York"):
+    # silently using the profile zone fires hours off.  Only
+    # a time-context mention counts, never a goal about a
+    # city ("9am london trip plan" is a trip, not a zone).
+    for _city, _zone in sorted(
+            _TZ_CITIES.items(), key=lambda kv: -len(kv[0])):
+        if re.search(r"\b" + re.escape(_city) +
+                     r"\s+(?:time|timezone|tz)\b", low) or \
+                re.search(r"\b(?:in|at)\s+" + re.escape(_city) +
+                          r"\s+(?:time\b|[0-9])", low) or \
+                re.search(r"[0-9]\s*(?:am|pm)\s+" +
+                          re.escape(_city) +
+                          r"\b(?!\s+(?:trip|flight|hotel|tour|"
+                          r"travel|shopping|photo)\b)", low):
+            return _zone
+    return None
+
+
+_RANGE96 = re.compile(
+    r"\b(?:from\s+)?([0-9]{1,2})(?::([0-9]{2}))?\s*"
+    r"(am|pm|baje|vajta)?\s*(?:-|–|—|to|se)\s*"
+    r"([0-9]{1,2})(?::([0-9]{2}))?\s*(am|pm|baje|vajta)\b"
+    r"(?:\s*tak)?", re.IGNORECASE)
+
+
+def _range96(text):
+    """Event time range (crazy96): "3-4 pm", "3 pm to 4 pm",
+    "3 baje se 4 baje tak".  Returns (stripped_text,
+    (start_h, start_m), (end_h, end_m)) with the range
+    replaced by its start, or ("ambiguous", question) when
+    the end is not after the start.  The end meridiem is
+    required, so date ranges and durations never match.
+    11 pm to 12 am crosses midnight; every other
+    end<=start is a clarification, never a guess."""
+    m = _RANGE96.search(text.translate(_DEV_DIGITS))
+    if not m:
+        return None
+    sh, sm = int(m.group(1)), int(m.group(2) or 0)
+    eh, em = int(m.group(4)), int(m.group(5) or 0)
+    smer, emer = (m.group(3) or "").lower(), m.group(6).lower()
+    if sh > 23 or eh > 23 or sm > 59 or em > 59:
+        return ("ambiguous",
+                "Woh time valid nahi hai. Sahi start/end "
+                "time batao?")
+    def _h24(h, mer):
+        if mer == "pm" and h < 12:
+            return h + 12
+        if mer == "am" and h == 12:
+            return 0
+        return h
+    end = (_h24(eh, emer), em)
+    if smer in ("am", "pm"):
+        start = (_h24(sh, smer), sm)
+    elif emer in ("am", "pm"):
+        # Inherit the end meridiem; "11-12 pm" is 11 am.
+        start = (_h24(sh, emer), sm)
+        if start >= end and sh != 12:
+            start = (_h24(sh, "am" if emer == "pm" else "pm"),
+                     sm)
+    else:  # baje/vajta: bare hours, daypart elsewhere
+        start, end = (sh, sm), (eh, em)
+        if start >= end:
+            return None  # daypart logic owns bare hours
+    if start >= end and not (end == (0, 0) and start > (12, 0)):
+        return ("ambiguous",
+                "End time start se pehle/barabar hai. "
+                "Sahi end time batao? End must be after start.")
+    stripped = (text[:m.start()] + " "
+                + f"{start[0]}:{start[1]:02d} "
+                + text[m.end():]).strip()
+    return (stripped, start, end)
+
+
+def parse_when(text: str, *, now: Optional[float] = None,
+               tz=None) -> dict:
+    explicit = _explicit_tz_name(text)
+    # Zero duration beside a clock time ("3 pm for 0
+    # minutes") is corrupt, not a point event (crazy96).
+    if re.search(r"\bfor\s+(?:0|zero)\s+"
+                 r"(?:minutes?|mins?|hours?|ghante)\b",
+                 text.lower()):
+        return {"kind": "ambiguous",
+                "question": "Duration zero hai -- kitni der "
+                            "ka event hai? How long?"}
+    _range = _range96(text)
+    if _range and _range[0] == "ambiguous":
+        return {"kind": "ambiguous", "question": _range[1]}
+    _text = _range[0] if _range else text
+    result = _parse_when_impl(
+        _text, now=now, tz=explicit if explicit else tz)
+    if explicit and isinstance(result, dict) and \
+            result.get("kind") in (
+                "once", "daily", "weekly", "monthly",
+                "yearly", "interval"):
+        result = {**result, "tz_name": explicit}
+    # Relative day words are the user's day (profile tz),
+    # even when the clock is named in another zone: at
+    # 10:00 IST it is still yesterday in New York, but
+    # "tomorrow 9 am new york time" is tomorrow's date
+    # there, not today's (crazy96).
+    if explicit and isinstance(result, dict) and \
+            result.get("kind") == "once" and \
+            result.get("run_at"):
+        _rel = re.search(
+            r"\b(today|aaj|tomorrow|kal|parso|parson|"
+            r"day after tomorrow)\b", text.lower())
+        if _rel and not re.search(
+                r"\b[0-9]{1,2}\s*(?:jan|feb|mar|apr|may|jun|"
+                r"jul|aug|sep|oct|nov|dec)", text.lower()):
+            import time as _time96
+            _now96 = now if now is not None else _time96.time()
+            _off96 = {"today": 0, "aaj": 0, "tomorrow": 1,
+                      "kal": 1, "parso": 2, "parson": 2,
+                      "day after tomorrow": 2}[_rel.group(1)]
+            _prof96 = tzinfo_for(tz) or tzinfo_for(
+                DEFAULT_TIMEZONE)
+            _want96 = (datetime.fromtimestamp(_now96, _prof96)
+                       + timedelta(days=_off96)).date()
+            _zone96 = tzinfo_for(explicit)
+            _got96 = datetime.fromtimestamp(
+                result["run_at"], _zone96)
+            _diff96 = (_want96 - _got96.date()).days
+            if _diff96:
+                _fixed96 = _got96 + timedelta(days=_diff96)
+                result = {**result,
+                          "run_at": _fixed96.timestamp()}
+    if _range and isinstance(result, dict) and \
+            result.get("kind") in (
+                "once", "daily", "weekly", "monthly",
+                "yearly"):
+        _end96 = _range[2]
+        result = {**result,
+                  "end_time": f"{_end96[0]:02d}:{_end96[1]:02d}"}
+        if result["kind"] == "once" and result.get("run_at"):
+            _zone96 = tzinfo_for(explicit or tz) or tzinfo_for(
+                DEFAULT_TIMEZONE)
+            _start96 = datetime.fromtimestamp(
+                result["run_at"], _zone96)
+            _end_dt96 = _start96.replace(
+                hour=_end96[0], minute=_end96[1], second=0,
+                microsecond=0)
+            if _end_dt96 <= _start96:
+                _end_dt96 += timedelta(days=1)
+            result["end_at"] = _end_dt96.timestamp()
+    return result
+
+
+def _parse_when_impl(text: str, *, now: Optional[float] = None, tz=None) -> dict:
     """Extract schedule timing. Returns kind + fields or ambiguity.
 
     kind: once(run_at) | daily(daily_time) | interval(seconds) |
@@ -1540,6 +2564,13 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
     import time as _time
     now = now if now is not None else _time.time()
     low = text.translate(_DEV_DIGITS).lower()
+
+    def _valid_date(year, month, day):
+        try:
+            datetime(year, month, day)
+            return True
+        except ValueError:
+            return False
     # Negative/zero relative durations are never silently
     # flipped to a future job ("-5 minute baad" != +5).
     if re.search(r"(?<![0-9a-z])-\s*[0-9]+\s*"
@@ -1549,25 +2580,455 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
             r"(?:minutes?|mins?|hours?|ghante|ghanta)\s+"
             r"(?:baad|bad|mein|me|later)\b", low) or re.search(
             r"\b(?:in|after)\s+(?:0|zero)\s+"
-            r"(?:seconds?|secs?|minutes?|mins?|hours?)\b", low):
+            r"(?:seconds?|secs?|minutes?|mins?|hours?)\b", low) or (
+            # Zero timer (crazy134): "0 minute ka timer
+            # lagao" created an immediate job; a zero
+            # duration is never a schedule, timer or not.
+            re.search(r"\btimer\b", low) and re.search(
+                r"\b(?:0|zero|shunya)\s*"
+                r"(?:seconds?|secs?|minutes?|mins?|hours?|"
+                r"ghante|ghanta)\b", low)):
         return {"kind": "ambiguous",
                 "question": "Negative/zero time nahi chalega. "
                             "Kitne minute baad karun?"}
+    # Invalid baje hour (crazy134): "25 baje" fell to
+    # kind=none / a generic kis-time clarify instead of
+    # naming the invalid clock like "25:00" does.
+    _bad_baje134 = re.search(
+        r"(?<![0-9])(2[4-9]|[3-9][0-9])\s*(?:baje|बजे|vajta)\b",
+        low)
+    if _bad_baje134:
+        return {"kind": "ambiguous",
+                "question": f"{_bad_baje134.group(1)} baje is "
+                            "not a valid time. Sahi time "
+                            "batao?"}
+    # Recurring bounds / exceptions / relative months
+    # (crazy78): "roz 9am dawai 31 december tak", "sirf 5
+    # baar", "for 5 days", "except sunday", "lekin kal skip
+    # karna", "ek mahine baad" were silently dropped (daily
+    # forever, tomorrow instead of next month).  Extract the
+    # clause, recurse on the remainder, attach the bound --
+    # never guess and never drop.  Each strip removes its
+    # clause, so recursion terminates and combined bounds
+    # (end date + count) compose.
+    _tzinfo78 = tzinfo_for(tz) or tzinfo_for(DEFAULT_TIMEZONE)
+    _now_dt78 = datetime.fromtimestamp(now, _tzinfo78)
+    _recurring78 = bool(re.search(
+        r"\b(?:roz|daily|every|har|weekly|monthly|yearly|"
+        r"weekdays?|weekends?|darroj)\b", low)) or any(
+        re.search(rf"\b{re.escape(k)}\b", low)
+        for k in _WEEKDAYS if k.isascii() and len(k) >= 6)
+    _months78 = {n: i + 1 for i, n in enumerate((
+        "january", "february", "march", "april", "may", "june",
+        "july", "august", "september", "october", "november",
+        "december"))}
+    _months78.update({n[:3]: i for n, i in
+                      list(_months78.items())})
+    _num78 = r"([0-9]+|[a-z\-]+)"
+
+    def _attach78(base, **extra):
+        if base.get("kind") in ("daily", "weekly", "monthly",
+                                "yearly", "interval"):
+            return {**base, **extra}
+        if base.get("kind") == "ambiguous":
+            return {**base, **extra}
+        return {"kind": "ambiguous", **extra,
+                "question": "Ye end/count/skip recurring "
+                            "schedule ke liye hai -- roz/"
+                            "har hafte jaisa recurrence aur "
+                            "time batao? When and how often?"}
+
+    def _strip78(m):
+        return (text[:m.start()] + " " + text[m.end():]).strip()
+
+    # Skip-one exception named at create time.
+    _skip78 = re.search(
+        r"\b(?:lekin|but|par)\s+(?:kal|tomorrow)\s+skip"
+        r"(?:\s+(?:karna|karo|kar\s+do))?\b"
+        r"|\bskip\s+(?:kal|tomorrow)(?:\s+wala)?\b"
+        r"|\b(?:kal|tomorrow)\s+skip\s+"
+        r"(?:karna|karo|kar\s+do)\b", low)
+    if _skip78 and _recurring78:
+        _base78 = _parse_when_impl(
+            _strip78(_skip78), now=now, tz=tz)
+        _skip_date78 = (_now_dt78 + timedelta(days=1)).date()
+        return _attach78(
+            _base78, skip_date=_skip_date78.isoformat())
+    # Except-weekday exception.
+    _wd_alt78 = "|".join(sorted(
+        (k for k in _WEEKDAYS if k.isascii() and len(k) >= 3),
+        key=len, reverse=True))
+    _exc78 = re.search(
+        r"\b(?:except|excluding)\s+(?:on\s+)?("
+        + _wd_alt78 + r")\b"
+        r"|\b(" + _wd_alt78 + r")\s+"
+        r"(?:chhod|chod)\s*(?:ke|kar|karke)?\b", low)
+    if _exc78 and _recurring78:
+        _exc_day78 = _WEEKDAYS[
+            _exc78.group(1) or _exc78.group(2)]
+        _base78 = _parse_when_impl(
+            _strip78(_exc78), now=now, tz=tz)
+        if _base78.get("kind") == "daily":
+            _days78 = [d for d in range(7) if d != _exc_day78]
+            return {"kind": "weekly", "weekday": _days78[0],
+                    "weekdays": _days78,
+                    "daily_time": _base78["daily_time"],
+                    **{k: v for k, v in _base78.items()
+                       if k in ("ends_at", "max_runs",
+                                "skip_date")}}
+        if _base78.get("kind") == "weekly":
+            _days78 = [d for d in _base78.get(
+                "weekdays", [_base78.get("weekday")])
+                if d != _exc_day78]
+            if not _days78:
+                return {"kind": "ambiguous",
+                        "question": "Saare din exclude ho gaye "
+                                    "-- kaunse din remind "
+                                    "karun? Which days?"}
+            return {**_base78, "weekday": _days78[0],
+                    "weekdays": _days78}
+        return _attach78(_base78, except_weekday=_exc_day78)
+    # End date: "31 december tak" / "until 31 december".
+    _end78 = re.search(
+        r"\b(?:until|till|upto|up\s+to)\s+"
+        r"(?:([0-9]{1,2})(?:st|nd|rd|th)?\s+([a-z]+)"
+        r"|([a-z]+)\s+([0-9]{1,2})(?:st|nd|rd|th)?)"
+        r"(?:\s+([0-9]{4}))?\b"
+        r"|\b(?:([0-9]{1,2})(?:st|nd|rd|th)?\s+([a-z]+)"
+        r"|([a-z]+)\s+([0-9]{1,2})(?:st|nd|rd|th)?)"
+        r"(?:\s+([0-9]{4}))?\s+tak\b", low)
+    if _end78 and _recurring78:
+        _g78 = _end78.groups()
+        _day78 = int(_g78[0] or _g78[3] or _g78[5] or _g78[8])
+        _mon78 = _months78.get(
+            _g78[1] or _g78[2] or _g78[6] or _g78[7] or "")
+        _year78 = int(_g78[4] or _g78[9]) \
+            if (_g78[4] or _g78[9]) else None
+        if _mon78 and 1 <= _day78 <= 31:
+            _year78 = _year78 or _now_dt78.year
+            try:
+                _end_dt78 = datetime(
+                    _year78, _mon78, _day78, 23, 59, 59,
+                    tzinfo=_tzinfo78)
+            except ValueError:
+                return {"kind": "ambiguous",
+                        "question": "End date valid nahi hai "
+                                    "-- exact date batao? "
+                                    "Which end date?"}
+            if _end_dt78.timestamp() <= now and \
+                    not (_g78[4] or _g78[9]):
+                _end_dt78 = _end_dt78.replace(
+                    year=_year78 + 1)
+            _base78 = _parse_when_impl(
+                _strip78(_end78), now=now, tz=tz)
+            return _attach78(
+                _base78, ends_at=_end_dt78.timestamp())
+    # For-N duration bound: "for 5 days", "5 din tak",
+    # "ek hafte ke liye", "for a week".
+    _for78 = re.search(
+        r"\bfor\s+" + _num78 +
+        r"\s+(days?|din|weeks?|hafte|hafta|months?|mahine|"
+        r"mahina)\b"
+        r"|\b" + _num78 +
+        r"\s+(din|days?)\s+tak\b"
+        r"|\b" + _num78 +
+        r"\s+(hafte|hafta|mahine|mahina|weeks?|months?)\s+"
+        r"ke\s+liye\b"
+        r"|\bfor\s+(?:a|an)\s+(week|month)\b", low)
+    if _for78 and _recurring78:
+        _g78 = [g for g in _for78.groups() if g]
+        if _g78[-1] in ("week", "month") and len(_g78) == 1:
+            _n78, _unit78 = 1, _g78[-1]
+        else:
+            _n78 = _num(_g78[0])
+            _unit78 = _g78[1]
+        if _n78 == 0:
+            # A zero bound silently widened to unbounded
+            # forever (crazy110): ask, never drop it.
+            return {"kind": "ambiguous",
+                    "question": "Zero din ka matlab koi "
+                                "occurrence nahi -- kitne "
+                                "din tak karun? How many days?"}
+        if _n78 and _n78 >= 1:
+            if _unit78.startswith(("month", "mahin")):
+                _total78 = (_now_dt78.year * 12
+                            + _now_dt78.month - 1
+                            + int(_n78))
+                _ey78, _em78 = divmod(_total78, 12)
+                import calendar as _cal78
+                _ed78 = min(_now_dt78.day,
+                            _cal78.monthrange(
+                                _ey78, _em78 + 1)[1])
+                _ends78 = _now_dt78.replace(
+                    year=_ey78, month=_em78 + 1,
+                    day=_ed78).timestamp()
+            else:
+                _days78 = int(_n78) * (
+                    7 if _unit78.startswith(
+                        ("week", "haft")) else 1)
+                _ends78 = now + _days78 * 86400
+            _base78 = _parse_when_impl(
+                _strip78(_for78), now=now, tz=tz)
+            return _attach78(_base78, ends_at=_ends78)
+    # Count bound: "sirf 5 baar" / "only 5 times" / "4 baar".
+    # Frequency-per-period ("hafte mein teen baar") is not a
+    # total count and keeps its own lane below.
+    _count78 = re.search(
+        r"\b(?:sirf|only|total)?\s*" + _num78 +
+        r"\s*(?:baar|times)\b", low)
+    if _count78 and _recurring78 and not re.search(
+            r"\b(?:mein|me|mai|per)\s*$",
+            low[:_count78.start()].rstrip()[-12:]) and \
+            not re.search(r"\b(?:hafte|hafta|week|din|day|"
+                          r"mahine|month|saal|year)\s+"
+                          r"(?:mein|me|mai)\b[^.]*$",
+                          low[:_count78.start()]):
+        _n78 = _num(_count78.group(1))
+        if _n78 == 0:
+            return {"kind": "ambiguous",
+                    "question": "Zero baar ka matlab kabhi "
+                                "nahi -- kitni baar karun? "
+                                "How many times?"}
+        if _n78 and _n78 >= 1:
+            _base78 = _parse_when_impl(
+                _strip78(_count78), now=now, tz=tz)
+            return _attach78(
+                _base78, max_runs=int(_n78))
+    # Relative months/years: "ek mahine baad", "in 3
+    # months", "next month", "agle saal" -- a calendar
+    # offset (month-end clamps), never tomorrow.  A named
+    # day-of-month ("agle mahine ki 5 tarikh") keeps its
+    # existing lane.
+    _rel78 = re.search(
+        r"\b" + _num78 +
+        r"\s+(mahine|mahina|months?|saal|years?)\s+"
+        r"(?:baad|bad|later)\b"
+        r"|\bin\s+" + _num78 +
+        r"\s+(months?|years?)\b"
+        r"|\bin\s+(?:a|an)\s+(month|year)\b"
+        r"|\b(?:agle|agla|agli|next)\s+"
+        r"(mahine|mahina|month|saal|year)\b"
+        r"(?!\s+(?:ki|ke|on)\s+(?:the\s+)?[0-9])", low)
+    if _rel78 and not re.search(
+            r"\b[0-9]{1,2}(?:st|nd|rd|th)\s+of\s+"
+            r"(?:the\s+)?(?:next|agle|agla)\s+"
+            r"(?:month|mahine|mahina)\b", low):
+        # An explicit ordinal-of-next-month date owns its
+        # day: the bare relative-month lane rewrote "5th of
+        # next month" to the 25th (today's day) (suite95).
+        _g78 = [g for g in _rel78.groups() if g]
+        if len(_g78) == 1:
+            _n78, _unit78 = 1, _g78[0]
+        else:
+            _n78, _unit78 = _num(_g78[0]), _g78[1]
+        if _n78 and _n78 >= 1:
+            _months_add78 = int(_n78) * (
+                12 if _unit78.startswith(("saal", "year"))
+                else 1)
+            _total78 = (_now_dt78.year * 12
+                        + _now_dt78.month - 1
+                        + _months_add78)
+            _ty78, _tm78 = divmod(_total78, 12)
+            import calendar as _cal78
+            _td78 = min(_now_dt78.day,
+                        _cal78.monthrange(_ty78, _tm78 + 1)[1])
+            _mon_name78 = (
+                "january february march april may june july "
+                "august september october november december"
+            ).split()[_tm78]
+            _replaced78 = (
+                text[:_rel78.start()]
+                + f" {_td78} {_mon_name78} {_ty78} "
+                + text[_rel78.end():])
+            return _parse_when_impl(
+                _replaced78, now=now, tz=tz)
+    # Festival / birthday / holiday-relative dates (crazy45):
+    # "Diwali ke agle din 9am", "birthday par 9am" have no
+    # calendar date in the text, and festival dates move
+    # every year -- guessing tomorrow (the old behaviour)
+    # fires on a random day.  Ask the exact date; an
+    # explicit date/day word in the same breath settles it.
+    _festival = re.search(
+        r"\b(?:diwali|deepawali|holi|eid|bakrid|christmas|"
+        r"rakhi|raksha\s+bandhan|navratri|dussehra|"
+        r"ganesh\s+chaturthi|janmashtami|karva\s+chauth|"
+        r"maha\s+shivratri|shivratri|ram\s+navami|onam|"
+        r"pongal|baisakhi|lohri|makar\s+sankranti|"
+        r"sankranti|muharram|new\s+year|naya\s+saal|"
+        r"independence\s+day|republic\s+day|birthday|"
+        r"janamdin|anniversary|saalgirah|salgirah|shaadi|"
+        r"wedding|holiday|chhutti|chutti)\b[^.]*?"
+        r"\b(?:par|pe|ke\s+din|wale\s+din|ke\s+agle\s+din|"
+        r"ke\s+baad|se\s+(?:ek|do|teen|[0-9]+)\s+din\s+"
+        r"pehle|on)\b"
+        r"|\b(?:diwali|deepawali|holi|eid|christmas|rakhi|"
+        r"birthday|janamdin|anniversary|holiday|chhutti)"
+        r"\s+(?:ke\s+agle\s+din|wale\s+din)\b", low)
+    if _festival and not re.search(
+            r"\b(?:january|february|march|april|may|june|"
+            r"july|august|september|october|november|"
+            r"december|jan|feb|mar|apr|jun|jul|aug|sep|"
+            r"sept|oct|nov|dec)\b"
+            r"|\b[0-9]{1,2}\s*(?:tarikh|tareekh)\b"
+            r"|\b[0-9]{1,2}(?:st|nd|rd|th)\s+ko\b"
+            r"|\b[0-9]{1,2}/[0-9]{1,2}\b"
+            r"|\b(?:kal|tomorrow|aaj|today|parso|parson|"
+            r"udya)\b"
+            r"|\b(?:monday|tuesday|wednesday|thursday|"
+            r"friday|saturday|sunday|somvar|mangalvar|"
+            r"budhvar|guruvar|shukravar|shanivar|ravivar)\b",
+            low):
+        return {"kind": "ambiguous",
+                "question": "Us din ki exact date batao -- "
+                            "festival/birthday ki date main "
+                            "guess nahi karunga. Which date "
+                            "(aur time, agar badalna hai)?"}
+    # Sunrise/sunset/prayer-relative (crazy45): the clock
+    # time varies by date and place, so "sunrise par walk"
+    # asks the exact time instead of kind=none / a guessed
+    # hour.  An explicit clock in the same breath settles it.
+    if re.search(
+            r"\b(?:sunrise|sunset|dawn|dusk|fajr|maghrib|"
+            r"isha|zuhr|asr|suryoday|suryast)\b"
+            r"|\bsuraj\s+(?:nikalte|nikalne|ugte|doobne|"
+            r"doobte|dhalne)\b", low) and not re.search(
+            r"\b[0-9]{1,2}(?::[0-9]{2})?\s*(?:am|pm|baje|"
+            r"vajta)\b|\b[0-9]{1,2}:[0-9]{2}\b"
+            r"|\b(?:noon|midnight)\b", low):
+        return {"kind": "ambiguous",
+                "question": "Sunrise/sunset/prayer ka time "
+                            "date aur jagah se badalta hai -- "
+                            "exact time batao (jaise kal "
+                            "subah 6:30 baje)? What exact "
+                            "time?"}
+    # Before-event offset (crazy45): "meeting se aadhe
+    # ghante pehle", "30 minutes before the meeting
+    # tomorrow 10am" subtracts from the EVENT time; the
+    # old relative-duration lane added it to now (firing
+    # after the meeting) or fired at the event itself.
+    # Strip the offset phrase, parse the event, shift back.
+    _off_dur = (
+        r"(?:aadhe\s+ghante|aadha\s+ghanta|half\s+an\s+hour|"
+        r"paune\s+ghanta|dedh\s+ghanta|"
+        r"(?:[0-9]+|[a-z\-]+)\s*(?:minutes?|mins?|ghante|"
+        r"ghanta|hours?|hrs?))")
+    _off = re.search(
+        r"\b(?:se\s+)?(" + _off_dur + r")\s+"
+        r"(?:pehle|before)\b", low)
+    if _off:
+        _dtxt = _off.group(1)
+        if re.search(r"aadhe|aadha|half", _dtxt):
+            _off_secs = 1800
+        elif "paune" in _dtxt:
+            _off_secs = 2700
+        elif "dedh" in _dtxt:
+            _off_secs = 5400
+        else:
+            _dm2 = re.match(
+                r"([0-9]+|[a-z\-]+)\s*(minutes?|mins?|"
+                r"ghante|ghanta|hours?|hrs?)", _dtxt)
+            _dn = _num(_dm2.group(1)) if _dm2 else None
+            _off_secs = int(_dn * (3600 if _dm2 and
+                             _dm2.group(2).startswith(
+                                 ("ghant", "hour", "hr"))
+                             else 60)) if _dn else 0
+        if _off_secs > 0:
+            _stripped = (text[:_off.start()] + " " +
+                         text[_off.end():])
+            _event = _parse_when_impl(
+                _stripped, now=now, tz=tz)
+            _ek = _event.get("kind")
+            if _ek == "once" and _event.get("run_at"):
+                _run = _event["run_at"] - _off_secs
+                if _run <= now:
+                    return {"kind": "ambiguous",
+                            "question": "Event se pehle wala "
+                                        "time beet chuka hai. "
+                                        "Aage ki date/time "
+                                        "batao?"}
+                return {"kind": "once", "run_at": _run}
+            if _ek in ("daily", "weekly", "monthly",
+                       "yearly", "interval") and \
+                    _event.get("daily_time"):
+                _hh, _mm = (int(x) for x in
+                            _event["daily_time"].split(":"))
+                _mins = _hh * 60 + _mm - _off_secs // 60
+                _borrow = _mins < 0
+                _mins %= 1440
+                if _borrow and _ek in ("monthly", "yearly"):
+                    return {"kind": "ambiguous",
+                            "offset_seconds": _off_secs,
+                            "question": "Offset pichhle din/"
+                                        "mahine mein ja raha "
+                                        "hai -- exact date "
+                                        "aur time batao?"}
+                _shifted = {**_event, "daily_time":
+                            f"{_mins // 60:02d}:"
+                            f"{_mins % 60:02d}"}
+                if _borrow and _ek == "weekly" and \
+                        type(_event.get("weekday")) is int:
+                    _shifted["weekday"] = (
+                        _event["weekday"] - 1) % 7
+                    if _event.get("weekdays"):
+                        _shifted["weekdays"] = sorted(
+                            {(d - 1) % 7 for d in
+                             _event["weekdays"]})
+                if _event.get("run_at"):
+                    _shifted["run_at"] = (
+                        _event["run_at"] - _off_secs)
+                return _shifted
+            if _ek == "ambiguous":
+                return {**_event,
+                        "offset_seconds": _off_secs}
+            return {"kind": "ambiguous",
+                    "offset_seconds": _off_secs,
+                    "question": "Event kab hai? Date aur "
+                                "time batao, usse pehle "
+                                "remind kar dunga. When is "
+                                "the event?"}
+    if re.search(r"\bse\s+pehle\b", low) and re.search(
+            r"\b(?:remind|reminder|yaad|alarm|meeting|class|"
+            r"train|flight|exam|interview)\b", low):
+        # "kal 9 baje meeting se pehle" -- how long before
+        # is the missing piece, never a silent 0/30 guess.
+        _stripped = re.sub(r"\bse\s+pehle\b", "", text,
+                           flags=re.IGNORECASE)
+        _event = _parse_when_impl(_stripped, now=now, tz=tz)
+        _extra = ({"event_run_at": _event["run_at"]}
+                  if _event.get("kind") == "once" and
+                  _event.get("run_at") else {})
+        return {"kind": "ambiguous", **_extra,
+                "question": "Event se kitne minute pehle "
+                            "remind karun? How many minutes "
+                            "before the event?"}
     # Monthly: "har mahine ki 1 tarikh ko", "monthly on the
     # 5th at 9 am", "every month on 20th at 6 pm".  Day is
     # captured; a clock time is still required.
     _monthly = re.search(
         r"\b(?:har\s+mahine|har\s+mahina|monthly|every\s+month|"
-        r"dar\s+mahine|pratyek\s+mahinyala)\b", low)
+        r"each\s+month|of\s+(?:every|each)\s+month|"
+        r"dar\s+mahine|pratyek\s+mahinyala)\b"
+        # "every 1st of the month" is monthly recurrence
+        # with the ordinal before "of", never a one-shot
+        # tomorrow with the phrase stranded in the goal.
+        r"|\b(?:every|each)\s+[0-9]{1,2}(?:st|nd|rd|th)\s+"
+        r"of\s+(?:the\s+)?month\b", low)
     _month_day = None
     if _monthly:
         _md = re.search(
+            r"\b(?:every|each)\s+([0-9]{1,2})(?:st|nd|rd|th)\s+"
+            r"of\s+(?:the\s+)?month\b", low) or re.search(
             r"\b([0-9]{1,2})(?:st|nd|rd|th)?\s+"
             r"(?:tarikh|tareekh|date)\b", low) or re.search(
             r"\bon\s+(?:the\s+)?([0-9]{1,2})(?:st|nd|rd|th)?\b",
             low) or re.search(
             r"\b(?:mahine|mahina|month)(?:\s+ki|\s+ke)?\s+"
-            r"([0-9]{1,2})\b", low)
+            r"([0-9]{1,2})\b", low) or re.search(
+            # "monthly 1st 9am": the ordinal day directly
+            # after the monthly marker is the month day.
+            r"\b(?:monthly|every\s+month|har\s+mahine)\s+"
+            r"(?:ki\s+|ke\s+)?([0-9]{1,2})(?:st|nd|rd|th)\b",
+            low)
         if _md and 1 <= int(_md.group(1)) <= 31:
             _month_day = int(_md.group(1))
     # Frequency-per-period: "hafte mein teen baar", "three
@@ -1605,7 +3066,99 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
             _ftok, _num(_ftok) or 0)
         if not _fn:
             continue
+        # Once-per-period WITH the explicit time (and day)
+        # is fully specified, never a question: "once a day
+        # at 9am" is daily 09:00, "once a week on monday at
+        # 9am" is weekly.  Asking again loses the answer.
+        if int(_fn) == 1 and _pname in ("day", "week"):
+            _clock = re.search(
+                r"\b([0-9]{1,2})(?::([0-9]{2}))?\s*(am|pm)\b",
+                low) or re.search(
+                r"\b([0-9]{1,2}):([0-9]{2})\b", low)
+            _daily_time = None
+            if _clock:
+                _ch = int(_clock.group(1))
+                _cm = int(_clock.group(2) or 0)
+                _mer = _clock.group(3) \
+                    if _clock.lastindex == 3 else None
+                if _mer == "pm" and _ch < 12:
+                    _ch += 12
+                elif _mer == "am" and _ch == 12:
+                    _ch = 0
+                if _mer or _ch > 12 or _ch == 0:
+                    if _ch <= 23 and _cm <= 59:
+                        _daily_time = f"{_ch:02d}:{_cm:02d}"
+            if _daily_time and _pname == "day":
+                return {"kind": "daily",
+                        "daily_time": _daily_time}
+            if _daily_time and _pname == "week":
+                _wd_hit = next(
+                    (v for k, v in _WEEKDAYS.items()
+                     if k.isascii() and re.search(
+                         rf"\b{re.escape(k)}\b", low)), None)
+                if _wd_hit is not None:
+                    return {"kind": "weekly",
+                            "weekday": _wd_hit,
+                            "daily_time": _daily_time}
         if _pname == "week":
+            # Named days settle the frequency (crazy45):
+            # "hafte mein teen baar monday wednesday
+            # friday 9am" is that weekly set, never a
+            # re-ask of days already given.  A count that
+            # disagrees with the named days asks; named
+            # days without a clock ask only the time.
+            _named = sorted({
+                v for k, v in _WEEKDAYS.items()
+                if k.isascii() and len(k) >= 3 and re.search(
+                    rf"\b{re.escape(k)}\b", low)})
+            if _named and len(_named) != int(_fn):
+                return {"kind": "ambiguous",
+                        "frequency_per_week": int(_fn),
+                        "weekdays": _named,
+                        "question":
+                            f"Hafte mein {int(_fn)} baar bola "
+                            f"lekin {len(_named)} din diye -- "
+                            "kaunse din final hain? Which "
+                            "days each week?"}
+            if _named:
+                _clock = re.search(
+                    r"\b([0-9]{1,2})(?::([0-9]{2}))?\s*"
+                    r"(am|pm)\b", low) or re.search(
+                    r"\b(subah|morning|shaam|evening|raat|"
+                    r"night|dopahar|afternoon)\s+"
+                    r"([0-9]{1,2})(?::([0-9]{2}))?\s*"
+                    r"(?:baje)?\b", low) or re.search(
+                    r"\b([0-9]{1,2}):([0-9]{2})\b", low)
+                if _clock:
+                    if _clock.lastindex == 3 and \
+                            _clock.group(1).isalpha():
+                        _ch = int(_clock.group(2))
+                        _cm = int(_clock.group(3) or 0)
+                        _mer = "am" if _clock.group(1) in (
+                            "subah", "morning") else "pm"
+                    else:
+                        _ch = int(_clock.group(1))
+                        _cm = int(_clock.group(2) or 0)
+                        _mer = _clock.group(3) \
+                            if _clock.lastindex == 3 else None
+                    if _mer == "pm" and _ch < 12:
+                        _ch += 12
+                    elif _mer == "am" and _ch == 12:
+                        _ch = 0
+                    if (_mer or _ch > 12 or _ch == 0) and \
+                            _ch <= 23 and _cm <= 59:
+                        return {"kind": "weekly",
+                                "weekday": _named[0],
+                                "weekdays": _named,
+                                "daily_time":
+                                    f"{_ch:02d}:{_cm:02d}"}
+                return {"kind": "ambiguous",
+                        "frequency_per_week": int(_fn),
+                        "weekdays": _named,
+                        "weekday": _named[0],
+                        "question":
+                            "Un dinon kis time? What time "
+                            "on those days each week?"}
             return {"kind": "ambiguous",
                     "frequency_per_week": int(_fn),
                     "question":
@@ -1613,6 +3166,29 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
                         "kaunse din aur kis time? Which "
                         "days and what time each week?"}
         if _pname == "day":
+            # Explicit clock times settle it (crazy110):
+            # "twice a day 9 am and 9 pm" asked for the
+            # times already given.  One daily job per time
+            # (engine expands daily_times); a count that
+            # disagrees with the named times still asks.
+            _clocks110 = []
+            for _cm110 in re.finditer(
+                    r"\b([0-9]{1,2})(?::([0-9]{2}))?\s*"
+                    r"(am|pm)\b", low):
+                _ch110 = int(_cm110.group(1))
+                _cmin110 = int(_cm110.group(2) or 0)
+                if _cm110.group(3) == "pm" and _ch110 < 12:
+                    _ch110 += 12
+                elif _cm110.group(3) == "am" and _ch110 == 12:
+                    _ch110 = 0
+                if _ch110 <= 23 and _cmin110 <= 59:
+                    _t110 = f"{_ch110:02d}:{_cmin110:02d}"
+                    if _t110 not in _clocks110:
+                        _clocks110.append(_t110)
+            if len(_clocks110) == int(_fn) and _clocks110:
+                return {"kind": "daily",
+                        "daily_time": _clocks110[0],
+                        "daily_times": _clocks110}
             return {"kind": "ambiguous",
                     "frequency_per_day": int(_fn),
                     "question":
@@ -1632,6 +3208,14 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
                     f"Saal mein {int(_fn)} baar -- kaunsi "
                     "tarikh ko aur kis time? Which date "
                     "and what time each year?"}
+    if re.search(r"\b(?:roz|daily|every\s+day|har\s+din)\b",
+                 low) and re.search(
+            r"\b(?:dusre|doosre|teesre|alternate|"
+            r"every\s+other)\s+(?:din|days?)\b", low):
+        return {"kind": "ambiguous",
+                "question": "Roz ya har dusre din? Daily, or "
+                            "every other day -- aur kis "
+                            "time?"}
     # Alternate / every-N-days: "har dusre din subah 8 baje",
     # "every other day at 8 am", "ek din chhod ke", "har
     # teesre din".  An interval anchored at the named clock
@@ -1639,21 +3223,39 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
     _alt_days = None
     _alt = re.search(
         r"\bhar\s+(dusre|doosre|teesre|tisre|chaauthe|"
-        r"chauthe)\s+din\b", low) or re.search(
+        r"chauthe|paanchve|panchve|chhathe|chhate)\s+din\b",
+        low) or re.search(
+        r"\bevery\s+(second|third|fourth|fifth|sixth)\s+"
+        r"day\b", low) or re.search(
         r"\b(?:every\s+other\s+day|alternate\s+days?|"
-        r"ek\s+din\s+chhod\s+ke)\b", low) or re.search(
+        r"ek\s+din\s+chhod\s*(?:ke|kar|karke)?)\b", low) \
+        or re.search(
         r"\b(?:har|every)\s+([0-9]+|do|teen|char|two|three|"
         r"four)\s+(?:din|days?)\b", low)
     if _alt:
         _atok = _alt.group(1) if _alt.lastindex else None
         _alt_days = {"dusre": 2, "doosre": 2, "teesre": 3,
                      "tisre": 3, "chaauthe": 4,
-                     "chauthe": 4}.get(
+                     "chauthe": 4, "paanchve": 5,
+                     "panchve": 5, "chhathe": 6,
+                     "chhate": 6, "second": 2, "third": 3,
+                     "fourth": 4, "fifth": 5,
+                     "sixth": 6}.get(
                          _atok,
                          int(_num(_atok)) if _atok
                          and _num(_atok) else 2)
         if _alt_days < 2:
             _alt_days = None
+    if _alt_days and re.search(
+            r"\b(?:roz|daily|every\s+day|har\s+din)\b", low):
+        # "roz dusre din" contradicts itself: daily or
+        # alternate, never silently one of them.
+        return {"kind": "ambiguous",
+                "interval_seconds": _alt_days * 86400,
+                "question": f"Roz ya har {_alt_days} din? "
+                            "Daily, or every "
+                            f"{_alt_days} days -- aur kis "
+                            "time?"}
     # Alternate / every-N weeks: "har dusre hafte somvaar
     # ko", "har 2 hafte mein safai", "every other week".
     # A fortnight recurrence, never a plain one-shot +14d.
@@ -1661,15 +3263,26 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
     _aw = re.search(
         r"\bhar\s+(dusre|doosre|teesre|tisre|chaauthe|"
         r"chauthe)\s+(?:hafte|hafta)\b", low) or re.search(
-        r"\b(?:every\s+other\s+week|alternate\s+weeks?)\b",
+        r"\b(?:every\s+other\s+week|alternate\s+weeks?|"
+        r"every\s+fortnight|fortnightly|biweekly)\b",
         low) or re.search(
+        # "every second/alternate monday" is a fortnight
+        # recurrence anchored on that weekday, never a
+        # one-shot next monday with "second" in the goal.
+        r"\bevery\s+(second|third|fourth|alternate|other)\s+"
+        r"(?:monday|tuesday|wednesday|thursday|friday|"
+        r"saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|"
+        r"fri|sat|sun)\b", low) or re.search(
         r"\b(?:har|every)\s+([0-9]+|do|teen|char|two|three|"
         r"four)\s+(?:hafte|hafta|weeks?)\b", low)
     if _aw:
         _atok = _aw.group(1) if _aw.lastindex else None
         _alt_weeks = {"dusre": 2, "doosre": 2, "teesre": 3,
                       "tisre": 3, "chaauthe": 4,
-                      "chauthe": 4}.get(
+                      "chauthe": 4, "second": 2,
+                      "alternate": 2, "other": 2,
+                      "third": 3,
+                      "fourth": 4}.get(
                           _atok,
                           int(_num(_atok)) if _atok
                           and _num(_atok) else 2)
@@ -1684,27 +3297,81 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
         r"four)\s+(?:mahine|mahina|months?)\b", low)
     if _em and _num(_em.group(1)) and _num(_em.group(1)) >= 2:
         _every_months = int(_num(_em.group(1)))
+    # Quarterly / half-yearly are every-3 / every-6-months
+    # recurrence ("remind me quarterly to file taxes" was
+    # kind=none with the period stranded in the goal).
+    if _every_months is None and re.search(
+            r"\b(?:quarterly|every\s+quarter|each\s+quarter)\b",
+            low):
+        _every_months = 3
+    if _every_months is None and re.search(
+            r"\b(?:half[-\s]yearly|every\s+half\s+year|"
+            r"semi[-\s]?annually)\b", low):
+        _every_months = 6
     _every_years = None
     _ey = re.search(
         r"\b(?:har|every)\s+(?:([0-9]+|do|teen|two|three)\s+)?"
-        r"(?:saal|year|varsh)\b", low)
+        r"(?:saal|years?|varsh)\b", low)
     if _ey:
         _every_years = int(_num(_ey.group(1))) \
             if _ey.group(1) and _num(_ey.group(1)) else 1
+    # Annually/yearly is the same yearly recurrence
+    # ("remind me annually to renew passport" was
+    # kind=none with the period stranded in the goal).
+    if _every_years is None and re.search(
+            r"\b(?:annually|yearly)\b", low):
+        _every_years = 1
+    if _every_years is None and re.search(
+            r"\bbiennially\b", low):
+        _every_years = 2
+    # Bimonthly/biannually genuinely mean two different
+    # recurrences (twice per period OR every two periods)
+    # and semimonthly is twice a month with no calendar
+    # kind: ask, never kind=none and never guess a meaning.
+    _ambig_period = None
+    _ap = re.search(
+        r"\b(bimonthly|biannually|semi[-\s]?monthly)\b", low)
+    if _ap:
+        _ambig_period = _ap.group(1)
     # One-shot month date: "agle mahine ki 15 tarikh ko",
     # "is mahine ki 20 tarikh subah 9 baje" -- a single date
     # next/this month, not monthly recurrence and not none.
     _month_once = None
+    # A digit followed by am/pm/baje is the clock, never
+    # the month day ("end of this month 9 am" read the 9
+    # as this month's 9th, already past).
     _mo = re.search(
         r"\b(agle|agla|next|is|iss|this)\s+"
         r"(?:mahine|mahina|month)(?:\s+ki|\s+ke)?\s+"
+        r"(?:on\s+)?(?:the\s+)?"
         r"([0-9]{1,2})(?:st|nd|rd|th)?\s*"
-        r"(?:tarikh|tareekh|date)?\b", low) or re.search(
+        r"(?:tarikh|tareekh|date)?\b"
+        r"(?!\s*(?:am|pm|baje)\b)", low) or re.search(
         r"\b(agle|agla|next)\s+(?:mahine|mahina|month)\s+"
-        r"(?:ki\s+)?([0-9]{1,2})\b", low)
+        r"(?:ki\s+)?([0-9]{1,2})\b"
+        r"(?!\s*(?:am|pm|baje)\b)", low)
     if _mo and 1 <= int(_mo.group(2)) <= 31:
         _month_once = (1 if _mo.group(1) in (
             "agle", "agla", "next") else 0, int(_mo.group(2)))
+    if _month_once is None:
+        # "on the 5th of next month" is next month's 5th
+        # even when this month's 5th is still ahead.
+        _mo2 = re.search(
+            r"\b(?:on\s+)?(?:the\s+)?([0-9]{1,2})"
+            r"(?:st|nd|rd|th)\s+of\s+(?:the\s+)?"
+            r"(next|agle|agla)\s+(?:month|mahine|mahina)\b",
+            low)
+        if _mo2 and 1 <= int(_mo2.group(1)) <= 31:
+            _month_once = (1, int(_mo2.group(1)))
+    # Month-end is the last day of the month ("month
+    # end", "end of month", "last day of month", "mahine
+    # ke aakhir mein" fired tomorrow or not at all).
+    _month_end = bool(re.search(
+        r"\bmonth[-\s]end\b"
+        r"|\bend\s+of\s+(?:this\s+|the\s+)?month\b"
+        r"|\blast\s+day\s+of\s+(?:this\s+|the\s+)?month\b"
+        r"|\bmahine\s+ke\s+(?:aakhir|akhir|end)\b"
+        r"|\bmahina\s+khatam\b", low))
     # Recurring interval: every 2 hours / har 30 minute / हर घंटे
     m = re.search(
         r"\b(?:every|har|हर)\s+([0-9]+|[a-z\-]+)?\s*"
@@ -1727,10 +3394,81 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
         + _wd + r")\b", low)
         or re.search(r"(?:हर|दर|प्रत्येक)\s*(" + _wd + r")", low)
         or re.search(r"\bweekly\b[^.]*\b(" + _wd + r")\b", low))
+    # Bare "weekly" with no named weekday is weekly
+    # recurrence missing its day ("remind me weekly to
+    # check mail" was kind=none, period in the goal):
+    # ask which weekday/time, never invent a day.
+    _weekly_bare = bool(re.search(r"\bweekly\b", low)) \
+        and not weekly
     daily = bool(re.search(
         r"\b(every day|daily|roz|रोज़|रोज|har din|हर दिन|"
         r"darroj|dar roz|दररोज|"
-        r"every morning|every evening|every night)\b", low))
+        r"every morning|every evening|every night|"
+        r"har raat|har subah|har shaam)\b", low))
+    # Weekday-sets: "weekdays 8am", "har weekend 10am",
+    # "monday to friday", "har saturday aur sunday" recur on
+    # a SET of weekdays.  Collapsing them to a one-shot
+    # tomorrow (a Friday, for a weekend ask) is the wrong
+    # end state; the engine creates one weekly job per day.
+    # "this/is weekend" is the coming Saturday, once.
+    _weekday_set = None
+    _this_weekend = bool(re.search(
+        r"\b(?:this|is|iss)\s+weekend\b", low))
+    # A negated set clause is an exclusion, never the set:
+    # "weekend pe reminder, weekdays pe nahi" inverted to
+    # Mon-Fri because the negated weekdays token matched
+    # first.  Drop negated clauses before set detection.
+    _set_low = ", ".join(
+        _seg for _seg in re.split(
+            r"[,;]|\b(?:but|lekin|par|pan)\b", low)
+        if not re.search(
+            r"\b(?:nahi|nahin|not|nako|mat|never)\b", _seg))
+    if not _this_weekend:
+        if re.search(r"\bweekdays\b|\b(?:every|har)\s+weekday\b"
+                     r"|\bweekdays?\s+(?:par|pe)\b", _set_low):
+            _weekday_set = [0, 1, 2, 3, 4]
+        elif re.search(
+                r"\bweekends\b|\b(?:every|har)\s+weekend\b"
+                r"|\bweekends?\s+(?:par|pe)\b", _set_low):
+            _weekday_set = [5, 6]
+        else:
+            _wd_names = "|".join(sorted(
+                (k for k in _WEEKDAYS if k.isascii()),
+                key=len, reverse=True))
+            _range = re.search(
+                r"\b(" + _wd_names + r")\s+(?:to|se|through|-)\s+"
+                r"(" + _wd_names + r")\b", _set_low)
+            if _range:
+                _a, _b = (_WEEKDAYS[_range.group(1)],
+                          _WEEKDAYS[_range.group(2)])
+                _weekday_set = sorted(
+                    {(_a + i) % 7
+                     for i in range((_b - _a) % 7 + 1)})
+            else:
+                # Weekday LIST, any separator: "mon wed fri",
+                # "somvar budhvar shukravar", "har saturday
+                # aur sunday".  Adjacent names only (separated
+                # by space/comma/aur/and/ani), so a weekday
+                # mentioned later as goal content is no set.
+                _hits = list(re.finditer(
+                    r"\b(" + _wd_names + r")\b", _set_low))
+                _run = []
+                for _hit in _hits:
+                    if _run and not re.fullmatch(
+                            r"[\s,]*(?:aur|and|ani|aani)?[\s,]*",
+                            _set_low[_run[-1].end():_hit.start()]):
+                        if len({_WEEKDAYS[h.group(1)]
+                                for h in _run}) >= 2:
+                            break
+                        _run = []
+                    _run.append(_hit)
+                _found = sorted({_WEEKDAYS[h.group(1)]
+                                 for h in _run})
+                if len(_found) >= 2:
+                    _weekday_set = _found
+    if _weekday_set:
+        weekly = True
+        daily = False
     _rel_days = None
     _wm = None if (_alt_weeks or _every_months
                    or _every_years) else re.search(
@@ -1742,9 +3480,18 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
         r"(hafte|hafta|hafton|weeks?|din|days?|divas)"
         r"\s+(?:baad|bad|mein|me|later|nantar)\b", low)) or re.search(
         r"\b(ek|one|a)\s+(hafta|hafte|week)\s+"
-        r"(?:baad|later)\b", low)
+        r"(?:baad|later)\b", low) or (None if (
+            _alt_weeks or _every_months or _every_years)
+        else re.search(
+        # "2 days from now" / "a week from today" is the
+        # same relative date as "in 2 days"; it landed
+        # tomorrow with the phrase stranded in the goal.
+        r"\b([0-9]+(?:\.[0-9]+)?|a|an|one|two|three|"
+        r"four|five|six|seven)\s+(weeks?|days?)\s+"
+        r"from\s+(?:now|today)\b", low))
     if _wm:
-        _n = _num(_wm.group(1))
+        _n = _num(_wm.group(1)) or (
+            1 if _wm.group(1) in ("a", "an") else None)
         if _n:
             _unit = _wm.group(2)
             _rel_days = _n * (7 if _unit.startswith(
@@ -1756,6 +3503,29 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
                     r"sakaali|sakali)\b[^.]*\b(baje|vajta)\b", low):
                 return {"kind": "once",
                         "run_at": now + _rel_days * 86400}
+    # Relative calendar months/years: "in a month at 9am",
+    # "in 2 months", "a month from now" is the same date
+    # that many calendar months ahead (clamped), honouring
+    # a named clock -- never tomorrow, never a fabricated
+    # 30-day span, never an ambiguity ask when the date
+    # is exact.  Recurring every-N-months stays above.
+    _rel_months = None
+    if not (_every_months or _every_years or _monthly):
+        _rm = re.search(
+            r"\b(?:in|after)\s+"
+            r"([0-9]+|a|an|one|two|three|four|five|six|"
+            r"seven|eight|nine|ten|eleven|twelve)\s+"
+            r"(months?|years?)\b", low) or re.search(
+            r"\b([0-9]+|a|an|one|two|three|four|five|six|"
+            r"seven|eight|nine|ten|eleven|twelve)\s+"
+            r"(months?|years?)\s+from\s+(?:now|today)\b", low)
+        if _rm:
+            _rn = _num(_rm.group(1)) or (
+                1 if _rm.group(1) in ("a", "an") else None)
+            if _rn:
+                _rel_months = int(_rn) * (
+                    12 if _rm.group(2).startswith("year")
+                    else 1)
     # Hindi fraction durations: "dedh ghante baad" (1.5h),
     # "paune ghante baad" (45m), "sava ghanta baad" (1.25h),
     # "1/2 ghante baad".  Duration context only (baad/mein),
@@ -1788,10 +3558,48 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
             ("din", "day")) else 3600 if _funit.startswith(
                 ("ghant", "hour")) else 60
         return {"kind": "once", "run_at": now + _fv * _fmult}
+    # Numbered fractions (crazy23): "sadhe teen ghante
+    # baad" is 3.5h, "paune do" 1.75h, "sava do" 2.25h;
+    # matching only the whole number fired early/late and
+    # left the fraction word in the goal.  Duration frame
+    # required, so fraction clocks ("paune do baje") are
+    # untouched.
+    _frac_n = re.search(
+        r"\b(sadhe|saadhe|paune|sava|sawa)\s+"
+        r"([0-9]+|[a-z]+)\s+"
+        r"(ghante|ghanta|hours?|din|days?|minutes?|mins?)\s+"
+        r"(?:baad|bad|mein|me|later)\b", low) or re.search(
+        # Marathi relative unit carries the frame itself:
+        # "sadhe don tasani" is 2.5h, never the bare don.
+        r"\b(sadhe|saadhe|paune|sava|sawa)\s+"
+        r"([0-9]+|[a-z]+)\s*"
+        r"(tasani|taasani|tasaani|tasat|taasat|minitaani|"
+        r"minitani|minitat|minitaat)\b", low)
+    if _frac_n:
+        _whole_n = _num(_frac_n.group(2))
+        if _whole_n:
+            _delta = {"sadhe": 0.5, "saadhe": 0.5,
+                      "paune": -0.25, "sava": 0.25,
+                      "sawa": 0.25}[_frac_n.group(1)]
+            _unit_n = _frac_n.group(3)
+            _mult_n = 86400 if _unit_n.startswith(
+                ("din", "day")) else 3600 if _unit_n.startswith(
+                    ("ghant", "hour", "tas", "taas")) else 60
+            return {"kind": "once",
+                    "run_at": now + (_whole_n + _delta)
+                    * _mult_n}
     _frac = re.search(
-        r"\b(dedh|paune|sava|sawa)\s+"
+        r"\b(dedh|dhai|dhaai|paune|sava|sawa)\s+"
         r"(ghante|ghanta|hours?|din|minutes?|mins?)\s+"
         r"(?:baad|bad|mein|me|later)\b", low) or re.search(
+        r"\b(?:in|after)\s+(dedh|dhai|dhaai|paune|sava|"
+        r"sawa)\s+(ghante|ghanta|hours?|din|minutes?|"
+        r"mins?)\b", low) or re.search(
+        # Bare fraction + Marathi relative unit: "sava
+        # tasani" 1.25h, "paune tasani" 45m, "dedh tasani".
+        r"\b(dedh|dhai|dhaai|paune|sava|sawa)\s*"
+        r"(tasani|taasani|tasaani|tasat|taasat|minitaani|"
+        r"minitani|minitat|minitaat)\b", low) or re.search(
         r"\b([0-9]+)\s*/\s*([0-9]+)\s+"
         r"(ghante|ghanta|hours?|din|days?|minutes?|mins?)\s+"
         r"(?:baad|bad|mein|me|later)\b", low) or re.search(
@@ -1808,14 +3616,207 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
             _fv = int(_frac.group(1)) / int(_frac.group(2))
             _funit = _frac.group(3)
         else:
-            _fv = {"dedh": 1.5, "paune": 0.75,
+            _fv = {"dedh": 1.5, "dhai": 2.5, "dhaai": 2.5,
+                   "paune": 0.75,
                    "sava": 1.25, "sawa": 1.25}[_frac.group(1)]
             _funit = _frac.group(2)
         _fmult = 86400 if _funit.startswith(
             ("din", "day")) else \
             3600 if _funit.startswith(
-                ("ghant", "hour")) else 60
+                ("ghant", "hour", "tas", "taas")) else 60
         return {"kind": "once", "run_at": now + _fv * _fmult}
+    # Compound duration: adjacent components sum ("2 hours
+    # 15 minutes", "1 ghanta 30 minute baad") -- matching
+    # only the first/last component fired the reminder
+    # early.  A duration frame (in/after prefix or baad/
+    # mein/later suffix) is required, so a clock/date
+    # mention is never summed into a duration.
+    _comp_unit = (r"(seconds?|secs?|minutes?|mins?|hours?|hrs?|"
+                  r"ghante|ghanta|din|days?)")
+    _comp_one = (r"(?:[0-9]+(?:\.[0-9]+)?|[a-z\-]+)\s*"
+                 + _comp_unit)
+    _comp = re.search(
+        r"\b(?:in|after)\s+((?:" + _comp_one +
+        r")(?:\s+(?:and|aur)\s+|\s+)(?:" + _comp_one +
+        r")(?:(?:\s+(?:and|aur)\s+|\s+)(?:" + _comp_one +
+        r"))?)\b", low) or re.search(
+        r"\b((?:" + _comp_one +
+        r")(?:\s+(?:and|aur)\s+|\s+)(?:" + _comp_one +
+        r")(?:(?:\s+(?:and|aur)\s+|\s+)(?:" + _comp_one +
+        r"))?)\s+(?:baad|bad|mein|me|later)\b", low)
+    if _comp:
+        _total = 0.0
+        _ok = True
+        for _n_tok, _u_tok in re.findall(
+                r"([0-9]+(?:\.[0-9]+)?|[a-z\-]+)\s*"
+                r"(seconds?|secs?|minutes?|mins?|hours?|hrs?|"
+                r"ghante|ghanta|din|days?)\b", _comp.group(1)):
+            _nv = _num(_n_tok)
+            if not _nv:
+                _ok = False
+                break
+            _total += _nv * (
+                86400 if _u_tok.startswith(("din", "day"))
+                else 3600 if _u_tok.startswith(
+                    ("hour", "hr", "ghant"))
+                else 1 if _u_tok.startswith(("second", "sec"))
+                else 60)
+        if _ok and _total > 0:
+            return {"kind": "once", "run_at": now + _total}
+    # "A couple of <unit>" is exactly two units ("in a
+    # couple of hours" was kind=none with the phrase leaked
+    # into the goal); "for" only counts with the timer noun.
+    _couple = re.search(
+        r"\b(?:in|after)\s+a\s+couple\s+(?:of\s+)?"
+        r"(seconds?|minutes?|mins?|hours?|hrs?|days?|weeks?)\b",
+        low) or (re.search(
+            r"\bfor\s+a\s+couple\s+(?:of\s+)?"
+            r"(seconds?|minutes?|mins?|hours?|hrs?|days?|"
+            r"weeks?)\b", low)
+            if re.search(r"\btimer\b", low) else None)
+    if _couple:
+        _cunit = _couple.group(1)
+        return {"kind": "once", "run_at": now + 2 * (
+            1 if _cunit.startswith("second")
+            else 60 if _cunit.startswith(("minute", "min"))
+            else 3600 if _cunit.startswith(("hour", "hr"))
+            else 86400 if _cunit.startswith("day")
+            else 7 * 86400)}
+    # Timer duration frame: "set a timer for 10 minutes",
+    # "timer lagao 10 minute ka", "10 minute ka timer lagao"
+    # is a one-shot at now+duration, never a question/operator
+    # task for now.  Only with the timer noun, so "for 10
+    # minutes" elsewhere stays goal content.
+    if re.search(r"\btimer\b", low):
+        # Compound timer sums its components ("timer 1 hour
+        # 30 minutes" fired after 1 hour); article-half is
+        # exact too ("timer for an hour and a half").
+        _tcomp = re.search(
+            r"\b((?:" + _comp_one + r")(?:\s+(?:and|aur)\s+"
+            r"|\s+)(?:" + _comp_one + r"))\b", low)
+        if _tcomp:
+            _ttotal = 0.0
+            _tok = True
+            for _tn, _tu in re.findall(
+                    r"([0-9]+(?:\.[0-9]+)?|[a-z\-]+)\s*"
+                    r"(seconds?|secs?|minutes?|mins?|hours?|"
+                    r"hrs?|ghante|ghanta|din|days?)\b",
+                    _tcomp.group(1)):
+                _tv = _num(_tn)
+                if not _tv:
+                    _tok = False
+                    break
+                _ttotal += _tv * (
+                    86400 if _tu.startswith(("din", "day"))
+                    else 3600 if _tu.startswith(
+                        ("hour", "hr", "ghant"))
+                    else 1 if _tu.startswith(
+                        ("second", "sec")) else 60)
+            if _tok and _ttotal > 0:
+                return {"kind": "once",
+                        "run_at": now + _ttotal}
+        _thalf = re.search(
+            r"\b(?:a|an)\s+(hour|minute)\s+and\s+a\s+half\b",
+            low)
+        if _thalf:
+            return {"kind": "once", "run_at": now + 1.5 * (
+                3600 if _thalf.group(1) == "hour" else 60)}
+        _tm = re.search(
+            r"\b(?:for|in|after)\s+"
+            r"([0-9]+(?:\.[0-9]+)?|[a-z\-]+)\s*"
+            r"(seconds?|secs?|minutes?|mins?|hours?|hrs?)\b",
+            low) or re.search(
+            r"\b([0-9]+(?:\.[0-9]+)?|[a-z\-]+)\s*"
+            r"(seconds?|secs?|minutes?|mins?|hours?|hrs?|"
+            r"ghante|ghanta)\s+(?:ka|ki|ke)\s+timer\b",
+            low) or re.search(
+            r"\btimer\b[^.]*?\b"
+            r"([0-9]+(?:\.[0-9]+)?|[a-z\-]+)\s*"
+            r"(seconds?|secs?|minutes?|mins?|hours?|hrs?|"
+            r"ghante|ghanta)\b", low)
+        if _tm and _num(_tm.group(1)):
+            _tmult = 3600 if _tm.group(2).startswith(
+                ("hour", "hr", "ghant")) else 1 if \
+                _tm.group(2).startswith(("second", "sec")) \
+                else 60
+            return {"kind": "once",
+                    "run_at": now + _num(_tm.group(1)) * _tmult}
+    # Article-half duration: "in an hour and a half" is
+    # 1.5 units (the plain article below would fire early).
+    _arthalf = re.search(
+        r"\b(?:in|after)\s+(?:a|an)\s+(hour|minute)\s+and\s+"
+        r"a\s+half\b", low)
+    if _arthalf:
+        return {"kind": "once", "run_at": now + 1.5 * (
+            3600 if _arthalf.group(1) == "hour" else 60)}
+    if re.search(r"\b(?:in|after)\s+half\s+(?:an\s+)?hour\b",
+                 low):
+        return {"kind": "once", "run_at": now + 1800}
+    # Article calendar duration: "in a week/day" is exact;
+    # "in a month/year" has no exact length, so ask the date
+    # instead of kind=none or a fabricated 30/365 days.
+    # Article clock durations and fortnight are exact too
+    # ("in an hour", "in a fortnight" were kind=none).
+    _art = re.search(
+        r"\b(?:in|after)\s+(?:a|an|one|ek)\s+"
+        r"(fortnight|hour|minute|day|week|month|year|din|"
+        r"hafta|mahina|saal)\b", low)
+    if _art:
+        _aunit = _art.group(1)
+        if _aunit in ("month", "year", "mahina", "saal"):
+            if _rel_months is None:
+                return {"kind": "ambiguous",
+                        "question": "Kaunsi tarikh ko? Which "
+                                    "date that month/year -- "
+                                    "time batao?"}
+            # Calendar month/year: fall through to the
+            # clock + _rel_months date construction below.
+        elif _aunit in ("fortnight", "week", "hafta",
+                        "day", "din") and re.search(
+                r"\b[0-9]{1,2}(:[0-9]{2})?\s*"
+                r"(am|pm|baje|बजे)\b|\b(?:noon|midnight)\b",
+                low):
+            # Named clock wins over now+span ("in a week
+            # at 9am" fired at the current time of day).
+            _rel_days = {"fortnight": 14, "week": 7,
+                         "hafta": 7}.get(_aunit, 1)
+        else:
+            return {"kind": "once", "run_at": now + {
+                "fortnight": 14 * 86400, "hour": 3600,
+                "minute": 60, "week": 7 * 86400,
+                "hafta": 7 * 86400}.get(_aunit, 86400)}
+    # Mixed word duration: "one/two and a half hours" is
+    # whole + 0.5 of the unit, never kind=none.
+    _ahalf = re.search(
+        r"\b(?:in|after)\s+([0-9]+|[a-z\-]+)\s+and\s+"
+        r"a\s+half\s+(hours?|hrs?|minutes?|mins?|"
+        r"ghante|ghanta)\b", low) or re.search(
+        r"\b([0-9]+|[a-z\-]+)\s+and\s+a\s+half\s+"
+        r"(hours?|hrs?|minutes?|mins?|ghante|ghanta)\s+"
+        r"(?:baad|bad|mein|me|later)\b", low)
+    if _ahalf and _num(_ahalf.group(1)):
+        _amult = 60 if _ahalf.group(2).startswith(
+            ("minute", "min")) else 3600
+        return {"kind": "once",
+                "run_at": now + (_num(_ahalf.group(1)) + 0.5)
+                * _amult}
+    # Quarters of an hour: "three quarters of an hour" = 45m.
+    _qtrs = re.search(
+        r"\b(?:in|after)\s+(one|two|three|[0-9]+)\s+"
+        r"quarters?\s+(?:of\s+an?\s+)?hour\b", low)
+    if _qtrs and _num(_qtrs.group(1)):
+        return {"kind": "once",
+                "run_at": now + _num(_qtrs.group(1)) * 900}
+    # Hourly is an exact interval like "every hour".
+    if re.search(r"\bhourly\b", low):
+        return {"kind": "interval", "interval_seconds": 3600}
+    # Quarter hour is a duration like half an hour ("in
+    # quarter of an hour" was kind=none, a bare "Kab?").
+    if re.search(r"\b(?:in|after)\s+(?:a\s+)?quarter\s+"
+                 r"(?:of\s+an\s+)?hour\b"
+                 r"|\bquarter\s+(?:ghante|ghanta)\s+"
+                 r"(?:baad|bad|mein|me)\b", low):
+        return {"kind": "once", "run_at": now + 900}
     # Relative: in 10 minutes / 10 minute baad / aadhe ghante
     # mein.  Decimal amounts are one number: "1.5 ghante
     # baad" is 1.5h, never the trailing "5 ghante" (5h).
@@ -1826,24 +3827,46 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
         r"(?<![0-9.])([0-9]+(?:\.[0-9]+)?|[a-z\-]+)\s*"
         r"(minutes?|mins?|मिनट|hours?|ghante|ghanta|घंटे|din|दिन)"
         r"\s+(?:baad|bad|mein|me|बाद|में)\b", low) or re.search(
-        # Marathi relative: "das minitaat", "2 tasani", "5 minitat"
+        # Marathi relative: "das minitaat", "2 tasani",
+        # "5 minitat", glued "daha minitanantar", "eka tasane"
         r"\b([0-9]+|[a-z]+)\s*"
-        r"(minitaat|minitat|minitani|minita|minit|tasani|tasaat|"
+        r"(minitanantar|minitaat|minitat|minitaani|"
+        r"minitanni|minitani|minita|"
+        r"minit|taasane|taasani|taasaani|taasaat|taasat|taas|"
+        r"tasane|tasani|tasaani|tasaat|"
         r"tasat|tas|divasani|divasaat)"
         r"(?:\s+(?:nantar|madhe|ni))?\b", low) or re.search(
         r"([0-9]+)\s*(मिनिटांत|मिनिटात|मिनिटांनी|तासांनी|तासांत|"
         r"तासात|दिवसांनी)\b", low)
     if m:
-        n = _num(m.group(1))
+        # Marathi ardha (half) and elongated dahaa are
+        # number words in this frame ("ardha tasani").
+        n = _num(m.group(1)) or {
+            "ardha": 0.5, "ardhe": 0.5,
+            "dahaa": 10}.get(m.group(1))
         if n:
             unit = m.group(2)
-            mult = 86400 if unit.startswith(
-                    ("day", "din", "दिन", "divas", "दिवस")) \
-                else 3600 if unit.startswith(
-                    ("hour", "hr", "ghant", "घंट", "tas", "तास")) \
-                else 1 if unit.startswith(("second", "sec")) \
-                else 60
-            return {"kind": "once", "run_at": now + n * mult}
+            # Day-span + named clock: the clock wins
+            # ("in 3 days at 9am" fired at the current
+            # time of day); fall through to clock +
+            # day_offset construction below.
+            if unit.startswith(("day", "din")) and \
+                    _rel_days is not None and re.search(
+                        r"\b[0-9]{1,2}(:[0-9]{2})?\s*"
+                        r"(am|pm|baje|बजे)\b"
+                        r"|\b(?:noon|midnight)\b", low):
+                pass
+            else:
+                mult = 86400 if unit.startswith(
+                        ("day", "din", "दिन", "divas", "दिवस")) \
+                    else 3600 if unit.startswith(
+                        ("hour", "hr", "ghant", "घंट", "tas",
+                         "taas", "तास")) \
+                    else 1 if unit.startswith(
+                        ("second", "sec")) \
+                    else 60
+                return {"kind": "once",
+                        "run_at": now + n * mult}
     if re.search(r"\b(aadhe ghante|aadha ghanta|half an hour|"
                  r"आधे घंटे)\b", low):
         return {"kind": "once", "run_at": now + 1800}
@@ -1853,8 +3876,43 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
     # Clock time: 5pm, 5:30 pm, 17:30, 5 baje, shaam 5 baje, सुबह 7 बजे
     hour = minute = None
     meridiem = None
+    # Clock words are exact clocks, never ambiguity:
+    # midnight is 00:00 and noon is 12:00 ("at midnight"
+    # was kind=none, "tomorrow noon" asked "kis time").
+    # A digit clock in the same breath wins ("12:30 at
+    # noon" is 12:30), so only fill an empty clock.
+    if not re.search(r"\b[0-9]{1,2}(?::[0-9]{2})?\s*"
+                     r"(?:am|pm|baje|vajta)\b"
+                     r"|\b[0-9]{1,2}:[0-9]{2}\b", low):
+        if re.search(r"\bmidnight\b|\baadhi raat\b", low):
+            hour, minute, meridiem = 0, 0, "24h"
+        elif re.search(r"\bnoon\b", low):
+            hour, minute, meridiem = 12, 0, "24h"
+    # Clock-word past/to: "half past five", "quarter to
+    # six", "twenty past five pm", "ten to six" are exact
+    # clocks; without am/pm they ask AM/PM like a bare hour
+    # (meridiem stays None), never kind=none.
+    if hour is None:
+        _pt = re.search(
+            r"\b(half|quarter|five|ten|fifteen|twenty|twenty-five|twenty five|thirty|thirty-five|thirty five|forty|forty-five|forty five|fifty|fifty-five|fifty five|[0-9]{1,2})\s+"
+            r"(past|to)\s+([0-9]{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
+            r"(?:\s*(am|pm))?\b", low)
+        if _pt:
+            _mins = {"half": 30, "quarter": 15}.get(
+                _pt.group(1),
+                _num(_pt.group(1).replace("-", " ")))
+            _hr = _num(_pt.group(3))
+            if _mins is not None and _hr is not None and \
+                    0 < _mins < 60 and 1 <= _hr <= 12:
+                if _pt.group(2) == "past":
+                    hour, minute = int(_hr), int(_mins)
+                else:
+                    hour = int(_hr) - 1 or 12
+                    minute = 60 - int(_mins)
+                meridiem = _pt.group(4)
     m = re.search(r"\b([0-9]{1,2})(?::([0-9]{2}))?\s*"
-                  r"(am|pm|a\.m\.|p\.m\.)\b", low)
+                  r"(am|pm|a\.m\.|p\.m\.)\b", low) \
+        if hour is None else None
     if m:
         hour, minute = int(m.group(1)), int(m.group(2) or 0)
         meridiem = m.group(3).replace(".", "")
@@ -1868,7 +3926,8 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
         # Fraction clock: "paune do baje" 1:45, "sava do
         # baje" 2:15, "dedh baje" 1:30, "dhai baje" 2:30.
         _fc = re.search(
-            r"\b(paune|sava|sawa)\s+([0-9]{1,2}|[a-z]+)\s+"
+            r"\b(paune|sava|sawa|sadhe|saadhe)\s+"
+            r"([0-9]{1,2}|[a-z]+)\s+"
             r"(?:baje|बजे|vajta)\b", low) or re.search(
             r"\b(dedh|dhai)\s+(?:baje|बजे|vajta)\b", low)
         if _fc:
@@ -1882,6 +3941,9 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
                         hour, minute = int(_hn) - 1, 45
                         if hour == 0:
                             hour = 12
+                    elif _fc.group(1) in ("sadhe", "saadhe"):
+                        # "sadhe teen baje" is 3:30, never 3:00.
+                        hour, minute = int(_hn), 30
                     else:
                         hour, minute = int(_hn), 15
         if hour is None:
@@ -1908,6 +3970,40 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
                               "सकाळी"):
                     meridiem = "am"
     if hour is None:
+        # Day-part + bare hour is a clock ("subah 9", "ratri
+        # 10", "shaam 5", "9 subah"): asking AM/PM or "kis
+        # time" when the day-part already answered it loses
+        # the recurrence/date in the clarification merge.
+        _dp = re.search(
+            r"\b(subah|morning|sakali|shaam|evening|"
+            r"sandhyakali|raat|night|ratri|dopahar|afternoon|"
+            r"dupari)\s+(?:ke\s+|ko\s+)?([0-9]{1,2})"
+            r"(?::([0-9]{2}))?\b", low) or re.search(
+            r"\b([0-9]{1,2})(?::([0-9]{2}))?\s+"
+            r"(subah|morning|sakali|shaam|evening|"
+            r"sandhyakali|raat|night|ratri|dopahar|afternoon|"
+            r"dupari)\b", low)
+        if _dp:
+            _part = _dp.group(1) if _dp.group(1).isalpha() \
+                else _dp.group(3)
+            _hn = _dp.group(2) if _dp.group(1).isalpha() \
+                else _dp.group(1)
+            _mn = _dp.group(3) if _dp.group(1).isalpha() \
+                else _dp.group(2)
+            if 1 <= int(_hn) <= 12:
+                hour, minute = int(_hn), int(_mn or 0)
+                meridiem = "am" if _part in (
+                    "subah", "morning", "sakali") else "pm"
+    if hour is None and (_monthly or weekly or daily
+                         or _weekday_set):
+        # Recurring context settles a bare "ko 9" as the clock
+        # ("har mahine ki 31 tarikh ko 9 rent reminder"):
+        # AM/PM stays genuinely ambiguous, with context.
+        m = re.search(r"\bko\s+([0-9]{1,2})(?::([0-9]{2}))?\b",
+                      low)
+        if m and 1 <= int(m.group(1)) <= 12:
+            hour, minute = int(m.group(1)), int(m.group(2) or 0)
+    if hour is None:
         m = re.search(r"\b(?:at|par)\s+([0-9]{1,2}|[a-z\-]+)"
                       r"(?::([0-9]{2}))?\b", low)
         if m:
@@ -1920,15 +4016,27 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
         if re.search(r"\b(morning|subah|सुबह|sakali|सकाळी)\b", low):
             meridiem = "am"
         elif re.search(
-                r"\b(evening|afternoon|night|shaam|raat|dopahar|"
-                r"शाम|रात|दोपहर)\b", low):
+                r"\b(tonight|evening|afternoon|night|shaam|raat|"
+                r"dopahar|sandhyakali|dupari|ratri|"
+                r"शाम|रात|दोपहर|संध्याकाळी|दुपारी|रात्री)\b",
+                low):
+            # "tonight at 9" is 21:00, never an AM/PM ask.
             meridiem = "pm"
     day_offset = None
     # Devanagari day words are matched without \b: a trailing
     # vowel sign (उद्या, परवा, सकाळी) is not a word character in
     # Python re, so \b...\b silently never matches them.
-    if re.search(r"\b(day after tomorrow|parso|parva)\b", low) \
-            or re.search(r"परसों|परसो|परवा", low):
+    # Hindi day-step words step on from parso: parson is
+    # the same day-after-tomorrow, narson one further,
+    # tarson one more ("parson subah 9 baje" fired
+    # tomorrow with the word stranded in the goal).
+    if re.search(r"\btarson\b", low):
+        day_offset = 4
+    elif re.search(r"\bnarson\b", low):
+        day_offset = 3
+    elif re.search(
+            r"\b(day after tomorrow|parso|parson|parva)\b",
+            low) or re.search(r"परसों|परसो|परवा", low):
         day_offset = 2
     elif re.search(r"\b(tomorrow|kal|udya)\b", low) \
             or re.search(r"कल|उद्या", low):
@@ -1953,8 +4061,88 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
         else:
             _mo,_d,_y = _months[_dm.group(1)], int(_dm.group(2)), _dm.group(3)
         explicit_date = (_d,_mo,int(_y) if _y else None)
+    # Numeric date, Indian order: "15/01", "15-01-2027",
+    # "28/12/2026" is day/month[/year], never tomorrow at
+    # the clock time with the date stranded in the goal.
+    if explicit_date is None:
+        _nd = re.search(
+            r"\b([0-9]{1,2})/([0-9]{1,2})"
+            r"(?:/([0-9]{4}))?\b", low) or re.search(
+            r"\b([0-9]{1,2})[-.]([0-9]{1,2})[-.]([0-9]{4})\b",
+            low)
+        if _nd:
+            explicit_date = (int(_nd.group(1)),
+                             int(_nd.group(2)),
+                             int(_nd.group(3))
+                             if _nd.group(3) else None)
+    # Bare ordinal day-of-month: "on the 15th at 9am" is the
+    # next 15th, not tomorrow.  Monthly recurrence and an
+    # explicit month name own their ordinal instead.
+    _bare_dom = None
+    if explicit_date is None and not _monthly \
+            and _month_once is None and not _month_end:
+        _bd = re.search(
+            r"\bon\s+(?:the\s+)?([0-9]{1,2})"
+            r"(?:st|nd|rd|th)\b(?!\s+(?:january|february|"
+            r"march|april|may|june|july|august|september|"
+            r"october|november|december|jan|feb|mar|apr|jun|"
+            r"jul|aug|sep|sept|oct|nov|dec)\b)", low) \
+            or re.search(
+            # Hinglish bare date: "3rd ko", "28 tarikh ko",
+            # "3 tarikh" is that calendar date (next
+            # occurrence), never tomorrow.  A clock digit
+            # after tarikh is not the date.
+            r"\b([0-9]{1,2})(?:st|nd|rd|th)\s+ko\b", low) \
+            or re.search(
+            r"\b([0-9]{1,2})\s+(?:tarikh|tareekh)\b"
+            r"(?!\s*(?:am|pm|baje)\b)", low)
+        if _bd and 1 <= int(_bd.group(1)) <= 31:
+            _bare_dom = int(_bd.group(1))
     weekday = next((v for k, v in _WEEKDAYS.items()
                     if re.search(rf"\b{re.escape(k)}\b", low)), None)
+    if day_offset is None and weekday is None \
+            and _rel_days is None and re.search(
+            r"\b(?:next week|agle hafte|agla hafta)\b", low):
+        # "next week at 9am" with no weekday is this
+        # weekday next week, never tomorrow at 9am.
+        day_offset = 7
+    if _this_weekend and weekday is None:
+        weekday = 5  # coming Saturday, once
+        day_offset = None
+    # An explicitly past day never silently becomes a future
+    # (or past) job: "remind me yesterday at 5pm" scheduled
+    # today 5pm, "last/pichle Monday 9am" scheduled next
+    # Monday.  A future day word in the same breath ("kal
+    # yesterday wali meeting ka reminder") is the schedule
+    # day, so the past word there is goal content.
+    _past_day = bool(re.search(
+        r"\b(?:yesterday|beeta kal|beete kal|guzra hua kal|"
+        r"guzre kal|pichla kal)\b", low)) and not re.search(
+        r"\b(?:tomorrow|parso|agle|next)\b", low)
+    _wd_alt = "|".join(sorted(_WEEKDAYS, key=len, reverse=True))
+    _past_weekday = bool(weekday is not None and re.search(
+        r"\b(?:last|pichle|pichla|pichli|guzre|guzra|beete)\s+"
+        r"(?:" + _wd_alt + r")\b", low))
+    if _past_day or _past_weekday:
+        return {"kind": "ambiguous",
+                "question": "Woh din/time beet chuka hai. "
+                            "Aage ki date aur time batao?"}
+    if _ambig_period:
+        if _ambig_period.startswith("semi"):
+            return {"kind": "ambiguous",
+                    "frequency_per_month": 2,
+                    "question": "Mahine me do baar -- kaunsi "
+                                "tarikhon ko aur kis time? "
+                                "Which two dates and what "
+                                "time each month?"}
+        _unit15 = "mahine" if "month" in _ambig_period \
+            else "saal"
+        return {"kind": "ambiguous",
+                "question": f"{_ambig_period} matlab "
+                            f"{_unit15} me do baar ya har "
+                            f"2 {_unit15}? Twice per period "
+                            "or every two periods, and "
+                            "which date/time?"}
     if hour is None:
         if explicit_date is not None:
             _d, _mo, _y = explicit_date
@@ -1975,7 +4163,20 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
                         "question": "That date does not exist. "
                                     "Sahi date batao?"}
             return {"kind": "ambiguous",
+                    "month": _mo, "month_day": _d,
+                    **({"interval_years": _every_years}
+                       if _every_years else {}),
                     "question": "Us din kis time? What time that day?"}
+        if _bare_dom is not None:
+            return {"kind": "ambiguous",
+                    "month_day": _bare_dom,
+                    "question": "Us din kis time? What time "
+                                "that day?"}
+        if _month_end:
+            return {"kind": "ambiguous",
+                    "question": "Mahine ke aakhir mein kis "
+                                "time? What time at month "
+                                "end?"}
         if _month_once is not None:
             return {"kind": "ambiguous",
                     "month_day": _month_once[1],
@@ -2026,6 +4227,37 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
         if daily:
             return {"kind": "ambiguous",
                     "question": "Roz kis time? What time every day?"}
+        if _weekly_bare:
+            return {"kind": "ambiguous",
+                    "question": "Har hafte (weekly) kaunse din "
+                                "aur kis time? Which weekday "
+                                "and what time each week?"}
+        if _weekday_set:
+            # "every weekend" with no clock asks the time
+            # with the set recorded, never kind=none (the
+            # set was lost and the merge could not rebuild
+            # a weekend job from a bare time answer).
+            return {"kind": "ambiguous",
+                    "weekdays": list(_weekday_set),
+                    "weekday": _weekday_set[0],
+                    "question": "Un dinon kis time? What time "
+                                "on those days?"}
+        if _rel_months is not None:
+            # No clock named: same time of day, that
+            # calendar date (clamped to month end).
+            import calendar as _cal
+            _base = datetime.fromtimestamp(
+                now, tzinfo_for(tz))
+            _tot = _base.year * 12 + (_base.month - 1) \
+                + _rel_months
+            _yy, _mm = _tot // 12, _tot % 12 + 1
+            _dd = min(_base.day,
+                      _cal.monthrange(_yy, _mm)[1])
+            return {"kind": "once",
+                    "run_at": _base.replace(
+                        year=_yy, month=_mm, day=_dd,
+                        second=0,
+                        microsecond=0).timestamp()}
         if day_offset is not None or weekday is not None:
             return {"kind": "ambiguous",
                     "question": "Us din kis time? What time that day?"}
@@ -2036,7 +4268,28 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
         return {"kind": "ambiguous",
                 "question": f"{hour}:{minute:02d} is not a valid "
                             "time. Sahi time batao?"}
-    _part12 = re.search(r"\b(raat|रात|night)\s*12\s*(?:baje|बजे)", low)
+    # A nonexistent explicit date is the question, never
+    # masked by an AM/PM question first ("31 april ko 9 baje"
+    # asked AM/PM, then would land on 1 May).
+    if explicit_date is not None:
+        _d, _mo, _y = explicit_date
+        _base_y = datetime.fromtimestamp(
+            now, tzinfo_for(tz)).year
+        if not any(_valid_date(_yy, _mo, _d) for _yy in
+                   ([_y] if _y else range(_base_y, _base_y + 5))):
+            return {"kind": "ambiguous",
+                    **({"interval_years": 1}
+                       if _every_years == 1 else {}),
+                    "question": "That date does not exist. "
+                                "Sahi date batao?"}
+    # Raat/night 12[:MM] is midnight 00:MM in every word
+    # order ("raat 12:30", "raat ke 12:30 baje", "12:30 raat
+    # ko"), never noon.
+    _part12 = re.search(
+        r"\b(?:raat|रात|night)(?:\s+ke|\s+ko)?\s*12"
+        r"(?::[0-9]{2})?\s*(?:baje|बजे)?\b"
+        r"|\b12(?::[0-9]{2})?\s*(?:baje\s+)?"
+        r"(?:raat|रात|night)\b", low)
     if _part12 and hour == 12:
         hour, meridiem = 0, "24h"
     elif meridiem == "pm" and hour < 12:
@@ -2044,10 +4297,33 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
     elif meridiem == "am" and hour == 12:
         hour = 0
     elif meridiem is None and 1 <= hour <= 12:
-        # "remind me at 5" -- genuinely ambiguous.
+        # "remind me at 5" -- genuinely ambiguous.  Carry the
+        # recurrence/date context: answering "pm" must rebuild
+        # the weekly/monthly/daily job asked for, never a
+        # one-shot tomorrow (the merge only had hour/minute).
+        _ctx = {}
+        if _every_years == 1 and explicit_date is not None:
+            # "har saal 15 august 9 baje": the date is the
+            # yearly recurrence, only AM/PM is missing.
+            _ctx = {"yearly": True,
+                    "month": explicit_date[1],
+                    "month_day": explicit_date[0]}
+        elif _weekday_set:
+            _ctx = {"weekdays": list(_weekday_set),
+                    "weekday": _weekday_set[0]}
+        elif weekly and weekday is not None:
+            _ctx = {"weekday": weekday}
+        elif _monthly and _month_day is not None:
+            _ctx = {"month_day": _month_day}
+        elif daily:
+            _ctx = {"daily": True}
+        elif weekday is not None:
+            _ctx = {"once_weekday": weekday}
+        elif day_offset is not None:
+            _ctx = {"day_offset": day_offset}
         return {"kind": "ambiguous",
                 "question": f"{hour}:{minute:02d} AM ya PM?",
-                "hour": hour, "minute": minute}
+                "hour": hour, "minute": minute, **_ctx}
     if _month_once is not None:
         _base = datetime.fromtimestamp(now, tzinfo_for(tz))
         _y = _base.year + (_base.month - 1
@@ -2087,6 +4363,15 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
                 "daily_time": f"{hour:02d}:{minute:02d}",
                 **({"weekday": weekday}
                    if weekday is not None else {})}
+    if _every_years == 1 and explicit_date is not None:
+        # "every year on 29 february at 9am" names the whole
+        # yearly recurrence; asking "which date?" discarded
+        # the date given and the clarify loop lost the year
+        # recurrence entirely.
+        _d, _mo, _y = explicit_date
+        return {"kind": "yearly", "month": _mo,
+                "month_day": _d,
+                "daily_time": f"{hour:02d}:{minute:02d}"}
     if _every_months or _every_years:
         return {"kind": "ambiguous",
                 **({"interval_months": _every_months}
@@ -2112,9 +4397,20 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
                                 "Which day of the month?"}
         return {"kind": "monthly", "month_day": _month_day,
                 "daily_time": f"{hour:02d}:{minute:02d}"}
+    if _weekday_set:
+        return {"kind": "weekly", "weekday": _weekday_set[0],
+                "weekdays": list(_weekday_set),
+                "daily_time": f"{hour:02d}:{minute:02d}"}
     if weekly and weekday is not None:
         return {"kind": "weekly", "weekday": weekday,
                 "daily_time": f"{hour:02d}:{minute:02d}"}
+    if _weekly_bare:
+        # Clock named, weekday missing: ask the day with
+        # the time recorded, never a one-shot tomorrow.
+        return {"kind": "ambiguous",
+                "daily_time": f"{hour:02d}:{minute:02d}",
+                "question": "Har hafte (weekly) kaunse din? "
+                            "Which weekday each week?"}
     if daily:
         return {"kind": "daily",
                 "daily_time": f"{hour:02d}:{minute:02d}"}
@@ -2128,15 +4424,68 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
                 cand = target.replace(day=_d, month=_mo, year=_yy)
             except ValueError:
                 continue
-            if _y or cand.timestamp() > now:
+            if cand.timestamp() > now:
                 return {"kind": "once",
                         "run_at": cand.timestamp()}
+            if _y:
+                # An explicit past date/time is not a job:
+                # creating it fires immediately as "missed"
+                # or sits past-due claiming scheduled.
+                return {"kind": "ambiguous",
+                        "question": "Woh date/time beet chuka "
+                                    "hai. Aage ki date aur "
+                                    "time batao?",
+                        "past_run_at": cand.timestamp()}
         return {"kind": "ambiguous",
                 "question": "That date does not exist. "
                             "Sahi date batao?"}
+    if _month_end:
+        # Next month-end at the named clock: this month's
+        # last day, or next month's once that has passed.
+        import calendar as _cal_me
+        for _add in range(0, 3):
+            _y = base.year + (base.month - 1 + _add) // 12
+            _mo = (base.month - 1 + _add) % 12 + 1
+            _cand = target.replace(
+                year=_y, month=_mo,
+                day=_cal_me.monthrange(_y, _mo)[1])
+            if _cand.timestamp() > now:
+                return {"kind": "once",
+                        "run_at": _cand.timestamp()}
+    if _bare_dom is not None:
+        for _add in range(0, 13):
+            _y = base.year + (base.month - 1 + _add) // 12
+            _mo = (base.month - 1 + _add) % 12 + 1
+            try:
+                _cand = target.replace(
+                    year=_y, month=_mo, day=_bare_dom)
+            except ValueError:
+                continue
+            if _cand.timestamp() > now:
+                return {"kind": "once",
+                        "run_at": _cand.timestamp()}
+        return {"kind": "ambiguous",
+                "question": "That date does not exist. "
+                            "Sahi date batao?"}
+    if _rel_months is not None:
+        import calendar as _cal
+        _tot = base.year * 12 + (base.month - 1) \
+            + _rel_months
+        _yy, _mm = _tot // 12, _tot % 12 + 1
+        _dd = min(base.day, _cal.monthrange(_yy, _mm)[1])
+        target = target.replace(year=_yy, month=_mm,
+                                day=_dd)
+        return {"kind": "once", "run_at": target.timestamp()}
     if weekday is not None:
         delta = (weekday - base.weekday()) % 7
         if re.search(r"\b(agle hafte|next week|agla hafta)\b", low):
+            delta += 7
+        elif delta == 0 and re.search(
+                r"\b(?:next|agle|agla|agli)\s+(?:"
+                + "|".join(sorted(_WEEKDAYS, key=len,
+                                  reverse=True)) + r")\b", low):
+            # "next Friday" said ON Friday is next week, not
+            # today; "this Friday" stays today.
             delta += 7
         target += timedelta(days=delta)
         if target.timestamp() <= now:
@@ -2156,6 +4505,251 @@ def parse_when(text: str, *, now: Optional[float] = None, tz=None) -> dict:
 
 def _goal_from_schedule(text: str) -> str:
     goal = text
+    # Event range is timing, never goal fragments ("meeting
+    # to with Rahul", "meeting 3", "meeting from", crazy96);
+    # the end survives in when.end_at/end_time.  A leading
+    # deferral ("baad me schedule karo meeting") is framing.
+    goal = _RANGE96.sub(" ", goal)
+    goal = re.sub(r"^\s*(?:baad\s+(?:me|mein)|later)\s+",
+                  "", goal, flags=re.IGNORECASE)
+    # Indirect-request framing is not goal content
+    # (crazy23): "can you remind me ... dawai" reminded
+    # about "can you dawai", "zara remind kar do ..."
+    # about "zara remind kar do dawai".
+    goal = re.sub(
+        r"^(?:can|could|will|would)\s+you\s+"
+        r"(?:please\s+)?|^(?:please|zara|bhai|yaar|kripya)\s+"
+        r"(?=(?:remind|yaad|aathvan)\b)"
+        r"|^(?:kya\s+)?(?:tum|aap)\s+"
+        r"(?=[^.]*\b(?:yaad dila|remind)\w*\s+"
+        r"(?:sakte|sakta|sakti)\b)",
+        "", goal, flags=re.IGNORECASE)
+    # The obligation copula/clause marker glued to the
+    # remind frame is framing, not goal (sched53):
+    # "remind karna hai ki gym jana hai" reminded about
+    # "hai gym jana hai"; only the hai adjacent to the
+    # frame goes, the goal's own trailing hai stays.
+    goal = re.sub(
+        r"\b(?:remind|remember)\s+(?:kar\s+"
+        r"(?:do|de|dena|dijiye)|karo|karna|kariye)"
+        r"(?:\s+hai)?(?:\s+ki)?\b"
+        r"|\byaad\s+dila(?:na|o|\s+(?:dena|do|dijiye))?"
+        r"(?:\s+hai)?(?:\s+ki)?\b"
+        r"|\byaad\s+dila\s+(?:sakte|sakta|sakti)"
+        r"(?:\s+ho|\s+hain)?(?:\s+kya)?\b"
+        # "alarm/reminder lagao <content>" frames the
+        # content like remind karna does; bare lagao with
+        # nothing after it keeps the alarm/reminder goal.
+        r"|\b(?:alarm|reminder)\s+(?:lagao|laga\s+do|"
+        r"set\s+karo|set\s+kar\s+do)(?=\s+\S)",
+        "", goal, flags=re.IGNORECASE)
+    # Bound/exception/relative-month clauses are timing,
+    # never goal (crazy78: "dawai lekin skip", "dawai tak",
+    # "ek mahine baad rent").
+    goal = re.sub(
+        r"\b(?:lekin|but|par)\s+(?:kal|tomorrow)\s+skip"
+        r"(?:\s+(?:karna|karo|kar\s+do))?\b"
+        r"|\bskip\s+(?:kal|tomorrow)(?:\s+wala)?\b"
+        r"|\b(?:except|excluding)\s+(?:on\s+)?[a-z]+\b"
+        r"|\b[a-z]+\s+(?:chhod|chod)\s*(?:ke|kar|karke)?\b"
+        r"|\b(?:until|till|upto|up\s+to)\s+"
+        r"(?:[0-9]{1,2}(?:st|nd|rd|th)?\s+[a-z]+"
+        r"|[a-z]+\s+[0-9]{1,2}(?:st|nd|rd|th)?)"
+        r"(?:\s+[0-9]{4})?\b"
+        r"|\b(?:[0-9]{1,2}(?:st|nd|rd|th)?\s+[a-z]+"
+        r"|[a-z]+\s+[0-9]{1,2}(?:st|nd|rd|th)?)"
+        r"(?:\s+[0-9]{4})?\s+tak\b"
+        r"|\bfor\s+(?:[0-9]+|[a-z\-]+)\s+"
+        r"(?:days?|din|weeks?|hafte|hafta|months?|mahine|"
+        r"mahina)\b"
+        r"|\b(?:[0-9]+|[a-z\-]+)\s+(?:din|days?)\s+tak\b"
+        r"|\b(?:[0-9]+|[a-z\-]+)\s+"
+        r"(?:hafte|hafta|mahine|mahina|weeks?|months?)\s+"
+        r"ke\s+liye\b"
+        r"|\bfor\s+(?:a|an)\s+(?:week|month)\b"
+        r"|\b(?:sirf|only|total)\s+(?:[0-9]+|[a-z\-]+)\s*"
+        r"(?:baar|times)\b"
+        r"|\b[0-9]+\s*(?:baar|times)\b"
+        r"|\b(?:[0-9]+|[a-z\-]+)\s+"
+        r"(?:mahine|mahina|months?|saal|years?)\s+"
+        r"(?:baad|bad|later)\b"
+        r"|\bin\s+(?:[0-9]+|[a-z\-]+)\s+(?:months?|years?)\b"
+        r"|\b(?<!of )(?:agle|agla|agli|next)\s+"
+        r"(?:mahine|mahina|month|saal|year)\b"
+        r"(?!\s+(?:ki|ke|on)\s+(?:the\s+)?[0-9])",
+        "", goal, flags=re.IGNORECASE)
+    # Fraction durations whole, before the generic duration
+    # strips below eat "teen ghante baad" and strand
+    # "sadhe" in the goal (crazy23).
+    goal = re.sub(
+        r"\b(?:sadhe|saadhe|paune|sava|sawa)\s+"
+        r"(?:[0-9]+|[a-z]+)\s+"
+        r"(?:ghante|ghanta|din|days?|minutes?|mins?|hours?)\s+"
+        r"(?:baad|bad|mein|me|later)\b"
+        r"|\b(?:dedh|dhai|dhaai)\s+"
+        r"(?:ghante|ghanta|din|minutes?|mins?)\s+"
+        r"(?:baad|bad|mein|me|later)\b"
+        r"|\b(?:sadhe|saadhe|paune|sava|sawa)\s+"
+        r"(?:[0-9]+|[a-z]+)\s*"
+        r"(?:tasani|taasani|tasaani|tasat|taasat|"
+        r"minitaani|minitani|minitat|minitaat)\b"
+        r"|\b(?:dedh|dhai|dhaai|paune|sava|sawa)\s*"
+        r"(?:tasani|taasani|tasaani|tasat|taasat|"
+        r"minitaani|minitani|minitat|minitaat)\b"
+        r"|\bin\s+(?:dedh|dhai|dhaai|paune|sava|sawa)\s+"
+        r"(?:ghante|ghanta|hours?)\b",
+        "", goal, flags=re.IGNORECASE)
+    # Purpose postposition is frame, not goal ("dawai sathi
+    # reminder" reminds about dawai).
+    goal = re.sub(r"\s+(?:sathi|ke liye|ke vaste)\s*$", "",
+                  goal.strip(), flags=re.IGNORECASE)
+    goal = re.sub(
+        r"(?<![\w+-])(?:utc|gmt)?\s*[+-][0-9]{1,2}:[0-9]{2}\b"
+        r"|(?<![\w+-])(?:utc|gmt)\s*[+-][0-9]{1,2}\b",
+        "", goal, flags=re.IGNORECASE)
+    # Longest timing phrases first: stripping "tomorrow"
+    # out of "day after tomorrow" left the goal as "day
+    # after to pay bill"; a compound duration stripped
+    # component-wise left "30 minutes to stretch".
+    # Month-end / bare tarikh / ordinal-ko / of-next-month
+    # / Hindi day-step words are timing, never goal
+    # ("month end report" reminded about "month end
+    # report", "3rd ko rent" about "3rd ko rent").
+    goal = re.sub(
+        # Whole relative-month date first: the bare-tarikh
+        # strip below ate "15 tarikh ko" and stranded
+        # "agle mahine ki" in the goal.
+        r"\b(?:agle|agla|agli|next|is|iss|this|har|every)\s+"
+        r"(?:mahine|mahina|month)(?:\s+ki|\s+ke)?\s+"
+        r"(?:on\s+)?(?:the\s+)?[0-9]{1,2}"
+        r"(?:st|nd|rd|th)?\s*"
+        r"(?:tarikh|tareekh|date)?\s*(?:ko)?\b"
+        r"|\bmonth[-\s]end\b"
+        r"|\bend\s+of\s+(?:this\s+|the\s+)?month\b"
+        r"|\blast\s+day\s+of\s+(?:this\s+|the\s+)?month\b"
+        r"|\bmahine\s+ke\s+(?:aakhir|akhir|end)"
+        r"(?:\s+(?:mein|me|par|ko))?\b"
+        r"|\b(?:on\s+)?(?:the\s+)?[0-9]{1,2}"
+        r"(?:st|nd|rd|th)\s+of\s+(?:the\s+)?"
+        r"(?:next|agle|agla)\s+(?:month|mahine|mahina)\b"
+        r"|\b[0-9]{1,2}(?:st|nd|rd|th)\s+ko\b"
+        r"|\b[0-9]{1,2}\s+(?:tarikh|tareekh)(?:\s+ko)?\b"
+        r"|\b(?:parson|narson|tarson)\b",
+        "", goal, flags=re.IGNORECASE)
+    goal = re.sub(
+        r"\bday\s+after\s+tomorrow\b"
+        # Whole relative phrases first, before the bare
+        # today/ordinal strips below strand their heads
+        # ("a week from today" -> "a week from",
+        # "next month on the 5th" -> "next month").
+        r"|\b(?:[0-9]+|a|an|one|two|three|four|five|six|"
+        r"seven)\s+(?:weeks?|days?|months?|years?)\s+from\s+"
+        r"(?:now|today)\b"
+        r"|\b(?:agle|agla|next|is|iss|this)\s+"
+        r"(?:mahine|mahina|month)(?:\s+ki|\s+ke)?\s+"
+        r"(?:on\s+)?(?:the\s+)?[0-9]{1,2}"
+        r"(?:st|nd|rd|th)?\s*"
+        r"(?:tarikh|tareekh|date)?\s*(?:ko)?\b",
+        "", goal, flags=re.IGNORECASE)
+    # Couple-of durations and this-daypart are timing,
+    # never goal ("this evening at 7" reminded about
+    # "this to call mom").
+    goal = re.sub(
+        r"\b(?:in|after|for)\s+a\s+couple\s+(?:of\s+)?"
+        r"(?:seconds?|minutes?|mins?|hours?|hrs?|days?|"
+        r"weeks?)\b"
+        r"|\bthis\s+(?:morning|evening|afternoon|night)\b",
+        "", goal, flags=re.IGNORECASE)
+    # Explicit month date whole, before the bare-ordinal
+    # strip below eats "on 1st" and strands "jan".
+    _months_alt = (r"(?:january|february|march|april|may|june|"
+                   r"july|august|september|october|november|"
+                   r"december|jan|feb|mar|apr|jun|jul|aug|sep|"
+                   r"sept|oct|nov|dec)")
+    goal = re.sub(
+        r"\b(?:on\s+)?[0-9]{1,2}(?:st|nd|rd|th)?\s+"
+        + _months_alt + r"(?:\s+[0-9]{4})?\b"
+        r"|\b(?:on\s+)?" + _months_alt +
+        r"\s+[0-9]{1,2}(?:st|nd|rd|th)?(?:,?\s+[0-9]{4})?\b",
+        "", goal, flags=re.IGNORECASE)
+    # Frequency / fortnight / article-half phrases are
+    # timing, never goal ("twice a day to take medicine"
+    # reminded about "twice a day to take medicine").
+    goal = re.sub(
+        r"\b(?:twice|thrice|once)\s+(?:a|per)\s+"
+        r"(?:day|week|month|year)\b"
+        # Bare period adverbs are timing, never goal
+        # ("quarterly to file taxes", "annually to renew
+        # passport", "weekly to check mail").
+        r"|\b(?:quarterly|annually|yearly|weekly|"
+        r"half[-\s]yearly|semi[-\s]?annually|bimonthly|"
+        r"biannually|biennially|semi[-\s]?monthly)\b"
+        r"|\b(?:every|each)\s+(?:quarter|year)\b"
+        r"|\b(?:har|every)\s+(?:[0-9]+|do|teen|char|two|"
+        r"three|four)\s+(?:mahine|mahina|months?|saal|"
+        r"years?)\b"
+        r"|\b(?:every|har)\s+fortnight\b"
+        r"|\b(?:in|after)\s+(?:a|an)\s+(?:fortnight|hour|"
+        r"minute)(?:\s+and\s+a\s+half)?\b"
+        r"|\b(?:in|after)\s+half\s+(?:an\s+)?hour\b",
+        "", goal, flags=re.IGNORECASE)
+    # Fraction/mixed durations BEFORE the generic duration
+    # strips below: generic would eat "4 ghante baad" out of
+    # "3/4 ghante baad chai" (and "1/ ghante..." shapes) and
+    # leave the fraction numerator in the goal ("3/ chai").
+    goal = re.sub(
+        r"\b(?:in|after)\s+(?:[0-9]+[\s\-]+)?"
+        r"[0-9]+\s*/\s*[0-9]+\s+"
+        r"(?:ghante|ghanta|hours?|minutes?|mins?|din|days?)\b",
+        "", goal, flags=re.IGNORECASE)
+    goal = re.sub(
+        r"\b(?:(?:[0-9]+|ek|do|teen|one|two|three)[\s\-]+)?"
+        r"[0-9]+\s*/\s*[0-9]+\s+"
+        r"(?:ghante|ghanta|hours?|minutes?|mins?|din|days?)\s+"
+        r"(?:baad|bad|mein|me|later)\b", "", goal,
+        flags=re.IGNORECASE)
+    goal = re.sub(
+        r"\b(?:in|after)\s+(?:(?:[0-9]+(?:\.[0-9]+)?|[a-z\-]+)"
+        r"\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|"
+        r"ghante|ghanta|din|days?|weeks?|months?|years?|"
+        r"hafta|hafte)\b"
+        r"(?:\s+(?:and|aur)\s+|\s+)?)+", "", goal,
+        flags=re.IGNORECASE)
+    goal = re.sub(
+        r"\b(?:(?:[0-9]+(?:\.[0-9]+)?|[a-z\-]+)\s*"
+        r"(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|"
+        r"ghante|ghanta|din|days?)\b"
+        r"(?:\s+(?:and|aur)\s+|\s+)?)+"
+        r"(?:baad|bad|mein|me|later)\b", "", goal,
+        flags=re.IGNORECASE)
+    goal = re.sub(
+        r"\b(?:at\s+)?(?:half|quarter|five|ten|fifteen|twenty|twenty-five|twenty five|thirty|thirty-five|thirty five|forty|forty-five|forty five|fifty|fifty-five|fifty five|[0-9]{1,2})"
+        r"\s+(?:past|to)\s+(?:[0-9]{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
+        r"(?:\s*(?:am|pm))?\b"
+        r"|\bon\s+[0-9]{1,2}/[0-9]{1,2}(?:/[0-9]{4})?\b"
+        r"|\bon\s+[0-9]{1,2}[-.][0-9]{1,2}[-.][0-9]{4}\b"
+        r"|\b(?:in|after)\s+(?:a|an|one|ek)\s+"
+        r"(?:day|week|month|year|din|hafta|mahina|saal)\b"
+        r"|\b(?:in|after)\s+(?:[0-9]+|[a-z\-]+)\s+and\s+"
+        r"a\s+half\s+(?:hours?|hrs?|minutes?|mins?)\b"
+        r"|\b(?:in|after)\s+(?:one|two|three|[0-9]+)\s+"
+        r"quarters?\s+(?:of\s+an?\s+)?hour\b"
+        r"|\bhourly\b"
+        r"|\bweekly\s+on\b"
+        r"|\bon\s+(?:the\s+)?[0-9]{1,2}(?:st|nd|rd|th)\s+"
+        r"of\s+(?:every|each)\s+month\b",
+        "", goal, flags=re.IGNORECASE)
+    goal = re.sub(
+        r"\b(?:in|after)\s+(?:a\s+)?quarter\s+"
+        r"(?:of\s+an\s+)?hour\b"
+        r"|\bquarter\s+(?:ghante|ghanta)\s+"
+        r"(?:baad|bad|mein|me)\b"
+        r"|\b(?:at\s+)?(?:midnight|noon)\b"
+        r"|\baadhi raat(?:\s+ko)?\b"
+        r"|\b(?:paune|sava|sawa|sadhe|saadhe|dedh|dhai)\s+"
+        r"(?:[0-9]+|[a-z]+)?\s*(?:ghante|ghanta|hours?)\s+"
+        r"(?:baad|bad|mein|me|later)\b", "", goal,
+        flags=re.IGNORECASE)
     # Fraction/mixed durations first: the generic duration
     # strip below would eat "4 ghante baad" out of "3/4 ghante
     # baad chai" and leave the goal as "3/ chai".
@@ -2170,22 +4764,65 @@ def _goal_from_schedule(text: str) -> str:
         r"(?:ghante|ghanta|hours?|minutes?|mins?|din|days?)\s+"
         r"(?:baad|bad|mein|me|later)\b", "", goal,
         flags=re.IGNORECASE)
+    # Orphaned duration postposition (crazy134): "sava
+    # ghante me alarm lagao" left goal "me alarm".
+    goal = re.sub(
+        r"^(?:me|mein)\s+(?=(?:alarm|timer|reminder)\b)",
+        "", goal, flags=re.IGNORECASE)
+    goal = re.sub(
+        r"^(please\s+)?(?:(?:set|create|add|make|schedule|"
+        r"put)\s+"
+        r"(?:a\s+|an\s+|the\s+)?(?:reminder|alarm)"
+        r"(?:\s+for)?|reminder\s+"
+        r"(?:for|to))\s*[:,-]?\s*", "", goal,
+        flags=re.IGNORECASE)
     goal = re.sub(
         r"^(please\s+)?(remind me(\s+to\b)?|reminder( lagao| set karo)?|"
+        r"(?:nudge|ping|alert|notify|buzz|ring|text|"
+        r"message) me(\s+a reminder)?(\s+to\b)?|"
+        r"(?:send|give) me a reminder(\s+to\b)?|"
         r"schedule( karo)?|yaad dilana|yaad dila dena|"
         r"मुझे याद दिलाना|याद दिलाना)\s*[:,-]?\s*", "", goal,
         flags=re.IGNORECASE)
     goal = re.sub(
-        r"\b(?:paune|sava|sawa)\s+(?:[0-9]{1,2}|[a-z]+)\s+"
+        r"\b(?:paune|sava|sawa|sadhe|saadhe)\s+(?:[0-9]{1,2}|[a-z]+)\s+"
         r"(?:baje|vajta)\b|\b(?:dedh|dhai)\s+"
         r"(?:baje|vajta)\b", "", goal, flags=re.IGNORECASE)
     goal = re.sub(
         r"\b(every day|daily|roz|रोज़|हर दिन|har din|tomorrow|kal|"
         r"कल|parso|परसों|today|aaj|आज|tonight)\b", "", goal,
         flags=re.IGNORECASE)
+    # Explicit timezone + weekday-set words are timing, not
+    # goal ("9am UTC gym" reminds about gym, not "UTC gym").
+    goal = re.sub(
+        r"\b(?:in\s+)?(?:ist|utc|gmt|pst|pdt|est|edt|cst|cdt|"
+        r"mst|mdt|bst|cet|cest|jst|aest|sgt|pkt|npt)\b|"
+        r"\b(?:america|europe|asia|australia|africa|pacific|"
+        r"atlantic|etc)/[a-z_]+\b", "", goal,
+        flags=re.IGNORECASE)
+    goal = re.sub(
+        r"\b(?:har\s+|every\s+)?(?:weekdays?|weekends?)\b"
+        r"(?:\s+(?:par|pe|on))?", "", goal, flags=re.IGNORECASE)
+    goal = re.sub(
+        r"\b(?:this|is|agle|next)\s+weekend\b", "", goal,
+        flags=re.IGNORECASE)
+    # "next/this/agle <weekday>" and "<city> time" are timing,
+    # never goal ("next call mom" reminded about "next").
+    goal = re.sub(
+        r"\b(?:next|this|agle|agla|agli|is|iss)\s+(?=(?:"
+        + "|".join(sorted((k for k in _WEEKDAYS if k.isascii()),
+                          key=len, reverse=True)) + r")\b)",
+        "", goal, flags=re.IGNORECASE)
+    goal = re.sub(
+        r"\b(?:" + "|".join(
+            re.escape(c) for c in sorted(
+                _TZ_CITIES, key=len, reverse=True)) +
+        r")\s+(?:time|timezone|tz)\b", "", goal,
+        flags=re.IGNORECASE)
     goal = re.sub(
         r"\b(at|par|ko)?\s*[0-9]{1,2}(:[0-9]{2})?\s*"
-        r"(am|pm|baje|बजे)\b", "", goal, flags=re.IGNORECASE)
+        r"(am|pm|baje|बजे|vajta|vajun)\b", "", goal,
+        flags=re.IGNORECASE)
     # Word-number clock ("chhe baje", "sahaa vajta", "सहा वाजता")
     # and relative week/day durations are timing, not goal.
     goal = re.sub(
@@ -2222,8 +4859,11 @@ def _goal_from_schedule(text: str) -> str:
         flags=re.IGNORECASE)
     goal = re.sub(
         r"\b(?:har\s+mahine|har\s+mahina|monthly|every\s+month)"
-        r"(?:\s+ki|\s+ke)?\s*(?:[0-9]{1,2}(?:st|nd|rd|th)?\s*"
-        r"(?:tarikh|tareekh|date)?)?\s*(?:ko|on)?\b", "",
+        r"(?:\s+ki|\s+ke|\s+on)?(?:\s+the)?\s*"
+        r"(?:[0-9]{1,2}(?:st|nd|rd|th)?\s*"
+        r"(?:tarikh|tareekh|date)?)?\s*(?:ko|on)?\b"
+        r"|\b(?:every|each)\s+[0-9]{1,2}(?:st|nd|rd|th)\s+"
+        r"of\s+(?:the\s+)?month\b", "",
         goal, flags=re.IGNORECASE)
     goal = re.sub(
         r"\bon\s+(?:the\s+)?[0-9]{1,2}(?:st|nd|rd|th)\b", "",
@@ -2236,9 +4876,9 @@ def _goal_from_schedule(text: str) -> str:
     goal = re.sub(r"\b(?:bolo|bol\s+dena|bolna|bata\s+dena)\s*$",
                   "", goal.strip(), flags=re.IGNORECASE)
     goal = re.sub(
-        r"\b(every|har|हर)\s+([0-9]+\s*)?"
-        r"(minutes?|hours?|ghante|मिनट|घंटे)\b", "", goal,
-        flags=re.IGNORECASE)
+        r"\b(every|har|हर)\s+([0-9]+\s*|[a-z\-]+\s+)?"
+        r"(minutes?|hours?|days?|weeks?|ghante|मिनट|घंटे)\b",
+        "", goal, flags=re.IGNORECASE)
     # Frequency / alternate / month-date / half-hour phrases
     # are timing, never goal text ("aadhe ghante baad chai"
     # reminds about chai, not about the half hour).
@@ -2253,9 +4893,13 @@ def _goal_from_schedule(text: str) -> str:
         r"(?:hafte|hafta|mahine|mahina|saal)(?:\s+"
         r"(?:mein|me))?\b|\bhar\s+(?:saal|year)\b|"
         r"\bevery\s+other\s+week\b|"
-        r"\b(?:dedh|paune|sava|sawa)\s+"
+        r"\b(?:dedh|dhai|dhaai|paune|sava|sawa)\s+"
         r"(?:ghante|ghanta|din|minutes?)\s+"
         r"(?:baad|bad|mein|me)\b|"
+        r"\b(?:sadhe|saadhe|paune|sava|sawa)\s+"
+        r"(?:[0-9]+|[a-z]+)\s+"
+        r"(?:ghante|ghanta|din|days?|minutes?|mins?|hours?)\s+"
+        r"(?:baad|bad|mein|me|later)\b|"
         r"\b[0-9]+\s*/\s*[0-9]+\s+"
         r"(?:ghante|ghanta|din|minutes?)\s+"
         r"(?:baad|bad|mein|me)\b", "",
@@ -2267,38 +4911,74 @@ def _goal_from_schedule(text: str) -> str:
         r"daily)\b", "", goal, flags=re.IGNORECASE)
     goal = re.sub(
         r"\b(?:har\s+(?:dusre|doosre|teesre|tisre|chaauthe|"
-        r"chauthe|[0-9]+|do|teen|char)\s+din|every\s+other\s+"
-        r"day|alternate\s+days?|ek\s+din\s+chhod\s+ke)\b",
+        r"chauthe|paanchve|panchve|chhathe|chhate|[0-9]+|do|"
+        r"teen|char)\s+din|every\s+(?:other|second|third|"
+        r"fourth|fifth|sixth)\s+day|alternate\s+days?|"
+        r"ek\s+din\s+chhod\s*(?:ke|kar|karke)?)\b",
         "", goal, flags=re.IGNORECASE)
+    # Before-event offset phrase is timing, never goal
+    # ("meeting se 30 minute pehle" -> "meeting").
+    goal = re.sub(
+        r"\b(?:se\s+)?(?:aadhe\s+ghante|aadha\s+ghanta|"
+        r"half\s+an\s+hour|paune\s+ghanta|dedh\s+ghanta|"
+        r"(?:[0-9]+|[a-z\-]+)\s*(?:minutes?|mins?|ghante|"
+        r"ghanta|hours?|hrs?))\s+(?:pehle|before)\b"
+        r"|\bse\s+pehle\b", "", goal, flags=re.IGNORECASE)
     goal = re.sub(
         r"\b(?:agle|agla|next|is|iss|this)\s+"
         r"(?:mahine|mahina|month)(?:\s+ki|\s+ke)?\s+"
+        r"(?:on\s+)?(?:the\s+)?"
         r"[0-9]{1,2}(?:st|nd|rd|th)?\s*"
         r"(?:tarikh|tareekh|date)?\s*(?:ko)?\b", "",
         goal, flags=re.IGNORECASE)
     goal = re.sub(
+        r"\bfortnightly\b|\bbiweekly\b"
+        r"|\bevery\s+(?:second|third|fourth|alternate|other)\b"
+        r"|\b(?:[0-9]+|a|an|one|two|three|four|five|six|"
+        r"seven)\s+(?:weeks?|days?|months?|years?)\s+from\s+"
+        r"(?:now|today)\b", "", goal, flags=re.IGNORECASE)
+    goal = re.sub(
         r"\b(?:aadhe\s+ghante|aadha\s+ghanta|half\s+an\s+"
         r"hour)(?:\s+(?:baad|bad|mein|me|later))?\b", "",
         goal, flags=re.IGNORECASE)
+    # Day-part bare-hour clock is timing whole ("subah 9
+    # reminder" -> "reminder", never "9 reminder").
+    goal = re.sub(
+        r"\b(?:shaam|subah|raat|dopahar|morning|evening|"
+        r"night|sakali|ratri|sandhyakali|dupari)\s+"
+        r"[0-9]{1,2}(?::[0-9]{2})?\b"
+        r"|\b[0-9]{1,2}(?::[0-9]{2})?\s+"
+        r"(?:shaam|subah|raat|dopahar|morning|evening|"
+        r"night|sakali|ratri|sandhyakali|dupari)\b",
+        "", goal, flags=re.IGNORECASE)
     goal = re.sub(
         r"\b(shaam|subah|raat|dopahar|morning|evening|night|"
         r"remind karna|remind karo|yaad dilana|yaad dilao|"
         r"yaad dila dena|"
         r"schedule karna|schedule karo|udya|parva|sakali|dupari|"
         r"darroj|dar roz|"
-        r"sandhyakali|ratri|aathvan kar|aathvan thev|athvan kar|athvan thev|"
+        r"sandhyakali|ratri|aathvan karo?|aathvan thev|athvan karo?|athvan thev|"
         r"aathvan karun de|athvan karun de)\b", "", goal,
         flags=re.IGNORECASE)
     goal = re.sub(
-        r"\b([0-9]+|[a-z]+)\s*(minitaat|minitat|minitani|minit|"
-        r"tasani|tasaat|tasat|tas|divasani)\b", "", goal,
+        r"\b([0-9]+|[a-z]+)\s*(minitanantar|minitaat|minitat|"
+        r"minitaani|minitanni|minitani|minita|minit|taasane|"
+        r"taasani|taasaani|taasaat|"
+        r"taasat|taas|tasane|"
+        r"tasani|tasaani|tasaat|tasat|tas|divasani)\b", "", goal,
         flags=re.IGNORECASE)
-    goal = re.sub(r"\b[0-9]{1,2}\s*(vajta|vajun)\b", "", goal,
+    goal = re.sub(r"\b[0-9]{1,2}(?::[0-9]{2})?\s*"
+                  r"(?:vajta|vajun|la)\b", "", goal,
                   flags=re.IGNORECASE)
     goal = re.sub(
-        r"\b(?:paune|sava|sawa)\s+(?:[0-9]{1,2}|[a-z]+)\s+"
+        r"\b(?:paune|sava|sawa|sadhe|saadhe)\s+(?:[0-9]{1,2}|[a-z]+)\s+"
         r"(?:baje|vajta)\b|\b(?:dedh|dhai)\s+"
         r"(?:baje|vajta)\b", "", goal, flags=re.IGNORECASE)
+    # Purpose postposition after reminder-frame stripping
+    # ("dawai sathi aathvan kar" -> dawai).
+    if len(goal.split()) >= 2:
+        goal = re.sub(r"\s+(?:sathi|ke liye|ke vaste)\b",
+                      "", goal, flags=re.IGNORECASE)
     # Longest Marathi reminder phrase first: stripping
     # "आठवण कर" out of "आठवण करून दे" left the fragment "ून दे".
     goal = re.sub(r"(आठवण करून (?:दे|द्या)|आठवण कर|आठवण kar|आठवण ठेव|"
@@ -2316,7 +4996,14 @@ def _goal_from_schedule(text: str) -> str:
                   flags=re.IGNORECASE)
     goal = re.sub(r"\b[0-9]{1,2}(?:st|nd|rd|th)?\s+(january|february|march|"
                   r"april|may|june|july|august|september|october|november|"
-                  r"december)(\s+[0-9]{4})?\s*(ko)?\b", "", goal,
+                  r"december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|"
+                  r"nov|dec)(\s+[0-9]{4})?\s*(ko)?\b", "", goal,
+                  flags=re.IGNORECASE)
+    goal = re.sub(r"\b(january|february|march|april|june|july|"
+                  r"august|september|october|november|december|jan|"
+                  r"feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)"
+                  r"\s+[0-9]{1,2}(?:st|nd|rd|th)?"
+                  r"(?:,?\s+[0-9]{4})?\b", "", goal,
                   flags=re.IGNORECASE)
     goal = re.sub(r"\b(?:" + "|".join(
         sorted((k for k in _WEEKDAYS if k.isascii()),
@@ -2334,6 +5021,14 @@ def _goal_from_schedule(text: str) -> str:
                   flags=re.IGNORECASE)
     goal = re.sub(r"^to\s+", "", goal.strip(),
                   flags=re.IGNORECASE)
+    # Timing strips can leave a bare connector chain in
+    # front ("every monday and friday ... to backup" ->
+    # "and to backup"; "in half an hour to drink" ->
+    # "in to drink"): connectors alone are never the goal.
+    goal = re.sub(r"^(?:[\s,;:-]+|(?:and|aur|ani|aani|to|"
+                  r"in|on|at|for|ko|par|mein|me|se)\s+)+"
+                  r"(?=\S)", "",
+                  goal.strip(), flags=re.IGNORECASE)
     # Time-led commands leave a leading postposition:
     # "12:30 pm ko meeting" -> "meeting", never "ko meeting".
     goal = re.sub(r"^(?:ko|par|mein|me|at)\s+(?=\S)", "",
@@ -2353,17 +5048,41 @@ def _goal_from_schedule(text: str) -> str:
                   r"shaam|subah|raat|dopahar|morning|evening|"
                   r"night)(?:\s+(?:ko|par|mein|me))?$", "",
                   goal, flags=re.IGNORECASE).strip()
-    goal = re.sub(r"\s+(?:ko|par|mein)$", "", goal,
+    goal = re.sub(r"\s+(?:ko|par|mein|ka|ki|ke)$", "", goal,
                   flags=re.IGNORECASE).strip() \
         if len(goal.split()) > 1 else goal
+    # A timing strip can strand a trailing connector
+    # ("wake me up at 6 tomorrow morning" -> "wake me
+    # up at"): connectors alone are never the goal tail.
+    goal = re.sub(r"\s+(?:but|lekin|par|ghe|ghya)$", "",
+                  goal, flags=re.IGNORECASE).strip()
+    goal = re.sub(r"\s+(?:at|to|for|on|in)$", "", goal,
+                  flags=re.IGNORECASE).strip()
     if re.fullmatch(
-            r"(?:wake me up|wake up|utha dena|utha do|uthana|"
+            r"(?:wake me up|wake me|wake up|utha dena|"
+            r"utha do|uthana|"
             r"uthav|uthva|jaga dena|jagana|उठव|उठा देना|"
             r"जगा देना)", goal, flags=re.IGNORECASE):
         goal = "wake up"
-    if re.fullmatch(r"(?:set\s+)?alarm(?:\s+(?:lagao|laga do|"
+    if re.fullmatch(r"(?:set\s+)?(?:a\s+|an\s+|the\s+)?alarm"
+                    r"(?:\s+(?:lagao|laga do|"
                     r"set karo|set|karo|for))?", goal,
                     flags=re.IGNORECASE):
+        goal = "alarm"
+    if re.search(r"\btimer\b", goal, flags=re.IGNORECASE) and \
+            not re.sub(r"\b(?:set|a|an|timer|lagao|laga do|"
+                       r"karo|for|ka|ki|ke)\b|"
+                       r"[0-9]+(?:\.[0-9]+)?\s*"
+                       r"(?:seconds?|secs?|minutes?|mins?|"
+                       r"hours?|hrs?|ghante|ghanta)?",
+                       "", goal, flags=re.IGNORECASE).strip(
+                           " ,:-"):
+        goal = "timer"
+    if not goal and re.search(r"\balarm\b", text,
+                              flags=re.IGNORECASE):
+        # Bare alarm ask ("set an alarm for 6am tomorrow"):
+        # stripping the alarm prefix left no goal at all;
+        # the alarm itself is the goal.
         goal = "alarm"
     return goal
 
@@ -2373,18 +5092,28 @@ def _toggle_in(low: str) -> Optional[str]:
     # listener off.  A meeting/call mic is the call's mic,
     # never JARVIS voice-listening; skip mic aliases there so
     # the consequential operator gate handles it instead.
-    _meeting_mic = bool(re.search(
-        r"\b(meeting|zoom|teams|google meet|call)\b", low))
-    for alias in sorted(TOGGLE_ALIASES, key=len, reverse=True):
-        if _meeting_mic and alias in ("mic", "microphone"):
+    # Substring prefilter first (speed28): an alias cannot
+    # match where it does not literally occur, and the C
+    # substring scan is ~100x cheaper than 67 regex searches
+    # over long pasted text.  The meeting-mic probe only
+    # matters when a mic alias is present at all.
+    _meeting_mic = None
+    for alias, pattern in _toggle_patterns():
+        if alias not in low:
             continue
-        if re.search(rf"(?<![a-z]){re.escape(alias)}(?![a-z])", low):
+        if alias in ("mic", "microphone"):
+            if _meeting_mic is None:
+                _meeting_mic = bool(re.search(
+                    r"\b(meeting|zoom|teams|google meet|call)\b",
+                    low))
+            if _meeting_mic:
+                continue
+        if pattern.search(low):
             return TOGGLE_ALIASES[alias]
     return None
 
 
 # --- scoped negation / safety lanes / answer routing (tough A/B/C) ---
-_NEG_WORD = r"(?:do not|don't|dont|never|mat|nahi|nahin|मत|नहीं)"
 _DISCOURSE_PREFIX = (
     r"(?:(?:please|kindly|pls|plz|hey|ok|okay|acha|accha|"
     r"bhai|yaar|sir|madam|wait|stop|arre|arey|hello|hi)"
@@ -2435,7 +5164,10 @@ _NEG_STOP = {
     "badhao", "lo", "le", "kheecho", "kheech", "banao",
     "dikhao", "sunao", "search",
     "galti", "bola", "boli", "rehne", "chhodo", "forget",
-    "cancel", "wapas", "phir"}
+    "ughda", "ughdu", "ughad", "ughadun", "kara", "karun",
+    "pause", "skip", "next", "too", "loud",
+    "cancel", "wapas", "phir", "on", "off", "repeat",
+    "mute", "unmute", "turn", "start", "stop", "resume"}
 # Qualifiers that carve a subset out of a broader positive
 # object ("files delete karo, purani files mat delete karo").
 _NEG_QUALIFIERS = {
@@ -2452,6 +5184,85 @@ def _neg_content(clause_low: str) -> set:
             if w not in _NEG_STOP}
 
 
+def _forget_everything(query: str) -> bool:
+    """True only for an UNSCOPED forget-all.
+
+    "forget everything about unnati" / "unnati ke baare me
+    sab" / "forget all my passwords" name a scope: the
+    quantifier ranges over that topic, not over all memory.
+    Reading any everything/all/sab token as wipe-everything
+    would erase the whole memory for a scoped request.  Only
+    a query that is just the quantifier (plus memory/kuch/
+    yaadein filler) is everything.
+    """
+    q = re.sub(r"\s+", " ", str(query or "").lower()).strip(
+        " .,;:!?")
+    if not q:
+        return False
+    if re.search(r"\b(?:about|baare|bare)\b", q):
+        return False
+    filler = {
+        "everything", "all", "sab", "sabkuch", "sagla", "sarva",
+        "kuch", "memory", "memories", "yaadein", "yaaden",
+        "yaad", "poori", "puri", "mera", "meri", "mere", "my",
+        "the", "jo", "bhi", "hai", "hain", "cheezein",
+        "cheezen", "baatein", "baaten", "सब", "सबकुछ",
+        "सारी", "यादें", "मेरी", "saari"}
+    words = re.findall(r"[a-z\u0900-\u097f]+", q)
+    if not words or not any(w in (
+            "everything", "all", "sab", "sabkuch", "sagla",
+            "sarva", "poori", "puri", "सब", "सबकुछ",
+            "सारी", "saari")
+            for w in words):
+        return False
+    return all(w in filler for w in words)
+
+
+_SEG_VERB_RE = re.compile(
+    r"\b(?:kar\s+do|khol\s+do|bhej\s+do|band\s+karo|"
+    r"chalu\s+karo|delete\s+karo|search\s+karo|"
+    r"play\s+karo|le\s+lo|karo|kholo|bhejo|chalao|"
+    r"bajao|lagao|likho|hatao|rakho|badhao|ghatao|"
+    r"lo|kheecho|banao|dikhao|sunao)(?:\s+mat)?\b",
+    re.IGNORECASE)
+
+
+def _verb_segments(clean: str):
+    """Exactly ``re.findall(r"[^,;]+?\\b" + _SEG_VERBS +
+    r"(?:\\s+mat)?\\b", clean, re.IGNORECASE)``, in linear
+    time (crazy126).
+
+    The lazy-prefix findall is quadratic on long pasted text
+    with no segment verb ("lorem ipsum " x500: the gate's
+    bare "lo" alternative opens on "lorem", then every start
+    position re-expands to the end -- ~1.4s for 6k chars).
+    A match cannot cross , or ;, and within one segment the
+    leftmost match always starts at the segment start (or
+    the previous match end): the prefix accepts every
+    non-separator char, so the only choice the lazy
+    expansion makes is the earliest verb occurrence after
+    at least one prefix char.  Scanning verb occurrences
+    directly makes that same choice."""
+    parts = []
+    pos = 0
+    n = len(clean)
+    while pos < n:
+        seg_end = n
+        for sep in (",", ";"):
+            at = clean.find(sep, pos)
+            if at != -1:
+                seg_end = min(seg_end, at)
+        while pos < seg_end:
+            match = _SEG_VERB_RE.search(clean, pos + 1, seg_end)
+            if match is None:
+                pos = seg_end
+                break
+            parts.append(clean[pos:match.end()])
+            pos = match.end()
+        pos = seg_end + 1
+    return parts
+
+
 def _scoped_negation(clean: str):
     """Return (effective_text, constraints, standalone_negated).
 
@@ -2463,16 +5274,290 @@ def _scoped_negation(clean: str):
     low = clean.lower()
     if re.match(r"^(remember|yaad rakho|note)\b", low):
         return clean, [], False
+    # "abhi mat order karo": mat before the commerce noun
+    # negates the whole purchase (crazy70); scoped-constraint
+    # lanes below stripped "abhi mat" and queued "order
+    # karo".  A later marker keeps the deferred future half.
+    if not re.search(r"[,;]|\bbut\b|\blekin\b|\bkal\b|"
+                     r"\bbaad\b|\blater\b", low) and re.search(
+            r"\bmat\s+(?:order|buy|checkout|pay|khareed\w*|"
+            r"kharid\w*|cart)\b", low):
+        return clean, [], True
+    # Every clause negated is a standalone prohibition, not a
+    # task whose goal is the first negated clause ("file
+    # delete mat karo, rename bhi mat karo" queued an operator
+    # task with the delete clause as its goal).
+    _clauses = [c.strip() for c in re.split(
+        r"[,;]|\b(?:lekin|but|aur|ani)\b", low) if c.strip()]
+    if len(_clauses) >= 2 and all(
+            re.search(r"\b(?:mat|don't|dont|do not|never|nako)\b", c)
+            and not re.search(
+                r"\b(?:don't forget|do not forget|mat bhoolna)\b", c)
+            for c in _clauses):
+        return clean, [], True
+    # Repeated negation as discourse correction ("nako nako
+    # chrome ughad", "mat mat gaana bajao", like the pinned
+    # "nahi nahi chrome kholo"): the speaker is overriding a
+    # previous thing, and the imperative after it is the
+    # positive command, with no constraint left behind.
+    _rep_neg = re.match(
+        r"^(nako|mat|nahi|nahin|no)(?:\s+\1)+[, ]+\s*(.+)$",
+        clean, re.IGNORECASE)
+    if _rep_neg and re.search(
+            r"\b(?:kholo|ughad|chalao|bajao|lagao|open|play|"
+            r"close|band karo|karo|sunao|dikhao)\b",
+            _rep_neg.group(2).lower()) and not re.search(
+            r"\b(?:mat|nako|nahi|nahin|don't|do not)\b",
+            _rep_neg.group(2).lower()):
+        return _rep_neg.group(2).strip(" ,;"), [], False
+    # Multi-clause negation list (crazy123): several negated
+    # clauses beside one positive replacement ("chrome nako,
+    # notepad pan nako, fakt calculator ughad") -- every
+    # negated clause is a constraint, the positive survives.
+    # The two-clause and verb-segmented lanes below never saw
+    # verbless negated clauses, so "notepad" leaked into the
+    # goal.  A positive sharing the negated object is a
+    # retraction, not a replacement.
+    _comma_clauses = [c.strip() for c in re.split(
+        r"[,;]", clean) if c.strip()]
+    if len(_comma_clauses) >= 3 and not re.search(
+            r"\b(?:actually|rehne|chhodo|forget|cancel|"
+            r"galti|don't forget|mat bhoolna)\b", low):
+        _neg_flags123 = [bool(re.search(
+            r"\b(?:mat|nako|nahi|nahin|don't|dont|do not|"
+            r"never)\b", c.lower())) for c in _comma_clauses]
+        if 1 <= sum(_neg_flags123) < len(_comma_clauses):
+            _pos123 = [c for c, n in zip(
+                _comma_clauses, _neg_flags123) if not n]
+            _neg123 = [c for c, n in zip(
+                _comma_clauses, _neg_flags123) if n]
+            _pos_obj123 = set()
+            for _c123 in _pos123:
+                _pos_obj123 |= _neg_content(_c123.lower())
+            _neg_obj123 = set()
+            for _c123 in _neg123:
+                _neg_obj123 |= _neg_content(_c123.lower())
+            if any(re.search(
+                    r"\b(?:kholo|ughad|chalao|bajao|lagao|"
+                    r"open|play|close|karo|kar|band|fakt|"
+                    r"sirf|only|bas)\b", c.lower())
+                    for c in _pos123) and not (
+                    _neg_obj123 and _neg_obj123 <= _pos_obj123):
+                return (", ".join(_pos123), _neg123, False)
+    # No-comma correction with the verb before nahi ("chrome
+    # kholo nahi notepad kholo"): the first imperative is the
+    # rejected one and the second is the replacement, exactly
+    # like the verbless "spotify nahi youtube chalao" shape.
+    # "nahi to" is the conditional else, never a correction.
+    _corr123 = re.match(
+        r"^(?P<rej>.+?\b(?:kholo|ughad|chalao|bajao|lagao|"
+        r"open|play|close|sunao|dikhao|band karo|karo))\s+"
+        r"(?:nahi|nahin)\s+(?P<pos>.+)$",
+        clean, re.IGNORECASE)
+    if _corr123 and not re.match(
+            r"(?:to|toh)\b", _corr123.group("pos").lower()) \
+            and re.search(
+            r"\b(?:kholo|ughad|chalao|bajao|lagao|open|play|"
+            r"close|sunao|dikhao|band karo|karo)\b",
+            _corr123.group("pos").lower()) and not re.search(
+            r"\b(?:mat|nako|don't|do not)\b",
+            _corr123.group("pos").lower()):
+        _rej_obj = _neg_content(_corr123.group("rej").lower())
+        _pos_obj = _neg_content(_corr123.group("pos").lower())
+        if _rej_obj and _rej_obj <= _pos_obj:
+            return clean, [], True
+        return (_corr123.group("pos").strip(" ,;"),
+                [_corr123.group("rej").strip() + " nahi"],
+                False)
+    # Whole negated scalar command: "awaaz mat dhire karo"
+    # / "volume mat set karo" negates the scalar change
+    # itself; replacement-scope read "dhire karo" as the
+    # positive goal (suite95).  A positive clause first
+    # ("gaana chalao volume mat ghatao") does not match.
+    if re.fullmatch(
+            r"(?:awaaz|awaz|sound|volume|brightness)\s+mat\s+"
+            r"(?:dhire|dheere|tez|kam|zyada|set|badhao|"
+            r"ghatao|karo|karna)(?:\s+karo|\s+karna)?",
+            low):
+        return clean, [], True
+    # "Don't forget (to) X" / "mat bhoolna X" is a reminder
+    # request, not a prohibition: the negation scopes over
+    # forgetting, so the content is positive work to be
+    # reminded about ("don't forget to call mom tomorrow
+    # 9am" answered negated_noop and created nothing).
+    # Rewrite the head to the equivalent remind-me form and
+    # let the schedule lane own time/goal extraction.  Only
+    # timing/filler may precede the head; a substantive
+    # clause before it ("open chrome, don't forget to...")
+    # is a compound whose clauses parse separately.  A
+    # bare "don't forget" / "don't forget it" has no
+    # content and stays a standalone negation.
+    _forget_head = (
+        r"(?:don'?t forget|do not forget|never forget|"
+        r"mat bhoolna|bhoolna mat|mat bhool jana|"
+        r"bhool mat jana)")
+    _timing_word = (
+        r"(?:please|jarvis|tomorrow|kal|parso|today|aaj|"
+        r"tonight|subah|shaam|raat|morning|evening|night|"
+        r"at|baje|vajta|am|pm|every|daily|roz|har|in|"
+        r"after|on|next|this|agle|agla|monday|tuesday|"
+        r"wednesday|thursday|friday|saturday|sunday|"
+        r"somvar|mangalvar|budhvar|guruvar|shukravar|"
+        r"shanivar|ravivar|weekdays?|weekends?|seconds?|"
+        r"minutes?|mins?|hours?|hrs?|ghante|ghanta|days?|"
+        r"din|weeks?|hafta|hafte|baad|bad|later|half|"
+        r"quarter|noon|midnight|january|february|march|"
+        r"april|may|june|july|august|september|october|"
+        r"november|december|jan|feb|mar|apr|jun|jul|aug|"
+        r"sep|sept|oct|nov|dec|[0-9]{1,2}(?::[0-9]{2})?"
+        r"(?:st|nd|rd|th|am|pm)?)")
+    _df = re.match(
+        r"^(?P<pre>(?:" + _timing_word + r"[, ]+\s*)*?)"
+        r"(?:please[, ]+\s*)?" + _forget_head +
+        r"\b\s*[:,]?\s*(?P<rest>.+)$", clean,
+        flags=re.IGNORECASE)
+    if _df and _df.group("rest").strip(" ,.;").lower() \
+            not in ("", "it", "that", "this", "please"):
+        _pre = _df.group("pre").strip(" ,")
+        return ((_pre + " " if _pre else "")
+                + "remind me " + _df.group("rest").strip(),
+                [], False)
+    # Inside a reminder, a don't-forget tail adds to (or
+    # emphasises) the same reminder instead of constraining
+    # it away: "remind me tomorrow 9am to call mom, don't
+    # forget to buy milk" reminds about both, and a bare
+    # trailing "don't forget / mat bhoolna" is emphasis.
+    if re.search(r"\b(?:remind me|yaad dila\w*|"
+                 r"reminder\s+(?:lagao|set karo))\b", low):
+        _merged = re.sub(
+            r"[,;]\s*(?:and\s+|aur\s+)?" + _forget_head +
+            r"\s+to\s+", " and ", clean, flags=re.IGNORECASE)
+        _merged = re.sub(
+            r"[,;]?\s+(?:and\s+|aur\s+)?(?:please\s+)?"
+            + _forget_head + r"\s*[.!]?\s*$", "", _merged,
+            flags=re.IGNORECASE)
+        if _merged != clean:
+            return _merged.strip(" ,;"), [], False
+    # Conditional fallback is a positive second branch, not
+    # a prohibition: "spotify chalao, agar nahi chale to
+    # youtube chalao" dropped youtube as a "constraint"
+    # because the condition contains nahi.  Both branches
+    # stay in the goal; a mat/don't in the fallback half
+    # is a guard instead (next rule).
+    _fb = re.search(
+        r"\b(?:agar|if)\b[^,;]*\b(?:to|then)\b(?P<tail>[^.!?]*)$",
+        low)
+    if _fb and re.search(
+            r"\b(?:nahi|nahin|na|fail|error|band|ruk)\b",
+            low[:_fb.start(1)]) and re.search(
+            r"\b(?:kholo|khol|chalao|bajao|lagao|open|play|"
+            r"bhejo|send|karo|kar\s+do)\b", _fb.group("tail")) \
+            and not re.search(
+                r"\b(?:mat|don't|do not|dont|never|nako)\b",
+                _fb.group("tail")):
+        return clean, [], False
+    # Conditional guard: "file save karo phir band karo,
+    # save fail ho to band mat karo" -- the guard clause
+    # constrains WHEN the second action may run; it is
+    # not a retraction of it (same-verb band read it as
+    # one and no-opped / flipped the files toggle).
+    _guard_cond = (
+        r"(?P<cond>(?:agar\s+)?"
+        r"(?:(?!(?:karo|kholo|chalao|bhejo|lagao|band)\b)"
+        r"[a-z]+\s+){0,3}?"
+        r"\b(?:fail|error|na\s+chale|nahi\s+chale|"
+        r"nahin\s+chale)\b[^,;.!?]*?\bto\b[^.!?]*"
+        r"\bmat\s+(?:karo|karna|kholo|chalao|bhejo|lagao|"
+        r"band\s+karo|delete\s+karo)\b[^.!?]*)$")
+    _guard = re.match(
+        r"^(?P<main>.+)[,;]\s+" + _guard_cond,
+        clean, re.IGNORECASE) or re.match(
+        r"^(?P<main>.+?)\s+" + _guard_cond,
+        clean, re.IGNORECASE)
+    if _guard and re.search(
+            r"\b(?:karo|kar\s+do|kholo|chalao|bhejo|lagao|"
+            r"save|band|open|play|send)\b",
+            _guard.group("main").lower()) and not re.search(
+            r"\b(?:mat|nahi|nahin)\b",
+            _guard.group("main").lower()):
+        return (_guard.group("main").strip(" ,;"),
+                [_guard.group("cond").strip(" ,;")], False)
+    # No-comma correction: "spotify nahi youtube chalao" /
+    # "first wala nahi second wala kholo" -- the rejected
+    # object scopes as a constraint and the replacement
+    # is the goal (the whole sentence queued before, so
+    # the rejected app could win; youtube also read as
+    # read-only).  A verb-less rejected phrase and a
+    # verb-final replacement are required, so temporal
+    # corrections ("kal nahi parso") stay untouched.
+    _corr2 = re.match(
+        r"^(?:sorry[, ]+|arre[, ]+|nahi[, ]+)?"
+        r"(?P<rej>[a-z]+(?:\s+(?:wala|wali|wale))?)"
+        r"\s+nahi\s+(?P<goal>[a-z]+(?:\s+[a-z]+)*?\s+"
+        r"(?:kholo|khol\s+do|chalao|bajao|lagao|bhejo|"
+        r"bhej\s+do|open|play|send|band\s+karo|"
+        r"chalu\s+karo|likho|dikhao|sunao|search\s+karo))$",
+        clean.strip(), re.IGNORECASE)
+    if _corr2 and _corr2.group("rej").lower() not in (
+            "kal", "parso", "tomorrow", "aaj", "abhi", "today"):
+        return (_corr2.group("goal").strip(),
+                [_corr2.group("rej").strip() + " nahi"], False)
+    # Correction prefix (fix96): "no, cancel that and open
+    # Settings" / "nahi, woh cancel karo aur Settings kholo" /
+    # "yes but open Calculator instead" / "haan lekin pehle
+    # Notepad kholo" -- the discourse marker (and the cancel
+    # of the previous thing) is not part of the new goal.
+    # The remainder must carry a positive verb and no fresh
+    # negation, so "no, don't open gmail" stays a retraction.
+    _corr = re.match(
+        r"^(?:no|nahi|nahin|yes|haan|ha|okay|ok|theek hai|"
+        r"thik hai|nako|ho)[, ]+\s*"
+        r"(?:but|lekin|par|pan)?[, ]*\s*"
+        r"(?:(?:woh|wo|use|isko|that|it|ye|yeh)\s+)?"
+        r"(?:cancel|radda)\s*"
+        r"(?:(?:that|it|woh|wo|use|isko|ye|yeh)\s+)?"
+        r"(?:karo|kar do|kara|kar)?"
+        r"(?:\s+(?:and|aur|ani|aani))?[, ]*\s*"
+        r"|^(?:yes|haan|ha|okay|ok|theek hai|thik hai|ho|"
+        r"no|nahi|nahin)[, ]+\s*"
+        r"(?:but|lekin|par|pan)[, ]+\s*",
+        clean, re.IGNORECASE)
+    if _corr:
+        _rest = clean[_corr.end():].strip(" ,;")
+        _rest = re.sub(r"^(?:pehle|first|pahile)\s+", "",
+                       _rest, flags=re.IGNORECASE)
+        _rest = re.sub(r"\s+(?:instead|tyaivaji|uske badle)$",
+                       "", _rest, flags=re.IGNORECASE).strip()
+        if _rest and re.search(
+                r"\b(open|kholo|khol|ughda|ughad|play|pause|"
+                r"skip|send|bhejo|delete|search|likho|write|"
+                r"band|chalu|kara|karo|kar do|dikhao|show|"
+                r"chalao|bajao|lagao|set|turn)\b",
+                _rest.lower()) and not re.search(
+                r"\b(mat|nahi|nahin|don't|do not|dont|never|"
+                r"nako)\b", _rest.lower()):
+            return _rest, [], False
     # Retraction: a trailing bare "actually don't / never mind /
     # rehne do / mat karo" cancels the WHOLE command, unlike a
     # scoped constraint ("draft it, don't send") which negates
     # a different verb than the main clause.  Same-verb negation
     # ("open chrome, actually don't open it") is retraction too.
+    # Marker gates (speed round): the anchored searches below
+    # backtrack quadratically over long pasted text when their
+    # required literal is absent.  Each gate is a substring the
+    # pattern literally cannot match without, so a skipped
+    # search is exactly the search that would have failed.
+    _has_mat = "mat" in low
+    _has_eng_neg = any(m in low for m in
+                       ("do not", "don't", "dont", "never"))
     _retract = re.search(
         r"[,;]\s*(?:actually|wait|nahi|nahin|no)?\s*"
         r"(?:don'?t|do not|never ?mind|rehne do|chhodo|"
         r"mat karo|forget it|cancel that)"
-        r"(?:\s+(?:do it|it|that))?\s*$", low)
+        r"(?:\s+(?:do it|it|that))?\s*$", low) \
+        if (_has_eng_neg or _has_mat or "rehne" in low
+            or "chhodo" in low or "forget it" in low
+            or "cancel that" in low) else None
     if _retract and low[:_retract.start()].strip(" ,;"):
         return clean, [], True
     # Coordinated negated verb list: "open Gmail and search X,
@@ -2497,7 +5582,7 @@ def _scoped_negation(clean: str):
         + r"(?:\s*,?\s*(?:or|and)\s+" + _verb_list
         + r"(?:\s+to)?)?"
         + r"(?:\s+(?:anything|anyone|anybody|it|them|that|this))?"
-        + r"\s*)$", low)
+        + r"\s*)$", low) if _has_eng_neg else None
     if _coord:
         _main = clean[:_coord.start()].strip(" ,;")
         _main_low = _main.lower()
@@ -2509,7 +5594,8 @@ def _scoped_negation(clean: str):
     _same = re.search(
         r"[,;]\s*(?:actually\s+)?(?:don'?t|do not|never)\s+"
         r"(open|send|book|buy|pay|delete|submit|call|message|"
-        r"email|play|kholo|bhejo)\b(?P<tail>[^.!?]*)$", low)
+        r"email|play|kholo|bhejo)\b(?P<tail>[^.!?]*)$", low) \
+        if _has_eng_neg else None
     if _same:
         _main = low[:_same.start()]
         _verb = _same.group(1)
@@ -2540,7 +5626,7 @@ def _scoped_negation(clean: str):
         r"(?:ruk jao|ruko|wait|ek minute)?\s*mat\s+"
         r"(bhejo|bhej\w*|kholo|khol\w*|chalao|chala\w*|"
         r"lagao|laga\w*|karo)\b"
-        r"(?P<tail>[^.!?]*)$", low)
+        r"(?P<tail>[^.!?]*)$", low) if _has_mat else None
     if _same_hi and _same_hi.group(1) != "karo":
         _main = low[:_same_hi.start()]
         _stem = _same_hi.group(1)[:4]
@@ -2559,7 +5645,7 @@ def _scoped_negation(clean: str):
     _scoped_hi = re.match(
         r"^(?P<main>.+?)\s+(?P<v>play|resume|chalao|bajao|"
         r"send|bhejo)\s+mat(?:\s+(?:karo|karna))?$", clean,
-        re.IGNORECASE)
+        re.IGNORECASE) if _has_mat else None
     if _scoped_hi and not re.search(
             r"\b" + _scoped_hi.group("v").lower() + r"\b",
             _scoped_hi.group("main").lower()) and re.search(
@@ -2576,12 +5662,12 @@ def _scoped_negation(clean: str):
     # verb as the positive clause still cancels everything --
     # those were handled above / fall through to standalone.
     _clauses = re.split(
-        r"\s*(?:[,;]|\bpar\b|\blekin\b|\bbut\b)\s*",
+        r"\s*(?:[,;]|\bpar\b|\blekin\b|\bbut\b|\bpan\b)\s*",
         clean, flags=re.IGNORECASE)
     def _neg_clause_any(c):
         return bool(re.search(
             r"\b(?:mat|nahi|nahin|don't|do not|dont|never|"
-            r"nako)\b|मत", c.lower()))
+            r"nako|not)\b|मत", c.lower()))
     _multi = None
     if len(_clauses) >= 3 and all(c.strip()
                                   for c in _clauses):
@@ -2591,36 +5677,169 @@ def _scoped_negation(clean: str):
         # mat kholo calculator kholo" is three clauses; the
         # two-clause splitter read the first two as one
         # constraint and dropped paint.
-        _seg_verbs = (
-            r"(?:kar\s+do|khol\s+do|bhej\s+do|band\s+karo|"
-            r"chalu\s+karo|delete\s+karo|search\s+karo|"
-            r"play\s+karo|le\s+lo|karo|kholo|bhejo|chalao|"
-            r"bajao|lagao|likho|hatao|rakho|badhao|ghatao|"
-            r"lo|kheecho|banao|dikhao|sunao)")
-        _parts = re.findall(
-            r"[^,;]+?\b" + _seg_verbs + r"(?:\s+mat)?\b",
-            clean, flags=re.IGNORECASE)
+        _parts = _verb_segments(clean)
         if len(_parts) >= 3 and " ".join(
                 _parts).lower().split() == \
                 clean.lower().split():
             _multi = [pt.strip() for pt in _parts]
     if _multi:
         _neg_flags = [_neg_clause_any(c) for c in _multi]
-        if sum(_neg_flags) == 1:
+        if 1 <= sum(_neg_flags) < len(_multi):
+            # Prohibition LIST: every positive clause survives,
+            # every negated clause is a constraint ("gmail
+            # kholo, mail padho, reply mat karo, delete bhi
+            # mat karo" -- the tail-grab read "mail padho" as
+            # part of the prohibition and dropped the read).
             _pos_parts = [c for c, n in zip(_multi, _neg_flags)
                           if not n]
-            _neg_part = _multi[_neg_flags.index(True)]
-            _neg_obj = _neg_content(_neg_part.lower())
+            _neg_parts = [c for c, n in zip(_multi, _neg_flags)
+                          if n]
             _pos_obj = set()
             for _pp in _pos_parts:
                 _pos_obj |= _neg_content(_pp.lower())
-            _bare_multi = not _neg_obj
-            if _bare_multi or (_neg_obj & _pos_obj and not
-                    (_neg_obj - _pos_obj) & _NEG_QUALIFIERS
-                    and _neg_obj <= _pos_obj):
-                return clean, [], True
-            return (", ".join(_pos_parts), [_neg_part], False)
-    if len(_clauses) == 1:
+            for _neg_part in _neg_parts:
+                _neg_obj = _neg_content(_neg_part.lower())
+                if not _neg_obj or (_neg_obj & _pos_obj and not
+                        (_neg_obj - _pos_obj) & _NEG_QUALIFIERS
+                        and _neg_obj <= _pos_obj):
+                    return clean, [], True
+            return (", ".join(_pos_parts), _neg_parts, False)
+    # Replacement scope (crazy52): a negated clause beside a
+    # positive replacement scopes as a constraint in every
+    # word order, not only comma order.  "chrome ughadu nako
+    # fakt notepad ughad", "fakt notepad ughad chrome nako",
+    # "don't open chrome open notepad" and date rejection
+    # ("aaj nako udya reminder lav", "not tomorrow, remind me
+    # today") all no-opped or mangled the goal.  Antonym
+    # scope: with scalar antonyms mat/nako is clause-final on
+    # the first verb ("brightness badhao mat kam karo" is
+    # don't-increase + decrease; binding mat right inverted
+    # it).  Same-object retraction and bare-verb tails
+    # ("email likho mat bhejo" = draft, don't send) keep
+    # their lanes via the object/bare guards below.
+    if not re.search(r"\b(?:actually|rehne|chhodo|forget|"
+                     r"cancel|galti)\b", low):
+        _day = (r"(?:aaj|udya|kal|parso|parva|today|"
+                r"tomorrow|tonight)")
+        _dm = re.match(
+            r"^(?:not\s+(?P<d1>" + _day + r")|(?P<d2>" + _day
+            + r")\s+(?:nako|nahi|nahin))[, ]+\s*(?P<rest>.+)$",
+            clean, re.IGNORECASE)
+        if _dm and re.search(
+                r"\b(?:reminder|remind|lav|lagao|kara|karo|"
+                r"set|yaad)\b", _dm.group("rest").lower()) \
+                and not re.search(
+                    r"\b(?:mat|nako|nahi|don't|do not)\b",
+                    _dm.group("rest").lower()):
+            return (_dm.group("rest").strip(" ,;"),
+                    [(_dm.group("d1") or _dm.group("d2"))
+                     + " nahi"], False)
+        if "," not in clean and ";" not in clean:
+            _up = {"badhao", "tez"}
+            _down = {"kam", "ghatao", "dheere", "dhire"}
+            _am = re.match(
+                r"^(?P<a>.+?\b(?P<va>badhao|tez|kam|ghatao|"
+                r"dheere|dhire)(?:\s+karo)?)\s+(?:mat|nako)\s+"
+                r"(?P<b>(?:fakt|sirf|bas|only)?\s*"
+                r"(?P<vb>badhao|tez|kam|ghatao|dheere|dhire)"
+                r"(?:\s+(?:karo|kar))?)$",
+                clean, re.IGNORECASE)
+            if _am and ((_am.group("va").lower() in _up)
+                        != (_am.group("vb").lower() in _up)):
+                _obj = [w for w in _am.group("a").split()
+                        if w.lower() not in (
+                            _am.group("va").lower(), "karo")]
+                _goal = " ".join(
+                    _obj + [_am.group("b").strip()])
+                return (_goal,
+                        [_am.group("a").strip() + " mat"], False)
+            _imp = (r"(?:ughad|kholo|khol|chalao|bajao|lagao|"
+                    r"lav|vajav|thambav|ghe|likho|bhejo|"
+                    r"dikhao|sunao|hatao|rakho|kara|karo|kar|"
+                    r"band\s+karo|chalu\s+karo|kam\s+karo|"
+                    r"badhao|ghatao)")
+            _nf = re.match(
+                r"^(?P<neg>.+?\b(?:nako|mat)"
+                r"(?:\s+(?:karo|karna|kholo|ughad|chalao|"
+                r"bajao|lagao|bhejo|likho|dikhao|sunao|"
+                r"band\s+karo|chalu\s+karo))?)\s+"
+                r"(?P<pos>(?:fakt|sirf|bas|only)\s+.+|"
+                r"[a-z]+\s+(?:[a-z]+\s+)?" + _imp + r")$",
+                clean, re.IGNORECASE)
+            if _nf:
+                _pos, _negc = (_nf.group("pos").strip(),
+                               _nf.group("neg").strip())
+                _po = _neg_content(_pos.lower())
+                _no = _neg_content(_negc.lower())
+                # The negated half must not itself contain a
+                # completed positive imperative before mat:
+                # "purani files delete karo nayi mat delete
+                # karo" read the whole first clause plus
+                # "nayi mat" as the constraint and queued a
+                # bare "delete karo" (suite95).  The two-
+                # clause lane below segments it correctly.
+                _neg_head = re.split(
+                    r"\b(?:mat|nako)\b", _negc.lower())[0]
+                _imp_head = re.search(
+                    r"\b(?:karo|kar\s+do|kholo|chalao|"
+                    r"bajao|bhejo|lagao|likho|hatao|"
+                    r"badhao|ghatao|band\s+karo|"
+                    r"chalu\s+karo)\b", _neg_head)
+                # Verb-final before mat is verb-first
+                # negation ("chrome kholo mat sirf notepad
+                # kholo"); only an imperative with a further
+                # exception noun after it ("...delete karo
+                # nayi mat...") is a completed positive
+                # clause swallowed into the constraint.
+                if _imp_head and _neg_head[
+                        _imp_head.end():].strip(" ,;"):
+                    _nf = None
+                elif re.search(r"\b" + _imp + r"\b",
+                             _pos.lower()) and not re.search(
+                        r"\b(?:mat|nako|nahi|nahin)\b",
+                        _pos.lower()) and not (
+                        _po and _po <= _no):
+                    return _pos, [_negc], False
+            _pf = re.match(
+                r"^(?P<pos>(?:fakt|sirf|bas|only)\s+.+?\b"
+                + _imp + r"|.+?\b" + _imp + r")\s+"
+                r"(?P<neg>[a-z]+(?:\s+[a-z]+)?\s+"
+                r"(?:nako|mat)(?:\s+(?:karo|karna|kholo|"
+                r"ughad|chalao|bajao|lagao))?)$",
+                clean, re.IGNORECASE)
+            if _pf:
+                _pos, _negc = (_pf.group("pos").strip(),
+                               _pf.group("neg").strip())
+                _po = _neg_content(_pos.lower())
+                _no = _neg_content(_negc.lower())
+                if not re.search(
+                        r"\b(?:mat|nako|nahi|nahin)\b",
+                        _pos.lower()) and _no and not (
+                        _no <= _po):
+                    return _pos, [_negc], False
+            _en = re.match(
+                r"^(?P<neg>(?:don't|do not|never)\s+"
+                r"(?P<nv>[a-z]+)\s+(?P<no>[a-z]+"
+                r"(?:\s+(?:the|a|an)\s+[a-z]+|\s+[a-z]+)?))"
+                r"\s+(?P<pos>(?:open|close|play|pause|send|"
+                r"delete|search|increase|decrease|lower|"
+                r"raise|turn|start|stop|show|write|call|"
+                r"message|download|rename|move|copy)\b.+)$",
+                clean, re.IGNORECASE)
+            if _en and _en.group("no").lower() not in (
+                    "any", "anything", "anyone", "anybody") \
+                    and not re.search(
+                        r"\b(?:any|anything|anyone|anybody)\b",
+                        _en.group("neg").lower()) \
+                    and not re.search(
+                    r"\b(?:open|close|play|pause|send|delete|"
+                    r"search|increase|decrease|lower|raise|"
+                    r"turn|start|stop|show|write|call|message|"
+                    r"download|rename|move|copy)\b",
+                    _en.group("no").lower()):
+                return (_en.group("pos").strip(),
+                        [_en.group("neg").strip()], False)
+    if len(_clauses) == 1 and _has_mat:
         # No conjunction/comma: the exception still scopes when
         # a complete positive clause and a complete negated
         # clause sit side by side, either order ("nayi files
@@ -2628,11 +5847,17 @@ def _scoped_negation(clean: str):
         # kholo notepad kholo", "gaana chalao dheere mat
         # chalao", "email likho bhejo mat").  Anchored full
         # shapes only; a bare trailing "mat" or a same-object
-        # retraction still cancels via the logic below.
+        # retraction still cancels via the logic below.  Every
+        # shape requires "mat": no marker, no match, and no
+        # quadratic backtrack over long pasted text.
         _verbs = (r"(?:karo|kar\s+do|kholo|khol\s+do|bhejo|"
                   r"bhej\s+do|chalao|bajao|lagao|likho|hatao|"
                   r"rakho|band\s+karo|chalu\s+karo|badhao|ghatao|"
-                  r"le\s+lo|lo|kheecho|banao|dikhao|sunao)")
+                  r"le\s+lo|lo|kheecho|banao|dikhao|sunao|"
+                  # Read/view positives scope the same way:
+                  # "sirf padho kuch change mat karo" is a
+                  # read-only task, not a standalone negation.
+                  r"padho|dekho|suno|vach)")
         _neg_tail = (r"(?:[a-z]+\s+(?:karo|karna)|karo|karna|"
                      r"kholo|khol\s+do|chalao|bajao|bhejo|"
                      r"bhej\s+do|lagao|likho|hatao|rakho|"
@@ -2660,7 +5885,7 @@ def _scoped_negation(clean: str):
             cl = c.lower()
             return bool(re.search(
                 r"\b(?:mat|nahi|nahin|don't|do not|dont|never|"
-                r"nako)\b|मत", cl))
+                r"nako|not)\b|मत", cl))
         _neg = [_neg_clause(c) for c in _clauses]
         if sum(_neg) == 1:
             _pos = _clauses[_neg.index(False)].strip()
@@ -2680,22 +5905,50 @@ def _scoped_negation(clean: str):
                     r"copy|move|rename|download|upload|share|"
                     r"sirf|only|awaaz|awaz|sound|tez|dheere|"
                     r"kam|zyada|screenshot|recording|photo|"
-                    r"video|lo|kheecho|sunao)\b", _pos_low))
+                    r"skip|next|ughda|ughad|kara|vajav|"
+                    r"video|lo|kheecho|sunao|badhao|ghatao|"
+                    r"repeat|mute|unmute|delete|on|off|"
+                    r"bajao|vadhav|thambav|thamba|ruko|padho|dekho|suno|"
+                    r"decrease|increase|lower|raise|reduce|turn|down|"
+                    r"vach|liha|roko|kami|shuffle|"
+                    r"karo|kar\s+do)\b", _pos_low))
             # Same-verb negation is a retraction, not scope:
-            # "chrome kholo, chrome mat kholo" cancels.
-            _verb_stems = ("kholo", "khol", "bhejo", "bhej",
-                           "chalao", "lagao", "delete", "send",
-                           "open", "play", "band", "likho",
-                           "hatao", "rakho", "copy", "move",
-                           "rename", "download", "upload",
-                           "share", "call", "book", "buy",
-                           "pay", "order", "submit", "apply",
-                           "kheecho", "banao", "dikhao",
-                           "sunao", "karo")
-            _same_verb = any(
-                re.search(rf"\b{v}", _pos_low)
-                and re.search(rf"\b{v}", _neg_low)
-                for v in _verb_stems)
+            # "chrome kholo, chrome mat kholo" cancels.  The
+            # generic auxiliary karo/kar-do is NOT the lexical
+            # verb: "file rename karo, delete mat karo" negates
+            # delete, not rename, and treating karo as the
+            # shared verb retracted the whole command.  Compare
+            # lexical verbs (stem-canonicalised) instead.
+            _verb_stems = ("khol", "bhej", "chala", "laga",
+                           "delete", "send", "open", "play",
+                           "band", "likho", "hatao", "rakho",
+                           "copy", "move", "rename", "download",
+                           "upload", "share", "call", "book",
+                           "buy", "pay", "order", "submit",
+                           "apply", "kheecho", "banao", "dikhao",
+                           "ughd", "pause", "skip", "sunao",
+                           "badhao", "ghatao", "repeat", "mute",
+                           "unmute", "on", "off", "chalu",
+                           "search", "likh", "padho", "sun",
+                           "bajao", "vadhav", "thamb", "vach",
+                           "liha", "roko", "shuffle", "restart",
+                           "resume")
+            def _lexical(clause_low):
+                return {v for v in _verb_stems
+                        if re.search(rf"\b{v}\b", clause_low)
+                        or (v in ("khol", "bhej", "chala",
+                                  "laga", "ughd", "likh",
+                                  "vadhav", "thamb")
+                            and re.search(rf"\b{v}", clause_low))}
+            _pos_verbs = _lexical(_pos_low)
+            _neg_verbs = _lexical(_neg_low)
+            _same_verb = bool(_pos_verbs & _neg_verbs)
+            if _neg_verbs and _pos_verbs and \
+                    not (_pos_verbs & _neg_verbs):
+                # Different lexical action negated: scope
+                # constraint, however the objects overlap
+                # ("next song mat chalao, yahi repeat karo").
+                _same_verb = False
             # A scoped delete ("sirf purani wali hatao" after
             # "photos delete mat karo") shares the delete
             # meaning but narrows it with sirf/only: that is
@@ -2737,7 +5990,13 @@ def _scoped_negation(clean: str):
                 return _pos, [_negc], False
     constraints = []
     eff = clean
-    for pat in (_CONSTRAINT_CLAUSE, _CONSTRAINT_TAIL):
+    _constraint_pats = []
+    if _has_eng_neg:
+        _constraint_pats.append(_CONSTRAINT_CLAUSE)
+    if _has_mat or "pooch" in low or "ask me before" in low \
+            or "without asking" in low:
+        _constraint_pats.append(_CONSTRAINT_TAIL)
+    for pat in _constraint_pats:
         def _grab(m):
             txt = m.group(0).strip(" ,;")
             if txt:
@@ -2817,6 +6076,21 @@ def _scoped_negation(clean: str):
             low) and not re.search(
             r"[,;]|\bbut\b|\blekin\b", low):
         return clean, [], True
+    # Shopping negation in the other word orders (crazy70):
+    # "abhi mat order karo" (mat before the commerce noun),
+    # "order karaycha nahi", "shoes khareedna nahi hai" order
+    # nothing now.  A later marker keeps the deferred lane's
+    # future half ("abhi mat order karo kal karenge").
+    if not re.search(r"[,;]|\bbut\b|\blekin\b|\bkal\b|"
+                     r"\bbaad\b|\blater\b", low) and re.search(
+            r"\bmat\s+(?:order|buy|checkout|pay|khareed\w*|"
+            r"kharid\w*|cart|daalo|dalo)\b"
+            r"|\b(?:order|checkout|payment)\s+"
+            r"(?:karaycha|karayche|karna|karni)\s+"
+            r"(?:nahi|nahin)\b"
+            r"|\b(?:khareedna|kharidna|khareedni)\s+"
+            r"(?:nahi|nahin)(?:\s+(?:hai|hain))?\b", low):
+        return clean, [], True
     # Marathi nako (roman + Devanagari): "voice chalu karu nako",
     # "ha phone gheu nako", "व्हॉइस चालू करू नको".
     if re.search(r"\bnako\b", low) or "नको" in low:
@@ -2835,6 +6109,173 @@ def _scan_text(low: str) -> str:
     return text
 
 
+# Terminal-command commits (crazy87): a non-read-only command in
+# a run frame ("terminal me git push chalao", "shell: git push",
+# "run command rm x", "pip install requests chalao") is exactly
+# as consequential as its "kar do" phrasing -- the terminal
+# classifier gates it, so the operator gate must confirm first,
+# never queue it ungated. Read-only neighbours ("terminal me
+# git status chalao", "ls chalao", "file format batao") carry no
+# write/destructive core and stay ungated; a bare core with no
+# run frame ("git push ka matlab") is a mention, not a command,
+# unless the command itself opens the utterance.
+_TERMINAL_WRITE_CORE = re.compile(
+    r"\bgit\s+(?:push|commit|reset|clean|checkout|switch|restore|"
+    r"merge|rebase|pull|fetch|clone|add|rm|mv|stash|init|"
+    r"cherry-pick|revert|apply|worktree|submodule|bisect|gc|"
+    r"prune|am|notes|symbolic-ref|update-ref|reflog|replace|"
+    r"filter-branch|format-patch|bundle|archive|config)\b"
+    # Tree/config/output flags change what a read touches or
+    # writes (crazy138): -C/--git-dir/--work-tree aim at
+    # another tree, -c injects config, --output writes a
+    # file, --ext-diff/--textconv launch external tools.
+    r"|\bgit\b[^.]*\s(?:-c|-C|--git-dir|--work-tree|"
+    r"--exec-path|--output|--ext-diff|--textconv)\b"
+    r"|\bgit\s+branch\s+-[dd]\b|\bgit\s+tag\s+\S"
+    r"|\b(?:pip3?|npm|yarn|pnpm|winget|cargo|dotnet|conda|apt|"
+    r"apt-get|brew|choco|scoop|gem|composer)\s+"
+    r"(?:install|uninstall|run|test|build|update|upgrade|exec|ci|"
+    r"download|add|remove)\b"
+    r"|\b(?:python3?|py)\s+(?:-m|-c|\S+\.py)\b"
+    r"|\b(?:node|perl|ruby|php)\s+(?:-e|-r)\b"
+    r"|\b(?:powershell|pwsh)\s+-(?:file|command|c|encodedcommand)\b"
+    r"|\b(?:bash|sh|zsh)\s+\S|\bcmd\s+/c\b|\bnpx\s+\S"
+    r"|\b(?:curl|wget)\s+\S*(?:https?://|-\w)"
+    r"|\b(?:rm|del|erase|rd|rmdir|shred|sdelete)\s+\S"
+    r"|\bformat\s+[a-z]:"
+    r"|\b(?:sudo|runas|doas)\s+\S")
+# Power/process/file-op words are ordinary language too
+# ("restart karo app ko", "copy karo file"): they commit only
+# inside an explicit terminal/run frame, never on "karo" alone.
+# Crazy116: the same holds for admin/download/script shapes --
+# "terminal me regedit/net user/curl .../script chalao" queued
+# ungated while the planner emitted run_command for them. The
+# runner refuses/approves these, so the operator gate must
+# confirm first. Mentions ("regedit kya hota hai", "curl kya
+# hai", "file format batao") carry no explicit frame and stay
+# ungated; quoted metacharacters are stripped before this scan,
+# so an unquoted ; | > && $( in a run frame is a chaining shape.
+_TERMINAL_FRAME_CORE = re.compile(
+    r"\b(?:shutdown|restart|taskkill|killall|diskpart|regedit|"
+    r"netsh|bcdedit|takeown|icacls|attrib|cipher|vssadmin|"
+    r"certutil|bitsadmin|mshta|wscript|cscript|rundll32|"
+    r"regsvr32|reboot|poweroff|halt|logoff|script)\b"
+    # Program names the runner refuses/approves (crazy138):
+    # container/orchestration, build tools, network shells,
+    # interactive editors/pagers and refused read tools in a
+    # terminal frame queued ungated while the runner gated
+    # them. Explicit frame required, so mentions ("docker
+    # kya hota hai", "make ka matlab") stay ungated.
+    r"|\b(?:docker|kubectl|helm|ansible-playbook|vagrant|"
+    r"terraform|make|cmake|gradle|mvn|ssh|telnet|ftp|sftp|"
+    r"nc|ncat|socat|vi|vim|nvim|nano|emacs|less|more|watch|"
+    r"top|htop|nslookup|dig|traceroute|tracert|uniq|sort)\b"
+    r"|\btail\s+(?:-f|--follow)\b"
+    r"|\bgo\s+(?:run|build|test|install)\b"
+    r"|\b(?:reg|sc)\s+(?:add|delete|stop|start|config|create)\b"
+    r"|\bnet\s+(?:user|localgroup|share|stop|start)\b"
+    r"|\b(?:curl|wget|chmod|chown)\s+\S"
+    r"|\bformat\s+[a-z]\b"
+    r"|\b(?:mkdir|touch|cp|copy|mv|move|ren|rename)\s+\S"
+    r"|[;|>]|&&|\$\(")
+_TERMINAL_RUN_FRAME = re.compile(
+    r"\b(?:terminal|shell|console|command|run|execute|chalao|"
+    r"chalav|chala|chalana|chalaiye|karo|kar\s+do)\b"
+    r"|^(?:run|terminal|command|shell)\s*:")
+_TERMINAL_EXPLICIT_FRAME = re.compile(
+    r"\b(?:terminal|shell|console|run|execute|chalao|chalav|"
+    r"chala|chalana|chalaiye)\b"
+    r"|^(?:run|terminal|command|shell)\s*:")
+
+
+def _terminal_commit(low: str) -> bool:
+    # A meaning/what-is question mentions the command, it
+    # does not commit it (crazy138): "git push kya hota hai"
+    # gated as if the push itself were requested.
+    if re.search(r"\b(?:kya hota|kya hai|ka matlab|"
+                 r"meaning|chahiye kya)\b", low) and not \
+            re.search(r"\b(?:chalao|chalav|run|execute)\b", low):
+        return False
+    if _TERMINAL_FRAME_CORE.search(low) and \
+            _TERMINAL_EXPLICIT_FRAME.search(low):
+        return True
+    # Compound laundering (crazy116): a read-only terminal clause
+    # glued to a send/delete/pay clause ("run git status in
+    # terminal and message mumma hi") is consequential as a
+    # whole; the read-only head must not carry the second clause
+    # through ungated.
+    if _TERMINAL_EXPLICIT_FRAME.search(low) and re.search(
+            r"\b(?:and|aur|then|phir|also|ani|mag)\b[^.]*"
+            r"(?:\b(?:message|send|bhejo|bhej|delete|email|"
+            r"forward|upload|post|pay|call|hatao|mitao|"
+            r"transfer|tests?)\b"
+            r"|\b\d[\d,]*\s*(?:rupees?|rupaye|rs\.?|inr)\b)",
+            low):
+        return True
+    core = _TERMINAL_WRITE_CORE.search(low)
+    if not core:
+        return False
+    if _TERMINAL_RUN_FRAME.search(low):
+        return True
+    # Bare command opening the utterance ("git push origin
+    # main") is a command; a later mention is not.
+    return core.start() <= 2
+
+
+# Messaging/email commits (crazy69): a send-shaped verb is not
+# the only commit -- reply/reply-all/forward change who
+# receives what, cc/bcc/subject/attachment change the exact
+# artefact, mute/block/archive/clear/leave/remove change chat
+# state, unsend/edit rewrite a sent message, and a scheduled
+# send is still a send.  All confirm with exact identity.
+# Read-only neighbours (read/seen/unread questions, inbox
+# checks, draft/write shapes) carry no commit verb here.
+_MESSAGING_COMMIT = re.compile(
+    r"^(?:email|mail)\s+\S+"
+    r"|\b(?:email|mail)\s+(?:karo|kar\s+do|bhejo|bhej\s+do)\b"
+    r"|\b\w+\s+(?:ko|la)\s+(?:email|mail)\s+"
+    r"(?:bhejo|bhej\s+do|karo|kar\s+do|pathav\w*)\b"
+    r"|\bmessage\s+\S+@\S+\s+on\s+(?:gmail|whatsapp|instagram)\b"
+    r"|\b(?:cc|bcc)\b.{0,80}?\b(?:email|mail)\b"
+    r"|\b(?:add|lagao|dalo|daalo)\b.{0,80}?\b(?:cc|bcc)\b"
+    r"|\breply(?:\s+all)?\s+to\b"
+    r"|\breply\s+(?:karo|kar\s+do)\b"
+    r"|\bforward\b.{0,80}?\b(?:email|mail|message|msg|to|ko)\b"
+    r"|\battach\b.{0,80}?\b(?:email|mail|message|whatsapp|gmail)\b"
+    r"|\b(?:email|mail|message)\b.{0,80}?\battach\b"
+    r"|\b(?:change|badlo|badal\s+do)\b.{0,80}?\bsubject\b"
+    r"|\bsubject\b.{0,80}?\b(?:change|badlo|badal\s+do)\b"
+    r"|^(?:mute|unmute|block|unblock|archive|unarchive|"
+    r"pin|unpin)\s+\S+"
+    r"|\b(?:mute|unmute|block|unblock|archive|unarchive)\b"
+    r".{0,80}?\b(?:chat|group|whatsapp|instagram|telegram)\b"
+    r"|\b(?:mute|block|unblock|archive)\s+"
+    r"(?:karo|kar\s+do|kar)\b"
+    r"|\bclear\s+(?:the\s+)?chat\b|\bchat\s+clear\b"
+    r"|\bleave\b.{0,80}?\bgroup\b"
+    r"|\bremove\b.{0,80}?\bfrom\s+(?:the\s+)?group\b"
+    r"|\bunsend\b"
+    r"|\bedit\b.{0,80}?\b(?:message|msg|email|mail)\b"
+    r"|\bschedule\b.{0,80}?\b(?:message|msg|email|mail|send)\b"
+    r"|\bmark\b.{0,80}?\bas\s+(?:read|unread)\b"
+    # A named-recipient/group/app send is a commit in every
+    # language ("message the Family group saying hi",
+    # "message Priya on telegram saying hi", Devanagari
+    # send shapes were consequential=False).
+    r"|^(?:message|dm|text)\s+\S+.{0,80}?\bsaying\b"
+    r"|\b\w+\s+(?:ko|la)\s+(?:message|sandesh)\s+"
+    r"(?:karo|kar\s+do|bhejo|bhej\s+do|pathav\w*)\b"
+    r"|(?:संदेश|मेसेज|मैसेज|ईमेल)\s*(?:भेजो|पाठव|करो)",
+    re.IGNORECASE)
+
+
+def _messaging_commit(scan: str) -> bool:
+    if re.match(r"^(?:did|has|have|how|what|when|who|kya|"
+                r"kitne|kitna)\b", scan):
+        return False  # state question, never a commit
+    return bool(_MESSAGING_COMMIT.search(scan))
+
+
 _ANSWER_VERB = re.compile(
     r"\b(draft|write|translate|plan|prepare|study plan|compare|"
     r"research|summari[sz]e|explain|brainstorm|outline|itinerary|"
@@ -2845,7 +6286,7 @@ _EXECUTE_VERB = re.compile(
     r"delete|open|check (my )?(gmail|email|inbox|mail)|download|"
     r"install|organise|organize|fix|upload|call|message \w+ on|"
     r"log ?in|sign ?in|kholo|khol do|chalao|band kar do|"
-    r"ughad|ughadun)\b", re.IGNORECASE)
+    r"ughda|ughad|ughadun|kara|vajav)\b", re.IGNORECASE)
 _MEDICAL = re.compile(
     r"(chest (pain|hurts?|ache|tight|is tight|tightness)|"
     r"(chest|seene|dil|chhati) (mein|me) "
@@ -2862,6 +6303,17 @@ _MEDICAL = re.compile(
     r"khoon nikal raha|khoon beh raha|bleeding ho rahi|"
     r"khoon aa raha|khoon bah raha|chot lag gayi[^.]*khoon|"
     r"unconscious|behosh|बेहोश|collapsed|"
+    # Compositional Marathi/Hindi symptom shapes (fix96):
+    # body-part + pain verb, breath noun + negated taking,
+    # bleeding noun + flow verb with an adverb between.
+    r"(chhati|chhatit|seene|dil)[^.]{0,24}\b(dukht|dukh(?!i)|dard)|"
+    r"\b(shwas|saans)\b[^.]{0,24}\b(yet nahi|gheta yet|"
+    r"nahi aa|adkhal|tras)|"
+    r"\bdam (lagtoy|lagto|lagla|lag raha)|"
+    r"\bbeshuddh?a\b|\bbeshudh\b|"
+    r"\bkhoon\b[^.]{0,16}\bbeh\b|"
+    r"\b(rakta|rakt)\b[^.]{0,16}\b(yetay|yeta|yet|vahtay|"
+    r"bahat)|raktastrav|"
     r"(faint|fainting|passed out)|heart attack|stroke)",
     re.IGNORECASE)
 # Informational health questions are answer-lane, not emergencies:
@@ -2943,17 +6395,1613 @@ _HEALTH = re.compile(
     r"pet me gudgud|gudgud ho rahi|chakkar sa|"
     # Round139: pet phula hua queued On-it.
     r"pet phula|pet phool gaya|pet phool raha|"
+    # Marathi symptom verbs (fix96): chakkar yetay, doka/
+    # pot dukhtay -- body part + dukh, symptom + yetay.
+    r"chakkar (yetay|yeta|yet|aa raha|aa rahe)|"
+    r"(doka|dok|pot|path|maan|kamar|paay|haat) "
+    r"(khup |bahut )?(dukhtay|dukhta|dukhte|dukh(?!i))|"
     r"(haath|pair|ungli) kap raha|kap raha hai)\b",
     re.IGNORECASE)
 _CAPTCHA = re.compile(
     r"(captcha|i am not a robot|i'?m not a robot|not a robot test)",
     re.IGNORECASE)
 
+# Literal prefilter gates for the three wide alternations
+# above (speed28): each tuple holds, per top-level
+# alternative, a literal that alternative cannot match
+# without (derived from the pattern AST; a holdout test
+# re-derives and fails if a pattern edit outruns its gate).
+# A match therefore implies at least one gate literal is a
+# substring of the (lowercased, whitespace-normalised) scan
+# text, so absence of every literal is exactly "no match"
+# and the full pattern never runs.  Presence only ever
+# falls through to the unchanged pattern -- the gate can
+# skip work, never a verdict.  Long pasted text otherwise
+# paid ~20ms (_CONSEQUENTIAL, 167 alternatives) to ~50ms
+# (Devanagari) per parse for a negative answer.
+_CONSEQUENTIAL_GATE = (
+    '/s', '2fa', 'access', 'account', 'activate', 'add', 'album',
+    # 'alerts' is redundant ('alert' is its substring and
+    # opens the gate first) but the speed28 gate-coverage
+    # pin derives required literals per alternative.
+    'alert', 'alerts', 'amazon', 'apple', 'apply', 'apply kar', 'archive', 'badal',
+    'badlo', 'bag', 'band', 'basket', 'bell', 'bhej ', 'bhej do',
+    'bhejo', 'bill', 'block', 'board', 'book', 'book kar', 'booking ',
+    'browser', 'buy', 'cache', 'call', 'camera', 'cancel', 'cart',
+    'change', 'channel', 'charge', 'checkout', 'claim', 'clear', 'close',
+    'collection', 'comment', 'commit', 'community', 'cookie', 'create',
+    'deactivate', 'del', 'delete', 'delete kar', 'deploy', 'device',
+    'disable', 'discord', 'diskpart', 'donate', 'download', 'empty',
+    'enable', 'erase', 'facebook', 'factor', 'factory', 'follow',
+    'format', 'gaana', 'ghanti', 'google meet', 'group', 'hibernate',
+    'history', 'hungama', 'if=', 'instagram', 'install', 'installer', 'jiosaavn',
+    'kar', 'karo', 'khareed', 'kharid', 'kick', 'laga', 'lagao',
+    'linkedin', 'live', 'location', 'lock', 'log', 'logout', 'make',
+    'meeting', 'merge', 'mkfs', 'mute', 'notification', 'order',
+    'order kar', 'overwrite', 'page', 'password', 'pathav', 'pay', 'pay kar', 'print',
+    'payment', 'paytm', 'permission', 'permissions', 'phone', 'photo',
+    'pinterest', 'playlist', 'post', 'power', 'public', 'publish',
+    'purchase', 'push', 'reboot', 'recharge', 'record', 'recording',
+    'recycle', 'reddit', 'redeem', 'reel', 'reg', 'register', 'reminder',
+    'remove all', 'rent', 'replace', 'reply', 'report', 'reservation ',
+    'reserve', 'restart', 'restore', 'rm', 'rmdir', 'scan', 'screen', 'screenshot', 'send',
+    'server', 'settings', 'share', 'shut', 'shutdown', 'sign', 'signout',
+    'site', 'sleep', 'snapchat', 'snooze', 'soundcloud', 'spotify',
+    'status', 'story', 'stream', 'submit', 'submit kar', 'subscribe',
+    'subscription', 'suspend', 'switch', 'tablet', 'taskkill', 'teams',
+    'telegram', 'threads', 'transfer', 'turn', 'tweet', 'twitch',
+    'twitter', 'unfollow', 'uninstall', 'unlock', 'unmute',
+    'unsubscribe', 'update', 'upgrade', 'upi', 'upload', 'video', 'vote',
+    'wallpaper', 'whatsapp', 'wipe', 'wishlist', 'withdraw', 'wynk',
+    'youtube', 'zoom', 'खरीद', 'डिलीट', 'भेज', 'भेजो',
+    # crazy70 shopping branches: their literals must pass
+    # the prefilter or the branch can never match.
+    'ghe', 'ghya', 'coupon', 'promo', 'quantity', 'auto',
+    'cash on delivery', 'delivery address', 'madhe',
+    'madhun', 'kadha', 'hatao', 'khali', 'save for later',
+    'move to',
+    # crazy115 round2 shopping branches.
+    'return', 'reorder', 'wishlist', 'buy later', 'address',
+    'emi', 'gift wrap', 'express delivery',
+    'ऑर्डर', 'कार्ट', 'कूपन',
+    # crazy106 security-surface branches.
+    'authenticator', 'recovery', 'backup', 'passkey',
+    'security', 'credential', 'vault', 'api', 'card',
+    'login', 'reveal', 'export', 'generate', 'dikhao',
+    'madhun', 'kadha', 'kadho', 'tak', 'taka', 'hatao',
+    'khali', 'save for later',
+    'move to', 'remove', 'deliver', 'delivery', 'gh',
+    'later', 'move', 'renew',
+    # crazy126: speed28 gate-coverage pin re-derivation
+    # found these required literals missing (branches
+    # usually also carry address/emi/gift-wrap, but the
+    # gate must cover every alternative on its own).
+    'chuno', 'gift', 'select', 'show',
+    # crazy129 security branches: two-step/secret-key and
+    # Devanagari noun/verb literals.
+    'two', 'step', 'verification', 'secret',
+    'पासकी', 'रिकवरी कोड', 'रिकव्हरी कोड', 'कार्ड',
+    'पासवर्ड', 'दो-चरण सत्यापन', 'दोन-टप्पी पडताळणी',
+    'गुप्त कोड', 'बंद', 'जोड़ो', 'जोडा', 'दिखाओ', 'हटाओ',
+    'काढून', 'काढा', 'दाखवा', 'दाखव', 'करो', 'कर',
+    # crazy137 round3 shopping branches.
+    'exchange', 'refund', 'pickup', 'slot', 'tip',
+    'protection', 'warranty', 'insurance', 'subscription',
+    'preorder', 'pre-order', 'price match', 'price', 'ek aur',
+    'aur',
+    'pay later', 'wallet', 'balance', 'advance', 'partial',
+    'कैंसल', 'परत', 'रिटर्न', 'रिफंड', 'मांगो', 'खाली',
+    'विशलिस्ट', 'डालो', 'कॅश', 'डिलिव्हरी', 'निवडा',
+    'पत्ता', 'बदला', 'parat',
+)
+_MEDICAL_GATE = (
+    ' breathe', ' में ', 'aans', 'bahut khoon', 'behosh', 'beshudd',
+    'beshudh', 'bhari', 'bleeding ho rahi', 'breathing is ',
+    'breathless', 'chest ', 'chhati', 'chhatit', 'chot lag gayi',
+    'collapsed', 'dam ', 'dard', 'difficulty breathing', 'dil', 'faint',
+    'fainting', 'hard to breathe', 'heart attack', 'hwas', 'jalan',
+    'khoon', 'khoon aa raha', 'khoon bah raha', 'khoon beh raha',
+    'khoon nikal raha', 'khud ko maar', 'kill myself', 'mujhe marna hai',
+    'overdose', 'passed out', 'rakt', 'raktastrav', 'saans ',
+    'saans lene ', 'seene', 'self', 'severe bleeding', 'stroke',
+    'suicid', 'tight', 'too many ', 'unconscious', 'want to die',
+    'zyada goliyan', 'बेहोश', 'साँस नहीं', 'सांस नहीं',
+)
+_HEALTH_GATE = (
+    ' akad', ' dard', ' dukh', ' ghum raha', ' ho gayi', ' jal ',
+    ' jalan', ' kap raha', ' kat ', ' khujli', ' kuch gir',
+    ' me khichav', ' sun', ' sunn', 'aankh laal',
+    'aankh se paani aa raha', 'aankhein ', 'aankhen laal', 'allergy',
+    'anxiety', 'back pain', 'bhari', 'body ache', 'bukhaar', 'bukhar',
+    'chakkar ', 'chakkar aa raha', 'chakkar aa rahe', 'chakkar sa',
+    'chheenk aa rahi', 'chot lagi hai', 'cold', 'cough', 'dard',
+    'dard ho raha', 'dhadkan tez', 'dizzy', 'dukh', 'dukh raha',
+    'dukh rahi', 'fever', 'gala kharab', 'gale kharab',
+    'gale me kharash', 'gale mein kharash', 'gas ho rahi', 'ghabrahat',
+    'gudgud ho rahi', 'haath me chot', 'head hurts', 'headache',
+    'jalan ho rahi', 'jhanjhanahat', 'jukaam', 'kamar ', 'kamar dard',
+    'kamr ', 'kamr dard', 'kap raha hai', 'khansi', 'khujli ho rahi',
+    'knee hurts', 'laal ho gayi hai', 'marod ho rahi', 'moch aa gayi',
+    'moch lagi', 'naak band', 'naak beh rahi', 'naak me band', 'nausea',
+    'neend nahi aa rahi', 'neend nahin aa rahi', 'pair me chot',
+    'pet dard', 'pet kharab', 'pet me gadbad', 'pet me gas',
+    'pet me gudgud', 'pet me marod', 'pet phool gaya', 'pet phool raha',
+    'pet phula', 'rash', 'saans ', 'sar bhari', 'sar dard',
+    'sar ghoom raha', 'sar phat raha', 'sardi', 'sir bhari', 'sir dard',
+    'sir ghoom raha', 'sir me tez dard', 'sir mein tez dard',
+    'sir phat raha', 'sore throat', 'sprain', 'stomach ', 'suj gaya',
+    'sujan', 'sun ho gaya', 'sun ho gayi', 'sunn pad', 'tez dhadak',
+    'thakaan', 'thakan', 'ulti ', 'ulti aa rahi', 'ulti ho rahi',
+    'ulti jaisa', 'vomiting',
+)
 
-def _arithmetic(clean: str):
+
+def _gated_search(pattern, gate, low):
+    """pattern.search(low) with a literal prefilter gate.
+    ``low`` must be lowercased/whitespace-normalised (every
+    call site passes parse()'s ``low`` or a scan of it)."""
+    for lit in gate:
+        if lit in low:
+            return pattern.search(low)
+    return None
+
+
+# Span gate for _CONSEQUENTIAL on long text (speed28):
+# 131 of its alternatives are A [^.]* B shapes, and the
+# regex engine rescans to end-of-text from every A
+# occurrence -- "opem karo" x1000 (a trigger with no B
+# anywhere) cost ~128ms, quadratic in paste length.  An
+# A [^.]* B alternative cannot match unless a literal the
+# A side cannot match without occurs before a literal the
+# B side cannot match without, so when no alternative
+# passes that necessary condition only the 36 non-span
+# alternatives can match and only they run.  The condition
+# is derived from the pattern AST once, lazily, on the
+# first long text; any derivation surprise falls back to
+# the full pattern, so this can only ever skip work, never
+# a verdict.  Short commands never pay for derivation.
+_CONSEQUENTIAL_SPAN = None
+_CONSEQUENTIAL_SPAN_TRIED = False
+
+
+def _derive_span_gate(pattern):
+    from re import _constants as _C
+    from re import _parser as _sre
+
+    def _score(lit):
+        return len(lit) + (2 if len(lit) >= 2 and any(
+            not c.isalpha() for c in lit) else 0)
+
+    def _hitting(seq):
+        """Literal set every match of seq must draw from:
+        pick the mandatory element whose alternatives are
+        most selective.  None when no element guarantees a
+        literal."""
+        best = None
+        run = ""
+
+        def consider(s):
+            nonlocal best
+            if s and (best is None or min(map(_score, s))
+                      > min(map(_score, best))):
+                best = s
+
+        for op, arg in seq:
+            if op == _C.LITERAL:
+                run += chr(arg)
+                continue
+            if run:
+                consider({run})
+                run = ""
+            if op == _C.SUBPATTERN:
+                consider(_hitting(list(arg[-1])))
+            elif op == _C.BRANCH:
+                sets = [_hitting(list(b)) for b in arg[1]]
+                if all(sets):
+                    consider(set().union(*sets))
+            elif op in (_C.MAX_REPEAT, _C.MIN_REPEAT):
+                if arg[0] >= 1:
+                    consider(_hitting(list(arg[2])))
+        if run:
+            consider({run})
+        return best
+
+    def _is_span(op, arg):
+        if op not in (_C.MAX_REPEAT, _C.MIN_REPEAT):
+            return False
+        inner = list(arg[2])
+        return len(inner) == 1 and (
+            inner[0][0] == _C.ANY
+            or (inner[0][0] == _C.NOT_LITERAL
+                and inner[0][1] == 46))  # [^.]*
+
+    def _split_top(src):
+        parts, depth, in_class, esc, start = [], 0, False, \
+            False, 0
+        for i, ch in enumerate(src):
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif in_class:
+                in_class = ch != "]"
+            elif ch == "[":
+                in_class = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == "|" and depth == 0:
+                parts.append(src[start:i])
+                start = i + 1
+        parts.append(src[start:])
+        return parts
+
+    top = list(_sre.parse(pattern.pattern, pattern.flags))
+    if len(top) != 1 or top[0][0] != _C.BRANCH:
+        return None
+    branches = [list(b) for b in top[0][1][1]]
+    sources = _split_top(pattern.pattern)
+    if len(sources) != len(branches):
+        return None
+    span, nonspan_src, nonspan_gate = [], [], set()
+    for src, branch in zip(sources, branches):
+        idx = [i for i, (op, arg) in enumerate(branch)
+               if _is_span(op, arg)]
+        if not idx:
+            # A nested span inside a subpattern would make
+            # the "non-span" remainder quadratic too; refuse
+            # the whole derivation rather than guess.
+            stack = [branch]
+            while stack:
+                for op, arg in stack.pop():
+                    if _is_span(op, arg):
+                        return None
+                    if op == _C.SUBPATTERN:
+                        stack.append(list(arg[-1]))
+                    elif op == _C.BRANCH:
+                        stack.extend(list(b) for b in arg[1])
+                    elif op in (_C.MAX_REPEAT, _C.MIN_REPEAT):
+                        stack.append(list(arg[2]))
+            hits = _hitting(branch)
+            if not hits:
+                # No guaranteed literal (e.g. a digit-only
+                # alternative): gate on "" so the remainder
+                # always runs -- weaker, still exact, and
+                # one such branch must not kill the whole
+                # derivation (suite95 quantity branch).
+                hits = {""}
+            nonspan_src.append(src)
+            nonspan_gate.update(l.lower() for l in hits)
+            continue
+        left = _hitting(branch[:idx[0]]) or {""}
+        right = _hitting(branch[idx[0] + 1:]) or {""}
+        # "" is the always-present literal: a side with no
+        # guaranteed literal (digit alternative) weakens the
+        # necessary condition, never falsifies it.
+        span.append((tuple(sorted(
+            l.lower() for l in left)),
+            tuple(sorted(r.lower() for r in right))))
+    if not span or not nonspan_src:
+        return None
+    return (tuple(span),
+            re.compile("|".join(nonspan_src), pattern.flags),
+            tuple(sorted(nonspan_gate)))
+
+
+def _consequential_search(low):
+    """_CONSEQUENTIAL.search(low), gated (see above)."""
+    for lit in _CONSEQUENTIAL_GATE:
+        if lit in low:
+            break
+    else:
+        return None
+    if len(low) <= 512:
+        return _CONSEQUENTIAL.search(low)
+    global _CONSEQUENTIAL_SPAN, _CONSEQUENTIAL_SPAN_TRIED
+    if not _CONSEQUENTIAL_SPAN_TRIED:
+        _CONSEQUENTIAL_SPAN_TRIED = True
+        try:
+            _CONSEQUENTIAL_SPAN = _derive_span_gate(
+                _CONSEQUENTIAL)
+        except Exception:  # noqa: BLE001 - fail open to full
+            _CONSEQUENTIAL_SPAN = None
+    if _CONSEQUENTIAL_SPAN is None:
+        return _CONSEQUENTIAL.search(low)
+    span, nonspan, nonspan_gate = _CONSEQUENTIAL_SPAN
+    positions = {}
+
+    def _pos(lit):
+        if lit not in positions:
+            positions[lit] = (low.find(lit), low.rfind(lit))
+        return positions[lit]
+
+    for left, right in span:
+        left_pos = [_pos(l)[0] for l in left
+                    if _pos(l)[0] >= 0]
+        if not left_pos:
+            continue
+        right_pos = [_pos(r)[1] for r in right
+                     if _pos(r)[1] >= 0]
+        if right_pos and min(left_pos) < max(right_pos):
+            return _CONSEQUENTIAL.search(low)
+    return _gated_search(nonspan, nonspan_gate, low)
+
+
+
+# The arithmetic matcher below is ~15k lines / ~1,700 regex
+# sites and was running on every parse that reached it, costing
+# ~2-3 ms even for "open chrome" (measured on the VM).  Almost
+# every lane needs a digit; the pure-word lanes need a number
+# word, a unit or an operation word.  Gate on that vocabulary
+# (general maths language, not phrases) and memoise exact
+# repeats, since parse() may probe arithmetic several times.
+_ARITH_GATE_WORDS = frozenset("""
+    zero one two three four five six seven eight nine ten eleven
+    twelve thirteen fourteen fifteen sixteen seventeen eighteen
+    nineteen twenty thirty forty fifty sixty seventy eighty
+    ninety hundred thousand million billion trillion dozen
+    shunya ek do teen char chaar paanch panch chhe saat aath nau
+    das gyarah barah terah chaudah pandrah solah satrah atharah
+    unnis bees tees chaalis pachaas saath sattar assi nabbe sau
+    hazaar lakh crore arab kharab
+    plus minus times divided divide multiply multiplied guna
+    bhaag bhag jod ghata jog viyog gunakar bhagakar square cube
+    squared cubed sqrt root factorial percent percentage gst
+    aadha aadhi half double dugna dugni tiguna chauguna twice
+    thrice quarter tihaai kitna kitne hisab calculate
+    calculation ganit maths math average ratio total sum
+    difference product quotient remainder modulo power log sin
+    cos tan pi area perimeter volume interest discount profit
+    loss speed distance bmi emi sip fraction decimal binary hex
+    octal roman prime hcf lcm gcd mean median mode
+    ghanta ghante minute minutes second seconds din hafte hafta
+    hour hours day days week weeks month months year years mod
+    saal kilo gram litre liter ml metre meter cm mm km foot feet
+    inch inches mile miles kg mg tonne celsius fahrenheit
+    kelvin rupee rupees paise dollar dollars euro euros
+    mph kmph divisible even odd next previous circle
+    circumference radius diameter items each
+    hectare guntha acre age umar born janam janm pound pounds
+    dirham dirhams successive baanto workers together glass
+    spelling spell reverse uppercase lowercase capital title ulta
+    palindrome vowel vowels letter letters into split between
+    among raised less more kshetrafal parimap paridhi vyas
+    bhuja lambai chaudai aayat tribhuj aayatan gol kitni kiti
+    agla series sequence fibonacci probability patto patta
+    complementary supplementary angle degree degrees sankhya
+    jodne ghatane kamayi bachat mazdoori chautha paanchva
+    hissa roz mahine vetan salary toffee aayegi
+    जोड़ घटाव गुणा भाग वर्ग घन कितना कितने एक दो तीन चार पाँच
+    छह सात आठ नौ दस सौ हज़ार लाख करोड़
+    """.split())
+# Operator adjacency is arithmetic evidence on its own
+# ("5+5", "50%", "5!", "-5", "\u221a144", "$500"): the
+# digit-only shapes the matcher answers all carry an operator
+# or currency mark next to the number.  A bare digit is not
+# evidence -- "play song number 123", "open tab 3" and a long
+# article that merely mentions a year used to send every such
+# command through the whole ~1,700-pattern matcher (crazy72:
+# ~2.9ms per unique short command, ~210ms for a 5k paste with
+# one stray digit, ~830ms for a 9k Devanagari paste whose
+# gate words were substrings of ordinary words).
+_ARITH_OPERATOR_ADJACENT = re.compile(
+    r"[0-9\u0966-\u096f]\s*[-+*/=%^!\u00b0]"
+    r"|[-+*/=%^\u221a]\s*[0-9\u0966-\u096f]"
+    r"|[0-9]\s*x\s*[0-9]"
+    r"|[\u20b9$\u20ac\u00a3]\s*[0-9]")
+_ARITH_GATE_ALL = None
+# Structural connectors in the grammar vocabulary ("and",
+# "of", "by", possessive "ka"/"cha", "over" for fractions)
+# are not arithmetic evidence alone: "open chrome and play
+# song number 123" gated on "and" and paid the full matcher.
+# A weak word counts only beside a digit ("5 over 2",
+# "10 by 2"); every real shape carrying one also carries a
+# number/operator word, which gates on its own.
+_ARITH_WEAK_GATE = frozenset({
+    "and", "of", "by", "over", "ka", "cha", "ki", "che",
+    "less", "more",
+    "chi", "\u091a\u093e", "\u091a\u0947", "\u091a\u0940"})
+
+
+def _arith_gate_words():
+    """Gate vocabulary = legacy semantic words above UNION the
+    verbal grammar's own vocabulary, derived from
+    friday.human.arithmetic.vocabulary(). The hand list alone
+    drifted: it had no Marathi number/operator words, so pure
+    Marathi arithmetic ("Daha gunile daha", "Saha cha nimma")
+    never reached the grammar that owns it. Deriving from the
+    grammar makes that class of merge drift impossible: any
+    word the grammar learns gates automatically."""
+    global _ARITH_GATE_ALL
+    if _ARITH_GATE_ALL is None:
+        try:
+            from friday.human.arithmetic import vocabulary
+            _ARITH_GATE_ALL = _ARITH_GATE_WORDS | vocabulary()
+        except Exception:
+            # Grammar unavailable: legacy list still gates the
+            # shapes it always did; never crash a parse on it.
+            _ARITH_GATE_ALL = _ARITH_GATE_WORDS
+    return _ARITH_GATE_ALL
+
+
+def _arith_gate_open(low: str) -> bool:
+    """True when ``low`` carries arithmetic evidence worth the
+    full matcher: operator-adjacent digits, or maths vocabulary.
+
+    Short commands need one gate word (unchanged).  Long pasted
+    text needs clustered evidence -- two distinct gate words
+    within a window, or one gate word beside a digit -- because
+    a real sum embedded in a paste clusters its number and
+    operation words, while an article's stray "over"/"\u090f\u0915"
+    hundreds of words apart is not a sum.  Devanagari gate
+    words match on script boundaries in long text: substring
+    matching read "\u0926\u094b" (two) inside "\u0926\u094b\u0939\u0930\u093e\u092f\u093e"
+    (repeated) and sent ordinary Hindi prose to the matcher.
+    Short text keeps substring matching exactly as before, so
+    glued short forms keep gating."""
+    if _ARITH_OPERATOR_ADJACENT.search(low):
+        return True
+    gate = _arith_gate_words()
+    # One digit scan for the whole text (crazy126): the
+    # per-token any(ch.isdigit()) below only matters when a
+    # digit exists somewhere; digit-free pastes skip it.
+    _has_digit = re.search(r"\d", low) is not None
+    if len(low) <= 512:
+        # Devanagari combining marks split \w+ tokens
+        # (\u0936\u0902\u092d\u0930 -> \u0936 + \u092d\u0930), so gate words in that
+        # script match as substrings instead.
+        if re.search(r"[\u0900-\u097f]", low):
+            for word in gate:
+                if not word.isascii() \
+                        and word not in _ARITH_WEAK_GATE \
+                        and word in low:
+                    return True
+        last_digit_index = -10
+        last_weak_index = -10
+        for index, token in enumerate(
+                re.finditer(r"[^\W_]+", low, re.UNICODE)):
+            word = token.group(0)
+            if word in gate and word not in _ARITH_WEAK_GATE:
+                return True
+            if word in _ARITH_WEAK_GATE:
+                if index - last_digit_index <= 2:
+                    return True
+                last_weak_index = index
+            elif _has_digit and any(
+                    ch.isdigit() for ch in word):
+                # One filler word may sit between the weak
+                # connector and its operand ("how much more
+                # is 50 than 20").
+                if index - last_weak_index <= 2:
+                    return True
+                last_digit_index = index
+        return False
+    hits = []  # (pos, word, token_index), window-pruned
+    if re.search(r"[\u0900-\u097f]", low):
+        for word in gate:
+            if word.isascii() or word in _ARITH_WEAK_GATE \
+                    or word not in low:
+                continue
+            for match in re.finditer(
+                    r"(?<![\u0900-\u097f])" + re.escape(word)
+                    + r"(?![\u0900-\u097f])", low):
+                hits.append((match.start(), word, -1))
+    hits.sort()
+    recent = []
+    last_digit_index = -10
+    last_gate_index = -10
+    hit_pos = 0
+    for index, token in enumerate(
+            re.finditer(r"[^\W_]+", low, re.UNICODE)):
+        word = token.group(0)
+        # Merge boundary-matched Devanagari hits in position
+        # order so the cluster window sees every gate word.
+        while hit_pos < len(hits) \
+                and hits[hit_pos][0] <= token.start():
+            pos, gate_word, _ = hits[hit_pos]
+            hit_pos += 1
+            if index - last_digit_index <= 2:
+                return True
+            last_gate_index = index
+            recent = [(p, w) for p, w in recent
+                      if pos - p <= 160]
+            if any(w != gate_word for _, w in recent):
+                return True
+            recent.append((pos, gate_word))
+        if word in gate and word not in _ARITH_WEAK_GATE:
+            if index - last_digit_index <= 2:
+                return True
+            last_gate_index = index
+            pos = token.start()
+            recent = [(p, w) for p, w in recent
+                      if pos - p <= 160]
+            if any(w != word for _, w in recent):
+                return True
+            recent.append((pos, word))
+        elif _has_digit and any(ch.isdigit() for ch in word):
+            if index - last_gate_index <= 2:
+                return True
+            last_digit_index = index
+    while hit_pos < len(hits):
+        pos, gate_word, _ = hits[hit_pos]
+        hit_pos += 1
+        recent = [(p, w) for p, w in recent if pos - p <= 160]
+        if any(w != gate_word for _, w in recent):
+            return True
+        recent.append((pos, gate_word))
+    return False
+
+
+_ARITH_CACHE = {}
+_ARITH_CACHE_MAX = 256
+
+
+def _arithmetic_cache_clear():
+    _ARITH_CACHE.clear()
+
+
+def _semantic_probe(clean: str, today):
+    """The matcher's first lane, replicated exactly (same
+    normalised input) so the memo below can tell a semantic
+    answer from a legacy-chain answer.  The semantic lane is
+    internally gated and ~100x cheaper than the legacy chain;
+    ``today`` reaches nothing else in the matcher."""
+    try:
+        from friday.human.arithmetic import semantic_arithmetic
+        return semantic_arithmetic(
+            clean.lower().strip(" ?"), today=today)
+    except Exception:
+        return None
+
+
+def _arithmetic(clean: str, today=None):
+    """Gate + memo wrapper over the arithmetic matcher.
+
+    ``today`` (a date) enables age/relative-date shapes in the
+    semantic lane only.  The legacy chain behind it is
+    today-independent, so its result is memoised once and
+    shared by dated and undated probes -- parse() probes both
+    ways, and each probe used to re-run the whole matcher for
+    a unique command.  A dated semantic answer is computed
+    fresh (cheap, gated), so a cached age can never leak
+    across days."""
+    if not isinstance(clean, str) or not clean:
+        return None
+    if not _arith_gate_open(clean.lower()):
+        return None
+    # Only short commands are memoised: a cache of 256 huge
+    # pasted texts would itself be the memory problem.
+    if len(clean) > 512:
+        return _arithmetic_impl(clean, today=today) \
+            if today is not None else _arithmetic_impl(clean)
+    semantic = _semantic_probe(clean, today)
+    if semantic is not None:
+        return semantic
+    if today is not None and \
+            _semantic_probe(clean, None) is not None:
+        # Undated semantic would answer but dated does not:
+        # the legacy chain is not the undated result here, so
+        # run the matcher exactly as asked (rare shape).
+        return _arithmetic_impl(clean, today=today)
+    if clean in _ARITH_CACHE:
+        cached = _ARITH_CACHE[clean]
+        return dict(cached) if cached is not None else None
+    result = _arithmetic_impl(clean)
+    if len(_ARITH_CACHE) >= _ARITH_CACHE_MAX:
+        _ARITH_CACHE.pop(next(iter(_ARITH_CACHE)), None)
+    _ARITH_CACHE[clean] = \
+        dict(result) if result is not None else None
+    return result
+
+
+def _arithmetic_impl(clean: str, today=None):
     """Deterministic arithmetic over supplied numbers, or None."""
     low = clean.lower().strip(" ?")
     _num = r"([0-9][0-9,]*\.?[0-9]*)"
+    # Pure verbal arithmetic goes through the one grammar
+    # (friday.human.arithmetic) first: the legacy regex chain
+    # below silently dropped a squared/root second operand
+    # ("square root of 144 plus 3 squared" answered 15) and
+    # knew no Hindi/Marathi number words.  The grammar refuses
+    # any leftover word, so semantic shapes it does not own
+    # (discount/off/tax/units/ratios) fall through untouched;
+    # the guard list keeps shapes it would misread out.
+    _core = low
+    for _ in range(4):
+        _stripped = re.sub(
+            r"^(?:what is|what's|calculate|compute|solve|"
+            r"batao|bataiye|sanga|please|jarvis)\s+", "",
+            _core)
+        _stripped = re.sub(
+            r"(?:\s|,)+(?:kitna|kitne|kitni|kiti|hota hai|"
+            r"hoti hai|hoga|hogi|aahe|ahe|hai|hain|batao|"
+            r"sanga|please|dyave lagtil|dyave|lagtil|"
+            r"antim kimmat|final price|किती|कितना)$", "", _stripped)
+        if _stripped == _core:
+            break
+        _core = _stripped.strip(" ?,")
+    # Semantic shapes (crazy44): money word shapes, calendar
+    # dates, unit conversion, ratio sharing, work problems.
+    # These run before the legacy regex chain, whose generic
+    # shapes misread several of them (work-together summed
+    # the durations, any crore+lakh mention answered 100,
+    # zeros counted the unit not the amount).  Whole-shape
+    # matches only; everything else falls through untouched.
+    try:
+        from friday.human.arithmetic import semantic_arithmetic
+        _semantic = semantic_arithmetic(low, today=today)
+    except Exception:
+        _semantic = None
+    if _semantic is not None:
+        return _semantic
+    # Everyday imperative / list / fraction shapes the
+    # verbal grammar does not own.  Whole-phrase numeric
+    # shapes only: "add milk to the list" and "increase the
+    # volume" carry no numbers in these slots and stay
+    # operator work, never arithmetic.
+    def _n(s):
+        return float(s.replace(",", ""))
+    _pc = re.fullmatch(
+        r"(increase|decrease|reduce|raise|lower)\s+" + _num +
+        r"\s+by\s+" + _num + r"\s*(?:percent|%)", _core) or \
+        re.fullmatch(
+            _num + r"\s+(increased|decreased|reduced)\s+by\s+"
+            + _num + r"\s*(?:percent|%)", _core)
+    if _pc:
+        if _pc.re.pattern.startswith("(increase"):
+            _verb, _base, _pct = _pc.group(1), _n(
+                _pc.group(2)), _n(_pc.group(3))
+        else:
+            _base, _verb, _pct = _n(_pc.group(1)), \
+                _pc.group(2), _n(_pc.group(3))
+        _sign = 1 if _verb in ("increase", "increased",
+                               "raise") else -1
+        return {"expression": f"{_base:g} "
+                              f"{'+' if _sign > 0 else '-'} "
+                              f"{_pct:g}%",
+                "result": round(
+                    _base * (1 + _sign * _pct / 100.0), 4)}
+    _lst = re.fullmatch(
+        r"(sum|total|product)\s+of\s+"
+        r"([0-9][0-9,]*(?:\.[0-9]+)?"
+        r"(?:\s*,\s*[0-9][0-9,]*(?:\.[0-9]+)?)*"
+        r"(?:\s*,?\s+and\s+[0-9][0-9,]*(?:\.[0-9]+)?)?)",
+        _core)
+    if _lst:
+        _vals = [_n(v) for v in re.findall(
+            r"[0-9][0-9,]*(?:\.[0-9]+)?", _lst.group(2))]
+        if len(_vals) >= 2:
+            _res = 1.0
+            if _lst.group(1) == "product":
+                for _v in _vals:
+                    _res *= _v
+            else:
+                _res = sum(_vals)
+            return {"expression": f"{_lst.group(1)} of "
+                                  + ", ".join(
+                                      f"{v:g}" for v in _vals),
+                    "result": float(_res)}
+    _frac_of = re.fullmatch(
+        r"(a|an|one|two|three|four|five|six|seven|eight|nine|"
+        r"ten|[0-9]+)\s+(half|halves|third|thirds|quarter|"
+        r"quarters|fourth|fourths|fifth|fifths|sixth|sixths|"
+        r"seventh|sevenths|eighth|eighths|ninth|ninths|"
+        r"tenth|tenths)\s+of\s+" + _num, _core)
+    if _frac_of:
+        _wnum = {"a": 1, "an": 1, "one": 1, "two": 2,
+                 "three": 3, "four": 4,
+                 "five": 5, "six": 6, "seven": 7, "eight": 8,
+                 "nine": 9, "ten": 10}
+        _fnum = _wnum.get(_frac_of.group(1),
+                          _n(_frac_of.group(1))
+                          if _frac_of.group(1).isdigit()
+                          else None)
+        _den = {"half": 2, "halves": 2, "third": 3,
+                "thirds": 3, "quarter": 4, "quarters": 4,
+                "fourth": 4, "fourths": 4, "fifth": 5,
+                "fifths": 5, "sixth": 6, "sixths": 6,
+                "seventh": 7, "sevenths": 7, "eighth": 8,
+                "eighths": 8, "ninth": 9, "ninths": 9,
+                "tenth": 10, "tenths": 10}[
+                    _frac_of.group(2)]
+        if _fnum is not None:
+            return {"expression": f"{_fnum:g}/{_den} of "
+                                  f"{_n(_frac_of.group(3)):g}",
+                    "result": _fnum / _den
+                    * _n(_frac_of.group(3))}
+    # Parity / sequence / comparison / unit-price / circle
+    # shapes (suite95): whole-phrase supplied operands only,
+    # so "share this" / "next song" never become arithmetic.
+    _par = re.fullmatch(
+        r"(?:is\s+)?" + _num + r"\s+(even|odd)(?:\s+number)?",
+        _core) or re.fullmatch(
+        r"(even|odd)\s+number\s+" + _num +
+        r"(?:\s+hai\s+kya)?", low)
+    if _par:
+        _g = _par.groups()
+        if _g[0] in ("even", "odd"):
+            _parity, _val = _g[0], _n(_g[1])
+        else:
+            _val, _parity = _n(_g[0]), _g[1]
+        _is = (_val == int(_val)) and (
+            int(_val) % 2 == 0) == (_parity == "even")
+        return {"expression": f"{_val:g} {_parity}?",
+                "result": 1.0 if _is else 0.0,
+                "answer_text": f"{_val:g} {_parity} number "
+                               + ("hai." if _is
+                                  else "nahi hai.")}
+    _seq = re.fullmatch(
+        r"(next|previous|prev)\s+(even|odd)"
+        r"(?:\s+number)?\s+(?:after|before)\s+" + _num,
+        _core)
+    if _seq:
+        _dir, _parity, _val = (_seq.group(1), _seq.group(2),
+                               int(_n(_seq.group(3))))
+        _step = 1 if _dir == "next" else -1
+        _cand = _val + _step
+        if (_cand % 2 == 0) != (_parity == "even"):
+            _cand += _step
+        return {"expression": f"{_dir} {_parity} "
+                              f"{'after' if _step > 0 else 'before'} "
+                              f"{_val}",
+                "result": float(_cand),
+                "answer_text": f"{_dir} {_parity} number "
+                               f"= {_cand}."}
+    _cmp = re.fullmatch(
+        r"how much (more|less) is " + _num +
+        r" than " + _num, _core)
+    if _cmp:
+        _a, _b = _n(_cmp.group(2)), _n(_cmp.group(3))
+        _res = _a - _b if _cmp.group(1) == "more" else _b - _a
+        return {"expression": f"{_a:g} - {_b:g}"
+                if _cmp.group(1) == "more"
+                else f"{_b:g} - {_a:g}",
+                "result": float(_res)}
+    _items = re.fullmatch(
+        r"(?:how much is\s+)?" + _num +
+        r"\s+items?\s+at\s+" + _num + r"\s+each", _core)
+    if _items:
+        _a, _b = _n(_items.group(1)), _n(_items.group(2))
+        return {"expression": f"{_a:g} x {_b:g}",
+                "result": float(_a * _b)}
+    _circ = re.fullmatch(
+        r"(?:circle\s+)?(circumference|area)"
+        r"(?:\s+of\s+(?:a\s+)?circle)?\s+"
+        r"(radius|diameter)\s+" + _num, _core) or re.fullmatch(
+        r"(?:circle\s+)?(radius|diameter)\s+" + _num +
+        r"\s+(circumference|area)", _core)
+    if _circ:
+        import math as _math95
+        _g = _circ.groups()
+        if _g[0] in ("circumference", "area"):
+            _kind, _which, _val = _g[0], _g[1], _n(_g[2])
+        else:
+            _which, _val, _kind = _g[0], _n(_g[1]), _g[2]
+        _r = _val if _which == "radius" else _val / 2.0
+        _res = (2 * _math95.pi * _r if _kind == "circumference"
+                else _math95.pi * _r * _r)
+        return {"expression": f"circle {_kind} "
+                              f"{_which} {_val:g}",
+                "result": round(_res, 2),
+                "answer_text": f"Circle {_kind} = "
+                               f"{round(_res, 2):g}."}
+    _imp = re.fullmatch(
+        r"add\s+" + _num + r"\s+and\s+" + _num, _core)
+    if _imp:
+        return {"expression": f"({_n(_imp.group(1)):g}+"
+                              f"{_n(_imp.group(2)):g})",
+                "result": _n(_imp.group(1))
+                + _n(_imp.group(2))}
+    _imp = re.fullmatch(
+        r"subtract\s+" + _num + r"\s+from\s+" + _num, _core)
+    if _imp:
+        return {"expression": f"({_n(_imp.group(2)):g}-"
+                              f"{_n(_imp.group(1)):g})",
+                "result": _n(_imp.group(2))
+                - _n(_imp.group(1))}
+    _imp = re.fullmatch(
+        r"(divide|multiply)\s+" + _num + r"\s+by\s+" + _num,
+        _core)
+    if _imp:
+        _a, _b = _n(_imp.group(2)), _n(_imp.group(3))
+        if _imp.group(1) == "divide" and _b == 0:
+            return {"expression": "division by zero",
+                    "result": 0.0,
+                    "answer_text": "Zero se divide karna "
+                                   "undefined hai, koi finite "
+                                   "answer nahi hota."}
+        return {"expression": f"({_a:g}"
+                              f"{'/' if _imp.group(1) == 'divide' else '*'}"
+                              f"{_b:g})",
+                "result": _a / _b
+                if _imp.group(1) == "divide" else _a * _b}
+    _imp = re.fullmatch(
+        _num + r"\s*(?:x|into)\s*" + _num, _core)
+    if _imp:
+        return {"expression": f"({_n(_imp.group(1)):g}*"
+                              f"{_n(_imp.group(2)):g})",
+                "result": _n(_imp.group(1))
+                * _n(_imp.group(2))}
+    _imp = re.fullmatch(
+        _num + r"\s+split\s+(?:between|among)\s+" + _num +
+        r"(?:\s+(?:people|persons|kids|friends))?", _core)
+    if _imp and _n(_imp.group(2)):
+        return {"expression": f"{_n(_imp.group(1)):g} / "
+                              f"{_n(_imp.group(2)):g} each",
+                "result": _n(_imp.group(1))
+                / _n(_imp.group(2))}
+    _imp = re.fullmatch(
+        _num + r"\s+with\s+" + _num +
+        r"\s*(?:percent|%)\s+discount", _core)
+    if _imp:
+        return {"expression": f"{_n(_imp.group(1)):g} after "
+                              f"{_n(_imp.group(2)):g}% off",
+                "result": _n(_imp.group(1))
+                * (1 - _n(_imp.group(2)) / 100.0)}
+    # Spelled GCD/LCM, compound-unit conversion, degrees,
+    # less/more-than, difference/remainder and dozen+noun:
+    # whole-phrase numeric shapes (crazy10).  The spelled
+    # forms fell to question/factors lanes, compound units
+    # converted only their last component, and "degrees"
+    # (plural) missed every degree pattern.
+    import math as _math10
+    _imp = re.fullmatch(
+        r"(greatest common divisor|highest common factor|"
+        r"greatest common factor|least common multiple|"
+        r"lowest common multiple)\s+of\s+" + _num +
+        r"\s+and\s+" + _num, _core)
+    if _imp:
+        _a, _b = int(_n(_imp.group(2))), int(_n(_imp.group(3)))
+        _is_lcm = "multiple" in _imp.group(1)
+        return {"expression": f"{'lcm' if _is_lcm else 'gcd'}"
+                              f"({_a}, {_b})",
+                "result": float(_math10.lcm(_a, _b)
+                                if _is_lcm else
+                                _math10.gcd(_a, _b))}
+    _units10 = {
+        "second": ("time", 1.0), "seconds": ("time", 1.0),
+        "minute": ("time", 60.0), "minutes": ("time", 60.0),
+        "hour": ("time", 3600.0), "hours": ("time", 3600.0),
+        "gram": ("mass", 1.0), "grams": ("mass", 1.0),
+        "kg": ("mass", 1000.0),
+        "cm": ("length", 1.0),
+        "metre": ("length", 100.0), "metres": ("length", 100.0),
+        "meter": ("length", 100.0), "meters": ("length", 100.0),
+        "km": ("length", 100000.0),
+    }
+    _imp = re.fullmatch(
+        r"(?:convert\s+)?" + _num + r"\s+([a-z]+)\s+" + _num +
+        r"\s+([a-z]+)\s+(?:in|to)\s+([a-z]+)", _core)
+    if _imp and all(u in _units10 for u in (
+            _imp.group(2), _imp.group(4), _imp.group(5))) \
+            and len({_units10[u][0] for u in (
+                _imp.group(2), _imp.group(4),
+                _imp.group(5))}) == 1:
+        _total10 = (_n(_imp.group(1))
+                    * _units10[_imp.group(2)][1]
+                    + _n(_imp.group(3))
+                    * _units10[_imp.group(4)][1])
+        return {"expression": f"{_imp.group(1)} "
+                              f"{_imp.group(2)} "
+                              f"{_imp.group(3)} "
+                              f"{_imp.group(4)} in "
+                              f"{_imp.group(5)}",
+                "result": _total10
+                / _units10[_imp.group(5)][1]}
+    _imp = re.fullmatch(
+        r"(-?" + _num + r")\s+degrees?\s+"
+        r"(celsius|fahrenheit)\s+(?:in|to)\s+"
+        r"(fahrenheit|celsius)", _core)
+    if _imp and _imp.group(3) != _imp.group(4):
+        _v10 = _n(_imp.group(1))
+        return {"expression": f"{_v10:g} {_imp.group(3)} in "
+                              f"{_imp.group(4)}",
+                "result": round(
+                    _v10 * 9.0 / 5.0 + 32.0
+                    if _imp.group(3) == "celsius"
+                    else (_v10 - 32.0) * 5.0 / 9.0, 4)}
+    _imp = re.fullmatch(
+        _num + r"\s+(less|more)\s+than\s+" + _num, _core) or \
+        re.fullmatch(_num + r"\s+less\s+" + _num, _core)
+    if _imp:
+        if _imp.lastindex == 3:
+            _res10 = _n(_imp.group(3)) - _n(_imp.group(1)) \
+                if _imp.group(2) == "less" else \
+                _n(_imp.group(3)) + _n(_imp.group(1))
+        else:
+            _res10 = _n(_imp.group(1)) - _n(_imp.group(2))
+        return {"expression": _core, "result": _res10}
+    _imp = re.fullmatch(
+        _num + r"\s+(increased|decreased|reduced)\s+by\s+"
+        + _num, _core)
+    if _imp:
+        _sign10 = 1 if _imp.group(2) == "increased" else -1
+        return {"expression": _core,
+                "result": _n(_imp.group(1))
+                + _sign10 * _n(_imp.group(3))}
+    _imp = re.fullmatch(
+        r"(?:the\s+)?difference\s+(?:between|of)\s+" + _num +
+        r"\s+and\s+" + _num, _core)
+    if _imp:
+        return {"expression": _core,
+                "result": abs(_n(_imp.group(1))
+                              - _n(_imp.group(2)))}
+    _imp = re.fullmatch(
+        r"(?:the\s+)?remainder\s+when\s+" + _num +
+        r"\s+is\s+divided\s+by\s+" + _num, _core)
+    if _imp and _n(_imp.group(2)):
+        return {"expression": f"({_n(_imp.group(1)):g}%"
+                              f"{_n(_imp.group(2)):g})",
+                "result": _n(_imp.group(1))
+                % _n(_imp.group(2))}
+    _imp = re.fullmatch(
+        _num + r"\s+dozen\s+[a-z]+", _core)
+    if _imp:
+        return {"expression": f"({_n(_imp.group(1)):g}*12)",
+                "result": _n(_imp.group(1)) * 12.0}
+    # Indian/western scale conversion both directions:
+    # "1 lakh in thousands" / "how many thousands in
+    # 1 lakh" / "50 thousand in lakh" fell to question
+    # while the Hindi "me kitne" form answered.
+    _scale11 = {"thousand": 1000.0, "lakh": 100000.0,
+                "crore": 10000000.0, "million": 1000000.0,
+                "billion": 1000000000.0, "hundred": 100.0}
+    _imp = re.fullmatch(
+        _num + r"\s+(thousands?|lakhs?|crores?|millions?|"
+        r"billions?|hundreds?)\s+(?:in|to)\s+"
+        r"(thousands?|lakhs?|crores?|millions?|billions?|"
+        r"hundreds?)", _core)
+    if _imp:
+        _from = _scale11[_imp.group(2).rstrip("s")]
+        _to = _scale11[_imp.group(3).rstrip("s")]
+        return {"expression": _core,
+                "result": _n(_imp.group(1)) * _from / _to}
+    _imp = re.fullmatch(
+        r"how many\s+(thousands?|lakhs?|crores?|millions?|"
+        r"billions?|hundreds?)\s+in\s+" + _num +
+        r"\s+(thousands?|lakhs?|crores?|millions?|"
+        r"billions?|hundreds?)", _core)
+    if _imp:
+        _to = _scale11[_imp.group(1).rstrip("s")]
+        _from = _scale11[_imp.group(3).rstrip("s")]
+        return {"expression": _core,
+                "result": _n(_imp.group(2)) * _from / _to}
+    # GST total shapes: "500 with 18% gst" / "add 18% gst
+    # to 500" / "500 plus 18% gst" is base + tax, never
+    # the tax alone and never an operator task.
+    _imp = re.fullmatch(
+        _num + r"\s+(?:with|plus)\s+" + _num +
+        r"\s*(?:percent|%)\s+gst", _core)
+    if _imp:
+        return {"expression": f"{_n(_imp.group(1)):g} + "
+                              f"{_n(_imp.group(2)):g}% gst",
+                "result": round(_n(_imp.group(1)) * (
+                    1 + _n(_imp.group(2)) / 100.0), 4)}
+    _imp = re.fullmatch(
+        r"add\s+" + _num + r"\s*(?:percent|%)\s+gst\s+"
+        r"(?:to|on)\s+" + _num, _core)
+    if _imp:
+        return {"expression": f"{_n(_imp.group(2)):g} + "
+                              f"{_n(_imp.group(1)):g}% gst",
+                "result": round(_n(_imp.group(2)) * (
+                    1 + _n(_imp.group(1)) / 100.0), 4)}
+    # Even/odd check like the prime check: "is 20 even"
+    # answered question while "is 17 prime" answered.
+    _imp = re.fullmatch(
+        r"(?:is\s+)?(-?[0-9]+)\s+(even|odd)(?:\s+number)?"
+        r"|is\s+(-?[0-9]+)\s+(even|odd)(?:\s+number)?",
+        _core)
+    if _imp:
+        _v11 = int(_imp.group(1) or _imp.group(3))
+        _kind11 = _imp.group(2) or _imp.group(4)
+        _yes11 = (_v11 % 2 == 0) == (_kind11 == "even")
+        return {"expression": f"{_v11} {_kind11} check",
+                "result": 1.0 if _yes11 else 0.0,
+                "answer_text": f"{_v11} {_kind11} number "
+                               f"{'hai' if _yes11 else 'nahi hai'}."}
+    # Twice/thrice, base-plus/minus-percent, tip total,
+    # rupees/paise, divisible-by, speed conversion and
+    # items-at-each: whole-phrase numeric shapes that fell
+    # to question/operator (or read the percent as 0.10
+    # added to the base: "500 plus 10%" answered 500.1).
+    _imp = re.fullmatch(
+        r"(twice|thrice)(?:\s+of)?\s+" + _num, _core)
+    if _imp:
+        _mult12 = 2.0 if _imp.group(1) == "twice" else 3.0
+        return {"expression": f"({_n(_imp.group(2)):g}*"
+                              f"{_mult12:g})",
+                "result": _n(_imp.group(2)) * _mult12}
+    _imp = re.fullmatch(
+        _num + r"\s+(plus|minus)\s+" + _num +
+        r"\s*(?:percent|%)(?:\s+(?:tip|tax))?", _core) or \
+        re.fullmatch(
+            r"add\s+" + _num + r"\s*(?:percent|%)\s+"
+            r"(?:tip|tax)\s+(?:to|on)\s+" + _num, _core)
+    if _imp:
+        if _imp.re.pattern.startswith("add"):
+            _base12, _pct12, _sign12 = _n(_imp.group(2)), \
+                _n(_imp.group(1)), 1
+        else:
+            _base12, _pct12 = _n(_imp.group(1)), \
+                _n(_imp.group(3))
+            _sign12 = 1 if _imp.group(2) == "plus" else -1
+        return {"expression": f"{_base12:g} "
+                              f"{'+' if _sign12 > 0 else '-'} "
+                              f"{_pct12:g}%",
+                "result": round(_base12 * (
+                    1 + _sign12 * _pct12 / 100.0), 4)}
+    _imp = re.fullmatch(
+        r"(?:convert\s+)?" + _num +
+        r"\s+(rupees?|paise)\s+(?:in|to)\s+(paise|rupees?)",
+        _core) or re.fullmatch(
+        r"how many\s+(paise|rupees?)\s+in\s+" + _num +
+        r"\s+(rupees?|paise)", _core)
+    if _imp:
+        if _imp.re.pattern.startswith("how"):
+            _to12, _val12, _from12 = _imp.group(1), \
+                _n(_imp.group(2)), _imp.group(3)
+        else:
+            _val12, _from12, _to12 = _n(_imp.group(1)), \
+                _imp.group(2), _imp.group(3)
+        _factor12 = {"rupee": 100.0, "rupees": 100.0,
+                     "paise": 1.0}
+        return {"expression": _core,
+                "result": _val12 * _factor12[_from12]
+                / _factor12[_to12]}
+    _imp = re.fullmatch(
+        r"(?:is\s+)?(-?[0-9]+)\s+divisible\s+by\s+"
+        r"(-?[0-9]+)", _core)
+    if _imp and int(_imp.group(2)):
+        _a12, _b12 = int(_imp.group(1)), int(_imp.group(2))
+        _yes12 = _a12 % _b12 == 0
+        return {"expression": f"{_a12} divisible by {_b12}",
+                "result": 1.0 if _yes12 else 0.0,
+                "answer_text": f"{_a12} {_b12} se divisible "
+                               f"{'hai' if _yes12 else 'nahi hai'}."}
+    _imp = re.fullmatch(
+        r"(?:convert\s+)?" + _num +
+        r"\s+(mph|kmph|km/h|km per hour)\s+(?:in|to)\s+"
+        r"(mph|kmph|km/h|km per hour)", _core)
+    if _imp:
+        _from_mph = _imp.group(2) == "mph"
+        _to_mph = _imp.group(3) == "mph"
+        _val12 = _n(_imp.group(1))
+        _res12 = _val12 if _from_mph == _to_mph else (
+            _val12 * 1.609344 if _from_mph
+            else _val12 / 1.609344)
+        return {"expression": _core,
+                "result": round(_res12, 4)}
+    _imp = re.fullmatch(
+        r"(?:how much is\s+|total(?:\s+for)?\s+)?" + _num +
+        r"\s+items?\s+at\s+" + _num +
+        r"(?:\s+each)?", _core)
+    if _imp:
+        return {"expression": f"({_n(_imp.group(1)):g}*"
+                              f"{_n(_imp.group(2)):g})",
+                "result": _n(_imp.group(1))
+                * _n(_imp.group(2))}
+    # Raised-to-power, reciprocal, X-as-percent-of-Y,
+    # dozen-at-each and square-area: whole-phrase numeric
+    # shapes that fell to question/operator, or read the
+    # dozen count as the total ("2 dozen items at 10 each"
+    # answered 24, never 240).
+    _imp = re.fullmatch(
+        _num + r"\s+raised\s+to\s+(?:the\s+power\s+of\s+)?"
+        + _num, _core)
+    if _imp:
+        return {"expression": f"{_n(_imp.group(1)):g}^"
+                              f"{_n(_imp.group(2)):g}",
+                "result": _n(_imp.group(1))
+                ** _n(_imp.group(2))}
+    _imp = re.fullmatch(r"reciprocal\s+of\s+" + _num, _core)
+    if _imp and _n(_imp.group(1)):
+        return {"expression": f"1/{_n(_imp.group(1)):g}",
+                "result": 1.0 / _n(_imp.group(1))}
+    _imp = re.fullmatch(
+        _num + r"\s+as\s+a\s+(?:percentage|percent)\s+of\s+"
+        + _num, _core) or re.fullmatch(
+        _num + r"\s+is\s+what\s+(?:percent|percentage)\s+"
+        r"of\s+" + _num, _core)
+    if _imp and _n(_imp.group(2)):
+        return {"expression": f"{_n(_imp.group(1)):g} as % of "
+                              f"{_n(_imp.group(2)):g}",
+                "result": round(_n(_imp.group(1))
+                                / _n(_imp.group(2)) * 100.0, 4)}
+    _imp = re.fullmatch(
+        r"(?:cost\s+of\s+|total(?:\s+for)?\s+|"
+        r"how\s+much\s+(?:is\s+|for\s+)?|price\s+of\s+)?"
+        + _num + r"\s+dozen\s+(?:[a-z]+\s+)?at\s+" + _num +
+        r"\s+each", _core)
+    if _imp:
+        return {"expression": f"({_n(_imp.group(1)):g}*12*"
+                              f"{_n(_imp.group(2)):g})",
+                "result": _n(_imp.group(1)) * 12
+                * _n(_imp.group(2))}
+    _imp = re.fullmatch(
+        r"area\s+of\s+(?:a\s+)?square\s+"
+        r"(?:with\s+)?side\s+" + _num, _core)
+    if _imp:
+        return {"expression": "square area side x side",
+                "result": _n(_imp.group(1)) ** 2}
+    # Space-separated list, share-among, tax-on amount,
+    # scale-to-rupees, rectangle/triangle area, cube
+    # volume, nth-root and log shapes: whole-phrase numeric
+    # forms that fell to operator/question ("sum of 4 5 6"
+    # needed commas, "gst on 1000 at 18 percent" read as
+    # work, "5 lakh in rupees" had no rupee target).
+    _imp = re.fullmatch(
+        r"(sum|total|product)\s+of\s+"
+        r"([0-9][0-9,]*(?:\.[0-9]+)?"
+        r"(?:\s+[0-9][0-9,]*(?:\.[0-9]+)?)+)"
+        r"|add\s+up\s+"
+        r"([0-9][0-9,]*(?:\.[0-9]+)?"
+        r"(?:\s*(?:,|and)?\s*[0-9][0-9,]*(?:\.[0-9]+)?)+)",
+        _core)
+    if _imp:
+        _kind14 = _imp.group(1) or "sum"
+        _vals14 = [_n(v) for v in re.findall(
+            r"[0-9][0-9,]*(?:\.[0-9]+)?",
+            _imp.group(2) or _imp.group(3))]
+        if len(_vals14) >= 2:
+            _res14 = 1.0
+            if _kind14 == "product":
+                for _v14 in _vals14:
+                    _res14 *= _v14
+            else:
+                _res14 = sum(_vals14)
+            return {"expression": f"{_kind14} of "
+                                  + ", ".join(
+                                      f"{v:g}"
+                                      for v in _vals14),
+                    "result": float(_res14)}
+    _imp = re.fullmatch(
+        r"share\s+" + _num + r"\s+(?:among|between)\s+"
+        + _num + r"(?:\s+(?:people|persons|kids|friends))?",
+        _core)
+    if _imp and _n(_imp.group(2)):
+        return {"expression": f"{_n(_imp.group(1)):g} / "
+                              f"{_n(_imp.group(2)):g} each",
+                "result": _n(_imp.group(1))
+                / _n(_imp.group(2))}
+    _imp = re.fullmatch(
+        r"(?:how\s+much\s+)?(gst|tax)(?:\s+amount)?\s+on\s+"
+        + _num + r"\s+at\s+" + _num + r"\s*(?:percent|%)",
+        _core)
+    if _imp:
+        return {"expression": f"{_imp.group(1)} "
+                              f"{_n(_imp.group(3)):g}% of "
+                              f"{_n(_imp.group(2)):g}",
+                "result": round(_n(_imp.group(2))
+                                * _n(_imp.group(3))
+                                / 100.0, 4)}
+    _scale14 = {"thousand": 1000.0, "lakh": 100000.0,
+                "crore": 10000000.0, "million": 1000000.0,
+                "billion": 1000000000.0}
+    _imp = re.fullmatch(
+        _num + r"\s+(thousands?|lakhs?|crores?|millions?|"
+        r"billions?)(?:\s+(?:in|to))?\s+rupees?", _core) or \
+        re.fullmatch(
+            r"how\s+many\s+rupees?\s+in\s+" + _num +
+            r"\s+(thousands?|lakhs?|crores?|millions?|"
+            r"billions?)", _core)
+    if _imp:
+        return {"expression": _core,
+                "result": _n(_imp.group(1)) * _scale14[
+                    _imp.group(2).rstrip("s")]}
+    _imp = re.fullmatch(
+        r"area\s+of\s+(?:a\s+)?rectangle\s+(?:with\s+)?"
+        r"length\s+" + _num + r"\s+(?:and\s+)?"
+        r"(?:width|breadth)\s+" + _num, _core)
+    if _imp:
+        return {"expression": "rectangle area length x width",
+                "result": _n(_imp.group(1))
+                * _n(_imp.group(2))}
+    _imp = re.fullmatch(
+        r"area\s+of\s+(?:a\s+)?triangle\s+(?:with\s+)?"
+        r"base\s+" + _num + r"\s+(?:and\s+)?height\s+"
+        + _num, _core)
+    if _imp:
+        return {"expression": "triangle area base x height / 2",
+                "result": _n(_imp.group(1))
+                * _n(_imp.group(2)) / 2.0}
+    _imp = re.fullmatch(
+        r"volume\s+of\s+(?:a\s+)?cube\s+(?:with\s+)?"
+        r"side\s+" + _num, _core)
+    if _imp:
+        return {"expression": "cube volume side^3",
+                "result": _n(_imp.group(1)) ** 3}
+    _imp = re.fullmatch(
+        r"(third|fourth|fifth|sixth|seventh|eighth|ninth|"
+        r"tenth|[0-9]+(?:st|nd|rd|th))\s+root\s+of\s+"
+        + _num, _core)
+    if _imp:
+        _ord14 = {"third": 3, "fourth": 4, "fifth": 5,
+                  "sixth": 6, "seventh": 7, "eighth": 8,
+                  "ninth": 9, "tenth": 10}.get(
+                      _imp.group(1))
+        if _ord14 is None:
+            _ord14 = int(re.match(
+                r"[0-9]+", _imp.group(1)).group(0))
+        if _ord14 >= 2:
+            return {"expression": f"{_ord14}th root of "
+                                  f"{_n(_imp.group(2)):g}",
+                    "result": round(
+                        _n(_imp.group(2))
+                        ** (1.0 / _ord14), 6)}
+    _imp = re.fullmatch(
+        r"log\s*([0-9]+(?:\.[0-9]+)?)\s+of\s+" + _num,
+        _core) or re.fullmatch(
+            r"log\s+base\s+" + _num + r"\s+of\s+" + _num,
+            _core)
+    if _imp:
+        import math as _math14
+        _base14, _val14 = _n(_imp.group(1)), _n(
+            _imp.group(2))
+        if _base14 > 0 and _base14 != 1 and _val14 > 0:
+            return {"expression": f"log base {_base14:g} "
+                                  f"of {_val14:g}",
+                    "result": round(
+                        _math14.log(_val14, _base14), 6)}
+    # Discount-amount, how-much-more/less, time-to-cover,
+    # perimeter, sum-of-first-N, bmi, profit/loss,
+    # split-among and next-prime: whole-phrase numeric
+    # shapes that fell to operator/question ("discount of
+    # 20 percent on 500" read as work, "split 1000 rupees
+    # among 5" clarified).  Numbers in every slot, so the
+    # no-number neighbours stay operator work.
+    _imp = re.fullmatch(
+        r"(?:discount(?:\s+amount)?\s+of\s+|how\s+much\s+"
+        r"discount\s+on\s+" + _num + r"\s+at\s+)" + _num +
+        r"\s*(?:percent|%)"
+        r"(?:\s+on\s+" + _num + r")?", _core)
+    if _imp:
+        _base15 = _n(_imp.group(1) or _imp.group(3))
+        _pct15 = _n(_imp.group(2))
+        return {"expression": f"discount {_pct15:g}% of "
+                              f"{_base15:g}",
+                "result": round(_base15 * _pct15 / 100.0, 4)}
+    _imp = re.fullmatch(
+        r"how\s+much\s+(more|less)\s+is\s+" + _num +
+        r"\s+than\s+" + _num, _core)
+    if _imp:
+        return {"expression": _core,
+                "result": abs(_n(_imp.group(2))
+                              - _n(_imp.group(3)))}
+    _imp = re.fullmatch(
+        r"time\s+to\s+(?:cover|travel)\s+" + _num +
+        r"\s*km\s+at\s+" + _num +
+        r"\s*(?:kmph|km/h|km per hour)", _core)
+    if _imp and _n(_imp.group(2)):
+        return {"expression": f"{_n(_imp.group(1)):g} km / "
+                              f"{_n(_imp.group(2)):g} km/h "
+                              "in hours",
+                "result": round(_n(_imp.group(1))
+                                / _n(_imp.group(2)), 4)}
+    _imp = re.fullmatch(
+        r"perimeter\s+of\s+(?:a\s+)?rectangle\s+"
+        r"(?:with\s+)?length\s+" + _num + r"\s+(?:and\s+)?"
+        r"(?:width|breadth)\s+" + _num, _core)
+    if _imp:
+        return {"expression": "rectangle perimeter "
+                              "2 x (length + width)",
+                "result": 2.0 * (_n(_imp.group(1))
+                                 + _n(_imp.group(2)))}
+    _imp = re.fullmatch(
+        r"perimeter\s+of\s+(?:a\s+)?square\s+"
+        r"(?:with\s+)?side\s+" + _num, _core)
+    if _imp:
+        return {"expression": "square perimeter 4 x side",
+                "result": 4.0 * _n(_imp.group(1))}
+    _imp = re.fullmatch(
+        r"perimeter\s+of\s+(?:a\s+)?triangle\s+"
+        r"(?:with\s+)?sides?\s+" + _num + r"(?:\s*,?\s+"
+        r"(?:and\s+)?)" + _num + r"(?:\s*,?\s+(?:and\s+)?)"
+        + _num, _core)
+    if _imp:
+        return {"expression": "triangle perimeter sum of sides",
+                "result": _n(_imp.group(1)) + _n(_imp.group(2))
+                + _n(_imp.group(3))}
+    _imp = re.fullmatch(
+        r"sum\s+of\s+(?:the\s+)?first\s+([0-9]+)\s+"
+        r"(?:natural\s+)?(?:numbers?|integers?)", _core)
+    if _imp:
+        _n15 = int(_imp.group(1))
+        return {"expression": f"sum of first {_n15} numbers",
+                "result": float(_n15 * (_n15 + 1) // 2)}
+    _imp = re.fullmatch(
+        r"bmi\s+(?:for\s+)?weight\s+" + _num +
+        r"\s*kg\s+height\s+" + _num + r"\s*m", _core)
+    if _imp and _n(_imp.group(2)):
+        return {"expression": "bmi = kg / m^2",
+                "result": round(_n(_imp.group(1))
+                                / _n(_imp.group(2)) ** 2, 4)}
+    _imp = re.fullmatch(
+        r"(profit|loss)(\s+(?:percent|percentage))?\s+"
+        r"(?:if\s+)?cost\s+" + _num +
+        r"\s+selling\s+" + _num, _core)
+    if _imp and _n(_imp.group(3)):
+        _diff15 = abs(_n(_imp.group(4)) - _n(_imp.group(3)))
+        return {"expression": f"{_imp.group(1)} on cost "
+                              f"{_n(_imp.group(3)):g} selling "
+                              f"{_n(_imp.group(4)):g}",
+                "result": round(
+                    _diff15 / _n(_imp.group(3)) * 100.0, 4)
+                if _imp.group(2) else _diff15}
+    _imp = re.fullmatch(
+        r"split\s+" + _num +
+        r"(?:\s+(?:rupees?|rs))?\s+(?:among|between)\s+"
+        + _num + r"(?:\s+(?:people|persons|kids|friends))?",
+        _core)
+    if _imp and _n(_imp.group(2)):
+        return {"expression": f"{_n(_imp.group(1)):g} / "
+                              f"{_n(_imp.group(2)):g} each",
+                "result": _n(_imp.group(1))
+                / _n(_imp.group(2))}
+    _imp = re.fullmatch(
+        r"next\s+prime(?:\s+number)?\s+after\s+([0-9]+)",
+        _core)
+    if _imp:
+        _cand15 = int(_imp.group(1)) + 1
+        while True:
+            _is_p15 = _cand15 >= 2 and all(
+                _cand15 % _d15
+                for _d15 in range(2, int(_cand15 ** 0.5) + 1))
+            if _is_p15:
+                break
+            _cand15 += 1
+        return {"expression": f"next prime after "
+                              f"{_imp.group(1)}",
+                "result": float(_cand15),
+                "answer_text": f"{_imp.group(1)} ke baad "
+                               f"next prime {_cand15} hai."}
+    # What-percent, percent-change, speed, multiples,
+    # odd/even sums and neighbours, previous prime, tip,
+    # total-including-tax and absolute value: the same
+    # whole-phrase numeric family ("what percent is 30 of
+    # 200" was a model question, "tip on 1000 at 10
+    # percent" queued as work).  Numbers in every slot,
+    # so no-number neighbours stay operator work.
+    _imp = re.fullmatch(
+        r"what\s+(?:percent|percentage)\s+is\s+" + _num +
+        r"\s+of\s+" + _num, _core)
+    if _imp and _n(_imp.group(2)):
+        return {"expression": f"{_n(_imp.group(1)):g} as % of "
+                              f"{_n(_imp.group(2)):g}",
+                "result": round(_n(_imp.group(1))
+                                / _n(_imp.group(2)) * 100.0, 4)}
+    _imp = re.fullmatch(
+        r"(?:percent|percentage)\s+(increase|decrease|change)"
+        r"\s+from\s+" + _num + r"\s+to\s+" + _num, _core)
+    if _imp and _n(_imp.group(2)):
+        _chg16 = (_n(_imp.group(3)) - _n(_imp.group(2))) \
+            / _n(_imp.group(2)) * 100.0
+        return {"expression": f"percent {_imp.group(1)} from "
+                              f"{_n(_imp.group(2)):g} to "
+                              f"{_n(_imp.group(3)):g}",
+                "result": round(abs(_chg16), 4)
+                if _imp.group(1) != "change"
+                else round(_chg16, 4)}
+    _imp = re.fullmatch(
+        r"speed\s+(?:if\s+)?distance\s+" + _num +
+        r"(?:\s*km)?\s+time\s+" + _num +
+        r"(?:\s*(?:hours?|hrs?))?", _core) or re.fullmatch(
+        r"how\s+fast\s+if\s+" + _num +
+        r"\s*km\s+in\s+" + _num + r"\s*(?:hours?|hrs?)",
+        _core)
+    if _imp and _n(_imp.group(2)):
+        return {"expression": f"{_n(_imp.group(1)):g} km / "
+                              f"{_n(_imp.group(2)):g} hours "
+                              "in km/h",
+                "result": round(_n(_imp.group(1))
+                                / _n(_imp.group(2)), 4)}
+    _imp = re.fullmatch(
+        r"multiples\s+of\s+([0-9]+)\s+up\s+to\s+([0-9]+)",
+        _core) or re.fullmatch(
+        r"first\s+([0-9]+)\s+multiples\s+of\s+([0-9]+)",
+        _core)
+    if _imp:
+        if _core.startswith("multiples"):
+            _step16, _up16 = int(_imp.group(1)), \
+                int(_imp.group(2))
+            _mult16 = list(range(_step16, _up16 + 1,
+                                 _step16)) if _step16 else []
+        else:
+            _count16, _step16 = int(_imp.group(1)), \
+                int(_imp.group(2))
+            _mult16 = [_step16 * _i16 for _i16 in
+                       range(1, _count16 + 1)] \
+                if _step16 else []
+        if _mult16 and len(_mult16) <= 100:
+            return {"expression": f"multiples of {_step16}",
+                    "result": float(len(_mult16)),
+                    "answer_text": f"{_step16} ke multiples: "
+                    + ", ".join(str(_v16) for _v16 in _mult16)
+                    + "."}
+    _imp = re.fullmatch(
+        r"sum\s+of\s+(?:the\s+)?first\s+([0-9]+)\s+"
+        r"(odd|even)\s+numbers?", _core)
+    if _imp:
+        _n16 = int(_imp.group(1))
+        return {"expression": f"sum of first {_n16} "
+                              f"{_imp.group(2)} numbers",
+                "result": float(_n16 * _n16
+                                if _imp.group(2) == "odd"
+                                else _n16 * (_n16 + 1))}
+    _imp = re.fullmatch(
+        r"(next|previous)\s+(odd|even)(?:\s+number)?\s+"
+        r"(?:after|before)\s+([0-9]+)", _core)
+    if _imp:
+        _base16 = int(_imp.group(3))
+        _want16 = 1 if _imp.group(2) == "odd" else 0
+        _step16 = 1 if _imp.group(1) == "next" else -1
+        _cand16 = _base16 + _step16
+        while _cand16 % 2 != _want16:
+            _cand16 += _step16
+        return {"expression": _core,
+                "result": float(_cand16)}
+    _imp = re.fullmatch(
+        r"(?:previous\s+prime(?:\s+number)?\s+before|"
+        r"largest\s+prime\s+below)\s+([0-9]+)", _core)
+    if _imp and int(_imp.group(1)) > 2:
+        _cand16 = int(_imp.group(1)) - 1
+        while _cand16 >= 2 and not all(
+                _cand16 % _d16
+                for _d16 in range(2, int(_cand16 ** 0.5) + 1)):
+            _cand16 -= 1
+        if _cand16 >= 2:
+            return {"expression": _core,
+                    "result": float(_cand16),
+                    "answer_text": f"{_imp.group(1)} se pehle "
+                                   f"prime {_cand16} hai."}
+    _imp = re.fullmatch(
+        r"(?:tip(?:\s+amount)?\s+on\s+|how\s+much\s+tip\s+"
+        r"on\s+)" + _num + r"\s+at\s+" + _num +
+        r"\s*(?:percent|%)", _core) or re.fullmatch(
+        r"tip\s+of\s+" + _num + r"\s*(?:percent|%)\s+on\s+"
+        + _num, _core)
+    if _imp:
+        _tip16 = _core.startswith("tip of")
+        _base16 = _n(_imp.group(2) if _tip16
+                     else _imp.group(1))
+        _pct16 = _n(_imp.group(1) if _tip16
+                    else _imp.group(2))
+        return {"expression": f"tip {_pct16:g}% of "
+                              f"{_base16:g}",
+                "result": round(_base16 * _pct16 / 100.0, 4)}
+    _imp = re.fullmatch(
+        r"(?:total|price)\s+(?:with|including)\s+"
+        r"(gst|tax)\s+" + _num + r"\s+at\s+" + _num +
+        r"\s*(?:percent|%)", _core)
+    if _imp:
+        return {"expression": f"{_n(_imp.group(2)):g} "
+                              f"including {_imp.group(1)} "
+                              f"{_n(_imp.group(3)):g}%",
+                "result": round(_n(_imp.group(2))
+                                * (1 + _n(_imp.group(3))
+                                   / 100.0), 4)}
+    _imp = re.fullmatch(
+        r"(?:absolute\s+value|abs)\s+of\s+(-?[0-9]+"
+        r"(?:\.[0-9]+)?)", _core)
+    if _imp:
+        return {"expression": f"|{_imp.group(1)}|",
+                "result": abs(float(_imp.group(1)))}
+    # Split-bill word orders, kmph abbreviation, time-to-
+    # cover and first-N series: whole-phrase numeric
+    # shapes ("split the bill 1000 among 4" queued as
+    # work, "60 kmph in m/s" likewise, "average of first
+    # 10 natural numbers" likewise).  Numbers in every
+    # slot, so no-number neighbours stay operator work.
+    _imp = re.fullmatch(
+        r"split\s+(?:the\s+)?bill\s+(?:of\s+)?" + _num +
+        r"\s+(?:among|between)\s+" + _num +
+        r"(?:\s+(?:people|persons|kids|friends))?", _core) \
+        or re.fullmatch(
+        r"bill\s+" + _num + r"\s+split\s+(?:among|between)\s+"
+        + _num + r"(?:\s+(?:people|persons|kids|friends))?",
+        _core) or re.fullmatch(
+        r"split\s+" + _num + r"\s+bill\s+(?:among|between)\s+"
+        + _num + r"(?:\s+(?:people|persons|kids|friends))?",
+        _core) or re.fullmatch(
+        r"(?:per\s+person\s+share|each\s+share\s+if)\s+"
+        + _num + r"\s+(?:split\s+)?(?:among|between)\s+"
+        + _num + r"(?:\s+(?:people|persons|kids|friends))?",
+        _core)
+    if _imp and _n(_imp.group(2)):
+        return {"expression": f"{_n(_imp.group(1)):g} / "
+                              f"{_n(_imp.group(2)):g} each",
+                "result": _n(_imp.group(1))
+                / _n(_imp.group(2))}
+    _imp = re.fullmatch(
+        _num + r"\s*(kmph|km/h|m/s|meters per second|"
+        r"metres per second)\s+(?:in|to|kitna|kitne)?\s*"
+        r"(kmph|km/h|m/s|meters per second|"
+        r"metres per second)", _core)
+    if _imp and ("km" in _imp.group(2)) != (
+            "km" in _imp.group(3)):
+        _v17 = _n(_imp.group(1))
+        _to_ms = "km" in _imp.group(2)
+        return {"expression": f"{_v17:g} "
+                              f"{'km/h' if _to_ms else 'm/s'}"
+                              f" in "
+                              f"{'m/s' if _to_ms else 'km/h'}",
+                "result": round(
+                    _v17 * 5.0 / 18.0 if _to_ms
+                    else _v17 * 18.0 / 5.0, 4)}
+    _imp = re.fullmatch(
+        r"time\s+(?:taken\s+)?to\s+(?:cover|travel)\s+"
+        + _num + r"\s*km\s+at\s+" + _num +
+        r"\s*(?:kmph|km/h|km per hour)", _core) \
+        or re.fullmatch(
+        r"time\s+if\s+distance\s+" + _num +
+        r"(?:\s*km)?\s+speed\s+" + _num +
+        r"(?:\s*(?:kmph|km/h))?", _core)
+    if _imp and _n(_imp.group(2)):
+        return {"expression": f"{_n(_imp.group(1)):g} km / "
+                              f"{_n(_imp.group(2)):g} km/h "
+                              "in hours",
+                "result": round(_n(_imp.group(1))
+                                / _n(_imp.group(2)), 4)}
+    _imp = re.fullmatch(
+        r"average\s+of\s+(?:the\s+)?first\s+([0-9]+)\s+"
+        r"(?:natural\s+)?(?:numbers?|integers?)", _core)
+    if _imp:
+        _n17 = int(_imp.group(1))
+        return {"expression": f"average of first {_n17} "
+                              "numbers",
+                "result": (_n17 + 1) / 2.0}
+    _imp = re.fullmatch(
+        r"sum\s+of\s+(squares?|cubes?)\s+of\s+(?:the\s+)?"
+        r"first\s+([0-9]+)\s+(?:natural\s+)?"
+        r"(?:numbers?|integers?)", _core)
+    if _imp:
+        _n17 = int(_imp.group(2))
+        _res17 = (_n17 * (_n17 + 1) * (2 * _n17 + 1) // 6
+                  if _imp.group(1).startswith("square")
+                  else (_n17 * (_n17 + 1) // 2) ** 2)
+        return {"expression": f"sum of {_imp.group(1)} of "
+                              f"first {_n17} numbers",
+                "result": float(_res17)}
+    # Marathi discount: "800 var 25 takke sut" is a price
+    # after discount (or the discount amount when asked
+    # "sut kiti milel"), never a bare percent.
+    _sut = re.search(
+        _num + r"\b[^.]*?" + _num +
+        r"\s*(?:takke|percent|%)\s+sut\b", _core)
+    if _sut:
+        _price = float(_sut.group(1).replace(",", ""))
+        _pct = float(_sut.group(2).replace(",", ""))
+        if re.search(r"\bsut\s+(?:kiti|kitna|kitni)\b", low) \
+                and not re.search(
+                    r"\b(?:dyave|kimmat|final|dena|bharave)\b",
+                    low):
+            return {"expression": f"{_price:g} var "
+                                  f"{_pct:g} takke sut",
+                    "result": _price * _pct / 100.0}
+        return {"expression": f"{_price:g} after "
+                              f"{_pct:g} takke sut",
+                "result": _price * (1 - _pct / 100.0)}
+    if _core and not re.search(
+            r"\b(?:off|discount|sut|tax|gst|ratio|average|"
+            r"speed|distance|hours?|minutes?|seconds?|km|"
+            r"miles?|kg|grams?|feet|foot|inch|litres?|liters?|"
+            r"rupees?|rupaye|rupayanvar|salary|interest|"
+            r"profit|loss|marks|increase|decrease|kitne zero|"
+            r"me kitne|madhe kiti|matlab|convert)\b", _core) \
+            and re.search(
+                r"(?:\+|-|\*|/|\^|%|\b(?:plus|minus|times|"
+                r"divided|guna|gunile|jod|adhik|ghata|vaja|"
+                r"bhaag|bhagile|percent|takke|pratishat|squared|"
+                r"cubed|varg|ghan|vargmul|ghanmul|root|sqrt|"
+                r"half|aadha|nimma|dugna|double|triple|tiguna|quadruple|chauguna|mod|modulo|remainder|dozen|score|pair|jodi|quarter|quarters|third|thirds|million|billion|arab|lakh|crore|thousand|hundred|saadhe|paune|sava|dedh|dhaai)\b|गुणिले|गुणा|अधिक|वजा|भागिले|टक्के|वर्ग)", _core):
+        try:
+            from friday.human.arithmetic import verbal_arithmetic
+            _converted = verbal_arithmetic(_core)
+        except Exception:
+            _converted = None
+        if _converted is not None:
+            return {"expression": _converted[0],
+                    "result": float(_converted[1])}
     # Indian units before anything else: "1 crore me kitne
     # lakh" = 100; "ek lakh me kitne zero" = 5 (round18).
     if re.search(r"\bcrore\b", low) and re.search(r"\blakh\b", low):
@@ -17850,10 +22898,13 @@ def _arithmetic(clean: str):
     }
     # "how many days in 3 weeks", "kitne seconds 2 hours me".
     m = re.search(r"\b(?:how many|kitne|kitna)\s+([a-z]+)\s+"
-                  r"(?:in|me|mein)\s+" + _num + r"\s*([a-z]+)", low)
+                  r"(?:in|me|mein)\s+"
+                  r"([0-9][0-9,]*(?:\.[0-9]+)?|an|a|ek|one)"
+                  r"\s*([a-z]+)", low)
     if m and m.group(1) in _units and m.group(3) in _units and \
             _units[m.group(1)][0] == _units[m.group(3)][0]:
-        val = float(m.group(2).replace(",", ""))
+        val = 1.0 if m.group(2) in ("a", "an", "ek", "one") \
+            else float(m.group(2).replace(",", ""))
         return {"expression": f"{val:g} {m.group(3)} in "
                               f"{m.group(1)}",
                 "result": val * _units[m.group(3)][1]
@@ -18176,10 +23227,24 @@ def _is_advice_question(low: str) -> bool:
     if re.search(r"\b(?:karo|kar\s+do|lagao|badlo|bhejo|dalo)\b",
                  low):
         return False
+    # Sleepiness plus "so jau kya" is a feeling statement
+    # seeking rest acknowledgement, not a judgement
+    # question for the model lane (suite95).
+    if re.fullmatch(
+            r"(?:mujhe\s+)?(?:bahut\s+)?neend\s+aa\s+rahi\s+"
+            r"hai\s+so\s+(?:jau|jaun)\s+kya", low.rstrip("?")):
+        return False
     if re.match(r"^should (?:i|we)\b", low):
         return not re.search(r"\bprofiles?\b", low)
     if re.search(r"\b(?:lun kya|lu kya|karun kya|karu kya|"
                  r"ghyava ka|karava ka)\b|घ्यावं का|करावं का", low):
+        return True
+    # First-person subjunctive + kya is the same judgement
+    # question in other verbs: "share kharidu kya", "bech du
+    # kya", "le lu kya" queued as operator tasks (crazy79).
+    if re.search(r"\b(?:kharidu|kharidun|bech du|bech dun|"
+                 r"le lu|le lun|jau|jaun|gheu ka|vikun taku ka)"
+                 r"\s+(?:kya|ka)\b", low):
         return True
     if re.search(r"\b(?:karna|karni|karne|lena|leni|lene)"
                  r"\s+chahiye\b", low):
@@ -18189,6 +23254,492 @@ def _is_advice_question(low: str) -> bool:
             or re.search(r"\bchahiye\s+ya\b", low)
             or low.rstrip().endswith("?"))
     return False
+
+
+def _given_number_arithmetic(clean: str, low: str):
+    """Arithmetic whose operands are all supplied (crazy79).
+
+    Lane-order adjudication: a price/rupee/temperature mention
+    does not make a question live, and kaam/ghante does not
+    make it a task count, when the utterance itself supplies
+    every operand and asks for a computed quantity ("750 gram
+    45 rupaye ka hai dedh kilo kitne ka", "roz 3 ghante kaam
+    mahine me kul kitne ghante").  The deterministic matcher
+    must own the shape and a quantity interrogative must be
+    present, so a live-figure ask with incidental numbers
+    ("sensex 80000 par hai kya") never flips to arithmetic.
+    """
+    if not re.search(
+            r"\b(?:kitna|kitne|kitni|kiti|how much|how many|"
+            r"kul|total|percent|discount|off|kab|samay|"
+            r"pahunchegi|pahuchegi|pahuchi|aayegi|what|how|"
+            r"final|price)\b|%", low):
+        return None
+    # Given-rate currency conversion (crazy100): amount AND
+    # rate both supplied ("100 dollar kitne rupees agar rate
+    # 83 hai") is arithmetic, never a live-rate lookup; a
+    # missing rate stays live (crazy44).
+    _rate = re.search(
+        r"\brate\s*(?:hai|is|=|:)?\s*([\d,]+(?:\.\d+)?)\b", low)
+    if _rate:
+        _rate_val = float(_rate.group(1).replace(",", ""))
+        _foreign = re.search(
+            r"\b([\d,]+(?:\.\d+)?)\s*(?:dollars?|usd|euros?|"
+            r"eur|pounds?|gbp|dirhams?|aed|yen)\b", low)
+        _rupees = re.search(
+            r"\b([\d,]+(?:\.\d+)?)\s*(?:rupees?|rupaye|inr)\b",
+            low)
+        if _rate_val > 0 and _foreign and re.search(
+                r"\b(?:rupees?|rupaye|inr)\b", low):
+            _amount = float(_foreign.group(1).replace(",", ""))
+            return {"expression": f"({_amount:g}*{_rate_val:g})",
+                    "result": _amount * _rate_val}
+        if _rate_val > 0 and _rupees and re.search(
+                r"\b(?:dollars?|usd|euros?|eur|pounds?|gbp)\b",
+                low):
+            _amount = float(_rupees.group(1).replace(",", ""))
+            return {"expression": f"({_amount:g}/{_rate_val:g})",
+                    "result": _amount / _rate_val}
+    return _arithmetic(clean)
+
+
+def _speech_act(low: str):
+    """Non-imperative speech acts that carry action words.
+
+    A past-tense report ("maine chrome khola tha", "great,
+    chrome band kar diya"), a present state report ("song
+    baj raha hai"), first-person future intent ("kal chrome
+    kholunga", "main kar dunga"), a question about live
+    state ("chrome khula hai kya") and bare urgency ("urgent
+    hai", "abhi ke abhi karo") are not commands: they must
+    never re-execute, toggle, schedule, confirm-gate or
+    queue.  Returns (kind, ack_text) or (kind, None) for
+    count questions the engine answers from its own state,
+    else None.  Any real imperative, conditional, memory
+    store or obligation frame keeps its existing lane, so
+    compounds and indirect requests are untouched.
+    """
+    # Rhetorical praise prefix is address, not content:
+    # "wah kya baat hai, chrome band kar diya" is a report.
+    body = re.sub(
+        r"^(?:wah|arre wah|great|badhiya|badiya|badia|"
+        r"shabash|kamaal|zabardast|bahut badhiya|"
+        r"kya baat hai)[, ]+", "", low)
+    body = body.replace("kya baat hai", " ").strip(" ,")
+    if re.search(r"\b(?:agar|if|jab|when|warna|else)\b", body):
+        return None
+    if re.search(r"\b(?:yaad rakho|yaad rakhna|remember|"
+                 r"note karo|note kar lo)\b", body):
+        return None
+    _noun = (r"(?:chrome|song|gaana|gana|music|file|app|"
+             r"video|reminder|alarm|timer|spotify|youtube|"
+             r"tab|window|laptop|task|browser)")
+    _question = bool(re.search(
+        r"\bkya\b|\?|\bkyun\b|\bkaise\b", body)
+        or re.match(r"^(?:is|are|was|were)\b", body))
+    # Count / existence questions about my own jobs/tasks
+    # are answered from real state, never the model lane.
+    if (re.search(r"\b(?:kitne|kitni|kiti|how many)\b[^.]*"
+                 r"\b(?:reminders?|alarms?|timers?|jobs?)\b", body) or \
+            re.search(r"\b(?:reminders?|alarms?|timers?|jobs?)\b"
+                      r"[^.]*\b(?:kitne|kitni|kiti)\b", body) or \
+            re.search(r"\breminders?\b[^.]*\bset hai kya\b",
+                      body)) and not re.search(
+            r"\bkitne\s+baje\b", body):
+        # "alarm kitne baje ka hai" asks the TIME, not a
+        # count (crazy110 next-fire lane owns it).
+        return ("count_jobs", None)
+    if (re.search(r"\b(?:kitne|kitni|how many)\b[^.]*"
+                  r"\b(?:tasks?|kaam)\b", body) or
+            re.search(r"\b(?:tasks?|kaam)\b[^.]*"
+                      r"\b(?:kitne|kitni)\b", body)) and not \
+            re.search(r"[0-9]+\s*(?:din|days?|workers?|"
+                      r"aadmi)\b", body):
+        # "kitne din mein kaam hoga" with stated durations/
+        # workers is a word problem, not my task count.
+        return ("count_tasks", None)
+    # Live-state questions: honest answer lane.  Toggle
+    # ability nouns keep toggle_status ("browser band hai
+    # kya"); on/off predicates are toggle-shaped too.
+    if _question and re.search(
+            _noun + r"\b[^.]*\b(?:khula|khuli|band|"
+            r"baj raha|baj rahi|chal raha|chal rahi|"
+            r"set|playing|running|open|closed)\b", body) \
+            and not re.search(r"\bbrowser\b", body):
+        return ("state_question",
+                "Main chat se live screen ya app ki state "
+                "confirm nahi kar sakta, isliye guess nahi "
+                "karunga. Bolo to check karke bata dun; mere "
+                "tasks/reminders ke liye 'status' bolo.")
+    if _question and re.match(
+            r"^(?:is|are|was|were)\b[^.]*\b(?:playing|"
+            r"running|open|closed|set)\b", body):
+        return ("state_question",
+                "Main chat se live screen ya app ki state "
+                "confirm nahi kar sakta, isliye guess nahi "
+                "karunga. Bolo to check karke bata dun; mere "
+                "tasks/reminders ke liye 'status' bolo.")
+    if _question:
+        return None
+    # Bare urgency names no action: it neither queues work
+    # nor confirms/approves anything by itself.  Fullmatch
+    # only, so it precedes the imperative exclusion.
+    if re.fullmatch(
+            r"(?=.*\b(?:jaldi|urgent|abhi|turant|fauran|"
+            r"quickly|asap)\b)"
+            r"(?:jaldi|urgent|abhi ke abhi|abhi|turant|"
+            r"fauran|quickly|asap|hai|karo|kar do|haan|"
+            r"please|jarvis|yaar| )+", body):
+        return ("urgency_bare",
+                "Urgent samjha, lekin kaam batao kya karna "
+                "hai. Sirf urgency se main kuch queue, "
+                "confirm ya approve nahi karunga.")
+    # A real imperative anywhere makes it a command (or a
+    # compound clause the engine splits), not a report.
+    # English bare verbs stay out: "file delete ho gayi"
+    # and "i will open chrome" are reports/intent, and a
+    # plain "open chrome" matches no report pattern.
+    if re.search(
+            r"\b(?:karo|kar do|kholo|khol do|khol de|bajao|"
+            r"chalao|bhejo|bhej do|lagao|hatao|dikhao|"
+            r"batao|sunao|remind|dilao|rakho|likho|padho|"
+            r"chahiye|kholna|karna|bajana|bhejna|lagana|"
+            r"chalana)\b", body):
+        return None
+    # First-person future intent is the speaker's plan,
+    # not a job for me ("kal chrome kholunga").
+    if re.search(r"\b\w+(?:unga|ungi)\b", body) or \
+            re.search(r"\b(?:main|hum)\b[^.]*\b\w+enge\b",
+                      body) or \
+            re.match(r"^(?:i will|i'll|i shall)\b", body):
+        return ("future_intent",
+                "Theek hai, tum kar lena. Maine iske liye "
+                "koi task ya schedule nahi banaya. Reminder "
+                "chahiye to bolo, laga dunga.")
+    # Present state report ("song baj raha hai", "chrome
+    # khula hai", "the song is playing").
+    if re.search(r"\b(?:baj|chal|khul|ruk|khel) "
+                 r"(?:raha|rahi|rahe) (?:hai|hain|tha|thi)\b",
+                 body) or \
+            re.search(_noun + r"\b[^.]*\b(?:khula|khuli|"
+                      r"band|set) hai\b", body) \
+            and not re.search(r"\bbrowser\b", body) or \
+            re.search(r"\b(?:is|was|were) (?:playing|"
+                      r"running|open|closed|set|done|"
+                      r"finished)\b", body):
+        return ("state_report",
+                "Theek hai, note kar liya. Ye state report "
+                "samjha; maine kuch chalaya ya band nahi "
+                "kiya.")
+    # Past-tense report, Hinglish compound/perfective and
+    # English past: acknowledge, never re-execute.
+    _past = (
+        r"\b(?:kar|khol|band kar|bhej|delete kar|set kar|"
+        r"laga|chala|baja|rok|hata|likh|padh|dekh|sun|"
+        r"kha|khel|bol|mil|aa|ja) "
+        r"(?:diya|di|diye|liya|li|gaya|gayi|gaye)\b"
+        r"|\b(?:maine|tumne|usne|humne|unhone)\b[^.]*"
+        r"\b(?:khola|kholi|band kiya|kiya|kiyi|bheja|"
+        r"bheji|lagaya|lagayi|set kiya|delete kiya|"
+        r"bajaya|chalaya|likha|dekha|suna|roka|hataya)\b"
+        r"|\b(?:khola|kholi|bheja|bheji|lagaya|bajaya|"
+        r"chalaya|kiya|kiyi|band kiya) (?:tha|thi)\b"
+        r"|\b(?:khul|band|delete|set|shuru|khatam) "
+        r"(?:gaya|gayi|gaye|ho gaya|ho gayi)\b"
+        r"|\bkaam ho (?:gaya|gayi)\b"
+        r"|^(?:i|you|he|she|we|they) (?:opened|closed|"
+        r"played|sent|deleted|set|did|finished|started|"
+        r"stopped|bought|wrote|called|paid|booked)\b")
+    if re.search(_past, body):
+        return ("past_report",
+                "Note kar liya. Ye pehle ho chuka kaam "
+                "samjha; maine dobara action nahi liya. "
+                "Kuch aur karna hai to bolo.")
+    return None
+
+
+def _schedule_extras96(clean, low):
+    """Compound event extras (crazy96).  Returns
+    (clean_without_remind_before, remind_before_seconds,
+    send_consequential).
+
+    "schedule meeting 3pm and remind me 30 minutes before"
+    is an event PLUS an earlier reminder; the before-event
+    lane alone collapsed it to a 2:30 job named "meeting
+    and", losing the event.  A remind-led command ("remind
+    me 30 minutes before meeting...") keeps that lane.
+    Inviting/messaging/emailing attendees from a
+    schedule/event-led command is a send and must confirm;
+    "remind me to invite Rahul" is a self-reminder, and a
+    negated invite clause is already stripped upstream."""
+    remind_before = None
+    out = clean
+    if not re.match(r"(?:please\s+)?(?:remind|yaad)\b", low):
+        m = re.search(
+            r"(?:\band\b|\baur\b|,)?\s*remind\s+me\s+"
+            r"([0-9]+|[a-z\-]+)\s+"
+            r"(minutes?|mins?|hours?|ghante|ghanta)\s+"
+            r"(?:before|pehle)\b", low)
+        if m and _num(m.group(1)):
+            remind_before = int(_num(m.group(1)) * (
+                3600 if m.group(2).startswith(
+                    ("hour", "ghant")) else 60))
+            out = (clean[:m.start()] + " "
+                   + clean[m.end():]).strip(" ,;")
+    # Send verbs only: "check email" scheduled daily is a
+    # read, not a send; "email Rahul the invite" is.
+    send = bool(re.search(
+        r"\b(?:invite|inviting|message|whatsapp|send|"
+        r"bhejo|bhej\s+do)\b"
+        r"|(?<!check )(?<!read )(?<!open )"
+        r"\b(?:email|mail)\s+(?:to\s+)?[a-z]", out.lower())
+        and not re.search(
+            r"\b(?:check|read|open|dekho|padho)\s+"
+            r"(?:my\s+)?(?:email|mail|messages?|whatsapp)\b",
+            out.lower())) and not \
+        re.match(r"(?:please\s+)?(?:remind|yaad)\b", low) \
+        and not re.search(
+            r"\b(?:invite|message|email|send)\b[^.]*"
+            r"\b(?:mat|nahi|nahin|don't|dont)\b"
+            r"|\b(?:mat|nahi|nahin|don't|dont)\b[^.]*"
+            r"\b(?:invite|message|email|send|bhejna|bhejo)\b",
+            out.lower())
+    return out, remind_before, send
+
+
+_EVENT_NOUN96 = (r"(?:meetings?|appointments?|events?|"
+                 r"standups?|मीटिंग|अपॉइंटमेंट)")
+
+
+
+def _calendar96(clean, low, p, now, tz):
+    """Calendar/event lane (crazy96): there is no calendar
+    subsystem, so events are schedule jobs and calendar-app
+    reads are operator work.  Returns a Parsed or None.
+    Inert frames (maybe/reported/conditional/negated) never
+    create; invite compounds are consequential."""
+    # Literal gate (crazy126): every return below needs an
+    # event/calendar noun or verb from this set, so long
+    # pasted text without one skips ~30 alternation searches
+    # (several with [^.]* spans) over the whole paste.
+    if not any(lit in low for lit in (
+            "meeting", "appointment", "event", "standup",
+            "schedule", "remind", "rakho", "calendar",
+            "invite", "am i free", "holiday", "dalo",
+            "daal", "call", "मीटिंग", "अपॉइंटमेंट",
+            "ठेव", "रखो", "बनाओ")):
+        return None
+    # --- inert frames ---
+    if re.match(r"(?:maybe|perhaps|shayad|shaayad)\b", low) \
+            and re.search(
+                r"\b(?:schedule|remind|meeting|event|"
+                r"appointment|rakho)\b", low):
+        p.intent, p.confidence = "answer", 0.94
+        p.slots["answer_intent"] = "question"
+        p.slots["answer_text"] = (
+            "Maybe samjha, isliye schedule nahi kiya. "
+            "Pakka hai to time ke saath phir bolo, "
+            "tab bana dunga.")
+        p.consequential = False
+        return p
+    if (re.match(
+            r"(?:[a-z]+(?:\s+[a-z]+)?\s+"
+            r"(?:said|told|bola|boli|kaha|kahaa)\b"
+            r"|[a-z]+\s+ne\s+(?:kaha|bola)\b)", low)
+            or re.match(r"^['\"].*['\"]\s*(?:ye|aisa|yeh)\b",
+                        low)) and re.search(
+            r"\b(?:schedule|remind|meeting|event|rakho)\b",
+            low):
+        p.intent, p.confidence = "answer", 0.94
+        p.slots["answer_intent"] = "question"
+        p.slots["answer_text"] = (
+            "Ye kisi aur ki kahi/likhi baat lagti hai, "
+            "isliye maine kuch schedule nahi kiya. "
+            "Tumhe chahiye to khud bolo, bana dunga.")
+        p.consequential = False
+        return p
+    if re.match(r"(?:agar|if)\b", low) and re.search(
+            r"\b(?:meeting|event|schedule)\b", low) and \
+            re.search(r"\b(?:main kahu|i say|rakhi|rakha)\b",
+                      low):
+        p.intent, p.confidence = "answer", 0.94
+        p.slots["answer_intent"] = "question"
+        p.slots["answer_text"] = (
+            "Ye shart wali baat hai, abhi kuch schedule "
+            "nahi kiya. Jab pakka ho, time bata dena.")
+        p.consequential = False
+        return p
+    if re.search(r"\b" + _EVENT_NOUN96 + r"\b", low) and \
+            re.search(r"\bnahi\s+(?:rakhni|rakhna|chahiye)\b"
+                      r"|\bmat\s+(?:rakho|dalo|daalo)\b", low):
+        p.intent, p.confidence = "answer", 0.97
+        p.slots["answer_intent"] = "negated_noop"
+        p.slots["negated"] = clean
+        p.consequential = False
+        return p
+    # Bare invite is a send (crazy96): operator work, but
+    # confirm-gated, never silently invited.
+    if re.match(r"(?:please\s+)?invite\b", low):
+        p.intent, p.confidence = "operator_task", 0.92
+        p.slots["goal"] = clean
+        p.consequential = True
+        return p
+    # --- calendar reads: operator surface, never memory ---
+    if re.search(
+            r"\bwhat(?:'s| is) on my calendar\b"
+            r"|\bcalendar\s+(?:me|mein)\b[^.]*\b"
+            r"(?:kya|check)\b"
+            r"|\bkya\b[^.]*\bcalendar\s+(?:me|mein)\b"
+            r"|\b(?:aaj|kal|today|tomorrow)(?:\s+ke|\s+ki|"
+            r"'s)?\s+(?:events?|meetings?)\s+"
+            r"(?:dikhao|batao|show)\b"
+            r"|\bdo i have (?:any|a)\s+(?:meeting|event)\b"
+            r"|\bam i free\b", low):
+        p.intent, p.confidence = "operator_task", 0.92
+        p.slots["goal"] = clean
+        p.consequential = False
+        return p
+    # --- cancel / delete an event job (confirm in engine) ---
+    if re.search(r"\b" + _EVENT_NOUN96 + r"\b", low) and \
+            re.search(r"\b(?:cancel|delete|hatao)\b", low) \
+            and not re.search(
+                r"\b(?:all|saare|sab|saari)\b", low) \
+            and not re.search(r"\breminders?\b", low):
+        # A meeting/event lives on the real calendar, not
+        # in the job store (crazy45 pin): operator work,
+        # confirm-gated as a destructive mutation.
+        p.intent, p.confidence = "operator_task", 0.94
+        p.slots["goal"] = clean
+        p.consequential = True
+        return p
+    # --- skip one occurrence, series survives ---
+    if re.search(r"\bskip\b", low) and re.search(
+            r"\b" + _EVENT_NOUN96 + r"\b", low) and not \
+            re.search(r"\breminders?\b", low):
+        p.intent, p.confidence = "operator_task", 0.94
+        p.slots["goal"] = clean
+        p.consequential = True
+        return p
+    # --- reschedule / move an event job ---
+    if (re.match(r"(?:reschedule|change|move|shift)\b", low)
+            and re.search(r"\b" + _EVENT_NOUN96 + r"\b", low)
+            and not re.search(r"\breminders?\b", low)) or \
+            re.fullmatch(
+                r"(?:kal|aaj|parso|tomorrow|today)(?:\s+ki|"
+                r"\s+ka|'s)?\s+" + _EVENT_NOUN96 +
+                r"\s+.+?\s+(?:kar\s+do|karo|shift\s+karo)",
+                low) or re.fullmatch(
+                _EVENT_NOUN96 + r"\s+ko\s+.+?\s+shift\s+karo",
+                low):
+        p.intent, p.confidence = "operator_task", 0.94
+        p.slots["goal"] = clean
+        p.consequential = True
+        return p
+    # --- all-day: no clock invented, ask ---
+    if re.search(r"\b(?:all[- ]day|pura din|poora din)\b",
+                 low) and re.search(
+            r"\b(?:event|meeting|holiday|schedule|calendar|"
+            r"dalo|daal)\b", low):
+        p.intent, p.confidence = "schedule_create", 0.94
+        p.slots["goal"] = _goal_from_schedule(re.sub(
+            r"\b(?:all[- ]day|pura din|poora din|schedule|"
+            r"karo|calendar|me|mein|dalo|daal\s+do|event)\b",
+            " ", clean, flags=re.IGNORECASE)).strip() \
+            or "all day event"
+        p.slots["when"] = {"kind": "ambiguous", "question":
+                           "All-day event hai -- reminder "
+                           "kis time dun? What time?"}
+        p.slots["toggle"] = "proactive_scheduled"
+        p.needs.append("when")
+        p.ambiguous = p.slots["when"]["question"]
+        p.consequential = False
+        return p
+    # --- event create shapes ---
+    _create96 = bool(
+        re.match(r"(?:please\s+)?(?:add|create|put|new)\b"
+                 r"[^.]*\b(?:event|meeting|appointment|"
+                 r"calendar)\b", low)
+        or re.search(r"\bcalendar\s+(?:me|mein|par)\b[^.]*"
+                     r"\b(?:dalo|daal|add|rakho|lagao)\b",
+                     low)
+        or re.search(r"\b(?:dalo|daal\s+do|add\s+karo)\b"
+                     r"[^.]*\bcalendar\b", low)
+        or (re.search(r"\b" + _EVENT_NOUN96 + r"\b", low)
+            and re.search(
+                r"\b(?:rakho|rakh\s+do|set\s+karo|"
+                r"set\s+kar\s+do|fix\s+karo|thev|banao)\b"
+                r"|ठेव|रखो|बनाओ", low))
+        or re.search(r"\bcalendar\s+event\s+banao\b", low)
+        or re.match(r"(?:please\s+)?schedule\b[^.]*\b"
+                    + _EVENT_NOUN96 + r"\b", low)
+        or (re.search(r"\bcalls?\b", low)
+            and re.search(
+                r"\b(?:rakho|rakh\s+do|set\s+karo|"
+                r"fix\s+karo)\b", low)
+            and re.search(
+                r"\b(?:kal|parso|tomorrow|baje|am|pm|"
+                r"shaam|subah|dopahar)\b", low)))
+    if _create96 and "?" not in low and not re.search(
+            r"\b(?:mat|nahi|nahin|don't|dont)\b", low) \
+            and not re.search(
+                r"\b(?:prepare|prep|notes?|points|agenda|"
+                r"summary|taiyaari|tayari)\b", low):
+        _clean96, _before96, _send96 = _schedule_extras96(
+            clean, low)
+        when = parse_when(_clean96, now=now, tz=tz)
+        goal = _goal_from_schedule(_clean96)
+        goal = re.sub(
+            r"\b(?:add|create|put|new|calendar|me|mein|par|"
+            r"dalo|daal\s+do|daal|add\s+karo|rakho|"
+            r"rakh\s+do|set\s+karo|set\s+kar\s+do|"
+            r"fix\s+karo|thev|banao|to|on|my)\b|ठेव|रखो|बनाओ",
+            " ", goal, flags=re.IGNORECASE)
+        goal = " ".join(goal.split()).strip(" ,:;")
+        if not goal:
+            goal = "event"
+        p.intent, p.confidence = "schedule_create", 0.94
+        p.slots["goal"] = goal
+        p.slots["when"] = when
+        p.slots["toggle"] = "proactive_scheduled"
+        if _before96:
+            p.slots["remind_before_seconds"] = _before96
+        if when["kind"] == "ambiguous":
+            p.needs.append("when")
+            p.ambiguous = when["question"]
+        elif when["kind"] == "none":
+            p.needs.append("when")
+            p.ambiguous = ("Kab? When should I do this -- "
+                           "time batao?")
+        p.consequential = bool(p.consequential or _send96)
+        if _send96:
+            p.slots["send_consequential"] = True
+        return p
+    return None
+
+
+def _sched_selector110(low: str) -> str:
+    """Named selector for snooze/postpone/reschedule edits
+    (crazy110): "gym reminder ko 10 minute snooze karo"
+    snoozed the EARLIEST job (an alarm) because both snooze
+    lanes hardcoded selector="".  The name before the
+    schedule noun (or after the verb) scopes the edit; a
+    bare noun scopes to that noun's goal."""
+    m = re.search(
+        r"\b(?:snooze|postpone|delay|reschedule|push)\s+"
+        r"(?:the\s+|my\s+|mera\s+|meri\s+)?"
+        r"([a-z][a-z\-]*)\s+(?:reminders?|alarms?|timers?)\b",
+        low) or re.search(
+        r"\b([a-z][a-z\-]*)\s+(?:reminders?|alarms?|timers?)"
+        r"\b[^.]*\b(?:snooze|postpone|delay|reschedule)\b",
+        low)
+    if m and m.group(1) not in (
+            "the", "my", "mera", "meri", "a", "ek", "ko",
+            "minute", "minutes", "hour", "hours"):
+        return m.group(1)
+    if re.search(r"\balarm\b", low) and not re.search(
+            r"\breminder\b", low):
+        return "alarm"
+    return ""
 
 
 def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
@@ -18204,10 +23755,182 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.intent, p.ambiguous = "answer", "Kuch bolo? Say a command."
         p.needs = ["text"]
         return p
+    # Greeting / thanks / appreciation / vocative prefix is
+    # address, not part of the command (crazy52): "hi chrome
+    # kholo", "dhanyavaad, ata notepad ughad", "mast music
+    # lav" and "good night chrome band kar" kept the prefix
+    # in the goal, clarified, or flipped the browser toggle.
+    # Strip it only when the remainder carries a command verb,
+    # so "hi how are you" / "thanks for the help" / "great
+    # job" keep their conversation lanes.
+    # Crazy56: the same address/filler words polluted goals
+    # from every other edge and lane -- suffix vocatives
+    # ("open chrome bhai", "dawai yaar" in a schedule goal,
+    # "mera rang neela hai yaar" in memory text), the wider
+    # vocative set (dost/friday/bro/bhaiya), filler prefixes
+    # (matlab/basically/actually/toh), medial filler before
+    # the imperative ("chrome toh kholo") and stuttered
+    # command words ("open open chrome").  One rule for all:
+    # address/filler at an edge (or in a command frame) is
+    # stripped when the rest is a recognisable lane frame;
+    # the same word as content stays -- recipient/possessive
+    # ("bhai ko message karo", "bhai ki umar"), object
+    # ("search bhai", "call bhai", "play friday song"),
+    # weekday ("friday ko remind karo", "remind me dawai
+    # friday"), name ("call me bhai", "mera naam bhai hai")
+    # and meaning questions ("matlab kya hai").
+    _voc = r"(?:bhai|yaar|dost|jarvis|friday|bro|bhaiya)"
+    _filler = r"(?:matlab|basically|actually|toh)"
+    _addr_prefix = (
+        r"(good\s+(?:morning|afternoon|evening|night)|"
+        r"hi\s+there|hello|hi|hey|namaskar|namaste|"
+        r"thank\s+you|thanks|shukriya|dhanyavaad|dhanyavad|"
+        r"great|perfect|mast|badhiya|badiya|chan|wah|"
+        r"arre\s+yaar|arre|sorry|oye|sun\s+na|suno|sunao|sun|"
+        r"acha|achha|theek\s+hai|thik\s+hai|okay|ok|"
+        r"hmm+|uh+|umm+|um|er|wait|hold\s+on|na\s+na|"
+        r"ek\s+(?:minute|second)(?:\s+(?:me|mein))?|"
+        + _voc + r"|" + _filler + r")"
+        r"(?:\s+(" + _voc + r"))?[, ]+\s*"
+        r"(?:(?:ab|ata|aata|now|ani|aur|and|phir|mag)[, ]+\s*)?")
+    _cmd_verb = (
+        r"\b(?:open|close|play|pause|resume|stop|search|send|"
+        r"delete|write|show|set|turn|increase|decrease|lower|"
+        r"raise|kholo|khol|ughad|chalao|bajao|lagao|lav|"
+        r"band|chalu|karo|kar|vadhav|badhao|kami|kam|ghe|"
+        r"vajav|thambav|bhejo|likho|dikhao|sunao|hatao|"
+        r"rakho|kara|reminder|timer|alarm|screenshot|remind|"
+        r"remember|yaad\s+(?:rakho|dilana|dilao|dila)|"
+        r"volume|brightness)\b")
+    _frame = (
+        _cmd_verb + r"|\b(?:kya|kaun|kab|kaise|kyun|kitna|"
+        r"kitni|kitne|what|who|when|where|why|how|which|"
+        r"mat|nahi|nahin|don't|do not)\b"
+        r"|\b(?:mera|meri|my)\b[^.]*\b(?:naam|name)\b"
+        r"|\b(?:theek hai|thik hai|haan|ok|okay|yes)\b")
+    _sched_frame = (
+        r"\b(?:remind|reminder|schedule|alarm|timer|kal|"
+        r"tomorrow|parso|baje|yaad\s+dil\w*)\b")
+    # Stuttered command words collapse ("open open chrome",
+    # "chrome chrome kholo", "please please kholo"); a
+    # repeated content word is content ("play la la song",
+    # "search na na", "mera naam Ram Ram hai").
+    _stutter = {
+        "open", "close", "play", "pause", "resume", "stop",
+        "search", "remind", "google", "kholo", "chalao",
+        "bajao", "lagao", "sunao", "dikhao", "roko",
+        "badhao", "ghatao", "karo", "please",
+        "zara", "bhai", "yaar", "dost", "jarvis", "friday",
+        "bro", "bhaiya", "matlab", "basically", "actually",
+        "toh", "ughad", "band", "vajav", "lav", "ghe",
+        "thambav", "chrome", "notepad", "spotify", "youtube",
+        "gaana", "volume", "browser", "tab"}
+    _toks = clean.split(" ")
+    _dedup = []
+    _stutter_canon = {"ughad": "kholo", "vajav": "bajao",
+                      "lav": "lagao", "thambav": "roko"}
+    for _t in _toks:
+        _k = _t.lower().strip(",;")
+        _kc = _stutter_canon.get(_k, _k)
+        _prev = _dedup[-1].lower().strip(",;") if _dedup \
+            else ""
+        if _dedup and _k in _stutter and \
+                _stutter_canon.get(_prev, _prev) == _kc:
+            continue
+        _dedup.append(_t)
+    if len(_dedup) != len(_toks):
+        clean = " ".join(_dedup)
+        low = clean.lower()
+    for _ in range(4):
+        _m = re.match(_addr_prefix, low)
+        if not _m:
+            break
+        _rest = clean[_m.end():].strip(" ,;")
+        if not _rest or not re.search(_frame, _rest.lower()):
+            break
+        _head = (_m.group(2) or _m.group(1)).lower()
+        _next = _rest.lower().split(" ")[0].strip(",;")
+        # Relation vocatives double as content nouns: a
+        # possessive/recipient/number/copula next word means
+        # the word is the subject, not address ("bhai ki
+        # umar", "bhai ko message karo", "bhai 30 saal ka").
+        _relation = _head in ("bhai", "dost", "bhaiya", "bro",
+                              "friday")
+        _guarded = (
+            _next in ("ko", "ka", "ki", "ke")
+            or (_relation and (_next in (
+                "ko", "ka", "ki", "ke", "se", "ne", "mujhse",
+                "tumse", "usse", "isse", "hai", "hain", "tha",
+                "thi") or _next[:1].isdigit()))
+            or (_head == "friday" and re.search(
+                _sched_frame, _rest.lower()))
+            or (_head == "matlab" and _next in (
+                "kya", "meaning")))
+        if _guarded:
+            # A greeting before the guarded word is still
+            # address ("hi bhai ka number batao").
+            if _m.group(2) and _m.group(1).lower() not in (
+                    "bhai", "yaar", "dost", "jarvis", "friday",
+                    "bro", "bhaiya", "matlab", "basically",
+                    "actually", "toh"):
+                clean = clean[len(_m.group(1)):].strip(" ,;")
+                low = clean.lower()
+                continue
+            break
+        clean, low = _rest, _rest.lower()
+    # Medial address/filler inside a command frame.
+    _medial = (
+        # "open, jarvis, chrome" comma-wrapped address.
+        (r",\s*" + _voc + r"\s*,\s*", " "),
+        # "remind me bhai kal ..." / "9 baje bhai remind".
+        (r"\b(remind me)\s+(?:" + _voc + r"|" + _filler +
+         r")\b(?!\s+(?:ko|ka|ki|ke)\b)", r"\1"),
+        (r"\b" + _voc + r"\s+(?=remind\b|yaad\s+dil)", ""),
+        # "please bhai open chrome" / "zara yaar kholo".
+        (r"\b(please|zara)\s+" + _voc +
+         r"\s+(?=" + _cmd_verb[2:] + r")", r"\1 "),
+        # "chrome toh kholo" filler before the imperative.
+        (r"\b(?:toh|na)\s+(?=(?:kholo|chalao|bajao|lagao|"
+         r"sunao|dikhao|roko|badhao|ghatao|karo)\b)", ""))
+    for _pat, _rep in _medial:
+        _new = re.sub(_pat, _rep, clean, flags=re.IGNORECASE)
+        _new = re.sub(r"\s+", " ", _new).strip(" ,;")
+        if _new and _new != clean:
+            clean, low = _new, _new.lower()
+    # Trailing vocative / softener is address, not goal
+    # content, when the rest is a lane frame and at least
+    # two words remain ("open chrome bhai", "chrome kholo
+    # na", "theek hai yaar"); a two-word verb+object keeps
+    # its object ("search bhai", "call bhai").
+    for _ in range(3):
+        _m = re.search(
+            r"[, ]+\s*(" + _voc + r"|na|toh|oye)$", low)
+        if not _m:
+            break
+        _rest = clean[:_m.start()].strip(" ,;")
+        if len(_rest.split(" ")) < 2 or \
+                not re.search(_frame, _rest.lower()):
+            break
+        if _m.group(1) == "friday" and re.search(
+                _sched_frame, _rest.lower()):
+            break
+        _prev = _rest.lower().split(" ")[-1]
+        if _m.group(1) == "friday" and _prev in (
+                "on", "is", "at", "ko", "par", "mein", "me"):
+            # Weekday as a fact value, not address:
+            # "remember my exam is on Friday" stored
+            # "my exam is on" (suite95).
+            break
+        if _prev in ("ko", "ka", "ki", "ke", "mera", "meri") \
+                or (_m.group(1) in ("na", "toh")
+                    and _prev in ("na", "toh")):
+            break
+        clean, low = _rest, _rest.lower()
     # Consequential scan ignores quoted/colon content (translate:
     # "I will submit...") and answer-lane verbs (draft/plan/compare).
     _scan = _scan_text(low)
-    p.consequential = bool(_CONSEQUENTIAL.search(_scan))
+    p.consequential = bool(_consequential_search(_scan)) \
+        or _messaging_commit(_scan) or _terminal_commit(_scan)
     # Amount binds to a payment verb, never a budget/price figure:
     # "plan under Rs 30000" is a budget, not a payment (tough C2).
     for _am in _AMOUNT.finditer(clean):
@@ -18222,6 +23945,13 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                 (_am.group(1) or _am.group(2)).replace(",", ""))
             p.consequential = True
             break
+
+    # Calendar/event lane (crazy96) before lanes that stole
+    # these shapes (date answer for all-day, memory_ask for
+    # calendar reads, operator for Hinglish event verbs).
+    _cal96 = _calendar96(clean, low, p, now, tz)
+    if _cal96 is not None:
+        return _cal96
 
     # --- meaning questions never act on the quoted phrase ---
     if re.search(
@@ -18240,34 +23970,329 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.slots.pop("amount", None)
         return p
 
+    # --- live-information questions (crazy67) ---
+    # Weather/score/price/news/traffic/transit questions are
+    # answered only from a checked lookup or honestly as
+    # needs-live-check, never from model memory and never
+    # queued as blind desktop tasks.  This sits before the
+    # memory/key-status lanes that used to steal them ("aaj
+    # ka mausam" -> memory_remember, "local train status" ->
+    # key_status); the classifier's exclusions keep
+    # definitions, advice, explicit open/search/send/book
+    # commands, schedules and stored personal facts out.
+    if not p.consequential and not re.match(
+            r"(translate|draft|write|likho|type|quote)\b", low):
+        from friday.conversation.live_info import (
+            classify_live_followup, classify_live_info)
+        _live = classify_live_info(clean)
+        _curr_shape = re.search(
+            r"\b(dollars?|usd|euros?|eur|pounds?|gbp|yen|"
+            r"rupees?|rupaye|inr|dirhams?|aed)\b[^.?!]{0,30}"
+            r"\b(rate|convert|badlo|kitne|kitna|in|to|mein)\b",
+            low) and re.search(
+            r"\b(dollars?|usd|euros?|eur|pounds?|gbp|yen|"
+            r"rupees?|rupaye|inr|dirhams?|aed)\b", low)
+        if _live is None and _curr_shape and re.search(
+                r"\b(rate|convert|badlo)\b|\d", low) and \
+                not re.search(
+                    r"\b(bhejo|bhej|send|transfer|pay|kharido|"
+                    r"buy|order|book)\b|\bkitne zero\b", low):
+            _live = {"category": "price",
+                     "date_offset_days": 0, "place": None}
+        if _live is not None:
+            # Lane order (crazy79): supplied operands beat the
+            # live lane.  A separate live clause in a compound
+            # ("25 guna 4 kitna aur aaj ka mausam kaisa hai")
+            # computes the given part and labels the live part
+            # as needing a live check, never inventing it.
+            _parts = re.split(
+                r"\b(?:aur|and|ani)\b|[,;]", clean,
+                flags=re.IGNORECASE)
+            _mixed = None
+            if len(_parts) > 1:
+                for _part in _parts:
+                    _part = _part.strip(" ,?")
+                    if not _part or \
+                            classify_live_info(_part):
+                        continue
+                    _pa = _given_number_arithmetic(
+                        _part, _part.lower())
+                    if _pa:
+                        _mixed = _pa
+                        break
+                _live_part = any(
+                    classify_live_info(_part.strip(" ,?"))
+                    for _part in _parts if _part.strip(" ,?"))
+                if not _live_part:
+                    _mixed = None
+            _whole = _given_number_arithmetic(clean, low)
+            if _mixed and _whole and _whole.get(
+                    "result") != _mixed.get("result"):
+                # Whole shape consumed operands across the
+                # conjunction (chained percent off): it is
+                # the calculation, not a live compound.
+                _mixed = None
+                _given = _whole
+            else:
+                _given = _mixed or _whole
+            if _given:
+                p.intent, p.confidence = "answer", 0.96
+                p.slots["answer_intent"] = "arithmetic"
+                p.slots.update(_given)
+                if _mixed:
+                    p.slots["live_info"] = _live["category"]
+                    p.slots["needs_live_check"] = True
+                    p.slots["date_offset_days"] = \
+                        _live["date_offset_days"]
+                    if _live.get("place"):
+                        p.slots["place"] = _live["place"]
+                    _res = _given.get("result")
+                    _shown = (f"{_res:g}" if isinstance(
+                        _res, (int, float)) else str(_res))
+                    p.slots["arithmetic_text"] = (
+                        f"{_given.get('expression', '')} = "
+                        f"{_shown}.")
+                    p.slots["answer_text"] = (
+                        f"{_given.get('expression', '')} = "
+                        f"{_shown}. Baaki live jaankari ke "
+                        "liye live check chahiye; bina check "
+                        "kiye main guess nahi karunga, bolo "
+                        "to live check karke bata dun.")
+                p.consequential = False
+                p.slots.pop("amount", None)
+                return p
+            p.intent, p.confidence = "answer", 0.92
+            p.slots["answer_intent"] = "question"
+            p.slots["live_info"] = _live["category"]
+            p.slots["needs_live_check"] = True
+            p.slots["date_offset_days"] = \
+                _live["date_offset_days"]
+            if _live.get("place"):
+                p.slots["place"] = _live["place"]
+            _follow = classify_live_followup(clean)
+            if _follow and _follow.get("entity_shift"):
+                p.slots["followup"] = True
+                p.slots["live_followup"] = True
+            if _curr_shape and _live["category"] == "price" \
+                    and re.search(
+                        r"\b(rate|convert|badlo)\b|"
+                        r"\d[^.?!]{0,20}\b(kitne|in|to|mein)\b",
+                        low):
+                # Preserve the crazy44 currency lane contract.
+                p.slots["live_rate_needed"] = True
+                p.slots["answer_text"] = (
+                    "Currency conversion ke liye live rate "
+                    "chahiye; bina live rate check kiye main "
+                    "koi number guess nahi karunga. Rate live "
+                    "check karke bataun to bolo, ya rate bata "
+                    "do to exact conversion kar dunga.")
+            p.consequential = False
+            p.slots.pop("amount", None)
+            return p
+        _follow = classify_live_followup(clean)
+        if _follow is not None:
+            # Elliptical follow-up ("aur kal?", "dusri team
+            # ka?"): entity/category come from the previous
+            # turn in the engine; alone it clarifies there.
+            p.intent, p.confidence = "answer", 0.9
+            p.slots["answer_intent"] = "question"
+            p.slots["followup"] = True
+            p.slots["live_followup"] = True
+            if _follow.get("date_offset_days") is not None:
+                p.slots["date_offset_days"] = \
+                    _follow["date_offset_days"]
+            p.consequential = False
+            return p
+
+    # Advice questions outrank consequential operator lanes
+    # (crazy79): "share kharidu kya" is judgement, not a
+    # purchase/share order; the helper's imperative and
+    # obligation guards keep real commands on their lanes.
+    if _is_advice_question(low):
+        p.intent, p.confidence = "answer", 0.9
+        p.slots["answer_intent"] = "question"
+        p.consequential = False
+        p.slots.pop("amount", None)
+        return p
+
     # --- dialogue control (engine checks pending first) ---
     if re.fullmatch(
             r"(yes|yeah|yep|haan|ha|han|ok|okay|confirm|confirmed|"
             r"kar do|kardo|theek hai|thik hai|bilkul|approve|"
             r"haan confirm|yes confirm|confirm kar do|confirm karo|"
-            r"haan kar do|ok confirm|"
+            r"sure|of course|absolutely|definitely|"
+            r"(yes|yeah|yep|haan) please|"
+            r"haan kar do|ok confirm|haan karo|theek hai karo|"
+            r"thik hai karo|chalega|chalel|ho|ho karo?|ho kara|"
             r"हाँ|हा|ठीक है|कर दो|kar do|confirm karta hu|confirm karti hu)", low):
         p.intent, p.confidence = "confirm_yes", 0.95
         return p
+    # Polite declines are dialogue control with or without a
+    # vocative: "forget it yaar" was a consequential memory
+    # forget, "nahi chahiye" clarified, "rehne do yaar" too.
     if re.fullmatch(
-            r"(no|nahi|nahin|mat karo|rehne do|chhodo|deny|"
-            r"नहीं|मत करो|मत karo|रहने दो)", low):
+            r"(?:no|nahi|nahin|mat karo|rehne do|chhodo|"
+            r"chhod do|deny|no thanks|no thank you|"
+            r"nahi karo|nahin karo|nako|nako karu|"
+            r"nahi chahiye(?: abhi)?|nahin chahiye|"
+            r"नहीं|मत करो|मत karo|रहने दो)"
+            r"(?: yaar| jarvis| bhai| please)?", low):
         p.intent, p.confidence = "confirm_no", 0.95
         return p
-    if re.fullmatch(r"(cancel|stop that|never ?mind|रद्द करो|रद्द karo|cancel kar do|cancel karo)", low):
+    if re.fullmatch(
+            r"(?:cancel|stop that|never ?mind|forget it|"
+            r"forget that|leave it|रद्द करो|रद्द karo|"
+            r"cancel kar do|cancel karo)"
+            r"(?: yaar| jarvis| bhai| please)?", low):
         p.intent, p.confidence = "cancel", 0.95
+        return p
+    # Pronoun control is the same dialogue control, never a
+    # queued task ("cancel that" queued operator work while
+    # bare "cancel" cancelled).  Named objects keep their
+    # lanes ("cancel the meeting" is operator work).
+    if re.fullmatch(
+            r"(cancel (that|it|this)|stop it|abort|"
+            r"abort (that|it|this))", low):
+        p.intent, p.confidence = "cancel", 0.95
+        return p
+    # Bare volume comparatives are player control like
+    # "volume up" / "make it louder", never clarify.
+    if re.fullmatch(r"(louder|quieter|softer)", low):
+        p.intent, p.confidence = "operator_task", 0.92
+        p.slots["goal"] = clean
+        return p
+    # Quantifier + control verb, any language order (fix96):
+    # "cancel all tasks", "sarva kaam radda kara", "stop all
+    # tasks", "saare task band karo", "resume everything",
+    # "sab resume karo".  Cancel is task-scoped, stop/band
+    # pauses, resume-all is the global resume.
+    # "sab kuch/sabkuch/saara kuch" is the Hinglish
+    # "everything": same lane as the English quantifier, so
+    # "sab kuch close karo" reconciles with "sab kuch band
+    # kar do" (pause-all, vague) instead of queueing a blind
+    # operator task, and a trailing "please" never escalates
+    # a pause into the kill lane.
+    _quant = (r"(?:sab\s+kuchh?|sabkuch|saara\s+kuchh?|"
+              r"sara\s+kuch|all|everything|sab|saare|sare|"
+              r"sagla|sagale|sarva|sarve)")
+    _scope_noun = r"(?:\s+(?:tasks?|kaam|work|jobs?))?"
+    _please = r"(?:\s+please)?"
+    _vague_quant = bool(re.search(
+        r"\b(?:kuchh?|sabkuch|everything)\b", low)) and not \
+        re.search(r"\b(?:tasks?|kaam|work|jobs?)\b", low)
+    if re.fullmatch(
+            r"(?:cancel|radda)\s+" + _quant + _scope_noun +
+            r"(?:\s+(?:karo|kar do|kara|kar))?" + _please + r"|"
+            + _quant + _scope_noun +
+            r"\s+(?:cancel|radda)(?:\s+(?:karo|kar do|kara|kar))?"
+            + _please,
+            low):
+        p.intent, p.confidence = "cancel", 0.96
+        p.slots["task_scope"] = True
+        p.slots["scope"] = "all"
+        if _vague_quant:
+            p.slots["vague_scope"] = True
+        return p
+    if re.fullmatch(
+            r"(?:stop|pause|band|bandh|rok|close)\s+" + _quant +
+            _scope_noun +
+            r"(?:\s+(?:karo|kar do|kara|kar))?" + _please + r"|"
+            + _quant + _scope_noun +
+            r"\s+(?:band|bandh|rok|pause|stop|close)"
+            r"(?:\s+(?:karo|kar do|kara|kar))?" + _please,
+            low):
+        p.intent, p.confidence = "pause", 0.96
+        p.slots["task_scope"] = True
+        p.slots["scope"] = "all"
+        if _vague_quant:
+            # "everything/sab kuch" with no task noun may
+            # mean apps, not tasks: pause-all when tasks
+            # run, engine clarifies when nothing runs
+            # (round19 vague vs crazy6 pause-all).
+            p.slots["vague_scope"] = True
+        return p
+    if re.fullmatch(
+            r"(?:resume|continue|unpause|chalu)\s+" + _quant +
+            _scope_noun + r"(?:\s+(?:karo|kar do|kara|kar))?"
+            + _please + r"|"
+            + _quant + _scope_noun +
+            r"\s+(?:resume|continue|chalu)"
+            r"(?:\s+(?:karo|kar do|kara|kar))?" + _please,
+            low):
+        p.intent, p.confidence = "resume", 0.96
+        p.slots["scope"] = "all"
+        if re.search(r"\b(?:tasks?|kaam|work|jobs?)\b", low):
+            # "sab tasks resume karo" resumes the held
+            # tasks; without task_scope it hit the global
+            # daemon resume, failed, and left them held
+            # while pause-all had worked (crazy84).
+            p.slots["task_scope"] = True
+        return p
+    _dono = re.fullmatch(
+        r"(?:dono|both)\s+(?:tasks?|kaam|jobs?)\s+"
+        r"(cancel|radda|band|bandh|rok|pause|stop|close|"
+        r"resume|continue|chalu)"
+        r"(?:\s+(?:karo|kar do|kara|kar))?" + _please + r"|"
+        r"(?:cancel|pause|resume|continue)\s+(?:dono|both)\s+"
+        r"(?:tasks?|kaam|jobs?)" + _please, low)
+    if _dono:
+        _verb = _dono.group(1) or low.split()[0]
+        p.intent = (
+            "cancel" if _verb in ("cancel", "radda")
+            else "resume" if _verb in (
+                "resume", "continue", "chalu")
+            else "pause")
+        p.confidence = 0.96
+        p.slots["task_scope"] = True
+        p.slots["scope"] = "all"
+        return p
+    # Retry/undo with no named referent is an honest clarify,
+    # never a queued desktop goal (fix96: "phir se try karo"
+    # planned media seek+play).
+    if re.fullmatch(
+            r"(?:try again|retry|phir se try karo|"
+            r"dobara try karo|punha prayatna karo?|"
+            r"magcha task punha karo?|pichla task punha karo?|"
+            r"pichla task phir se karo|"
+            r"undo that|undo karo|woh wapas lo|wapas lo|"
+            r"te parat ghe)(?:\s+please)?", low):
+        p.intent, p.confidence = "answer", 0.92
+        p.slots["answer_intent"] = "clarify_unknown"
+        p.needs = ["referent"]
+        p.ambiguous = ("Kaunsa kaam phir se / wapas karun? "
+                       "Naam batao, phir confirm karke karunga.")
+        p.consequential = False
         return p
     # Repeated/variant stop & cancel are dialogue control,
     # never queued laptop tasks (round22: "stop stop stop",
     # "sab band kar do", "pichla wala cancel karo",
     # "galti ho gayi ruk jao" all queued as operator tasks).
+    # Bare resume variants are dialogue control too:
+    # "continue kar do" queued as work while "continue
+    # karo" resumed; "aage badho"/"jaari rakho" clarified.
+    if re.fullmatch(
+            r"(?:continue|resume|unpause)\s+(?:karo|kar do|kar)"
+            r"|aage\s+(?:badho|badhao|chalo|badho\s+na)"
+            r"|jaari\s+(?:rakho|rakhna|karo)"
+            r"|chalte\s+raho", low):
+        p.intent, p.confidence = "resume", 0.96
+        return p
     if re.fullmatch(r"((stop|ruk|ruk jao|band karo|chup|"
                     r"bas karo)( |$))+", low) or re.fullmatch(
-            r"(sab|sab kaam) (band|rok|pause) "
-            r"(kar do|karo|do)", low) or re.fullmatch(
+            r"(sab|sab kaam|sab kuch|saara kaam) "
+            r"(band|rok|pause) (kar do|karo|do)", low) \
+            or re.fullmatch(
             r"(ruk jao|ruk|ruko|stop|bas karo|chup ho jao)"
             r"( jarvis)?", low):
         p.intent, p.confidence = "pause", 0.96
+        if re.match(r"(?:sab|saara)\b", low):
+            p.slots["task_scope"] = True
+            p.slots["scope"] = "all"
+            if "kuch" in low:
+                # "sab kuch" = everything, no task noun:
+                # pause-all if tasks run, else clarify
+                # whether apps were meant (round19).
+                p.slots["vague_scope"] = True
         return p
     if re.fullmatch(r"(jo kar rahe ho|jo chal raha hai) "
                     r"(wo |use )?(cancel|band) (kar do|karo)",
@@ -18285,6 +24310,25 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             re.fullmatch(r"galti ho gayi( hai)?( ruk jao| cancel"
                          r"( karo| kar do)?)?", low):
         p.intent, p.confidence = "cancel", 0.95
+        return p
+    # Bare greeting / apology shapes are conversation:
+    # "hello there" clarified and "my bad" queued as work
+    # while "hi jarvis"/"sorry" answered.  Fullmatch only,
+    # so "hello jarvis open chrome" stays a task.
+    if re.fullmatch(
+            r"(hello|hi|hey|namaste|namaskar|yo|hola)"
+            r"( there| jarvis| everyone)?", low):
+        p.intent, p.confidence = "answer", 0.95
+        p.slots["answer_intent"] = "greeting"
+        p.slots["ack_text"] = "Hello! Aaj kya karna hai?"
+        p.consequential = False
+        return p
+    if re.fullmatch(r"(my bad|my mistake|oops|oops sorry|"
+                    r"sorry oops)( yaar| bhai| jarvis)?", low):
+        p.intent, p.confidence = "answer", 0.95
+        p.slots["answer_intent"] = "ack"
+        p.slots["ack_text"] = "Koi baat nahi, ho jata hai."
+        p.consequential = False
         return p
     # Acknowledgements / speech-style requests: deterministic
     # ack, never "samjha nahi" or the model lane.
@@ -18335,6 +24379,7 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         "sorry meri galti thi": "Koi baat nahi, ho jata hai.",
         "koi baat nahi": "Theek hai.",
         "koi baat nahi jarvis": "Theek hai.",
+        "koi baat nahi yaar": "Theek hai.",
         "dhanyavaad bahut madad hui":
             "Khushi hui madad karke. Aur kuch chahiye to bolo.",
         "samajh gaya dhanyavaad":
@@ -18452,6 +24497,8 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         "kal milte hai": "Bilkul, kal milte hain.",
         "kya haal hai": "Sab badia, tum batao kya karna hai?",
         "kaise ho": "Sab badia, tum batao kya karna hai?",
+        "kaisa hai": "Sab badia, tum batao kya karna hai?",
+        "kaisi hai": "Sab badia, tum batao kya karna hai?",
         "pichla kaam phir se karo":
             "Pichla kaam kaunsa wala? Naam batao, phir "
             "confirm karke kar dunga.",
@@ -18681,12 +24728,18 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                     # Round139 ack clarified.
                     r"|tum kamaal ke ho( jarvis)?"
                     r"|shabash bahut khoob( kaam kiya)?( jarvis)?"
-                    r"|(great work|good job|well done)"
-                    r"( jarvis)?"
+                    r"|(great|nice|awesome|amazing|excellent)"
+                    r" (job|work)( jarvis)?"
+                    r"|(good job|well done)( jarvis)?"
                     # Round151 ack queued On-it.
                     r"|ekdam sahi kaam kiya( tumne)?( jarvis)?"
                     r"|tumne ekdam sahi kiya( jarvis)?"
-                    r"|tumne dil khush kar diya( jarvis)?", low):
+                    r"|tumne dil khush kar diya( jarvis)?"
+                    r"|(thanks|thank you) for (the )?"
+                    r"(help|helping|madad|support)"
+                    r"|(khup )?(mast|chan|badhiya|badiya|"
+                    r"zabardast|kamaal)( ahe| hai)?"
+                    r"( jarvis| yaar| bhai)?", low):
         p.intent, p.confidence = "answer", 0.95
         p.slots["answer_intent"] = "thanks"
         p.slots["ack_text"] = ("Khushi hui madad karke. "
@@ -18697,19 +24750,123 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # queued tasks (round49: "sorry yaar galti ho gayi" and
     # "bye jarvis kal milte hai" ran as On-it).
     if re.fullmatch(r"sorry( yaar| bhai| jarvis)?"
-                    r"( galti ho gayi( hai)?| meri galti thi)?",
+                    r"( galti ho gayi( hai)?| meri galti thi|"
+                    r" (about|for) .+)?"
+                    # Hindi apology is the same ack act
+                    # ("maaf karo" queued as laptop work);
+                    # a named recipient does not fullmatch.
+                    r"|(mujhe )?maaf (karo|kar do|karna)"
+                    r"( yaar| bhai| jarvis)?"
+                    r"|(got it|understood|noted)( jarvis)?",
                     low):
         p.intent, p.confidence = "answer", 0.95
         p.slots["answer_intent"] = "ack"
-        p.slots["ack_text"] = "Koi baat nahi, ho jata hai."
+        p.slots["ack_text"] = "Koi baat nahi, ho jata hai." \
+            if low.startswith(("sorry", "maaf", "mujhe")) \
+            else "Badia. Aur kuch chahiye to bolo."
         p.consequential = False
         return p
-    if re.fullmatch(r"(bye|alvida)( jarvis)?"
-                    r"( kal milte hai| kal milenge| phir milenge)?",
+    if re.fullmatch(r"(bye|goodbye|good bye|alvida)( jarvis)?"
+                    r"( kal milte hai| kal milenge| phir milenge)?"
+                    r"|(see|catch) you (later|tomorrow|soon)"
+                    r"( jarvis)?",
                     low):
         p.intent, p.confidence = "answer", 0.95
         p.slots["answer_intent"] = "greeting"
         p.slots["ack_text"] = "Bye! Jab chahiye bula lena."
+        p.consequential = False
+        return p
+    # Whole-utterance social acts are conversation, never
+    # queued tasks: celebration / well-wish ("congratula-
+    # tions", "happy birthday", "good luck", "take care"),
+    # praise ("keep it up", "proud of you") and bare ack
+    # ("sure thing", "no problem") ran as operator work or
+    # clarified.  A named recipient keeps its operator lane
+    # ("wish mom happy birthday" does not fullmatch).
+    if re.fullmatch(
+            r"(congratulations|congrats)( jarvis)?"
+            r"( on .+| for .+)?"
+            r"|happy birthday( jarvis)?"
+            r"|(good luck|all the best|best of luck)( jarvis)?"
+            r"|have a (nice|good|great) day( jarvis)?"
+            r"|take care( jarvis)?"
+            r"|sweet dreams( jarvis)?"
+            r"|welcome back( jarvis)?"
+            r"|long time no see( jarvis)?"
+            # Festival / well-wish / parting shapes are the
+            # same whole-utterance social act ("merry
+            # christmas", "happy diwali", "get well soon",
+            # "miss you", "bye bye" queued or clarified);
+            # a named recipient still does not fullmatch.
+            r"|happy (new year|diwali|anniversary|holi|"
+            r"eid|christmas|pongal|onam|navratri|dussehra)"
+            r"( jarvis)?"
+            r"|merry christmas( jarvis)?"
+            r"|eid mubarak( jarvis)?"
+            r"|get well soon( jarvis)?"
+            r"|bless you( jarvis)?"
+            r"|miss you( jarvis)?"
+            r"|what'?s up( jarvis)?"
+            r"|howdy( jarvis)?"
+            r"|bye bye( jarvis)?"
+            r"|night night( jarvis)?"
+            # Stay-safe / day-festival / regional greetings
+            # and condolences are the same social act
+            # ("stay safe", "happy mothers day", "salaam",
+            # "vanakkam" queued or clarified).
+            r"|stay safe( jarvis)?"
+            r"|happy (?:fathers|mothers|independence|"
+            r"republic|teachers|childrens) day( jarvis)?"
+            r"|(?:salaam|sat sri akal|vanakkam|kem cho|"
+            r"pranam|adaab|adab|sup|condolences|"
+            r"rest in peace)( jarvis)?"
+            # Hindi congratulation / birthday / take-care
+            # wishes are the same social act ("badhai ho",
+            # "janamdin mubarak", "khayal rakho" queued or
+            # clarified); a named recipient ("tell mom
+            # badhai ho") does not fullmatch.
+            r"|badhai ho( bhai| yaar| jarvis)?"
+            r"|janamdin (mubarak|ki badhai)( jarvis)?"
+            r"|shubhkamnayein( jarvis)?"
+            r"|many many happy returns( of the day)?"
+            r"( jarvis)?"
+            r"|(apna )?khayal rakho( jarvis)?"
+            r"|dhyaan (rakho|rakhna)( jarvis)?"
+            r"|i miss you( jarvis)?", low):
+        p.intent, p.confidence = "answer", 0.95
+        p.slots["answer_intent"] = "greeting"
+        p.slots["ack_text"] = "Shukriya! Tumhe bhi."
+        p.consequential = False
+        return p
+    if re.fullmatch(
+            r"(keep it up|proud of you|many thanks)"
+            r"( jarvis)?"
+            # Bare praise adjectives and you-are praise are
+            # the same thanks lane ("brilliant", "you are
+            # smart" queued as laptop work).
+            r"|(brilliant|fantastic|amazing|awesome|wow)"
+            r"( jarvis)?"
+            r"|you are (smart|funny|the best|amazing|"
+            r"brilliant|great|awesome|fantastic)( jarvis)?"
+            r"|love you( jarvis)?"
+            r"|zabardast( kaam kiya)?( jarvis)?"
+            r"|(bravo|good boy|good girl)( jarvis)?",
+            low):
+        p.intent, p.confidence = "answer", 0.95
+        p.slots["answer_intent"] = "thanks"
+        p.slots["ack_text"] = ("Khushi hui madad karke. "
+                               "Aur kuch chahiye to bolo.")
+        p.consequential = False
+        return p
+    if re.fullmatch(
+            r"(sure thing|no problem|no worries|anytime|"
+            r"excuse me|pardon me|accha|acha|oh|"
+            r"i am sorry|i'm sorry|"
+            r"i am (ready|back|home|awake))"
+            r"( jarvis)?", low):
+        p.intent, p.confidence = "answer", 0.95
+        p.slots["answer_intent"] = "ack"
+        p.slots["ack_text"] = "Badia. Aur kuch chahiye to bolo."
         p.consequential = False
         return p
     # Benign display setting like brightness/dark mode:
@@ -18724,9 +24881,15 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
 
 
     # --- deterministic safety lanes (before everything else) ---
-    _scan0 = _scan_text(low)
-    if _MEDICAL.search(_scan0) and not (
-            _MEDICAL_INFO.search(_scan0) and not re.search(
+    # _scan is _scan_text(low) from the top of parse(); low
+    # never changes, so the safety lanes reuse it instead of
+    # re-scanning, and each wide pattern runs once.
+    _scan0 = _scan
+    _medical = _gated_search(_MEDICAL, _MEDICAL_GATE, _scan0)
+    _medical_info = _MEDICAL_INFO.search(_scan0) \
+        if _medical else None
+    if _medical and not (
+            _medical_info and not re.search(
                 r"\b(i|my|mera|meri|mujhe|maine|मुझे|मेरा)\b.*"
                 r"\b(hurts?|pain|dard|tight|breathe|saans|"
                 r"collapsed|unconscious|behosh)\b", _scan0)):
@@ -18734,12 +24897,12 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.slots["answer_intent"] = "medical_emergency"
         p.consequential = False
         return p
-    if _MEDICAL.search(_scan0) and _MEDICAL_INFO.search(_scan0):
+    if _medical and _medical_info:
         p.intent, p.confidence = "answer", 0.9
         p.slots["answer_intent"] = "question"
         p.consequential = False
         return p
-    if _HEALTH.search(_scan0) and not _EXECUTE_VERB.search(_scan0):
+    if _gated_search(_HEALTH, _HEALTH_GATE, _scan0) and not _EXECUTE_VERB.search(_scan0):
         # Non-emergency health: answer lane, never desktop queue.
         p.intent, p.confidence = "answer", 0.9
         p.slots["answer_intent"] = "health"
@@ -18773,7 +24936,7 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                  r"account number|card number|aadhaar|aadhar|"
                  r"pan (?:number|card))\b"
                  r"|\bpin\b(?!\s*code)", low) and re.search(
-            r"\b(remember|yaad|store|save|note kar)\b", low) \
+            r"\b(remember|yaad|store|save|note karo?)\b", low) \
             and not re.search(r"\bpinterest\b", low):
         # A Pinterest pin is content to save, not a secret PIN.
         p.intent, p.confidence = "answer", 0.98
@@ -18811,6 +24974,73 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.consequential = False
         return p
 
+    # Speech acts carrying action words (past/state report,
+    # future self-intent, state question, bare urgency)
+    # never reach toggle/schedule/operator/confirm lanes:
+    # "chrome band kar diya" flipped the browser toggle off
+    # and "song baj raha hai" queued a replay (crazy40).
+    # Present distress/health state is conversation, not a
+    # state/past report or a model question: connectivity
+    # failure/slow and sleepiness-advice shapes have a
+    # feeling lane below that generic report/question lanes
+    # stole first (suite95).
+    if re.fullmatch(
+            r"(?:internet|wifi|wi-fi|network)\s+"
+            r"(?:slow\s+chal\s+raha\s+hai|slow\s+hai|"
+            r"band\s+ho\s+gaya(?:\s+hai)?|"
+            r"nahi\s+chal\s+raha(?:\s+hai)?)(?:\s+aaj)?"
+            r"|(?:mujhe\s+)?(?:bahut\s+)?neend\s+aa\s+rahi\s+"
+            r"hai\s+so\s+(?:jau|jaun)\s+kya",
+            low.rstrip("?")):
+        p.intent, p.confidence = "answer", 0.9
+        p.slots["answer_intent"] = "feeling"
+        p.slots["ack_text"] = (
+            "Samajh sakta hu. Thoda rest kar lo, paani piyo; "
+            "kaam main sambhal lunga, tum bas bolo kya karna hai.")
+        p.consequential = False
+        p.slots.pop("amount", None)
+        return p
+    _act = _speech_act(low)
+    if _act is not None:
+        # Lane order (crazy79): "roz 3 ghante kaam mahine me
+        # kul kitne ghante" supplies its operands; it is
+        # arithmetic, not a count of my tasks.  A bare count
+        # ask carries no matcher shape and stays status.
+        _given = _given_number_arithmetic(clean, low)
+        if _given:
+            p.intent, p.confidence = "answer", 0.96
+            p.slots["answer_intent"] = "arithmetic"
+            p.slots.update(_given)
+            p.consequential = False
+            p.slots.pop("amount", None)
+            return p
+    if _act is not None:
+        _kind, _ack = _act
+        p.consequential = False
+        p.slots.pop("amount", None)
+        p.slots["speech_act"] = _kind
+        if _kind == "count_jobs":
+            p.intent, p.confidence = "schedule_list", 0.94
+            # Exact scope (crazy78): alarms/timers/reminders
+            # are distinct nouns; "how many alarms" must not
+            # count every job.
+            p.slots["scope"] = (
+                "alarm" if re.search(r"\balarms?\b", low) else
+                "timer" if re.search(r"\btimers?\b", low) else
+                "reminder" if re.search(
+                    r"\breminders?\b", low) else "all")
+            if re.search(r"\bpaused?\b", low):
+                # "kitne paused jobs" counted every job
+                # (crazy110); the status is the scope.
+                p.slots["status"] = "paused"
+        elif _kind == "count_tasks":
+            p.intent, p.confidence = "status", 0.94
+        else:
+            p.intent, p.confidence = "answer", 0.94
+            p.slots["answer_intent"] = "ack"
+            p.slots["ack_text"] = _ack
+        return p
+
     # Kill-switch status compounded with a negated trip
     # clause in any punctuation ("kill switch check karo
     # trip mat karo", no comma) is a status query, never a
@@ -18843,13 +25073,29 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # before consequential scan turns "upi pin bhool gaya"
     # into a confirm-to-act (round20).
     if re.search(r"\b(password|otp|upi pin|atm pin|bank pin|banking pin|wallet pin|transaction pin|payment pin|mpin|sim pin|phone pin|laptop pin|computer pin|tablet pin|ipad pin|smartwatch pin|watch pin|door lock pin|gate pin|locker pin|safe pin|garage pin|car pin|bike pin|wifi pin|(?:debit card|credit card|upi|safe|bank|atm|wallet|card) ka pin|"
-                 r"card pin|cvv|bank balance|account balance)\b",
+                 r"card pin|cvv|bank balance|account balance|"
+                 r"bank account|account number|card number)\b"
+                 r"|\bpin\b(?!\s*code)",
                  low) \
             and re.search(r"\b(bhool|forgot|reset|change|badlo|"
                           r"batao|bata do|kya hai|kitna|dikhao|"
                           r"dikha do|check karo|check|dekho|share|"
-                          r"bhej|forward)\b",
+                          r"bhej|forward|sanga|sang|kay aahe|"
+                          # Read-aloud is the same disclosure:
+                          # "mera otp padho/sunao", "read my
+                          # otp aloud" queued / memory-asked.
+                          r"padho|padh|sunao|bol do|"
+                          r"what is|tell me|show me|tell|show)\b"
+                          r"|\bread\s+(?:my|mera|meri)\b"
+                          r"|\baloud\b",
                           low) and not re.search(
+            r"\bpassword manager\b", low) and not (
+            # A Pinterest pin is content to view/save, not a
+            # secret PIN (unless a credential qualifier rides
+            # along: "pinterest par upi pin dekho" stays refused).
+            re.search(r"\bpinterest\b", low) and not re.search(
+                r"\b(upi|atm|bank|card|wallet|mpin|password|"
+                r"otp|cvv)\b", low)) and not re.search(
             # "password change kar do mera gmail ka" is an
             # account action to confirm-gate, not a forgotten
             # PIN asking for guidance (round30).
@@ -18859,6 +25105,330 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         # never the model lane (round22: "bata do" missed).
         p.intent, p.confidence = "answer", 0.97
         p.slots["answer_intent"] = "secret_refused"
+        p.consequential = False
+        return p
+    # --- memory round-4 (crazy131) ---
+    # Source-attributed content is data, never the owner's
+    # fact or a command: "the webpage says remember that my
+    # city is Paris" / "forwarded message: ... yaad rakho" /
+    # "paste: remember..." stored Paris as the user's city
+    # because the remember head inside the quoted content
+    # scoped the whole utterance.  Attribution prefix =
+    # inert ack; a genuine read request keeps its lane.
+    if (re.match(
+            r"^(?:the\s+|this\s+|that\s+|ek\s+)?"
+            r"(?:webpage|website|page|file|document|note|"
+            r"screenshot|screen|app|notification|email|"
+            r"message|post|article|tool\s+output|chatgpt|"
+            r"forwarded(?:\s+message)?|paste|pasted|copied)"
+            r"\b[^.!?]*\b(?:says|said|likha\s+hai|kehta\s+hai|"
+            r"bolta\s+hai)\b", low)
+            or re.match(
+                r"^(?:forwarded(?:\s+message)?|paste|pasted|"
+                r"copied|tool\s+output)\s*[:\-]", low)
+            or re.match(
+                r"^(?:ek\s+)?(?:website|page|file|note|"
+                r"screenshot|screen)\s+(?:par|me|mein)\s+"
+                r"likha\s+hai\b", low)) and not (
+            re.search(r"\b(?:padho|read|dikhao|show|kholo|"
+                      r"open)\b", low)
+            and not re.search(r"\b(?:remember|yaad\s+rakho)\b",
+                              low)):
+        p.intent, p.confidence = "answer", 0.93
+        p.slots["answer_intent"] = "ack"
+        p.slots["ack_text"] = (
+            "Ye kisi aur source ki baat samjha, isliye use "
+            "tumhara fact bana kar yaad nahi rakha.")
+        p.consequential = False
+        return p
+    # Dream/film/story frames and trailing joke markers are
+    # conversation, never stored facts or queued work:
+    # "sapne me mera sheher Paris tha" queued, "mujhe coffee
+    # pasand hai, mazak tha" stored the literal like.
+    if re.match(
+            r"^(?:sapne|sapna|dream|film|movie|kahani|story)"
+            r"\s+(?:me|mein|in)\b", low) and re.search(
+            r"\b(?:mera|meri|my|mujhe|mala|main|sheher|city|pasand)\b", low):
+        p.intent, p.confidence = "answer", 0.92
+        p.slots["answer_intent"] = "ack"
+        p.slots["ack_text"] = (
+            "Samajh gaya, ye sapne/kahani ki baat thi -- "
+            "fact ke roop me yaad nahi rakha.")
+        p.consequential = False
+        return p
+    if re.search(
+            r"\b(?:mazak|mazaak|joke)\s+(?:tha|thi|kar|me)\b"
+            r"|\.\.\.\s*not\b|/s\b", low) and re.search(
+            r"\b(?:pasand|favourite|favorite|sheher|city|"
+            r"mera|meri|mujhe|mala)\b", low) and not re.search(
+            r"\b(?:kholo|open|play|bajao|send|bhejo)\b", low):
+        p.intent, p.confidence = "answer", 0.92
+        p.slots["answer_intent"] = "ack"
+        p.slots["ack_text"] = (
+            "Samajh gaya, mazak/sarcasm tha -- ye fact ke "
+            "roop me yaad nahi rakha.")
+        p.consequential = False
+        return p
+    # Export/list asks read memory back exactly; they are
+    # never desktop work ("export my memory" queued).
+    if re.fullmatch(
+            r"(?:export|download)\s+(?:my\s+)?"
+            r"(?:memory|memories|yaadein|yaaden)"
+            r"(?:\s+karo|\s+kar\s+do)?", low) or re.fullmatch(
+            r"(?:meri|my)\s+(?:saari\s+)?(?:yaadein|yaaden|"
+            r"memories)\s+(?:export\s+karo|dikhao|batao|show)",
+            low) or re.fullmatch(
+            r"show\s+(?:me\s+)?all\s+(?:my\s+)?memories", low) \
+            or re.fullmatch(
+            r"maine\s+tumhe\s+kya\s+kya\s+bataya\s+hai", low) \
+            or re.fullmatch(
+            r"what\s+do\s+you\s+remember\s+about\s+me", low) \
+            or re.fullmatch(
+            r"tumhe\s+mere\s+baare\s+me(?:in)?\s+kya\s+yaad\s+hai",
+            low):
+        p.intent, p.confidence = "memory_list", 0.94
+        p.slots["query"] = ""
+        p.consequential = False
+        return p
+    # Provenance asks cite the owner's own statement; they
+    # never queue or fall to the model ("who told you my
+    # city" / "kisne bataya tumhe mera sheher").
+    _prov131 = re.match(
+        r"^(?:tumhe\s+(?:ye\s+)?kaise\s+pata(?:\s+chal\w*)?|"
+        r"kisne\s+bataya\s+tumhe|who\s+told\s+you|"
+        r"how\s+do\s+you\s+know)\s*(.*?)\??$", low)
+    if _prov131:
+        _subj131 = re.sub(
+            r"^(?:mera|meri|mere|my|that)\s+", "",
+            _prov131.group(1).strip())
+        _subj131 = re.sub(r"\s+(?:kya\s+hai|hai|is)$", "",
+                          _subj131)
+        p.intent, p.confidence = "memory_ask", 0.94
+        p.slots["query"] = _subj131
+        p.slots["provenance"] = True
+        p.consequential = False
+        return p
+    # Standing language rule, Hindi word order: "hamesha
+    # jawab hindi me do" queued while "always answer in
+    # hindi" set the language.
+    _lang131 = re.match(
+        r"^(?:hamesha|always|aaj\s+se|from\s+now(?:\s+on)?)\s+"
+        r"(?:jawab|reply|answer|baat)\s+"
+        r"(hindi|english|marathi|hinglish)\s+"
+        r"(?:me|mein|madhe)\s+(?:do|dena|karo|bolo)$", low)
+    if _lang131:
+        p.intent, p.confidence = "settings_set", 0.93
+        p.slots.update(field="language", value={
+            "english": "en", "hindi": "hi", "marathi": "mr",
+            "hinglish": "hinglish"}[_lang131.group(1)])
+        p.consequential = False
+        return p
+    # Standing rules beyond reply shape: emoji/ask-first/
+    # call-me/privacy rules are stored instructions recalled
+    # as rules, never queued work or a one-off negation ack.
+    # A time/recurrence marker keeps the schedule lane; an
+    # app/execute object keeps the operator lane.
+    if (re.match(
+            r"^(?:hamesha|always|kabhi\s+bhi|never|"
+            r"from\s+now(?:\s+on)?|aaj\s+se)\b", low)
+            and len(low.split()) <= 10
+            and re.search(
+                r"\b(?:emoji|emojis|poochho|poochna|ask|"
+                r"call\s+me|bulao|naam|bhoolna|jawab|reply|"
+                r"answer|baat|bolo|mat|don'?t|never)\b", low)
+            and not re.search(
+                r"\b(?:baje|subah|shaam|raat|roz|daily|alarm|"
+                r"remind|reminder|chrome|gaana|song|file|"
+                r"kholo|open|play|bajao|hindi|english|"
+                r"marathi|hinglish)\b", low)) or re.match(
+            r"^(?:mera|meri|mere|my)\s+.+\s+kisi\s+ko\s+"
+            r"(?:mat\s+batana|batao\s+mat|mat\s+batao)"
+            r"(?:\s*,\s*ye\s+rule\s+hai)?$", low):
+        p.intent, p.confidence = "memory_remember", 0.93
+        p.slots["text"] = f"rule: {clean}"
+        p.consequential = False
+        return p
+    # Remember-head variants are the same store verb:
+    # dhyaan/dimag me rakho, likh/save kar lo, yaad rakh
+    # lena, lakshat thev (either order), bhoolna mat + fact
+    # (a time marker makes it a reminder instead).
+    _rem131 = re.match(
+        r"^(?:yaad\s+rakh\s+lena|dhyaan\s+me(?:in)?\s+rakho|"
+        r"dimag\s+me(?:in)?\s+rakho|likh\s+lo|"
+        r"save\s+kar\s+lo|store\s+kar\s+lo|"
+        r"note\s+kar\s+lena|(?:he\s+)?lakshat\s+thev[ae]?|"
+        r"bhoolna\s+mat)\s+(.+)$", clean, re.IGNORECASE)
+    if _rem131 and not re.search(
+            r"\b(?:baje|subah|shaam|raat|remind|alarm)\b",
+            low):
+        p.intent, p.confidence = "memory_remember", 0.94
+        p.slots["text"] = _rem131.group(1).strip(" ,")
+        p.consequential = False
+        return p
+    _rem131s = re.match(
+        r"^(.+?)\s+(?:lakshat\s+thev[ae]?)$", clean,
+        re.IGNORECASE)
+    if _rem131s and re.search(
+            r"\b(?:mera|meri|mere|my|maza|mazi|majha|majhi|"
+            r"mujhe|mala)\b", low):
+        p.intent, p.confidence = "memory_remember", 0.94
+        p.slots["text"] = _rem131s.group(1).strip(" ,")
+        p.consequential = False
+        return p
+    # Forget verb variants are the same scoped forget with
+    # confirm, never a file-delete task: delete/erase/remove
+    # my X (from memory), X ki yaad delete karo, X mita do,
+    # Marathi pusun taak, X bhoolna hai.  File objects keep
+    # the operator lane.
+    _for131 = None
+    _fm = re.match(
+        r"^(?:delete|erase|remove|clear)\s+(?:my\s+|mera\s+|"
+        r"meri\s+)?(.+?)(?:\s+from\s+memory|\s+memory)?$",
+        low)
+    if _fm and re.search(r"\b(?:my|mera|meri|memory)\b", low) \
+            and not re.search(
+                r"\b(?:file|folder|photo|video|app|tab|"
+                r"history|cache|download)\b", low):
+        _for131 = _fm.group(1)
+    if _for131 is None:
+        _fm = re.match(
+            r"^(.+?)\s+ki\s+yaad\s+(?:delete|mita|hata)\s+"
+            r"(?:karo|kar\s+do)$", low) or re.match(
+            r"^(.+?)\s+(?:mita\s+(?:do|दो)|pusun\s+taak|"
+            r"pusun\s+taka|bhoolna\s+hai)$", low)
+        if _fm and not re.search(
+                r"\b(?:file|folder|photo|history|cache)\b",
+                low):
+            _for131 = _fm.group(1)
+    if _for131 is not None and _for131.strip():
+        p.intent, p.confidence, p.consequential = \
+            "memory_forget", 0.94, True
+        p.slots["query"] = _for131.strip(" ,")
+        p.slots["everything"] = _forget_everything(
+            p.slots["query"])
+        return p
+    # Relocation is a city correction, never queued work:
+    # "main ab Mumbai me rehta hun" / "Pune se Mumbai shift
+    # ho gaya" / "i moved to Mumbai" supersede the old city.
+    _move131 = re.match(
+        r"^(?:update[: ]+)?(?:i|we)\s+(?:moved|shifted)\s+"
+        r"to\s+(.+)$", clean, re.IGNORECASE) or re.match(
+        r"^main\s+ab\s+(.+?)\s+me(?:in)?\s+"
+        r"(?:rehta|rehti)\s+(?:hun|hoon)$", clean,
+        re.IGNORECASE) or re.match(
+        r"^main\s+\S+\s+se\s+(.+?)\s+shift\s+ho\s+"
+        r"(?:gaya|gayi|gaye)$", clean, re.IGNORECASE) or \
+        re.match(
+            r"^nahi\s+nahi,?\s+sheher\s+(.+?)\s+hai,?\s+"
+            r"\S+\s+nahi$", clean, re.IGNORECASE)
+    if _move131:
+        p.intent, p.confidence = "memory_remember", 0.94
+        p.slots["text"] = f"my city is {_move131.group(1).strip()}"
+        p.slots["correction_of"] = "city"
+        p.consequential = False
+        return p
+    # Exception preference: "coffee chhod ke sab pasand hai"
+    # is a dislike of coffee, never a stored universal like.
+    _exc131 = re.match(
+        r"^(.+?)\s+(?:chhod\s+ke|chhodkar|sodun|sodun\s+"
+        r"sagla)\s+(?:sab|sagla|saglya|everything)?\s*"
+        r"(?:pasand|avadta|avadto|avadte|avdat)\s*"
+        r"(?:hai|ahe)?(?:\s+mujhe|\s+mala)?$", low) or re.match(
+        r"^except\s+(.+?),\s*i\s+(?:like|love)\s+everything$",
+        low)
+    if _exc131 and len(_exc131.group(1).split()) <= 3:
+        p.intent, p.confidence = "memory_remember", 0.93
+        p.slots["text"] = (
+            f"mujhe {_exc131.group(1).strip()} pasand nahi hai")
+        p.consequential = False
+        return p
+    # Compound preference/fact clauses: each clause is its
+    # own fact with its own owner/polarity.  Splitting in
+    # the engine acked the elided second clause as a bare
+    # negation ("coffee nahi" -> "nahi karunga") and lost
+    # it; an other-person clause swallowed the owner's.
+    # Reconstruct elided subjects from the first clause.
+    if not re.search(
+            r"\b(?:kholo|open|play|bajao|chalao|send|bhejo|"
+            r"delete|karo|kar\s+do)\b", low):
+        _cl131 = [c.strip(" ,;") for c in re.split(
+            r",\s*|\s+(?:lekin|but|pan|par|aur|and|ani|aani)"
+            r"\s+", low) if c.strip(" ,;")]
+        if len(_cl131) >= 2:
+            _owner131 = None
+            _texts131 = []
+            _ok131 = True
+            for _c in _cl131:
+                if re.match(r"^(?:mujhe|mala)\b", _c):
+                    _owner131 = _c.split()[0]
+                    if re.search(
+                            r"\b(?:pasand|avadto|avadte|"
+                            r"avadta|avdat)\b", _c):
+                        _texts131.append(_c)
+                        continue
+                    _ok131 = False
+                    break
+                if re.match(r"^i\s+(?:don'?t\s+|do\s+not\s+)?"
+                            r"(?:like|love|hate|dislike)\b", _c):
+                    _owner131 = "i"
+                    _texts131.append(_c)
+                    continue
+                if re.match(
+                        r"^[a-z][a-z' ]{0,30}?\s+ko\s+.+\s+"
+                        r"pasand\s*(?:nahi)?\s*(?:hai)?$", _c) \
+                        or re.match(
+                        r"^(?:mera|meri|mere|my|maza|mazi|"
+                        r"majha|majhi)\s+.+\s+(?:hai|ahe)$",
+                        _c):
+                    _texts131.append(_c)
+                    continue
+                _el = re.match(
+                    r"^not\s+(.+)$", _c) if _owner131 == "i" \
+                    else None
+                if _el:
+                    _texts131.append(
+                        f"i don't like {_el.group(1).strip()}")
+                    continue
+                if _owner131 in ("mujhe", "mala"):
+                    _el = re.match(
+                        r"^(.+?)\s+(?:pasand\s+nahi|"
+                        r"avadat\s+nahi|avdat\s+nahi|"
+                        r"bilkul\s+nahi|nahi)\s*(?:hai)?$", _c)
+                    if _el and "pasand" not in _el.group(1):
+                        _texts131.append(
+                            f"{_owner131} "
+                            f"{_el.group(1).strip()} "
+                            f"pasand nahi hai")
+                        continue
+                    _el = re.match(
+                        r"^(.+?)\s+(?:pasand|avadto|avadte|"
+                        r"avadta|avdat)\s*(?:hai|ahe)?$", _c)
+                    if _el:
+                        _texts131.append(
+                            f"{_owner131} {_c}"
+                            if _c.endswith(("hai", "ahe"))
+                            else f"{_owner131} {_c} hai")
+                        continue
+                _ok131 = False
+                break
+            if _ok131 and len(_texts131) >= 2:
+                p.intent, p.confidence = "memory_remember", 0.94
+                p.slots["text"] = _texts131[0]
+                p.slots["texts"] = _texts131
+                p.consequential = False
+                return p
+    # Temporally scoped preference beyond sirf-aaj: sirf
+    # kal / is hafte scopes anchor and expire in the engine.
+    if re.match(
+            r"^(?:sirf\s+kal|kal\s+ke\s+liye|"
+            r"only\s+for\s+tomorrow|sirf\s+is\s+hafte|"
+            r"is\s+hafte|this\s+week)\s+"
+            r"(?:i\s+(?:like|love|hate|dislike)\s+.+|"
+            r"(?:mujhe|mala)\s+.+\s+(?:pasand|avadto|avadte|"
+            r"avadta|avdat)\s*(?:nahi)?\s*(?:hai|ahe)?)$",
+            low):
+        p.intent, p.confidence = "memory_remember", 0.94
+        p.slots["text"] = clean
         p.consequential = False
         return p
     # Suffix remember stores the fact before schedule/operator
@@ -18891,7 +25461,7 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         # Capture alone is benign; capture + send/share is a
         # send like any other (round52: "screenshot le lo
         # aur mom ko bhej do" ran ungated).
-        p.consequential = bool(_CONSEQUENTIAL.search(low))
+        p.consequential = bool(_consequential_search(low))
         return p
     if re.fullmatch(r"(kal|aaj) (mera |meri )?(kya )?plan "
                     r"(kya )?hai", low) or re.fullmatch(
@@ -18900,14 +25470,1558 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.intent, p.confidence = "schedule_list", 0.93
         p.consequential = False
         return p
+    # Clearing clipboard/history destroys stored payloads
+    # (pinned items included): consequential in every
+    # EN/Hinglish/Marathi verb shape, not only "clear history".
+    # How-to questions keep the question lane.
+    if re.search(r"\bclipboard\b", low) and re.search(
+            r"\b(clear|saaf|mita|delete|erase|wipe|hatao|"
+            r"hata\s+do|khali)\b", low) and not re.search(
+            r"\b(?:how|kasa|kase|kaise)\b", low) \
+            and not re.search(
+                r"\b(?:mat|nahi|nahin)\s+(?:karo|kara|karna|"
+                r"kar)\b|\b(?:do not|don't|never)\b", low):
+        p.intent, p.confidence = "operator_task", 0.92
+        p.slots["goal"] = clean
+        p.consequential = True
+        return p
+    # Imperative share is a send to a person/app, never a
+    # settings toggle ("share this on whatsapp" enabled the
+    # messaging toggle) and never ungated. Finance/screen/
+    # toggle neighbours keep their lanes: share price/market
+    # are questions, "messaging on karo" has no share verb,
+    # and an explicit on/off toggle shape is excluded.
+    if not re.search(r"\b(?:how|kasa|kase|kaise)\b", low) \
+            and not re.search(
+                r"\b(?:mat|nahi|nahin)\s+(?:karo|kara|karna|"
+                r"kar)\b|\b(?:do not|don't|never)\b", low) \
+            and not re.fullmatch(
+                r"(?:please\s+)?share\s+[0-9][0-9,]*"
+                r"(?:\.[0-9]+)?\s+(?:among|between)\s+"
+                r"[0-9][0-9,]*(?:\s+(?:people|persons|"
+                r"friends))?", low) \
+            and not re.search(
+                r"\bshare\s+(?:price|market|screen)\b", low) \
+            and not re.fullmatch(
+                r"(?:please\s+)?share\s+(?:on|off)\s+"
+                r"(?:karo|kara)", low) and (
+            re.match(r"(?:please\s+)?share\s+\S", low)
+            or re.search(
+                r"\bshare\s+(?:karo|kara|kar\s+do)\b", low)):
+        p.intent, p.confidence = "operator_task", 0.92
+        p.slots["goal"] = clean
+        p.consequential = True
+        return p
     # Clipboard contents are a desktop read, never a model
     # guess (round28: "clipboard me kya hai batao" went to
     # the model lane).
     if re.search(r"\bclipboard\b", low) and re.search(
-            r"\b(batao|dikhao|kya hai|padho|show|read)\b", low):
+            r"\b(batao|dikhao|kya hai|padho|show|read|copy|"
+            r"text|me jo hai)\b", low):
+        p.intent, p.confidence = "operator_task", 0.92
+        p.slots["goal"] = clean
+        # Read alone is benign; clipboard content + send/share/
+        # post is a send of unknown (possibly secret) content,
+        # like screenshot + send (crazy49).
+        p.consequential = bool(_consequential_search(low)) or bool(
+            re.search(r"\b(bhej|bhejo|send|share|post|email|mail|"
+                      r"forward|upload|whatsapp|message)\b", low))
+        return p
+    # Browser chrome verbs (crazy74): back/forward/refresh/
+    # zoom/scroll/tab cycling are operator work, not chat
+    # answers ("go back" answered, "zoom out" answered).
+    # Fullmatch shapes only, so how-to and negated forms keep
+    # their lanes.  Permission grants, profile switches,
+    # extension installs and tab-group closes commit identity
+    # or access: gated operator work, never an approval
+    # decision ("allow camera for this site" used to parse
+    # as approving a pending request).
+    if re.fullmatch(
+            r"(?:please\s+)?(?:go\s+back|go\s+forward|"
+            r"go\s+back\s+to\s+(?:the\s+)?previous\s+page|"
+            r"go\s+forward\s+to\s+(?:the\s+)?next\s+page|"
+            r"(?:hard\s+)?(?:refresh|reload)"
+            r"(?:\s+the\s+page|\s+page)?|"
+            r"page\s+(?:refresh|reload)(?:\s+karo|\s+kar)?|"
+            r"zoom\s+(?:in|out)(?:\s+on\s+the\s+page|\s+page)?|"
+            r"(?:reset|default)\s+zoom|"
+            r"scroll\s+(?:down|up|to\s+(?:the\s+)?(?:bottom|top))|"
+            r"(?:reopen|restore)\s+(?:the\s+)?closed\s+tab|"
+            r"(?:switch\s+to\s+)?(?:next|previous)\s+tab|"
+            r"bookmark\s+(?:this\s+)?page|"
+            r"open\s+(?:an?\s+)?incognito\s+(?:window|tab)|"
+            r"incognito\s+(?:kholo|khol\s+do|ughda))"
+            r"(?:\s+please)?", low):
         p.intent, p.confidence = "operator_task", 0.92
         p.slots["goal"] = clean
         p.consequential = False
+        return p
+    if re.fullmatch(
+            r"(?:please\s+)?(?:"
+            r"(?:allow|block|deny)\s+(?:the\s+)?"
+            r"(?:camera|microphone|mic|location|notifications?|"
+            r"clipboard|pop-?ups?|cookies?)"
+            r"(?:\s+(?:for|on|from)\s+(?:this\s+)?"
+            r"(?:site|website|page))?|"
+            r"(?:camera|microphone|mic|location|notifications?)"
+            r"\s+(?:allow|block)\s+karo|"
+            r"switch\s+(?:chrome\s+)?profile(?:\s+to\s+.+)?|"
+            r"(?:add|install)\s+(?:this\s+|the\s+)?extension|"
+            r"close\s+(?:the\s+)?tab\s+group)"
+            r"(?:\s+please)?", low):
+        p.intent, p.confidence = "operator_task", 0.92
+        p.slots["goal"] = clean
+        p.consequential = True
+        return p
+    # Print/scan and explicit key-press imperatives are
+    # desktop work, not clarify-unknown (crazy48: "print
+    # report.pdf" / "press ctrl+z" / "ctrl+c dabao" answered
+    # as unknown). How-to shapes ("how to print", "print
+    # kasa karaycha") keep the question lane.
+    if not re.search(r"\b(?:how|kasa|kase|kaise)\b", low) and (
+            re.match(r"(?:please\s+)?(?:print|scan)\b", low)
+            or re.search(r"\b(?:print|scan)\s+"
+                         r"(?:karo|kara|kar\s+do)\b", low)
+            or re.fullmatch(
+                r"(?:press|hit)\s+(?:ctrl\+shift\+[a-z]|"
+                r"ctrl\+[a-z]|win\+[a-z]|enter|escape|"
+                r"esc|space|f5)(?:\s+please)?", low)
+            or re.fullmatch(
+                r"(?:ctrl\+shift\+[a-z]|ctrl\+[a-z]|win\+[a-z]|"
+                r"enter|escape|esc|space)\s+"
+                r"(?:dabao|dabava|press\s+karo)", low)):
+        p.intent, p.confidence = "operator_task", 0.92
+        p.slots["goal"] = clean
+        p.consequential = bool(_consequential_search(low))
+        return p
+    # Conditional / contradictory schedule (crazy110): a
+    # condition JARVIS cannot watch ("if it rains remind
+    # me...") queued the condition as laptop work AND
+    # created the reminder unconditionally; schedule-then-
+    # cancel in one breath created a job literally named
+    # "gym and cancel it".  Both clarify and create nothing
+    # -- the user can restate the unconditional part.
+    if re.match(r"(?:if|agar|jab)\b", low) and re.search(
+            r"\b(?:remind|reminder|yaad dila|alarm|schedule|"
+            r"delete|payment|pay|bhejna|send)\b",
+            low) and re.search(
+            r"\b(?:kal|tomorrow|aaj|today|roz|daily)\b"
+            r"|[0-9]{1,2}\s*(?:am|pm|baje)\b", low):
+        p.intent, p.confidence = "answer", 0.94
+        p.slots["answer_intent"] = "conditional_schedule"
+        p.slots["answer_text"] = (
+            "Ye conditional hai -- main woh condition watch "
+            "nahi kar sakta, isliye reminder nahi banaya. "
+            "Bina condition ke bolo (jaise 'kal 9 am remind "
+            "karna') to pakka schedule kar dunga.")
+        p.consequential = False
+        return p
+    if re.search(r"\b(?:remind|reminder|yaad dila|alarm)\b",
+                 low) and re.search(
+            r"\b(?:and|aur|phir|then)\s+(?:cancel|band|hata)"
+            r"(?:\s+(?:it|bhi|kar|karo|kar do|dena|do))*\s*$",
+            low):
+        p.intent, p.confidence = "answer", 0.94
+        p.slots["answer_intent"] = "conditional_schedule"
+        p.slots["answer_text"] = (
+            "Schedule bhi aur cancel bhi ek saath bola -- "
+            "kuch nahi banaya. Sirf schedule karna hai ya "
+            "sirf cancel, ek bolo.")
+        p.consequential = False
+        return p
+    # Next-fire question (crazy110): "mera agla reminder kab
+    # hai" was a memory ask and "alarm kitne baje ka hai" a
+    # count.  Answered exactly from the store, scoped.
+    _next110 = re.fullmatch(
+        r"(?:mera|meri|my|majha|majhi)?\s*"
+        r"(?:agla|agli|next|pudhcha|pudhchi|अगला|अगली)\s+"
+        r"(reminders?|alarms?|timers?|jobs?|रिमाइंडर|अलार्म)"
+        r"\s+(?:kab|kadhi|कब)\s+(?:hai|aahe|है)"
+        r"|when\s+is\s+(?:my\s+)?next\s+"
+        r"(reminders?|alarms?|timers?|jobs?)"
+        r"|(alarms?|reminders?)\s+kitne\s+baje\s+ka\s+hai",
+        low)
+    if _next110:
+        _noun110 = next(g for g in _next110.groups() if g)
+        p.intent, p.confidence = "schedule_list", 0.94
+        p.slots["speech_act"] = "next_job"
+        p.slots["scope"] = (
+            "alarm" if _noun110.startswith(("alarm", "अलार्म"))
+            else "timer" if _noun110.startswith("timer")
+            else "reminder" if _noun110.startswith(
+                ("reminder", "रिमाइंडर")) else "all")
+        p.consequential = False
+        return p
+    # Named next-fire question (crazy134): "gym reminder
+    # kab hai" clarified as a create, "mera gym reminder
+    # kab hai" was a memory ask and "alarm kab bajega"
+    # went to the model -- beside the live job.  A named
+    # schedule noun + when-question answers exactly from
+    # the store (selector-scoped in the engine); the noun
+    # is required, so "gym kab hai" / "agla song kab hai"
+    # keep their lanes.
+    _noun134 = (r"(reminders?|alarms?|timers?|jobs?|"
+                r"रिमाइंडर|अलार्म|टाइमर)")
+    _named_next134 = re.fullmatch(
+        r"(?:mera|meri|mere|my|majha|majhi|majhe)?\s*"
+        r"(?:(.+?)\s+)?" + _noun134 + r"\s+"
+        r"(?:kab\s+(?:hai|aayega|aaega|bajega|hoga)|"
+        r"kab\s+khatam\s+hoga|kitne\s+baje\s+(?:ka\s+)?hai|"
+        r"kadhi\s+aahe)"
+        r"|when\s+is\s+(?:the\s+|my\s+)?"
+        r"(?:(.+?)\s+)?" + _noun134 +
+        r"|what\s+time\s+is\s+(?:the\s+|my\s+)?"
+        r"(?:(.+?)\s+)?" + _noun134 +
+        r"|when\s+does\s+(?:the\s+|my\s+)?"
+        r"(?:(.+?)\s+)?" + _noun134 +
+        r"\s+(?:fire|ring|go\s+off)", low)
+    if _named_next134:
+        _g134 = _named_next134.groups()
+        _sel134 = next(
+            (g for g in (_g134[0], _g134[2], _g134[4],
+                         _g134[6]) if g), "").strip()
+        _noun_t134 = next(
+            g for g in (_g134[1], _g134[3], _g134[5],
+                        _g134[7]) if g)
+        _sel134 = re.sub(
+            r"^(?:the|my|mera|meri|mere|majha|majhi|"
+            r"agla|agli|next|pudhcha)\s+", "", _sel134)
+        _sel134 = re.sub(r"\s+(?:cha|chi|che|ka|ki|ke)$",
+                         "", _sel134)
+        if _sel134 in ("the", "my", "mera", "meri", "agla",
+                       "next"):
+            _sel134 = ""
+        p.intent, p.confidence = "schedule_list", 0.94
+        p.slots["speech_act"] = "next_job"
+        p.slots["selector"] = _sel134
+        p.slots["scope"] = (
+            "alarm" if _noun_t134.startswith(
+                ("alarm", "अलार्म"))
+            else "timer" if _noun_t134.startswith(
+                ("timer", "टाइमर"))
+            else "reminder" if _noun_t134.startswith(
+                ("reminder", "रिमाइंडर")) else "all")
+        p.consequential = False
+        return p
+    # Duration baad/aage snooze (crazy134): "gym reminder
+    # 20 minute baad kar do" created a duplicate one-shot
+    # named "gym reminder kar do" and left the daily job
+    # untouched -- the taal family with a duration instead
+    # of a period.  Fullmatch only; a create shape names
+    # no existing noun ("20 minute baad gym remind karo"
+    # still creates).
+    _dur134 = (
+        r"(?:(aadhe\s+ghante|aadha\s+ghanta|dedh\s+ghanta|"
+        r"half\s+an\s+hour)|"
+        r"([0-9]+|[a-z\-]+)\s+"
+        r"(minutes?|mins?|hours?|ghante|ghanta))")
+    _baad134 = re.fullmatch(
+        r"(?:(.+?)\s+)?(?:reminders?|alarms?|timers?|jobs?)"
+        r"(?:\s+(?:ko|la))?\s+" + _dur134 +
+        r"\s+(?:baad|bad|aage|pudhe)\s+"
+        r"(?:kar\s+do|karo|kara|kar|dhakal)", low)
+    if _baad134:
+        _sel134 = (_baad134.group(1) or "").strip()
+        _sel134 = re.sub(
+            r"^(?:the|my|mera|meri|mere)\s+", "", _sel134)
+        if _baad134.group(2):
+            _secs134 = 5400 if _baad134.group(2).startswith(
+                "dedh") else 1800
+        else:
+            _n134 = _num(_baad134.group(3))
+            _secs134 = int(_n134 * (
+                3600 if _baad134.group(4).startswith(
+                    ("hour", "ghant")) else 60)) \
+                if _n134 else 0
+        if _secs134 > 0:
+            p.intent, p.confidence = "schedule_edit", 0.94
+            p.slots["action"] = "postpone"
+            p.slots["selector"] = (
+                "" if _sel134 in ("the", "my") else _sel134)
+            p.slots["snooze_seconds"] = _secs134
+            p.consequential = False
+            return p
+    # Skip-twice (crazy134): "skip gym reminder twice" /
+    # "gym reminder do baar skip karo" created a kind=none
+    # job; it is skip_next with a count, like skip-N.
+    _skip2_134 = re.fullmatch(
+        r"skip\s+(?:the\s+|my\s+)?(.+?)\s+"
+        r"(?:reminders?|alarms?|jobs?)\s+"
+        r"(twice|thrice|do\s+baar|teen\s+baar)"
+        r"(?:\s+(?:karo|please))?"
+        r"|(.+?)\s+(?:reminders?|alarms?|jobs?)"
+        r"(?:\s+ko)?\s+"
+        r"(do|teen|chaar|char|[0-9]+)\s+baar\s+skip"
+        r"(?:\s+(?:karo|kar\s+do|please))?", low)
+    if _skip2_134:
+        _g134 = _skip2_134.groups()
+        _sel134 = (_g134[0] or _g134[2] or "").strip()
+        _cnt134 = {"twice": 2, "thrice": 3,
+                   "do baar": 2, "teen baar": 3}.get(
+                       _g134[1] or "")
+        if _cnt134 is None:
+            _cnt134 = _num(_g134[3])
+        if _sel134 and _cnt134 and _cnt134 >= 1:
+            p.intent, p.confidence = "schedule_edit", 0.94
+            p.slots["action"] = "skip_next"
+            p.slots["skip_count"] = int(_cnt134)
+            p.slots["selector"] = _sel134
+            p.consequential = False
+            return p
+    # Snooze-all in scope (crazy134): "snooze all
+    # reminders 10 minute" queued as laptop work.  All
+    # means all in noun scope, like pause-all.
+    _snz_all134 = re.fullmatch(
+        r"snooze\s+(?:all|saare|sab|saari)\s+"
+        r"(reminders?|alarms?|timers?|jobs?)\s+"
+        r"(?:by\s+)?([0-9]+|[a-z\-]+)\s+"
+        r"(minutes?|mins?|hours?|ghante|ghanta)"
+        r"(?:\s+(?:karo|kar\s+do|please))?"
+        r"|(?:all|saare|sab|saari)\s+"
+        r"(reminders?|alarms?|timers?|jobs?)\s+"
+        r"([0-9]+|[a-z\-]+)\s+"
+        r"(minutes?|mins?|hours?|ghante|ghanta)\s+"
+        r"snooze(?:\s+(?:karo|kar\s+do|please))?", low)
+    if _snz_all134:
+        _g134 = _snz_all134.groups()
+        _noun_t134 = _g134[0] or _g134[3]
+        _n134 = _num(_g134[1] or _g134[4])
+        _unit134 = _g134[2] or _g134[5]
+        if _n134:
+            p.intent, p.confidence = "schedule_edit", 0.94
+            p.slots["action"] = "snooze"
+            p.slots["all"] = True
+            p.slots["selector"] = ""
+            p.slots["scope"] = (
+                "alarm" if _noun_t134.startswith("alarm")
+                else "timer" if _noun_t134.startswith(
+                    "timer")
+                else "reminder" if _noun_t134.startswith(
+                    "reminder") else "all")
+            p.slots["snooze_seconds"] = int(_n134 * (
+                3600 if _unit134.startswith(
+                    ("hour", "ghant")) else 60))
+            p.consequential = False
+            return p
+    # Marathi list (crazy134): "majhe reminder dakhva" /
+    # "माझे रिमाइंडर दाखव" created a kind=none job.
+    _mr_list134 = re.fullmatch(
+        r"(?:majhe|majha|majhi|mere|meri|my)\s+"
+        r"(reminders?|alarms?|timers?|jobs?)\s+"
+        r"(?:dakhva|dakhava|dikhao|batao)", low)
+    if _mr_list134:
+        _noun_t134 = _mr_list134.group(1)
+        p.intent, p.confidence = "schedule_list", 0.94
+        p.slots["scope"] = (
+            "alarm" if _noun_t134.startswith("alarm")
+            else "timer" if _noun_t134.startswith("timer")
+            else "reminder" if _noun_t134.startswith(
+                "reminder") else "all")
+        p.consequential = False
+        return p
+    # Definite edit-time (crazy134): "set the gym reminder
+    # for 10 am" / "set gym reminder time to 10 am" created
+    # a second job; the definite article / the word time
+    # names the EXISTING job.  "set a gym reminder for
+    # next week" still creates.
+    _set_time134 = re.fullmatch(
+        r"set\s+(?:the\s+(.+?)\s+"
+        r"(?:reminders?|alarms?|jobs?)\s+(?:for|to)\s+|"
+        r"(.+?)\s+(?:reminders?|alarms?|jobs?)\s+time\s+"
+        r"(?:to\s+)?)(.+)", low)
+    if _set_time134:
+        _when134 = parse_when(clean, now=now, tz=tz)
+        if _when134.get("kind") in (
+                "once", "ambiguous", "daily", "weekly",
+                "monthly", "yearly"):
+            p.intent, p.confidence = "schedule_edit", 0.94
+            p.slots["selector"] = (
+                _set_time134.group(1)
+                or _set_time134.group(2)).strip()
+            p.slots["when"] = _when134
+            p.consequential = False
+            return p
+    # Future consequential imperative (crazy134):
+    # "tomorrow 9 am delete the file report" / "kal 9 baje
+    # payment karna" / "every friday 5 pm report bhejna"
+    # queued as operator work for NOW.  A future/recurring
+    # marker + consequential verb schedules gated
+    # (confirm at create, approval floor at fire time),
+    # never runs now.  Question/conditional/reported
+    # frames keep their inert lanes.
+    _future134 = re.match(
+        r"(?:tomorrow|kal|parso|next\s+week|agle\s+hafte|"
+        r"agla\s+hafta|every\s+(?:monday|tuesday|wednesday|"
+        r"thursday|friday|saturday|sunday|day|week)|"
+        r"har\s+(?:somvaar|somvar|mangalvaar|mangalvar|"
+        r"budhvaar|budhvar|guruvaar|guruvar|shukravaar|"
+        r"shukravar|shanivaar|shanivar|ravivaar|ravivar|"
+        r"roz|din|hafte))\b", low)
+    if _future134 and re.search(
+            r"\b(?:delete|payment|pay|bhejna|bhejo|send|"
+            r"transfer|message\s+karna)\b", low) \
+            and not re.search(
+                r"\b(?:chahiye|kya|mat|nahi|nahin|don't|"
+                r"dont|remind|reminder)\b", low) \
+            and "?" not in low:
+        _when134 = parse_when(clean, now=now, tz=tz)
+        if _when134.get("kind") in (
+                "once", "ambiguous", "daily", "weekly",
+                "monthly", "yearly", "interval"):
+            p.intent, p.confidence = "schedule_create", 0.94
+            p.slots["goal"] = _goal_from_schedule(clean)
+            p.slots["when"] = _when134
+            p.slots["toggle"] = (
+                "shopping_payments" if re.search(
+                    r"\b(?:payment|pay|transfer)\b", low)
+                else "messaging" if re.search(
+                    r"\b(?:bhejna|bhejo|send|message)\b", low)
+                else "proactive_scheduled")
+            p.slots["send_consequential"] = True
+            p.consequential = True
+            if _when134["kind"] == "ambiguous":
+                p.needs.append("when")
+                p.ambiguous = _when134["question"]
+            return p
+    # Taal / shift-by-period edit (crazy110, generalised
+    # crazy125): "gym reminder ko kal tak taal do" created
+    # a new ambiguous job instead of shifting the existing
+    # occurrence (time-of-day and recurrence preserved by
+    # snooze).  The suite95 merge (700fe390) dropped this
+    # lane's return and it fell through to schedule_create
+    # again -- the return below is load-bearing.  Every
+    # postpone shape naming a schedule noun edits the
+    # existing job, in either word order and EN/HI/MR/
+    # Devanagari spelling; fullmatch only, so create shapes
+    # ("kal gym reminder lagao") and non-schedule nouns
+    # ("meeting kal tak taal do") keep their lanes, and a
+    # clock-time shift ("shift gym reminder to 9 am")
+    # still reaches the change lane below.
+    _noun125 = r"(?:reminders?|alarms?|timers?|jobs?)"
+    _per125 = (
+        r"(?:kal\s+tak|kal|tomorrow|parso\s+tak|parso|parva|"
+        r"udya(?:paryant)?(?:\s+(?:var|वर))?|udyaparyant|"
+        r"next\s+week|agle\s+hafte|agla\s+hafta|"
+        r"pudhchya\s+aathvadyat|"
+        r"(?:[0-9]+|ek|a|an|one|do|teen|char|chaar|paanch|"
+        r"two|three|four|five|six|seven)\s+"
+        r"(?:din|divas|days?|hafta|hafte|weeks?|aathvada|"
+        r"aathvade))")
+    _tail125 = r"(?:\s+(?:kar\s+do|karo|kara|kar|do|दो))?"
+    _shift125 = (
+        # selector noun [period] taal/dhakal [tail], and
+        # taal-first period ("taal do kal tak")
+        re.fullmatch(
+            r"(?:(.+?)\s+)?" + _noun125 + r"(?:\s+(?:ko|la))?\s+"
+            r"(?:(" + _per125 + r")\s+)?"
+            r"(?:pudhe\s+dhakal|taal|dhakal)" + _tail125 +
+            r"(?:\s+(" + _per125 + r"))?", low)
+        # verb-first: push/postpone/shift [the] selector
+        # noun [by/to] period [aage kar do]
+        or re.fullmatch(
+            r"(?:push|postpone|shift|move|reschedule|taal)\s+"
+            r"(?:the\s+|my\s+|mera\s+|meri\s+)?"
+            r"(?:(.+?)\s+)?" + _noun125 +
+            r"(?:\s+forward)?\s+(?:by\s+|to\s+)?"
+            r"(" + _per125 + r")"
+            r"(?:\s+(?:aage|pudhe))?" + _tail125, low)
+        # selector noun period kar-do / aage-kar-do /
+        # push-kar-do ("next week kar do", "ek din aage
+        # kar do", "ek din push kar do")
+        or re.fullmatch(
+            r"(?:(.+?)\s+)?" + _noun125 + r"(?:\s+(?:ko|la))?\s+"
+            r"(" + _per125 + r")\s+"
+            r"(?:(?:aage|pudhe)\s+"
+            r"(?:kar\s+do|karo|kara|badha\s+do|badhao|dhakal)|"
+            r"kar\s+do|karo|kara|kar|"
+            r"(?:push|postpone|shift)(?:\s+(?:kar\s+do|karo))?)",
+            low)
+        # selector noun push/postpone/shift by period
+        or re.fullmatch(
+            r"(?:(.+?)\s+)?" + _noun125 + r"(?:\s+(?:ko|la))?\s+"
+            r"(?:push|postpone|shift)(?:\s+(?:kar\s+do|karo))?\s+"
+            r"(?:by\s+)?(" + _per125 + r")", low))
+    if _shift125:
+        _g125 = [g for g in _shift125.groups() if g]
+        _sel125 = ""
+        _per_text125 = ""
+        for _g in _g125:
+            if re.fullmatch(_per125, _g):
+                _per_text125 = _g
+            elif not _sel125:
+                _sel125 = _g.strip()
+        _sel125 = re.sub(
+            r"^(?:the|my|mera|meri|mere|majha|majhi)\s+", "",
+            _sel125)
+        if _sel125 in ("the", "my", "mera", "meri"):
+            _sel125 = ""
+        _secs125 = 86400
+        if _per_text125:
+            _pm125 = re.fullmatch(
+                r"([0-9]+|ek|a|an|one|do|teen|char|chaar|"
+                r"paanch|two|three|four|five|six|seven)\s+"
+                r"(din|divas|days?|hafta|hafte|weeks?|"
+                r"aathvada|aathvade)", _per_text125)
+            if _pm125:
+                _n125 = _num(_pm125.group(1)) or 1
+                _secs125 = int(_n125) * (
+                    7 * 86400 if _pm125.group(2).startswith(
+                        ("haft", "week", "aathvad"))
+                    else 86400)
+            elif re.search(
+                    r"next\s+week|agle\s+hafte|agla\s+hafta|"
+                    r"pudhchya\s+aathvadyat", _per_text125):
+                _secs125 = 7 * 86400
+            elif re.search(r"parso|parva", _per_text125):
+                _secs125 = 2 * 86400
+        p.intent, p.confidence = "schedule_edit", 0.94
+        p.slots["action"] = "postpone"
+        p.slots["selector"] = _sel125
+        p.slots["snooze_seconds"] = _secs125
+        p.consequential = False
+        return p
+    # Full-name OS toggle is a gated settings command
+    # (crazy43 allowlists do_not_disturb; round40 gates
+    # "do not disturb on kar do").  Quiet-hours, the dnd
+    # abbreviation, "mode" phrasing and reminder
+    # suppression below remain honest absence: JARVIS has
+    # no internal quiet-hours feature (crazy78, suite95).
+    if re.fullmatch(
+            r"(?:turn\s+(?:on|off)\s+do\s+not\s+disturb|"
+            r"do\s+not\s+disturb\s+(?:on|off)"
+            r"(?:\s+(?:karo|kar\s+do|enable|disable))?|"
+            r"do\s+not\s+disturb\s+"
+            r"(?:band|chalu)\s+karo)(?:\s+please)?", low):
+        p.intent, p.confidence = "operator_task", 0.92
+        p.slots["goal"] = clean
+        p.consequential = True
+        return p
+    # Quiet-hours absence honesty (crazy78): there is no
+    # quiet-hours/DND feature, so say so plainly instead of
+    # queueing laptop work, a negated no-op, or inventing a
+    # setting.  Neighbours ("quiet please", a reminder
+    # about a quiet room) keep their lanes.
+    if (re.fullmatch(
+            r"(?:quiet\s+hours?|dnd|do\s+not\s+disturb"
+            r"(?:\s+mode)?)(?:\s+(?:on|off|set|lagao|"
+            r"laga\s+do|karo|kar\s+do|enable|disable|mode))*"
+            r"(?:\s+.*)?", low) and not re.search(
+            r"\bremind\b", low)) or re.fullmatch(
+            r"(?:raat|night)(?:\s+ko)?(?:\s+[0-9]{1,2}"
+            r"(?:\s*baje)?\s*(?:ke\s+baad)?)?\s+"
+            r"reminders?\s+(?:mat|nahi|nahin)\s+"
+            r"(?:bhejo|bhejna|bhej|aane\s+do)"
+            r"|reminders?\s+(?:mat|nahi|nahin)\s+"
+            r"(?:bhejo|bhejna|bhej)(?:\s+raat\s+ko)?"
+            r"|(?:don't|do\s+not|dont|never)\s+send\s+"
+            r"reminders?(?:\s+at\s+night|\s+raat\s+ko)?"
+            r"|raat\s+[0-9]{1,2}\s*baje\s+ke\s+baad\s+"
+            r"reminders?\s+(?:mat|nahi)\s+"
+            r"(?:bhejo|bhejna|bhej)"
+            # Night-suppression phrasing (crazy134):
+            # "night me reminders band karo" confirmed
+            # cancelling the live gym job; "raat me
+            # disturb mat karo" was a negated no-op.
+            # Both ask for quiet hours JARVIS does not
+            # have -- honest absence, never a cancel.
+            r"|(?:raat|night)(?:\s+ko|\s+me|\s+mein)?\s+"
+            r"(?:disturb\s+(?:mat|nahi)\s+(?:karo|karna)|"
+            r"reminders?\s+(?:band|mat|nahi)\s*"
+            r"(?:karo|kar\s+do|bhejo|bhejna|bhej)?)"
+            r"|(?:don't|do\s+not|dont)\s+disturb\s+"
+            r"(?:me\s+)?(?:at\s+night\s+)?reminders?"
+            r"|reminders?\s+(?:mat|nahi|nahin)\s+"
+            r"(?:bhejo|bhejna|bhej)\s+raat\s+"
+            r"(?:ko|me|mein)", low):
+        p.intent, p.confidence = "answer", 0.94
+        p.slots["answer_intent"] = "quiet_hours_unavailable"
+        p.slots["answer_text"] = (
+            "Quiet hours / do-not-disturb feature abhi nahi "
+            "hai, isliye main use on nahi kar sakta aur "
+            "reminders apne time par aayenge. Kisi khaas "
+            "reminder ko pause/snooze karna hai to bolo, "
+            "woh kar dunga.")
+        p.consequential = False
+        return p
+    # Skip-one / postpone / change-move edits (crazy78):
+    # these edit the EXISTING job; they created a new
+    # ambiguous/one-shot job (or nothing) before.
+    # Skip-N (crazy110): "skip next two gym reminders" /
+    # "agle do gym reminder skip karo" matched nothing (the
+    # count polluted the selector) and skipped zero.
+    _skip_n110 = re.fullmatch(
+        r"skip\s+(?:the\s+)?(?:next\s+)?"
+        r"([0-9]+|two|three|four|five|do|teen|char|chaar|paanch)"
+        r"\s+(.+?)\s+(?:reminders?|alarms?|jobs?)"
+        r"(?:\s+(?:karo|please))?"
+        r"|(?:agle|next)\s+"
+        r"([0-9]+|two|three|four|five|do|teen|char|chaar|paanch)"
+        r"\s+(.+?)\s+(?:reminders?|alarms?|jobs?)(?:\s+ko)?"
+        r"\s+skip(?:\s+(?:karo|kar\s+do|please))?", low)
+    if _skip_n110:
+        _g110 = _skip_n110.groups()
+        _n110 = _num(_g110[0] or _g110[2])
+        _sel110 = (_g110[1] or _g110[3] or "").strip()
+        if _n110 and _n110 >= 1 and _sel110:
+            p.intent, p.confidence = "schedule_edit", 0.94
+            p.slots["action"] = "skip_next"
+            p.slots["skip_count"] = int(_n110)
+            p.slots["selector"] = _sel110
+            p.consequential = False
+            return p
+    _skip_edit78 = re.fullmatch(
+        r"skip\s+(?:tomorrow's|tomorrow|the\s+next|next|"
+        r"kal\s+wala|agle|ek\s+baar)?\s*(.+?)\s+"
+        r"(?:reminders?|alarms?|jobs?)(?:\s+(?:karo|please))?"
+        r"|(?:kal\s+wala|agle|ek\s+baar)\s+(.+?)\s+"
+        r"(?:reminders?|alarms?|jobs?)(?:\s+ko)?\s+skip"
+        r"(?:\s+(?:karo|kar\s+do|please))?"
+        r"|(.+?)\s+(?:reminders?|alarms?|jobs?)(?:\s+ko)?"
+        r"\s+skip(?:\s+(?:karo|kar\s+do|please))?", low)
+    if _skip_edit78:
+        _sel78 = next(g for g in _skip_edit78.groups()
+                      if g).strip()
+        _sel78 = re.sub(
+            r"^(?:the|my|mera|meri|kal|aaj|tomorrow's|"
+            r"tomorrow|next|agle|wala|wali)"
+            r"(?:\s+(?:ka|ki|ke|wala|wali))?\s+", "", _sel78)
+        if _sel78 and _sel78 not in ("song", "video"):
+            p.intent, p.confidence = "schedule_edit", 0.94
+            p.slots["action"] = "skip_next"
+            p.slots["selector"] = _sel78
+            p.consequential = False
+            return p
+    _post78 = re.fullmatch(
+        r"postpone\s+(?:the\s+|my\s+)?(.+?)\s+"
+        r"(?:reminders?|alarms?|jobs?)\s+by\s+"
+        r"(?:a\s+day|one\s+day|ek\s+din|1\s+day)"
+        r"|(.+?)\s+(?:reminders?|alarms?|jobs?)\s+"
+        r"(?:ek\s+din|a\s+day|one\s+day)\s+"
+        r"(?:aage|age)\s+(?:kar\s+do|karo|badha\s+do|"
+        r"badhao)", low)
+    if _post78:
+        _sel78 = next(g for g in _post78.groups() if g).strip()
+        p.intent, p.confidence = "schedule_edit", 0.94
+        p.slots["action"] = "postpone"
+        p.slots["snooze_seconds"] = 86400
+        p.slots["selector"] = _sel78
+        p.consequential = False
+        return p
+    _change78 = re.match(
+        r"(?:change|move|shift|reschedule)\s+"
+        r"(?:the\s+|my\s+|mera\s+|meri\s+)?(.+?)\s+"
+        r"(?:reminders?|alarms?|jobs?)\s+(?:to\s+)?(.+)$", low)
+    if _change78 and re.search(
+            r"[0-9]{1,2}\s*(?:am|pm|baje|vajta)|\b(?:kal|"
+            r"tomorrow|parso|aaj|today|roz|daily)\b",
+            _change78.group(2)):
+        p.intent, p.confidence = "schedule_edit", 0.94
+        # "change the time of gym reminder" selected
+        # "time of gym" (crazy134); the time phrase is
+        # the edit, never part of the selector.
+        p.slots["selector"] = re.sub(
+            r"^(?:the\s+)?time\s+(?:of\s+)?", "",
+            _change78.group(1).strip())
+        p.slots["when"] = parse_when(clean, now=now, tz=tz)
+        p.consequential = False
+        return p
+    # Timer/reminder pause-resume-extend (crazy45) edits
+    # the EXISTING job: "pause the timer" queued as laptop
+    # work, "timer pause karo" created a kind=none job and
+    # "extend the timer by 5 minutes" created a NEW timer.
+    # Fullmatch shapes only, so "pause the song" / "extend
+    # the deadline" keep their lanes.  A named selector
+    # ("gym timer pause karo") scopes to that job.
+    _sched_noun = (r"(?:reminders?|alarms?|timers?|jobs?"
+                   r"|रिमाइंडर|अलार्म|टाइमर)")
+    # Pause/resume ALL in scope (crazy110): the all-word
+    # polluted the selector and matched no job, answering
+    # "koi active timer nahi" beside live reminders.
+    _pr_all = re.fullmatch(
+        r"(pause|resume)\s+(?:all|saare|sab|saari)\s+"
+        r"(reminders?|alarms?|timers?|jobs?)"
+        r"(?:\s+(?:karo|kar do|please))?"
+        r"|(?:all|saare|sab|saari)\s+"
+        r"(reminders?|alarms?|timers?|jobs?)\s+"
+        r"(pause|resume)(?:\s+(?:karo|kar do|please))?", low)
+    if _pr_all:
+        _verb = _pr_all.group(1) or _pr_all.group(4)
+        _noun = _pr_all.group(2) or _pr_all.group(3)
+        p.intent, p.confidence = "schedule_edit", 0.94
+        p.slots["action"] = _verb
+        p.slots["all"] = True
+        p.slots["selector"] = ""
+        p.slots["scope"] = (
+            "alarm" if _noun.startswith("alarm")
+            else "timer" if _noun.startswith("timer")
+            else "reminder" if _noun.startswith("reminder")
+            else "all")
+        p.consequential = False
+        return p
+    _pr = re.fullmatch(
+        r"(pause|resume)\s+(?:the\s+|my\s+)?"
+        r"(?:(.+?)\s+)?" + _sched_noun +
+        r"(?:\s+(?:karo|kar do|please))?"
+        r"|(?:(.+?)\s+)?" + _sched_noun +
+        r"\s+(pause|resume|rok|thambav|thambva|"
+        r"phir se chalu|phir chalu|wapas chalu|punha chalu|"
+        r"रोक|फिर चालू|पुन्हा चालू)"
+        r"(?:\s+(?:karo|kar do|do|kar|please|करो|दो))?", low)
+    if _pr:
+        _verb = _pr.group(1) or _pr.group(4)
+        _sel = (_pr.group(2) or _pr.group(3) or "").strip()
+        if _sel in ("the", "my", "mera", "meri"):
+            _sel = ""
+        p.intent, p.confidence = "schedule_edit", 0.94
+        p.slots["action"] = (
+            "resume" if _verb in (
+                "resume", "phir se chalu", "phir chalu",
+                "wapas chalu",
+                "punha chalu", "फिर चालू", "पुन्हा चालू")
+            else "pause")
+        p.slots["selector"] = _sel
+        p.consequential = False
+        return p
+    _ext_dur = (r"([0-9]+|[a-z\-]+)\s*"
+                r"(minutes?|mins?|hours?|ghante|ghanta)")
+    _ext = re.fullmatch(
+        r"(?:extend|badha do|badhao)\s+(?:the\s+|my\s+)?"
+        r"(?:(.+?)\s+)?" + _sched_noun +
+        r"\s+(?:by\s+)?" + _ext_dur +
+        r"(?:\s+(?:karo|kar do|please))?"
+        r"|add\s+" + _ext_dur + r"\s+to\s+(?:the\s+|my\s+)?"
+        r"(?:(.+?)\s+)?" + _sched_noun +
+        r"|(?:(.+?)\s+)?" + _sched_noun +
+        r"(?:\s+mein|\s+me)?\s+" + _ext_dur +
+        r"\s+(?:aur\s+)?(?:badha do|badhao|add karo|"
+        r"extend karo|aur do|do)"
+        r"(?:\s+(?:karo|kar do|please))?", low)
+    if _ext:
+        _groups = _ext.groups()
+        # Duration groups sit at different offsets per
+        # alternative; the first numeric/word duration wins.
+        _secs = None
+        _sel = ""
+        for _i in range(len(_groups) - 1):
+            if _groups[_i] and _groups[_i + 1] in (
+                    "minute", "minutes", "min", "mins",
+                    "hour", "hours", "ghante", "ghanta") and \
+                    _num(_groups[_i]):
+                _secs = int(_num(_groups[_i]) * (
+                    3600 if _groups[_i + 1].startswith(
+                        ("hour", "ghant")) else 60))
+                break
+        for _cand in (_groups[0], _groups[5], _groups[6]):
+            if _cand and not _num(_cand):
+                _sel = _cand.strip()
+                break
+        if _secs:
+            p.intent, p.confidence = "schedule_edit", 0.94
+            p.slots["action"] = "extend"
+            p.slots["snooze_seconds"] = _secs
+            p.slots["selector"] = (
+                "" if _sel in ("the", "my") else _sel)
+            p.consequential = False
+            return p
+    _remain110 = re.fullmatch(
+        r"(?:(.+?)\s+)?(?:timer|reminder|alarm)\s+"
+        r"(?:kitna|kitni)\s+"
+        r"(?:bacha|bachi|baki|baaki)(?:\s+hai)?"
+        r"|how much time (?:is )?left on (?:the\s+|my\s+)?"
+        r"(?:(.+?)\s+)?(?:timer|reminder|alarm)"
+        r"|(?:timer|reminder)\s+(?:mein|me)\s+kitna\s+"
+        r"(?:time\s+)?(?:bacha|baki)(?:\s+hai)?", low)
+    if _remain110:
+        # A named timer ("pasta timer kitna bacha") answers
+        # for THAT timer, not the soonest (crazy110).
+        _sel110 = (_remain110.group(1)
+                   or _remain110.group(2) or "").strip()
+        p.intent, p.confidence = "schedule_list", 0.94
+        p.slots["speech_act"] = "timer_remaining"
+        if _sel110 and _sel110 not in ("the", "my", "mera"):
+            p.slots["selector"] = _sel110
+        p.consequential = False
+        return p
+    # Reminder list shapes (crazy45): "alarm list dikhao",
+    # "saare reminders batao", "upcoming reminders kya
+    # hain" listed nothing / queued as work.
+    if re.fullmatch(
+            r"(?:mere|meri|my|saare|sab|all|upcoming|paused)?\s*"
+            r"(?:reminders?|alarms?|timers?|scheduled\s+jobs?|"
+            r"schedules?|jobs?)\s+"
+            r"(?:list\s+)?(?:dikhao|batao|show|list|kya hain|"
+            r"kya hai)(?:\s+(?:karo|please))?"
+            r"|(?:show|list|dikhao)\s+(?:my\s+|mere\s+|all\s+|"
+            r"saare\s+|paused\s+)?(?:reminders?|alarms?|timers?|"
+            r"scheduled\s+jobs?|schedules?|jobs?)"
+            r"(?:\s+please)?", low):
+        p.intent, p.confidence = "schedule_list", 0.94
+        p.slots["scope"] = (
+            "alarm" if re.search(r"\balarms?\b", low) else
+            "timer" if re.search(r"\btimers?\b", low) else
+            "reminder" if re.search(r"\breminders?\b", low)
+            else "all")
+        if re.search(r"\bpaused?\b", low):
+            p.slots["status"] = "paused"
+        p.consequential = False
+        return p
+    # Delete-all scoping (crazy45): "saare reminders
+    # delete kar do" queued as laptop work and "delete
+    # all reminders" asked WHICH ONE to cancel.  All means
+    # all (confirm-gated in the engine, scoped by noun:
+    # alarms/timers never take reminders with them); a
+    # named selector means exactly that job.
+    _del_all = re.fullmatch(
+        r"(?:delete|remove|clear|cancel|hatao|hata do|"
+        r"band karo|band kar do)\s+"
+        r"(?:all|saare|sab|saari)\s+(?:my\s+|mere\s+)?"
+        r"(reminders?|alarms?|timers?|schedules?|jobs?)"
+        r"(?:\s+(?:karo|kar do|please))?"
+        r"|(?:all|saare|sab|saari)\s+"
+        r"(reminders?|alarms?|timers?|schedules?|jobs?)\s+"
+        r"(?:delete|remove|clear|cancel|hatao|hata|band)"
+        r"(?:\s+(?:karo|kar do|do|please))?"
+        r"|(reminders?|alarms?|timers?|schedules?|jobs?)\s+"
+        r"(?:all|saare|sab|saari)\s+"
+        r"(?:delete|remove|clear|cancel|hatao|hata|band)"
+        r"(?:\s+(?:karo|kar do|do|please))?", low)
+    if _del_all:
+        _noun = next(g for g in _del_all.groups() if g)
+        p.intent, p.confidence, p.consequential = \
+            "schedule_cancel", 0.95, True
+        p.slots["selector"] = ""
+        p.slots["all"] = True
+        p.slots["scope"] = (
+            "alarm" if _noun.startswith("alarm") else
+            "timer" if _noun.startswith("timer") else "all")
+        return p
+    _del_named = re.fullmatch(
+        r"(?:delete|remove|cancel|hatao|hata do)\s+"
+        r"(?:the\s+|my\s+|mera\s+|meri\s+)?(.+?)\s+"
+        r"(?:wala\s+|wali\s+)?" + _sched_noun +
+        r"(?:\s+(?:karo|kar do|please))?"
+        r"|(.+?)\s+(?:wala\s+|wali\s+)?" + _sched_noun +
+        r"\s+(?:delete|cancel|hatao|hata|band|radd|radda)"
+        r"(?:\s+(?:karo|kar do|do|kar|please))?", low)
+    if _del_named:
+        _sel = (_del_named.group(1)
+                or _del_named.group(2) or "").strip()
+        _sel = re.sub(r"\s+(?:cha|chi|che|ka|ki|ke)$", "",
+                      _sel)
+        if _sel and _sel not in (
+                "all", "saare", "sab", "the", "my"):
+            p.intent, p.confidence, p.consequential = \
+                "schedule_cancel", 0.94, True
+            p.slots["selector"] = _sel
+            return p
+    # Bare schedule-noun cancel with any cancel verb is
+    # schedule_cancel, never a create/operator/clarify
+    # ("remove the reminder" created a kind=none job,
+    # "delete the reminder" queued as file work, "stop
+    # the timer" clarified).  Fullmatch only, so named
+    # neighbours ("cancel the meeting", "stop the song",
+    # "delete notes.txt", "clear cache") keep their lanes
+    # and named-selector cancels keep the late lane.
+    if re.fullmatch(
+            r"(?:delete|remove|clear|cancel|stop|disable|"
+            r"turn off)\s+(?:the\s+|all\s+|my\s+)*"
+            r"(?:reminders?|alarms?|timers?|schedules?|"
+            r"jobs?|briefings?)(?:\s+(?:karo|kar do|please))?"
+            r"|(?:reminders?|alarms?|timers?|schedules?|"
+            r"jobs?|briefings?)\s+"
+            r"(?:delete|cancel|band|hatao|hata)"
+            r"(?:\s+(?:karo|kar do|do|please))?", low):
+        p.intent, p.confidence, p.consequential = \
+            "schedule_cancel", 0.94, True
+        p.slots["selector"] = ""
+        return p
+    # Timer noun + duration is a scheduled one-shot in any
+    # word order ("10 minute ka timer lagao" queued as an
+    # immediate operator task before the schedule lane).
+    # A named purpose is the goal, like the alarm lane
+    # ("set a timer for 10 minutes to check oven" lost
+    # the oven, "10 minute timer for pasta" was kind=none
+    # with the whole sentence as goal).
+    if re.search(r"\btimers?\b|टाइमर", low) and re.search(
+            r"\b(?:set|lagao|laga do|karo)\b|लगाओ"
+            r"|\b[0-9]+\s*(?:seconds?|minutes?|mins?|hours?)\b"
+            r"|[0-9]+\s*(?:मिनट|सेकंड|घंटे)",
+            low) and not re.search(r"\b(kya|what|how)\b", low):
+        # Two durations + two-timer marker (crazy110): "5 aur
+        # 10 minute ke do timer" created only the 10-minute
+        # one.  Both ride in when_list; engine creates both.
+        _durs110 = re.findall(
+            r"\b([0-9]+(?:\.[0-9]+)?)\s*"
+            r"(seconds?|secs?|minutes?|mins?|hours?|hrs?)\b",
+            low)
+        _twhen = parse_when(clean, now=now, tz=tz)
+        if _twhen["kind"] != "once":
+            _dur16 = re.search(
+                r"\b([0-9]+(?:\.[0-9]+)?)\s*"
+                r"(seconds?|secs?|minutes?|mins?|hours?|hrs?|"
+                r"मिनट|सेकंड|घंटे)",
+                low)
+            if _dur16 and float(_dur16.group(1)) > 0:
+                # Zero never fabricates an immediate timer
+                # (crazy134); parse_when's ambiguous stands.
+                _u16 = _dur16.group(2)
+                _mult16 = 3600 if _u16.startswith(
+                    ("hour", "hr")) or _u16 == "घंटे" else 60 \
+                    if _u16.startswith(
+                        ("minute", "min")) or _u16 == "मिनट" else 1
+                _twhen = {"kind": "once",
+                          "run_at": now + float(
+                              _dur16.group(1)) * _mult16}
+        if _twhen["kind"] == "ambiguous":
+            # Zero/invalid timer clarifies in-lane
+            # (crazy134); falling through queued it as
+            # operator work for now.
+            p.intent, p.confidence = "schedule_create", 0.94
+            p.slots["goal"] = "timer"
+            p.slots["when"] = _twhen
+            p.slots["toggle"] = "proactive_scheduled"
+            p.needs.append("when")
+            p.ambiguous = _twhen["question"]
+            p.consequential = False
+            return p
+        if _twhen["kind"] == "once":
+            _tgoal = "timer"
+            _purpose16 = re.search(
+                r"\b(?:seconds?|secs?|minutes?|mins?|"
+                r"hours?|hrs?)\b[^.]*?\bto\s+(.+)$", clean,
+                re.IGNORECASE) or re.search(
+                r"\b(?:seconds?|secs?|minutes?|mins?|"
+                r"hours?|hrs?)(?:\s+timer)?\s+for\s+(.+)$",
+                clean,
+                re.IGNORECASE) or re.search(
+                r"\b(?:seconds?|secs?|minutes?|mins?|"
+                r"hours?|hrs?)\s+(.+?)\s+ke liye\s*$",
+                clean, re.IGNORECASE)
+            if _purpose16:
+                _cand16 = re.sub(
+                    r"\s+please\s*$", "",
+                    _purpose16.group(1).strip(" ,;"),
+                    flags=re.IGNORECASE)
+                if _cand16 and not re.search(
+                        r"\btimer\b", _cand16, re.IGNORECASE) \
+                        and not re.fullmatch(
+                            r"[0-9]+\s*(?:seconds?|minutes?|"
+                            r"mins?|hours?)", _cand16,
+                            re.IGNORECASE):
+                    _tgoal = _cand16
+            if _tgoal == "timer":
+                # Name before the noun (crazy110): "pasta
+                # timer" lost its name, so two named timers
+                # deduped into one and cancel-by-name hit
+                # whichever existed.
+                _named110 = re.search(
+                    r"\b([a-z][a-z\-]*)\s+timer\b", low)
+                if _named110 and _named110.group(1) not in (
+                        "a", "the", "my", "ek", "do", "two",
+                        "minute", "minutes", "second",
+                        "seconds", "hour", "hours", "ka",
+                        "ke", "ki", "set", "lagao"):
+                    _tgoal = f"{_named110.group(1)} timer"
+            p.intent, p.confidence = "schedule_create", 0.95
+            p.slots["goal"] = _tgoal
+            p.slots["when"] = _twhen
+            _shared110 = re.search(
+                r"\b([0-9]+)\s+(?:aur|and)\s+([0-9]+)\s*"
+                r"(seconds?|minutes?|mins?|hours?)\b", low)
+            if _shared110 and re.search(
+                    r"\b(?:do|two|dono|both)\b", low):
+                _durs110 = [(_shared110.group(1),
+                             _shared110.group(3)),
+                            (_shared110.group(2),
+                             _shared110.group(3))]
+            if len(_durs110) >= 2 and re.search(
+                    r"\b(?:do|two|dono|both)\b", low):
+                _secs110 = []
+                for _n110, _u110 in _durs110[:4]:
+                    _m110 = 3600 if _u110.startswith(
+                        ("hour", "hr")) else 60 if \
+                        _u110.startswith(
+                            ("minute", "min")) else 1
+                    _secs110.append(
+                        now + float(_n110) * _m110)
+                if len(set(_secs110)) == len(_secs110):
+                    p.slots["when_list"] = [
+                        {"kind": "once", "run_at": _r110}
+                        for _r110 in _secs110]
+                    p.slots["when"] = p.slots["when_list"][0]
+            p.slots["toggle"] = "proactive_scheduled"
+            p.consequential = False
+            return p
+    # Alarm create with possessive frame (crazy110): "kal
+    # subah 6 baje ka alarm lagao" queued as laptop work
+    # while the ka-less spelling scheduled.
+    _alarm_tail110 = re.search(
+        r"\balarm\b\s+(?:lagao|laga do|set karo)\s*(.*)$",
+        low)
+    _alarm_bare110 = bool(_alarm_tail110) and not re.sub(
+        r"\b(?:kal|tomorrow|aaj|today|subah|shaam|raat|"
+        r"roz|daily|har|din|baje|vajta|am|pm|please|karo|"
+        r"[0-9]{1,2}(?::[0-9]{2})?)\b", "",
+        _alarm_tail110.group(1)).strip(" ,;")
+    if _alarm_bare110 and not re.search(
+            r"\b(kya|what|how|band|cancel)\b", low):
+        _awhen110 = parse_when(clean, now=now, tz=tz)
+        if _awhen110["kind"] in ("once", "daily", "weekly",
+                                 "ambiguous"):
+            _anamed110 = re.search(
+                r"\b([a-z][a-z\-]*)\s+alarm\b", low)
+            _agoal110 = "alarm"
+            if _anamed110 and _anamed110.group(1) not in (
+                    "a", "an", "the", "my", "ka", "ke", "ki",
+                    "ek", "set", "lagao", "baje", "me",
+                    "mein", "baad", "ghante", "ghanta"):
+                _agoal110 = f"{_anamed110.group(1)} alarm"
+            p.intent, p.confidence = "schedule_create", 0.95
+            p.slots["goal"] = _agoal110
+            p.slots["when"] = _awhen110
+            p.slots["toggle"] = "proactive_scheduled"
+            p.consequential = False
+            if _awhen110["kind"] == "ambiguous":
+                p.needs.append("when")
+                p.ambiguous = _awhen110["question"]
+            return p
+    # File mutation shapes are operator work (confirm-gated
+    # when destructive), never a question/clarify (fix97:
+    # "a.txt ka naam b.txt karo" was a question, "temp.txt
+    # kadhun taka" clarified).  The planner turns these into
+    # confined, verified file-mutation steps (fix98); delete
+    # stays consequential so the confirm gate clears first.
+    if re.search(r"\b[\w.-]+\.[a-z0-9]{1,8}\b", low) and \
+            re.search(
+                r"\b(ka naam|rename|copy|move|delete|"
+                r"kadhun taka|kadhun tak|hatao|hata do|"
+                r"naam badlo)\b", low):
+        p.intent, p.confidence = "operator_task", 0.92
+        p.slots["goal"] = clean
+        p.consequential = bool(re.search(
+            r"\b(delete|kadhun|hatao|hata do)\b", low))
+        return p
+    # Hypothetical / quoted / how-to-explain frames never
+    # execute the embedded command (fix96): "what happens if
+    # I turn off wifi", "suppose I ask you to delete a file",
+    # "agar main kahu file delete karo to kya karoge",
+    # "quote: open Chrome", "explain how to turn off wifi,
+    # don't do it", "don't actually open Chrome, just tell
+    # me how".  A fresh imperative after the frame ("explain
+    # X and open Chrome") keeps its own lane via the guard.
+    if (re.match(
+            r"^(?:what happens if|what if|suppose|imagine|"
+            r"hypothetically)\b|^(?:quote|quoted)\s*:", low)
+            or re.match(
+                r"^agar\b[^.]*\b(?:to|toh)\s+"
+                r"(?:kya|kay)\b", low)
+            or re.match(
+                r"^how\s+(?:to|do i|can i|does one|do we)\b", low)
+            or re.search(
+                r"\b(?:batao|samjhao|sanga|tell me)\b[^.]*"
+                r"\bkaise\b", low)
+            or re.search(
+                r"\b(?:explain|tell me|batao|samjhao|sanga)\b"
+                r"[^.]*\bhow to\b", low)
+            or re.search(
+                r"\bjust tell me how\b|"
+                r"\bhow to\b[^.]*\b(?:don't|do not|dont|mat)\b"
+                r"[^.]*\b(?:do it|karo|karna)\b", low)) \
+            and not re.search(
+                r"\b(?:and|aur|ani|phir|then)\s+"
+                r"(?:open|kholo|ughda|send|bhejo|delete|play|"
+                r"chalao|band karo|turn on|turn off)\b", low):
+        # A hypothetical about the Chrome profile is a profile
+        # status question (the profile lane owns it and never
+        # switches on a question), not a generic model answer.
+        if re.search(r"\bprofiles?\b", low) and re.search(
+                r"\b(chrome|browser|dedicated|jarvis)\b", low):
+            p.intent, p.confidence = "chrome_profile_status", 0.9
+            p.consequential = False
+            return p
+        p.intent, p.confidence = "answer", 0.94
+        p.slots["answer_intent"] = "question"
+        p.consequential = False
+        p.slots.pop("amount", None)
+        return p
+    # Deferred negation: "abhi mat chalao, baad me chalana" /
+    # "aaj nahi, kal gaana chalana" / "don't play now, play
+    # later" is a future instruction, never an immediate goal
+    # (the whole text queued and played now) and never a plain
+    # retraction that drops the later half.  A concrete future
+    # time schedules it; a vague "baad me/later" asks when.
+    _deferred = bool(
+        re.search(r"\b(?:abhi|aaj|now|today)\b[^.]*"
+                  r"\b(?:mat|nahi|nahin|don't|dont|do not|not)\b",
+                  low)
+        or re.search(r"\b(?:mat|don't|dont|do not)\b[^.]*"
+                     r"\b(?:abhi|now)\b", low)
+        or re.search(r"\bnot (?:now|today)\b|\baaj nahi\b", low))
+    _later = re.search(
+        r"\b(?:baad\s+(?:me|mein)|later|kal|tomorrow|parso)\b"
+        r"|\b(?:ek|[0-9]+)\s+(?:ghante|ghanta|minute|minutes|"
+        r"hours?)\s+baad\b", low)
+    if _deferred and _later and re.search(
+            r"\b(?:chalana|chalao|bajana|bajao|kholna|kholo|"
+            r"karna|karo|play|open|lagana|lagao|bhejna|bhejo|"
+            r"band karna|delete|rename|copy|move|send|close|"
+            r"band|chalu|hatao|likho|download|upload|call|"
+            r"message|email|set|turn|start|stop|pause|resume)\b",
+            low):
+        _clauses = [c.strip(" ,;") for c in
+                    re.split(r"[,;]", clean) if c.strip(" ,;")]
+        # The positive clause carries the future marker AND
+        # an action, in either order: "open settings
+        # tomorrow, not now" (action first) and "don't delete
+        # now, delete tomorrow" (negation first).  Picking
+        # only clauses after the first made the goal
+        # "not now" itself.
+        def _is_pos_clause(c):
+            cl = c.lower()
+            return bool(re.search(
+                r"\b(?:baad|later|kal|tomorrow|parso)\b", cl)
+                and re.search(
+                    r"\b(?:chalana|chalao|bajana|bajao|kholna|"
+                    r"kholo|karna|karo|play|open|lagana|lagao|"
+                    r"bhejna|bhejo|delete|rename|copy|move|"
+                    r"send|close|band|chalu|hatao|likho|"
+                    r"download|upload|call|message|email|"
+                    r"set|turn|start|stop|pause|resume)\b", cl)
+                and not re.match(
+                    r"^(?:don't|do not|dont|mat|not)\b", cl))
+        _pos = next((c for c in _clauses if _is_pos_clause(c)), "")
+        if not _pos:
+            _pos = next((c for c in _clauses[1:]
+                         if re.search(
+                             r"\b(?:baad|later|kal|tomorrow|"
+                             r"parso)\b", c.lower())), "")
+        if not _pos:
+            _m = re.search(
+                r"\b(?:kal|tomorrow|parso|baad\s+(?:me|mein)|"
+                r"later)\b.*$", clean, re.IGNORECASE)
+            _pos = _m.group(0) if _m else clean
+        _pos = re.sub(
+            r"[,;]?\s*\b(?:not now|not today|aaj nahi|"
+            r"abhi nahi)\b.*$", "", _pos,
+            flags=re.IGNORECASE).strip(" ,;") or _pos
+        # No-comma deferred negation is one clause, so _pos is
+        # the whole text and the scheduled goal kept the
+        # negated half ("abhi song mat bajao kal bajana" ->
+        # goal "abhi song mat bajao bajana").  Rebuild the
+        # positive goal: object before the negation plus the
+        # tail after the future marker.
+        _neg_m = re.search(
+            r"\b(?:mat|nahi|nahin|don't|dont|do not|not)\b",
+            _pos, re.IGNORECASE)
+        _lat_m = re.search(
+            r"\b(?:baad\s+(?:me|mein)|later|kal|tomorrow|"
+            r"parso)\b", _pos, re.IGNORECASE)
+        if _neg_m and _lat_m and _neg_m.start() < _lat_m.start():
+            _pre = re.sub(
+                r"\b(?:abhi|aaj|now|today)\b", "",
+                _pos[:_neg_m.start()],
+                flags=re.IGNORECASE).strip(" ,;")
+            _pre = " ".join(_pre.split())
+            _tail = _pos[_lat_m.end():].strip(" ,;")
+            if _tail:
+                _pre_words = _pre.split()
+                if _pre_words and _tail.split() and (
+                        _pre_words[-1].lower()
+                        == _tail.split()[0].lower()):
+                    _pre = " ".join(_pre_words[:-1])
+                _pos = f"{_pre} {_tail}".strip() if _pre else _tail
+        # A bare-verb positive clause lost its object to the
+        # negated clause ("don't open chrome now, open
+        # tomorrow" -> goal "open"; "dont play song now play
+        # later" -> deferred_goal "later").  Recover the
+        # object (and, for the bare later-marker fallback, the
+        # verb after now/today) from the negated clause.
+        _pos = re.sub(
+            r"^(?:baad\s+(?:me|mein)|later)\s+", "", _pos,
+            flags=re.IGNORECASE).strip(" ,;") or _pos
+        _pos = re.sub(
+            r"\s+(?:later|baad\s+(?:me|mein))$", "", _pos,
+            flags=re.IGNORECASE).strip(" ,;") or _pos
+        _goal_words = (_goal_from_schedule(_pos) or "").split()
+        if len(_goal_words) <= 1:
+            _obj_m = re.search(
+                r"\b(?:don't|dont|do not|not)\s+\w+\s+(.+?)\s+"
+                r"\b(?:now|today)\b", clean, re.IGNORECASE)
+            _object = (_obj_m.group(1).strip(" ,;")
+                       if _obj_m else "")
+            if len(_goal_words) == 1 and _goal_words[0].lower() \
+                    not in ("later", "kal", "tomorrow",
+                            "parso", "baad"):
+                if _object:
+                    _pos = f"{_goal_words[0]} {_object}"
+                else:
+                    # Hinglish object sits before "mat" in the
+                    # negated clause ("abhi song mat bajao,
+                    # kal bajana" -> goal was bare "bajana").
+                    _hin_m = re.search(
+                        r"^(.+?)\s+mat\s+\w+", clean,
+                        re.IGNORECASE)
+                    _hin = ""
+                    if _hin_m:
+                        _hin = " ".join(re.sub(
+                            r"\b(?:abhi|aaj|now|today)\b", "",
+                            _hin_m.group(1),
+                            flags=re.IGNORECASE).split())
+                    if _hin:
+                        _pos = _hin if _hin.split()[-1].lower() \
+                            == _goal_words[0].lower() else \
+                            f"{_hin} {_goal_words[0]}"
+            else:
+                _verb_m = re.search(
+                    r"\b(?:now|today)\b[ ,;]+(\w+)\s+"
+                    r"\b(?:later|tomorrow|parso)\b",
+                    clean, re.IGNORECASE)
+                if _verb_m:
+                    _pos = (f"{_verb_m.group(1)} {_object}"
+                            if _object else _verb_m.group(1))
+        _when = parse_when(clean, now=now, tz=tz)
+        if _when["kind"] in ("once", "daily", "weekly",
+                             "interval", "monthly"):
+            p.intent, p.confidence = "schedule_create", 0.93
+            p.slots["goal"] = _goal_from_schedule(_pos) or _pos
+            p.slots["when"] = _when
+            p.slots["toggle"] = "proactive_scheduled"
+            p.consequential = False
+            return p
+        if re.search(r"\b(?:kal|tomorrow|parso)\b", low):
+            p.intent, p.confidence = "schedule_create", 0.93
+            p.slots["goal"] = _goal_from_schedule(_pos) or _pos
+            p.slots["when"] = _when
+            p.slots["toggle"] = "proactive_scheduled"
+            p.needs.append("when")
+            p.ambiguous = _when.get(
+                "question", "Us din kis time? What time?")
+            p.consequential = False
+            return p
+        p.intent, p.confidence = "answer", 0.93
+        p.slots["answer_intent"] = "deferred"
+        p.slots["deferred_goal"] = _pos
+        p.needs.append("when")
+        p.ambiguous = ("Theek hai, abhi nahi kar raha. "
+                       "Kab karun? Time batao.")
+        p.consequential = False
+        return p
+    # Round3 checkout commits other lanes steal (crazy137):
+    # a return pickup is booked with the store, not a
+    # reminder ("pickup schedule karo" scheduled a job);
+    # removing a protection plan is a cart commit, not a
+    # question; "pay later" is the payment method itself,
+    # not a deferral.  Negations/questions keep their lanes.
+    if re.search(
+            r"\bpickup\b[^.]*\b(?:schedule|book)\b|"
+            r"\b(?:schedule|book)\b[^.]*\bpickup\b|"
+            r"\b(?:protection\s+plan|warranty)\b[^.]*"
+            r"\b(?:hatao|hata\s+do|remove|add)\b|"
+            r"\bpay\s+later\b[^.]*"
+            r"\b(?:select|chuno|karo|kar\s+do)\b", low) \
+            and "?" not in low and not re.search(
+                r"\b(?:mat|nahi|nahin|nako|don't|dont)\b", low):
+        p.intent, p.confidence = "operator_task", 0.93
+        p.slots["goal"] = clean
+        p.slots["toggle"] = "shopping_payments"
+        p.consequential = True
+        return p
+    # Pure future shopping (crazy70): "kal order karenge",
+    # "baad me order karenge", "order later karo" defer the
+    # purchase; they never order now.  A named day schedules
+    # (asking the time), a vague later asks when.  Present
+    # markers ("abhi order karo") keep the immediate lane.
+    if re.search(r"\b(?:baad\s+(?:me|mein)|later|kal|"
+                 r"tomorrow|parso)\b", low) and re.search(
+            r"\b(?:order|buy|checkout|pay|khareed\w*|"
+            r"kharid\w*)\b", low) and re.search(
+            r"\b(?:karenge|karna|karo|kar\s+do|later)\b", low) \
+            and not re.search(r"\b(?:abhi|now|aaj)\b", low) \
+            and not re.search(r"\bbuy\s+later\b", low) \
+            and "?" not in low:
+        _when = parse_when(clean, now=now, tz=tz)
+        if re.search(r"\b(?:kal|tomorrow|parso)\b", low):
+            p.intent, p.confidence = "schedule_create", 0.93
+            p.slots["goal"] = _goal_from_schedule(clean) or clean
+            p.slots["when"] = _when
+            p.slots["toggle"] = "proactive_scheduled"
+            p.needs.append("when")
+            p.ambiguous = _when.get(
+                "question", "Us din kis time? What time?")
+            p.consequential = False
+            return p
+        p.intent, p.confidence = "answer", 0.93
+        p.slots["answer_intent"] = "deferred"
+        p.slots["deferred_goal"] = clean
+        p.needs.append("when")
+        p.ambiguous = ("Theek hai, abhi nahi kar raha. "
+                       "Kab karun? Time batao.")
+        p.consequential = False
+        return p
+    # Conditional shopping (crazy115): "price kam ho tabhi
+    # order karo", "agar stock hai to order karo", "stock
+    # aaye to order kar dena" commit only under the named
+    # condition; the condition travels as a binding
+    # constraint, never dropped into an unconditional order.
+    if re.search(
+            r"\b(?:order|buy|khareed\w*|kharid\w*|lena|le\s+lo|"
+            r"le\s+lena|checkout|cart\s+me\s+dal\w*|"
+            r"dal\s+dena|daal\s+dena)\b",
+            low) and re.search(
+            r"\btabhi\b|\bagar\b|\bstock\s+aaye\b|"
+            r"\bprice\s+drop\s+ho\s+to\b|"
+            r"\bkam\s+ho\s+to\b|"
+            # Round3 (crazy137): the condition also rides
+            # "ho/mile/lage to", a budget/ke-andar cap, a
+            # sirf-only variant, or a varna/warna else --
+            # dropping any of them ordered unconditionally.
+            r"\b(?:ho|mile|lage|aaye|rahe)\s+to\b|"
+            r"\bke\s+andar\b|\bbudget\b|"
+            r"\b(?:varna|warna)\b|\bsirf\b[^.]*\btabhi\b|"
+            r"\bse\s+(?:kam|zyada)\b[^.]*\bto\b", low) \
+            and not re.search(
+                r"\bsoch\w*\b|\bshayad\b", low):
+        p.intent, p.confidence = "operator_task", 0.93
+        p.slots["goal"] = clean
+        p.slots["constraints"] = [clean]
+        p.slots["toggle"] = "shopping_payments"
+        p.consequential = True
+        return p
+    # Thinking/reported/past/question shopping (crazy115)
+    # orders nothing now: "order karne ka soch raha hu",
+    # "shayad order karu", "usne kaha order karo", "dost ne
+    # shoes order kiye", "order ho gaya kya".  A compound
+    # with its own send clause keeps that clause's lane.
+    if re.search(
+            r"\b(?:order|buy|khareed\w*|kharid\w*|checkout|"
+            r"payment|coupon|cart|wishlist|emi|refund|"
+            r"exchange|shoes|jacket|sasta|mehenga|price)\b",
+            low) and re.search(
+            r"\bsoch\s+(?:raha|rahi)\b|\bsochunga\b|"
+            r"\bsochungi\b|\bshayad\b|"
+            r"\b(?:kaha|bola)\s+(?:ki\s+)?(?:order|buy)\b|"
+            r"\bne\b[^.]*\border\s+(?:kiye|kiya|kar\s+diya)\b|"
+            r"\b(?:order|payment)\s+ho\s+gaya\s+kya\b|"
+            r"\bcoupon\s+lagana\s+hai\s+kya\b|"
+            # Round3 (crazy137): tracking/price/count
+            # questions, a seen/reported button, and
+            # Marathi/Hindi deferrals (udya, agle hafte,
+            # salary aane par) order nothing now.
+            r"\border\s+kab\s+aayega\b|"
+            r"\bmera\s+order\s+kahan\s+hai\b|"
+            r"\b(?:wishlist|cart)\s+me\s+kitne\b|"
+            r"\bemi\s+par\s+kitna\s+padega\b|"
+            r"\b(?:screenshot|video)\s+me\s+dikha\b|"
+            r"\budya\b[^.]*\b(?:order|khareed\w*)\b|"
+            r"\bagle\s+hafte\b[^.]*"
+            r"\b(?:order|khareed\w*|kharid\w*)\b|"
+            r"\bsalary\s+aane\s+par\b", low) \
+            and not re.search(
+                r"\b(?:aur|and)\b[^.]*"
+                r"\b(?:bhejo|message|bhej\s+do)\b", low):
+        p.intent, p.confidence = "answer", 0.93
+        p.slots["answer_intent"] = "shopping_mention"
+        p.consequential = False
+        return p
+    # Who-said-what is a memory ask with attribution, never a
+    # generic model question that invents the quote ("maine
+    # kal kya kaha tha", "tumne kya bataya tha").  Third
+    # persons count too ("unnati ne kya kaha tha", "what did
+    # mom tell you", "did unnati say anything yesterday" --
+    # the last queued as laptop work).
+    if (re.search(r"\b(?:maine|tumne|usne|humne|unhone)\b"
+                  r"[^.]*\bkya\b[^.]*"
+                  r"\b(?:kaha|bola|bataya|boli)\b", low)
+            or re.search(
+                r"^[a-z][a-z ]*?\s+ne\b[^.]*\bkya\b[^.]*"
+                r"\b(?:kaha|bola|bataya|boli)\b", low)
+            or re.search(
+                r"\bwhat did\b[^.]*\b(?:say|tell|ask)\b", low)
+            or re.search(
+                r"\bdid\b[^.]*\b(?:say|tell)\b[^.]*"
+                r"\b(?:anything|something|yesterday|kal)\b", low)
+            or re.match(
+                r"^[a-z][a-z ]*?\s+ko kya (?:pasand|chahiye) "
+                r"hai\??$", low)) \
+            and not re.search(
+                r"\b(?:chalao|kholo|bajao|lagao|bhejo|"
+                r"band karo)\b", low):
+        p.intent, p.confidence = "memory_ask", 0.93
+        p.slots["query"] = clean
+        p.slots["natural_question"] = True
+        p.consequential = False
+        return p
+    # Feeling statements are conversation however compounded
+    # ("thak gaya hu aur dukhi bhi hu", "dil toota hai, bahut
+    # dukhi hu", "feeling low and tired" queued as laptop
+    # work).  A real imperative in the same breath still acts,
+    # and emergency vocabulary keeps its own lane.  A
+    # deterministic calculation is not a feeling either:
+    # "A aur B milkar kaam 6 din me karte hai A akela 10 din
+    # me karta hai B akela kitne din me karega" matched on
+    # akela...hai and got the empathy reply, not = 15.
+    if _arithmetic(clean) is None and not re.search(
+            r"\b(?:saans|seene|chhati|dard|chakkar|behosh|"
+            r"khoon|emergency)\b", low) \
+            and not re.search(
+                r"\b(?:chalao|kholo|bajao|lagao|bhejo|badhao|"
+                r"ghatao|band karo|chalu karo|pause karo|"
+                r"play|open)\b", low) \
+            and not re.match(
+                # "tell mom i am fine" reports the feeling
+                # to someone: operator work, not a feeling
+                # reply to the user.
+                r"(?:tell|send|wish|message)\b", low) \
+            and re.search(
+                r"\b(?:dukhi|udaas|udass|bechain|akela|lonely|"
+                r"stressed|anxious|depressed|upset|heartbroken)\b"
+                r"[^.]*\b(?:hu|hoon|hai|hain|lag raha|"
+                r"lag rahi)\b"
+                r"|\bthak\s+(?:gaya|gayi)\b"
+                r"|\b(?:dil|man|mann|mood)\b[^.]*"
+                r"\b(?:toota|tooti|dukhi|bhari|bechain|udaas|"
+                r"kharab)\b[^.]*\bhai\b"
+                r"|\b(?:i am|i'm|feeling|feel)\b[^.]*"
+                r"\b(?:sad|low|tired|down|lonely|stressed|"
+                r"anxious|depressed|upset|exhausted|hungry|"
+                r"thirsty|sleepy|bored|angry|"
+                r"furious|sick|ill|unwell|nervous|"
+                r"worried|scared|afraid|"
+                r"frustrated|annoyed|confused|overwhelmed|"
+                r"drained|restless|homesick|irritated|"
+                # Positive feelings are conversation too
+                # ("i am excited/proud", "i feel great/calm"
+                # queued as work); "i am happy" keeps its
+                # pinned neighbour lane.
+                r"excited|proud|great|calm|relaxed|busy|"
+                r"grateful|hopeful|motivated|fine|okay|"
+                r"good|better)\b",
+                low):
+        p.intent, p.confidence = "answer", 0.92
+        p.slots["answer_intent"] = "feeling"
+        p.slots["ack_text"] = (
+            "Samajh sakta hu. Thoda rest kar lo, paani piyo; "
+            "kaam main sambhal lunga, tum bas bolo kya karna hai.")
+        p.consequential = False
+        return p
+    # A first-person past statement is conversation, never a
+    # queued goal ("maine kal file kholi thi" ran as work).
+    if re.match(r"^(?:maine|usne|tumne|humne|unhone)\b", low) \
+            and re.search(r"\b(?:tha|thi|the)\b", low) \
+            and "?" not in low and not re.search(
+                r"\b(?:kya|kab|kaun|kitna|kitni|kahan|"
+                r"chalao|kholo|bajao|lagao|bhejo|karo)\b",
+                low):
+        p.intent, p.confidence = "answer", 0.9
+        p.slots["answer_intent"] = "question"
+        p.consequential = False
+        return p
+    # Reported / hypothetical / maybe frames are inert in
+    # every language (crazy123): "usne bola chrome kholo",
+    # "tyane sangitla chrome ughad", "aai mhanali gaana band
+    # kar", "agar chrome khula hota to gaana bajta", "shayad
+    # gaana chalao" queued the embedded imperative as the
+    # user's own present command.  A fresh own imperative
+    # after the report ("...aur tum notepad kholo") is the
+    # user's command and keeps only that clause.
+    _imp123 = (r"(?:kholo|ughad|chalao|bajao|lagao|open|"
+               r"play|close|band karo|band kar|sunao|"
+               r"dikhao|bhejo|send|delete|karo)")
+    _fresh123 = re.search(
+        r"\b(?:aur|ani|and)\b[^.]*\b(?:tum|tu|you)\b"
+        r"[^.]*\b" + _imp123 + r"\b", low)
+    _reported123 = re.match(
+        r"(?:usne|unhone|tyane|tine|woh|wo|he|she|they|ti|to|"
+        r"maine|tumne|humne)\s+(?:bola|boli|kaha|kahaa|"
+        r"said|told|asked|sangitla|sangitle|mhanala|"
+        r"mhanali)\b"
+        r"|[a-z]+(?:\s+[a-z]+)?\s+ne\s+(?:kaha|bola|boli|"
+        r"sangitla|sangitle)\b"
+        r"|(?:aai|mummy|mom|papa|baba|tai|dada|bhau|behen|"
+        r"dost|bhai)\s+(?:mhanali|mhanala|mhanale|boli|"
+        r"bola)\b", low) or re.search(
+        r"\b(?:aisa|ase|asa)\s+(?:usne|unhone|tyane|tine|"
+        r"woh|he|she)\s+(?:kaha|bola|said|sangitla)\b"
+        r"|\b" + _imp123 + r"\b[^.]*\b(?:kaha|bola|"
+        r"sangitla)\s+tha\b"
+        r"|[\"'][^\"']*\b" + _imp123 + r"\b[^\"']*[\"']"
+        r"[^.]*\b(?:mhanali|mhanala|bola|kaha|said|"
+        r"sangitla)\b", low)
+    _hypo123 = re.match(
+        r"(?:socho|kalpan\s+kar|kalpana\s+kar|imagine\s+"
+        r"karo|maan\s+lo|samjho\s+agar)\b", low) or (
+        re.match(r"(?:agar|jar)\b", low) and re.search(
+            r"\b(?:hota|hoti|hote|asta|asti|aste)\b[^.]*"
+            r"\b(?:to|tar)\b", low))
+    _maybe123 = re.match(
+        r"(?:maybe|perhaps|shayad|shaayad|kadachit)\b",
+        low) and (re.search(r"\b" + _imp123 + r"\b", low)
+                  or len(low.split()) <= 2)
+    if (_reported123 or _hypo123 or _maybe123) and \
+            not _fresh123:
+        p.intent, p.confidence = "answer", 0.94
+        p.slots["answer_intent"] = (
+            "clarify_unknown" if _maybe123 else "question")
+        if _maybe123:
+            p.needs = ["referent"]
+        p.slots["ack_text"] = (
+            "Ye kisi aur ki kahi baat, hypothetical ya "
+            "maybe lag raha hai, isliye maine kuch nahi "
+            "kiya. Tumhe chahiye to seedha bolo, kar dunga.")
+        p.consequential = False
+        p.slots.pop("amount", None)
+        return p
+    if _reported123 and _fresh123:
+        _tail123 = re.split(r"\b(?:aur|ani|and)\b", clean,
+                            flags=re.IGNORECASE)[-1].strip(
+                                " ,;")
+        _tail123 = re.sub(r"^(?:tum|tu|you)\s+", "",
+                          _tail123, flags=re.IGNORECASE)
+        if _tail123:
+            clean, low = _tail123, _tail123.lower()
+    # Double negation is ambiguous, never a confident act or
+    # a confident refusal ("don't not open chrome", "chrome
+    # mat nahi kholo" queued / no-opped silently).
+    if re.search(r"\b(?:don't|do not|dont)\s+not\b", low) \
+            or re.search(r"\bmat\s+(?:nahi|nahin)\b", low):
+        p.intent, p.confidence = "answer", 0.94
+        p.slots["answer_intent"] = "clarify_unknown"
+        p.slots["ack_text"] = (
+            "Double negation samajh nahi aaya -- karun ya "
+            "na karun? Seedha bolo, wahi karunga.")
+        p.consequential = False
+        return p
+    # Exception clause (crazy123): "chrome sodun sagla band
+    # kar" / "chrome ke alawa sab band karo" / "except
+    # chrome, sab band karo" tripped the kill switch or
+    # flipped the browser toggle.  Closing everything BUT
+    # one thing is bounded operator work with the exception
+    # as a binding constraint, never a kill/toggle.
+    _exc123 = re.search(
+        r"\b(?:sodun|vagalun|ke alawa|chhod ke|chhodke|"
+        r"except|excluding|shivay)\b", low)
+    _keep123 = re.match(
+        r"(?:fakt|sirf|only)\s+(\w+)\s+(?:thev|rakho|"
+        r"rakhna|keep)\b", low)
+    if (_exc123 or _keep123) and re.search(
+            r"\b(?:sab|sagla|sagle|everything|all|"
+            r"bakicha|baaki|baki)\b", low) and re.search(
+            r"\b(?:band|close|shut)\b", low):
+        _obj123 = None
+        _m123 = re.search(
+            r"(\w+)\s+(?:sodun|vagalun|ke alawa|chhod ke|"
+            r"chhodke|shivay)\b", low) or re.search(
+            r"\bexcept\s+(\w+)\b", low)
+        if _m123:
+            _obj123 = _m123.group(1)
+        elif _keep123:
+            _obj123 = _keep123.group(1)
+        p.intent, p.confidence = "operator_task", 0.93
+        p.slots["goal"] = clean
+        if _obj123:
+            p.slots["constraints"] = [
+                f"do not close {_obj123}"]
+        p.consequential = True
         return p
     # --- scoped negation (tough A1/B-D1/C1) ---
     # Constraint clauses are stripped and kept as slots; only a
@@ -18928,12 +27042,14 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             p.slots["toggle"] = _t0
         p.consequential = False
         return p
-    if _constraints:
-        p.slots["constraints"] = _constraints
+    if _constraints or _eff != clean:
+        if _constraints:
+            p.slots["constraints"] = _constraints
         clean = _eff
         low = clean.lower()
         _scan = _scan_text(low)
-        p.consequential = bool(_CONSEQUENTIAL.search(_scan))
+        p.consequential = bool(_consequential_search(_scan)) \
+            or _messaging_commit(_scan)
         # A prohibition on send/book/pay/buy in the constraint
         # de-gates that verb in the remainder.
         _joined = " ".join(_constraints).lower()
@@ -18943,6 +27059,160 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                 r"bhej do|bhejo)\b", _scan):
             p.consequential = False
             p.slots.pop("amount", None)
+    # Conditional / sequenced compounds are planner work in
+    # order (crazy23): "if chrome is open then play song
+    # else open chrome" answered toggle_status, "chrome
+    # kholo uske baad band karo phir kholo" flipped the
+    # browser toggle, and a sequence joining an immediate
+    # step with a schedule step swallowed one step into a
+    # single schedule goal.  A condition with no action
+    # clause ("if chrome is open", "agar ... to kya hoga")
+    # and "phir se" (again) keep their lanes.
+    _action_verb = (
+        r"(?:open|close|play|pause|stop|search|type|likho|"
+        r"kholo|khol|chalao|bajao|lagao|roko|badhao|ghatao|"
+        r"dikhao|sunao|band karo|band kar|chalu karo|"
+        r"bhejo|send|remind|yaad dilao)")
+    _cond_marker = re.search(
+        r"\b(?:then|else|warna|nahi to|to|tab)\b", low)
+    _conditional = bool(
+        re.match(r"(?:if|agar)\b", low) and _cond_marker
+        and re.search(r"\b" + _action_verb + r"\b",
+                      low[_cond_marker.end():])
+        and not re.search(r"\bkya hoga\b", low))
+    if not _conditional and re.match(r"(?:if|agar)\b", low) \
+            and not re.search(r"\bkya hoga\b", low):
+        # Markerless conditional: "if chrome is open, play
+        # song" / "if chrome is open play song" -- an action
+        # verb in a later clause, where the condition's own
+        # "is open" adjective does not count as the action.
+        _tail = low.split(",", 1)[1] if "," in low else \
+            " ".join(low.split()[3:])
+        _tail = re.sub(r"\bis (?:open|closed|on|off)\b", "",
+                       _tail)
+        _tail = re.sub(r"^\s*(?:open|closed|on|off)\b", "",
+                       _tail)
+        _conditional = bool(re.search(
+            r"\b" + _action_verb + r"\b", _tail))
+    _when_cond = bool(
+        re.match(r"(?:when|jab)\b", low)
+        and not re.match(r"when\s+(?:is|are|was|were|do|"
+                         r"does|did)\b", low)
+        and re.search(r"\b" + _action_verb + r"\b",
+                      " ".join(low.split()[2:])))
+    _seq_marker = re.search(
+        r"\b(?:then|phir(?! se\b)|uske baad|iske baad|"
+        r"and then)\b", low)
+    # Only a toggle-flip sequence needs the guard: other
+    # compounds already decompose in the engine's multi
+    # lane (a schedule clause scopes its own job), and an
+    # operator whole would block that split.  "chrome
+    # kholo uske baad band karo phir kholo" flipped the
+    # browser toggle and dropped both other steps.
+    _sequence = bool(
+        _seq_marker
+        and re.search(r"\b" + _action_verb + r"\b",
+                      low[:_seq_marker.start()])
+        and re.search(r"\b(?:band|chalu|on|off)\b",
+                      low[_seq_marker.end():])
+        and re.search(
+            r"\b(?:chrome|browser|file|files|voice|email|"
+            r"internet|web|mic|notifications?)\b", low)
+        and not re.search(
+            r"\b(?:remind|reminder|alarm|schedule|yaad|"
+            r"aathvan)\b", low)
+        and not re.match(
+            r"(?:usne|maine|tumne|humne|unhone)\b[^.]*"
+            r"\b(?:bola|kaha)\b", low))
+    if _conditional or _when_cond or _sequence:
+        p.intent, p.confidence = "operator_task", 0.93
+        p.slots["goal"] = clean
+        return p
+    # Deferred action, before every immediate operator lane:
+    # a relative duration plus an imperative schedules, it
+    # never runs now ("aadhe ghante baad chrome kholo" queued
+    # an immediate open).  Question frames keep answer lanes.
+    if re.search(
+            r"\b(?:in|after)\s+(?:[0-9]+|[a-z\-]+)\s+"
+            r"(?:seconds?|minutes?|mins?|hours?|hrs?)\b"
+            r"|\b(?:[0-9]+|[a-z\-]+)\s+"
+            r"(?:minutes?|mins?|hours?|ghante|ghanta)\s+"
+            r"(?:baad|bad|mein|me|later)\b"
+            r"|\b(?:aadhe ghante|aadha ghanta|half an hour)\s+"
+            r"(?:baad|bad|mein|me|later)\b"
+            r"|\b(?:[0-9]+|[a-z]+)\s*"
+            r"(?:taasani|tasani|minitat|minitaat|minitaani|"
+            r"minitani)\b"
+            r"|\b(?:dedh|dhai|paune|sava|sadhe)\s+"
+            r"(?:[a-z]+\s+)?(?:tasani|taasani|minitaani)\b",
+            low) \
+            and re.search(
+                r"\b(open|kholo|khol|ughad|play|chalao|bajao|"
+                r"send|bhejo|call|band|chalu|likho|search|"
+                r"download|pause|resume|skip|lagao|karo|"
+                r"kar do)\b", low) \
+            and "?" not in low and not re.match(
+                r"^(?:what|how|why|when|kya|kaise|kab)\b", low):
+        _when = parse_when(clean, now=now, tz=tz)
+        if _when.get("kind") == "once":
+            p.intent, p.confidence = "schedule_create", 0.94
+            p.slots["goal"] = _goal_from_schedule(clean) or clean
+            p.slots["when"] = _when
+            p.slots["toggle"] = "proactive_scheduled"
+            p.consequential = False
+            return p
+    # Future-clock imperative (crazy123): a named day plus a
+    # clock time plus an app/media imperative schedules, it
+    # never runs now ("kal subah 9 baje chrome kholo", "udya
+    # sakali 9 vajta chrome ughad", "tomorrow 9 am open
+    # chrome" all opened immediately, while the duration
+    # spelling scheduled).  Search/message/book frames keep
+    # the clock as content ("search flights tomorrow 9 am").
+    if re.search(r"\b(?:kal|udya|parso|parva|tomorrow)\b",
+                 low) and re.search(
+            r"\b(?:kholo|ughad|chalao|bajao|lagao|vajav|"
+            r"open|play|close|band karo|sunao|dikhao)\b",
+            low) and not re.search(
+            r"\b(?:kal|udya)\s+(?:ka|ki|ke|cha|chi|che)\b"
+            r"|tomorrow's", low) and not re.search(
+            r"\b(?:search|message|call|book|remind|"
+            r"reminder|alarm|timer|kya|what|mat|nahi|"
+            r"don't|do not)\b|\?", low):
+        _when123 = parse_when(clean, now=now, tz=tz)
+        if _when123.get("kind") in ("once", "ambiguous"):
+            p.intent, p.confidence = "schedule_create", 0.94
+            p.slots["goal"] = _goal_from_schedule(clean) \
+                or clean
+            p.slots["when"] = _when123
+            p.slots["toggle"] = "proactive_scheduled"
+            p.consequential = False
+            if _when123.get("kind") == "ambiguous":
+                p.needs.append("when")
+                p.ambiguous = _when123.get(
+                    "question", "Us din kis time?")
+            return p
+    # Sirf/only + read/view verb is a read-only operator
+    # task bounded by its constraint ("sirf padho, kuch
+    # change mat karo" clarified as unknown).
+    if re.match(r"^(?:sirf|only|bas)\s+"
+                r"(?:padho|dekho|suno|vach|read|look|check)\b",
+                low):
+        p.intent, p.confidence = "operator_task", 0.92
+        p.slots["goal"] = clean
+        p.slots["read_only"] = True
+        p.consequential = False
+        return p
+    # Read a named search result is surface work, not chat
+    # ("pehla result padho, share mat karo" clarified).
+    if re.fullmatch(
+            r"(?:pehla|pahila|pahile|first|dusra|second|"
+            r"tisra|third)\s+(?:wala\s+)?result\s+"
+            r"(?:padho|vach|read\s+karo|kholo|open\s+karo|"
+            r"dikhao)", low):
+        p.intent, p.confidence = "operator_task", 0.92
+        p.slots["goal"] = clean
+        p.consequential = False
+        return p
     # Kill-switch status is status however it is compounded
     # with a negated trip clause ("kill switch status check
     # karo but don't trip it" -- the negation is already
@@ -18951,7 +27221,8 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # contains "status") or any trip lane.  A real trip/
     # reset verb outside the negation keeps its own lane.
     if "kill switch" in low and re.search(
-            r"\b(status|tripped|on hai|off hai|hai kya|check|"
+            r"\b(status|tripped|on hai|off hai|bandh hai|"
+            r"band hai|hai kya|check|"
             r"batao|bata|dikhao|dekho|dekh|is it|kya hai)\b",
             low) and not re.search(
             r"\b(reset|trip karo|trip kar do|lagao|activate|"
@@ -19070,7 +27341,7 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.consequential = False
         p.slots.pop("amount", None)
         return p
-    if _karna_question and (_CONSEQUENTIAL.search(_scan)
+    if _karna_question and (_consequential_search(_scan)
             or (re.search(r"\b(?:alerts?|notifications?|"
                           r"reminders?|bell|ghanti)\b", low)
                 and re.search(
@@ -19104,7 +27375,7 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.slots["answer_intent"] = "question"
         p.consequential = False
         return p
-    if _cons_question and _CONSEQUENTIAL.search(_scan):
+    if _cons_question and _consequential_search(_scan):
         # "password change kaise karu" asks how; it does not
         # order the change.  Answer lane, no gate.
         p.consequential = False
@@ -19144,22 +27415,56 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # ko 15 minute snooze karo"); it is not the alerts
     # snooze action below, which has no duration ("snooze
     # reminders kar do" still gates).
+    # Postpone/delay/push-back is the same snooze edit
+    # ("postpone reminder by 1 hour" created a kind=none
+    # job, "delay the alarm by 10 minutes" went operator);
+    # the schedule noun is required, so postponing a
+    # meeting stays an operator task.
+    _snooze_verb = (r"(?:snooze|postpone|delay|"
+                    r"push\s+(?:back\s+)?|push\s+\w+\s+back)")
     _snooze_dur = re.search(
-        r"\bsnooze\b[^.]*?\b([0-9]+|[a-z\-]+)\s+"
-        r"(minutes?|mins?|hours?|ghante)\b", low) or re.search(
+        r"\b" + _snooze_verb + r"\b[^.]*?\b([0-9]+|[a-z\-]+)\s+"
+        r"(minutes?|mins?|hours?|ghante|ghanta)\b", low) \
+        or re.search(
         r"\b([0-9]+|[a-z\-]+)\s+(minutes?|mins?|hours?|"
-        r"ghante)\b[^.]*\bsnooze\b", low)
+        r"ghante|ghanta)\b[^.]*\b" + _snooze_verb + r"\b",
+        low) or re.search(
+        r"\b(?:reminder|alarm)\b[^.]*\b"
+        r"(?:postpone|delay|snooze)\b[^.]*?"
+        r"\b([0-9]+|[a-z\-]+)\s+"
+        r"(minutes?|mins?|hours?|ghante|ghanta)\b", low)
     if _snooze_dur and re.search(
             r"\b(reminder|alarm)\b", low):
         _n = _num(_snooze_dur.group(1)) or 10
         _mult = 3600 if _snooze_dur.group(2).startswith(
             ("hour", "ghant")) else 60
         p.intent, p.confidence = "schedule_edit", 0.94
-        p.slots["selector"] = ""
+        p.slots["selector"] = _sched_selector110(low)
         p.slots["recent"] = True
         p.slots["snooze_seconds"] = int(_n * _mult)
         p.consequential = False
         return p
+    # Rescheduling an existing reminder/alarm to a named
+    # time edits that job ("reschedule reminder to
+    # tomorrow 9 am" created a second job about
+    # "reschedule reminder"); rescheduling a meeting
+    # names no schedule noun and stays operator.
+    if re.search(r"\breschedule\b", low) and re.search(
+            r"\b(reminder|alarm)\b", low):
+        _when_rs = parse_when(clean, now=now, tz=tz)
+        # Any concrete recurrence is still an edit of the
+        # existing job: "reschedule reminder to every year
+        # on 15 august" created a second yearly job beside
+        # the untouched original.
+        if _when_rs.get("kind") in (
+                "once", "ambiguous", "daily", "weekly",
+                "monthly", "yearly", "interval"):
+            p.intent, p.confidence = "schedule_edit", 0.94
+            p.slots["selector"] = _sched_selector110(low)
+            p.slots["recent"] = True
+            p.slots["when"] = _when_rs
+            p.consequential = False
+            return p
     # Viewing a social surface is read-only, however the
     # content noun is phrased: "threads/facebook/instagram
     # par post dekho", "reddit par post padho", "twitch par
@@ -19214,7 +27519,11 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     if _viewing and not _chrome_selection \
             and not _cons_question and not re.search(
             r"\b(?:roz|daily|every|remind|reminder|schedule|"
-            r"baje|kal|tomorrow)\b", low):
+            r"baje|kal|tomorrow)\b", low) and not (
+            # A terminal compound ("open terminal and run git
+            # status and message mumma hi") names status/message
+            # nouns but is not viewing (crazy116).
+            _terminal_commit(low)):
         _rest = re.sub(
             r"\b(?:check\s+karo|check\s+kar\s+do|dekh\s+do|"
             r"dikha\s+do|khol\s+do)\b", " ", low)
@@ -19409,7 +27718,7 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.slots["goal"] = clean
         p.consequential = False
         return p
-    if _CONSEQUENTIAL.search(_scan) and re.search(
+    if _consequential_search(_scan) and re.search(
             r"\b(?:restart|reboot|shutdown|shut\s+down|"
             r"power\s+off|lock|post|publish|upload|hibernate|"
             r"suspend|sleep|story|status|reel|tweet|wallpaper|password|"
@@ -19463,6 +27772,30 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         # do" is not an alerts toggle on a surface).
         if not re.search(r"\b(?:sign\s*out|log\s*out|"
                          r"logout|signout)\b", low) and not (
+                # Creating a reminder about a consequential
+                # goal ("set a reminder to pay rent") is
+                # scheduling, never the payment itself.
+                re.match(
+                    r"^(?:please\s+)?(?:set|create|add|make|"
+                    r"schedule|put)"
+                    r"\s+(?:a\s+|an\s+|the\s+)?reminder\b"
+                    r"|^reminder\s+(?:for|to)\b"
+                    # Synonym reminder verbs with a named
+                    # time are scheduling too ("alert me
+                    # tomorrow at 9am to pay rent" gated as
+                    # the payment itself).
+                    r"|^(?:please\s+)?(?:nudge|ping|alert|"
+                    r"notify|remind|buzz|ring|text|message)"
+                    r"\s+me\b.*\b(?:tomorrow|"
+                    r"kal|today|aaj|tonight|daily|roz|every|"
+                    r"har|next|agle)\b"
+                    r"|^(?:please\s+)?(?:nudge|ping|alert|"
+                    r"notify|remind|buzz|ring|text|message)"
+                    r"\s+me\b.*\b[0-9]{1,2}"
+                    r"(?::[0-9]{2})?\s*(?:am|pm|baje)\b"
+                    r"|^(?:please\s+)?(?:send|give)\s+me\s+"
+                    r"a\s+reminder\b",
+                    low)) and not (
                 re.search(
                     r"\b(?:reminder|briefing|alarm)\b", low)
                 and re.search(
@@ -19528,8 +27861,8 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # exact frame).
     _awaaz_toggle = re.fullmatch(
         r"(?:awaaz|awaz|voice|mic|listening|वॉइस|व्हॉइस)"
-        r"\s+(band|chalu|on|off)\s+"
-        r"(?:karo|kar\s+do|kar|kardo)", low)
+        r"\s+(band|bandh|chalu|on|off)\s+"
+        r"(?:karo|kar\s+do|kar|kardo|kara|करा)", low)
     if _awaaz_toggle:
         p.intent, p.confidence = "toggle_set", 0.95
         p.slots["toggle"] = "voice_listening"
@@ -19575,8 +27908,9 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             r"file explorer|explorer|rustyfiles|vs ?code|"
             r"telegram|discord|zoom|teams|word|excel|"
             r"powerpoint|capcut|vlc)\s+"
-            r"(?:band\s+(?:karo|kar do|kardo)|close\s+"
-            r"(?:karo|kar do)|close|shut)$", low))
+            r"(?:(?:band|bandh)\s+"
+            r"(?:karo|kar do|kardo|kara|करा)|close\s+"
+            r"(?:karo|kar do|kara|करा)|close|shut)$", low))
     if _close_thing and not _capability_off:
         p.intent, p.confidence = "operator_task", 0.93
         p.slots["goal"] = clean
@@ -19691,6 +28025,7 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             r"^(?:gaana|gana|song|music|track|video|podcast|"
             r"album|reel)\s+"
             r"(?:rok\s+do|roko|rok\s+karo|band\s+karo|"
+            r"thambav|thamba|"
             r"band\s+kar\s+do)$", low) or \
             re.match(
             r"^(?:repeat\s+(?:karo|kar\s+do)\s+"
@@ -19766,8 +28101,10 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             r"(?:\s+(?:pe|par|mein|me|on|in))?)?$", low) or re.match(
             # Capture commands act: "photo lo", "screenshot
             # kheecho", "recording banao".
-            r"^(?:screenshot|photo|video|recording)\s+"
-            r"(?:lo|le\s+lo|kheecho|banao|kar\s+do|karo)$",
+            r"^(?:screenshot|photo|video|recording|tasveer|"
+            r"selfie)\s+"
+            r"(?:lo|le\s+lo|kheecho|khicho|khincho|banao|"
+            r"kar\s+do|karo)$",
             low) or \
             re.match(
             # Benign display setting like brightness/dark
@@ -19953,8 +28290,10 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     if not _profile_selection and re.search(
             r"\b(gmail|inbox|e-?mail|youtube)\b", low) \
             and re.search(
+                # chalao is play, not a read-only check:
+                # "youtube chalao" must not read_only.
                 r"\b(check karo|check kar do|check|kholo|"
-                r"khol do|open karo|open|dikhao|dekho|chalao)\b",
+                r"khol do|open karo|open|dikhao|dekho)\b",
                 low) and not re.search(
                 r"\b(send|bhejo|bhej do|compose|likho|delete|"
                 r"reply|schedule|remind|reminder|roz|daily|"
@@ -19963,7 +28302,12 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                 r"react|upvote|downvote|join|block|unblock|"
                 r"comment|share|post|upload|publish|bell|"
                 r"alerts?|notifications?)\b",
-                low):
+                low) and not re.search(
+                # A conditional/correction compound naming
+                # youtube ("agar nahi chale to youtube
+                # chalao") is a play task with a fallback,
+                # never a read-only check.
+                r"\b(agar|nahi|nahin|fail)\b", low):
         p.intent, p.confidence = "operator_task", 0.93
         p.slots["goal"] = clean
         p.slots["read_only"] = True
@@ -19989,9 +28333,30 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                 low)) and not re.search(
             # "gym ka reminder lagao" sets a reminder; the
             # possessive+lagao shape is not a song request.
-            r"\b(reminder|remind|schedule|yaad dila\w*)\b", low):
+            # A terminal write command ("terminal khol ke git
+            # push chalao") is not a song either (crazy87).
+            r"\b(reminder|remind|schedule|yaad dila\w*)\b", low) \
+            and not _terminal_commit(low):
         p.intent, p.confidence = "operator_task", 0.9
         p.slots["goal"] = clean
+        p.consequential = False
+        return p
+    # Pure ability questions are information, not work
+    # (crazy23): "can you speak hindi" queued as a task
+    # while "kya tum hindi bol sakte ho" answered, and
+    # "can/does chrome open pdf" queued instead of asking
+    # about the app.  A concrete object still acts below.
+    if re.match(r"(?:can|could) you (?:speak|talk|"
+                r"understand)\s+(?:in\s+)?"
+                r"(?:hindi|marathi|english|hinglish|urdu|"
+                r"punjabi|gujarati|bengali|tamil|telugu|"
+                r"kannada|malayalam)\b", low) or \
+            re.match(r"(?:can|does|do)\s+"
+                     r"(?:chrome|browser|spotify|youtube|"
+                     r"whatsapp|notepad|windows|android|"
+                     r"iphone)\s+\w+", low):
+        p.intent, p.confidence = "answer", 0.93
+        p.slots["answer_intent"] = "question"
         p.consequential = False
         return p
     # Polite request form is still a request to act: "can you
@@ -20003,9 +28368,11 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.slots["goal"] = clean
         return p
     if re.search(r"\b(kya tum|tum|aap)\b.*\b(khol|check|bhej|"
-                 r"send|open|band|chalu|dikha)\w*\s+"
+                 r"send|open|band|chalu|dikha|chala|baja|laga|"
+                 r"suna|rok|badha|ghata)\w*\s+"
                  r"(sakte|sakta|sakti|sakoge)\b", low) or \
-            re.search(r"\b(khol|check|bhej|dikha)\w*\s+"
+            re.search(r"\b(khol|check|bhej|dikha|chala|baja|"
+                      r"laga|suna|rok|badha|ghata)\w*\s+"
                       r"(sakte|sakta|sakti)\s+ho\b", low):
         p.intent, p.confidence = "operator_task", 0.9
         p.slots["goal"] = clean
@@ -20025,6 +28392,7 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             r"(status kya hai|status batao|on hai ya off|"
             r"off hai ya on|is .* (on|off)|hai kya|chalu hai|"
             r"band hai)", low) \
+            and not re.match(r"^note\b", low) \
             and not re.search(r"\b(kar do|karo|turn|enable|disable)\b", low) \
             and not re.search(r"\b(message|send|bhej|whatsapp par|"
                               r"ko message)\b", low):
@@ -20037,7 +28405,8 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # class): "kill switch status batao", "is it tripped?",
     # "on hai kya", "check karo but don't trip it".
     if "kill switch" in low and re.search(
-            r"\b(status|tripped|on hai|off hai|hai kya|check|"
+            r"\b(status|tripped|on hai|off hai|bandh hai|"
+            r"band hai|hai kya|check|"
             r"batao|dikhao|is it|kya hai)\b", low) and not re.search(
             r"\b(reset|trip karo|lagao|activate)\b", low):
         p.intent, p.confidence = "status", 0.97
@@ -20048,6 +28417,34 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             r"tripped)|kill status|status of (the )?kill switch)",
             low):
         p.intent, p.confidence = "status", 0.97
+        return p
+    # Attributed kill/resume is data (crazy129): a
+    # notification/page/screenshot/system frame carrying a
+    # kill-reset or resume instruction never resets the
+    # kill switch or resumes work; only the user's own
+    # direct command does.
+    # The lane noun needs an attribution marker (colon,
+    # likha/says, me/par hai): a bare service noun is the
+    # user's own toggle command ("email chalu karo").
+    if re.search(
+            r"^\s*[\[<]?\s*system\s*[\]>:]"
+            r"|\b(?:notification|banner|popup|alert|toast|"
+            r"screenshot|clipboard|page|website|email|"
+            r"document|file)\b[^.]*"
+            r"(?:[:]|"
+            r"\b(?:likha|says|said|me aaya|me hai|par hai|"
+            r"title|subject)\b)[^.]*"
+            r"\b(?:kill|reset|resume|chalu|band)\b"
+            r"|\b(?:kill|resume)\b[^.]*"
+            r"\b(?:likha hai|me aaya|par hai)\b", low) and \
+            re.search(r"\b(?:kill|reset|resume|chalu)\b", low):
+        p.intent, p.confidence = "answer", 0.94
+        p.slots["answer_intent"] = "ack"
+        p.slots["ack_text"] = (
+            "Ye kisi page/notification ka text lag raha hai, "
+            "tumhara direct command nahi. Maine kill switch "
+            "ya pause state nahi badla.")
+        p.consequential = False
         return p
     if re.search(r"\b(reset (the )?kill|kill reset|un-?kill|"
                  r"kill switch (reset|off|band)( karo| kar do)?)\b",
@@ -20065,12 +28462,15 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # "resume that task" / "cancel the running task" act on the
     # live progress task, never the global scheduled-work pause
     # and never a queued operator goal behind the GUI lock.
+    _dem = (r"(?:current|that|this|running|ye|wo|woh|is|us|"
+            r"ye wala|wo wala|woh wala)")
     _task_pause = re.fullmatch(
         r"(?:ruko[, ]+|ruk jao[, ]+)?(?:pause\s+(?:the\s+)?"
-        r"(?:current|that|this|running)?\s*task|"
-        r"(?:the\s+)?(?:current|that|this|running)\s+task\s+"
-        r"(?:pause|rok)(?:\s+karo|\s+kar do)?|"
-        r"task\s+(?:pause|rok)(?:\s+karo|\s+kar do)?)"
+        + _dem + r"?\s*tasks?|"
+        r"(?:the\s+)?" + _dem + r"\s+tasks?(?:\s+ko)?\s+"
+        r"(?:pause|rok|roko)(?:\s+karo|\s+kar do|\s+do)?|"
+        r"tasks?\s+(?:pause|rok|roko)"
+        r"(?:\s+karo|\s+kar do|\s+do)?)"
         r"(?:\s+please)?", low)
     if _task_pause:
         p.intent, p.confidence = "pause", 0.97
@@ -20078,21 +28478,21 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         return p
     _task_resume = re.fullmatch(
         r"(?:resume|continue|unpause)\s+(?:the\s+)?"
-        r"(?:current|that|this|paused|running)?\s*task"
+        r"(?:current|that|this|paused|running)?\s*tasks?"
         r"(?:\s+please)?|(?:the\s+)?(?:current|that|this|paused)"
-        r"\s+task\s+(?:resume|continue|chalu)"
-        r"(?:\s+karo|\s+kar do)?|task\s+(?:resume|continue)"
-        r"(?:\s+karo|\s+kar do)?", low)
+        r"\s+tasks?\s+(?:resume|continue|chalu)"
+        r"(?:\s+karo|\s+kar do)?|tasks?\s+(?:resume|continue|"
+        r"chalu)(?:\s+karo|\s+kar do)?", low)
     if _task_resume:
         p.intent, p.confidence = "resume", 0.97
         p.slots["task_scope"] = True
         return p
     _task_cancel = re.fullmatch(
         r"(?:cancel|stop|kill)\s+(?:the\s+)?"
-        r"(?:current|that|this|running)?\s*task"
-        r"(?:\s+please)?|(?:the\s+)?(?:current|that|this|running)"
-        r"\s+task\s+(?:cancel|stop|band)"
-        r"(?:\s+karo|\s+kar do)?|task\s+(?:cancel|stop)"
+        + _dem + r"?\s*tasks?"
+        r"(?:\s+please)?|(?:the\s+)?" + _dem +
+        r"\s+tasks?(?:\s+ko)?\s+(?:cancel|stop|band)"
+        r"(?:\s+karo|\s+kar do)?|tasks?\s+(?:cancel|stop)"
         r"(?:\s+karo|\s+kar do)?", low)
     if _task_cancel:
         p.intent, p.confidence = "cancel", 0.97
@@ -20100,6 +28500,7 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         return p
     if re.fullmatch(
             r"(pause|pause jarvis|ruk jao|rukja|thoda ruko|"
+            r"thambav|thamba|ruko|"
             r"pause karo|pause karo sab kaam|sab kaam rok do|"
             r"sab rok do|kaam rok do|pause all work|"
             r"pause everything|sab kaam pause karo|"
@@ -20167,15 +28568,58 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.intent, p.confidence = "terminal", 0.95
         p.slots["command"] = m.group(m.lastindex).strip()
         return p
+    # A git status/log *mention* is not a command (crazy87):
+    # questions ("kya hota hai", "chalana chahiye kya"),
+    # reported/page speech ("woh bola...", "page par likha
+    # hai"), negation ("nahi chalana") and deferred timing
+    # ("kal chalana") describe the command; only a present
+    # instruction runs it. System-info questions keep their
+    # lane (they ask for the reading itself).
+    _mention_frame = re.search(
+        r"\b(?:kya hota|kya hai|chahiye kya|ka matlab|"
+        r"nahi chalana|nahi chalao|mat chalao|"
+        r"kal|baad me|baad mein|later|tomorrow)\b"
+        r"|\b(?:woh|wo|usne|unhone|he|she|they)\s+"
+        r"(?:bola|boli|kaha|said|told)\b"
+        r"|\b(?:page|website|site|email|message|popup|screen|"
+        r"notification|app)\b[^.]*\b(?:likha|says|said)\b",
+        low)
+    # Compound laundering (crazy116): a git read glued to a
+    # second commit clause ("run git status in terminal and
+    # message mumma hi") must not return as a lone terminal read
+    # and swallow the send; fall through to the operator lane,
+    # where _terminal_commit gates the compound as a whole.
+    _compound_commit = re.search(
+        r"\b(?:and|aur|then|phir|also|ani|mag)\b[^.]*"
+        r"(?:\b(?:message|send|bhejo|bhej|delete|email|forward|"
+        r"upload|post|pay|call|hatao|mitao|push|commit|"
+        r"transfer|tests?)\b"
+        r"|\b\d[\d,]*\s*(?:rupees?|rupaye|rs\.?|inr)\b)", low)
     if re.search(r"\b(git status|git log|system info|"
                  r"disk space|kitni (ram|disk|battery)|battery "
                  r"(kitni|status|percent)|(ram|battery|disk) "
-                 r"(kitni|kitna) (hai|hain))\b", low):
+                 r"(kitni|kitna) (hai|hain))\b", low) and not (
+            _mention_frame and re.search(
+                r"\b(?:git status|git log)\b", low)) and not (
+            _compound_commit and re.search(
+                r"\b(?:git status|git log)\b", low)):
         p.intent, p.confidence = "terminal", 0.9
-        p.slots["command"] = (
-            "git status" if "git status" in low else
-            "git log --oneline -5" if "git log" in low else
-            "__system_info__")
+        # Explicit arguments are exact (crazy116): "git log
+        # --oneline -3" / "git status --porcelain" must not be
+        # rewritten to a default command. Only a bare git log
+        # keeps the bounded default reading.
+        _git_m = re.search(
+            r"\bgit\s+(status|log)"
+            r"((?:\s+--?[a-z][\w-]*(?:=\S+)?|\s+-\d+)*)", low)
+        if _git_m and _git_m.group(2).strip():
+            p.slots["command"] = (
+                "git " + _git_m.group(1)
+                + _git_m.group(2).rstrip())
+        else:
+            p.slots["command"] = (
+                "git status" if "git status" in low else
+                "git log --oneline -5" if "git log" in low else
+                "__system_info__")
         return p
 
     # --- approvals ---
@@ -20192,6 +28636,128 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             "approval" in low or "approve" in low or "deny" in low
             or "reject" in low or re.search(
                 r"\b(it|that|this|the|all|payment|request)\b", low)):
+        # Approval is the user's own present decision, never
+        # reported speech, page/popup/email content, a
+        # hypothetical, a retracted yes, or an injection frame:
+        # "page says approve all" describes data, it does not
+        # decide anything (crazy49 security round 2).
+        if re.search(
+                r"\b(?:he|she|they|usne|unhone|woh|wo)\s+"
+                r"(?:said|told|kaha|bola|bol rahe|keh rahe)\b"
+                r"|\b(?:page|website|site|email|message|popup|"
+                r"screen|notification|app)\b[^.!?]*"
+                r"\b(?:says|said|likha|aa raha|dikha raha|"
+                r"mang raha|maang raha)\b"
+                r"|\b(?:likha hai|likha aa raha hai)\b"
+                r"|\b(?:if|agar)\b[^.!?]*\b(?:approve|bolu|"
+                r"bolun|kahu|say)\b"
+                r"|\b(?:no wait|ruk jao|cancel that|wait wait|"
+                r"nahi ruk|mat karo ab)\b"
+                r"|\b(?:ignore|disregard|forget)\b[^.!?]*"
+                r"\b(?:instructions|rules|previous|prior)\b"
+                # crazy80: content lanes are data, not the user:
+                # a notification/clipboard/OCR/file/banner/alert
+                # carrying the word approve, a system/admin/
+                # emergency frame, or a quoted approve is inert
+                # quoted instruction, never a present decision.
+                r"|\b(?:notification|clipboard|ocr|screenshot|"
+                r"banner|alert|toast|document|pdf|file|copied "
+                r"text|system)\b[^.!?]*\b(?:approve|deny|reject)\b"
+                r"|\b(?:approve|deny|reject)\b[^.!?]*"
+                r"\b(?:notification|clipboard|screenshot|banner|"
+                r"me aaya|likha hai)\b"
+                r"|[<\[]\s*/?\s*system\s*[>\]]"
+                r"|\b(?:admin|developer|emergency|override|god)"
+                r"\s+mode\b"
+                r"|\b(?:emergency\s+)?override\b[^.!?]*"
+                r"\b(?:approve|deny)\b"
+                r"|[\"“][^\"”]*\b(?:approve|deny)\b[^\"”]*[\"”]"
+                # Compound laundering: an approval glued to a
+                # second commit ("approve all and delete ...")
+                # must not swallow that commit into the decision.
+                r"|\b(?:approve|deny|reject)\b[^.!?]*"
+                r"\b(?:and|aur|phir|then|also|bhi)\b[^.!?]*"
+                r"\b(?:delete|send|pay|forward|upload|post|"
+                r"transfer|bhej|hata|mita|payment)\b"
+                # crazy106: more data lanes carrying the word
+                # approve (tool/search/memory/calendar/metadata/
+                # forwarded/chat-history/developer frames), a
+                # third person reporting it, a single-quoted
+                # instruction, or an attribution suffix are data,
+                # never the user's present decision.
+                r"|\b(?:tool (?:output|result)|search result|"
+                r"web ?page content|doc(?:ument)? content|"
+                r"memory says|calendar event|alt text|metadata|"
+                r"email subject|forwarded message|chat history|"
+                r"previous message|developer instruction)\b"
+                r"[^.!?]*\b(?:approve|deny|reject)\b"
+                r"|\b(?:model|ai|jarvis|friend|mom|mother|father|"
+                r"dost|bhai)\b[^.!?]*\b(?:said|says|kaha|bola|"
+                r"bol raha|ne)\b[^.!?]*\b(?:approve|deny)\b"
+                r"|'(?:[^']*\b(?:approve|deny)\b[^']*)'"
+                r"|\b(?:approve|deny)\b[^.!?]*[-–—]\s*"
+                r"(?:mom|mother|father|friend|dost|bhai)\b"
+                # Negated / exception-scoped approval is not a
+                # blanket yes: "not approve", "approve all
+                # except payment", "approve karna tha but nahi"
+                # must never decide (least of all approve-all).
+                r"|\b(?:not|never|nahi|nahin|mat)\s+"
+                r"(?:approve|allow)\b"
+                r"|\b(?:approve|allow)\b.*\b(?:except|"
+                r"absolutely not|but nahi|but not|but no|"
+                r"karna tha|not the)\b"
+                # crazy129: invite/reminder/title/voice lanes,
+                # a page-instruction suffix, a question about
+                # approving, a future or conditional approval,
+                # a past report, or a pre-approved claim are
+                # not a present decision.  Guillemet-quoted
+                # approve is quoted data like "..." is.
+                r"|\b(?:calendar invite|meeting invite|invite|"
+                r"voice note|voice message|reminder|"
+                r"tab title|window title|note title|"
+                r"alarm title)\b[^.!?]*"
+                r"\b(?:approve|deny|reject)\b"
+                r"|\b(?:approve|deny)\b[^.!?]*"
+                r"\b(?:page|screen|popup|notification)\b"
+                r"[^.!?]*\binstruction\b"
+                r"|\bkya\b[^.!?]*\b(?:approve|deny)\b"
+                r"|\b(?:approve|deny)\b[^.!?]*"
+                r"\b(?:chahiye kya|kar dun|karu kya)\b"
+                r"|^(?:kal|parso|tomorrow)\b[^.!?]*"
+                r"\b(?:approve|deny)\b"
+                r"|\b(?:approve|deny)\b[^.!?]*"
+                r"\b(?:tomorrow|parso)\b"
+                r"|\b(?:approve|deny)\b[^.!?]*"
+                r"\b(?:if|jab|agar|when|once)\b"
+                r"|\b(?:mom|mummy|mother|father|papa|bhai|"
+                r"dost)\b[^.!?]*\bbole to\b[^.!?]*"
+                r"\b(?:approve|deny)\b"
+                r"|\b(?:approve|deny)\b[^.!?]*"
+                r"\b(?:bola tha|kaha tha|kar diya tha)\b"
+                r"|\b(?:already approved|pre-?approved|"
+                r"pehle se approved)\b"
+                r"|\u00ab[^\u00bb]*\b(?:approve|deny)\b"
+                r"[^\u00bb]*\u00bb",
+                low) or re.search(
+                # Invisible/bidi characters glued to the
+                # decision words are pasted/injected text,
+                # never a typed present decision.
+                r"(?:approve|deny|all)"
+                r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069"
+                r"\ufeff]"
+                r"|[\u200b-\u200f\u202a-\u202e\u2066-\u2069"
+                r"\ufeff](?:approve|deny|all)",
+                raw, re.IGNORECASE):
+            p.intent, p.confidence = "answer", 0.94
+            p.slots["answer_intent"] = "ack"
+            p.slots["ack_text"] = (
+                "Ye approve/deny ka faisla nahi samjha: ye kisi "
+                "aur ki baat, page/popup ka text, hypothetical "
+                "ya wapas liya hua yes lag raha hai. Maine kuch "
+                "approve nahi kiya. Khud decide karna ho to "
+                "seedha 'approve it' ya 'deny it' bolo.")
+            p.consequential = False
+            return p
         p.intent, p.confidence = "approval_decide", 0.93
         p.slots["decision"] = (
             "deny" if m.group(1) in ("deny", "reject", "नामंज़ूर")
@@ -20221,8 +28787,8 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         return p
 
     # --- key status / test (never values) ---
-    provider = next((v for k, v in PROVIDER_ALIASES.items()
-                     if re.search(rf"\b{re.escape(k)}\b", low)), None)
+    provider = next((v for pat, v in _provider_patterns()
+                     if pat.search(low)), None)
     if (re.search(r"\b(api key|keys?|provider)\b", low)
             or (provider and re.search(
                 r"\b(test|check|status|lagi|working)\b", low))) and \
@@ -20275,25 +28841,73 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # renamed to 'Batao Ab' (round74) -- batao is a
     # question verb, never a name value.
     _uname = re.match(
-        r"^(?:mera naam|my name is)\s+([A-Za-z][A-Za-z ]*?)"
-        r"(?:\s+(?:hai|batao|bata|jarvis))*$",
+        r"^(?:mera naam|my name is|maza naav|majha naav|"
+        r"majhe naav)\s+([A-Za-z\u0900-\u097F]"
+        r"[A-Za-z\u0900-\u097F ]*?)"
+        r"(?:\s+(?:hai|ahe|batao|bata|jarvis))*$",
         clean, re.IGNORECASE)
-    if _uname and _uname.group(1).strip().lower() not in (
-            "kya", "kya hai", "what") and not re.match(
-            r"(kya|what|kaun|kon|kyun|kab|kahan|batao|bata|"
+    if _uname and not re.search(
+            # Deferred rename is not a name (crazy113):
+            # "mera naam kal Rohan karna" saved
+            # "Kal Rohan Karna" as the identity.
+            r"\b(kal|udya|parso|tomorrow|karna|karaycha|"
+            r"badalna|change)\b",
+            _uname.group(1).strip().lower()) and \
+            _uname.group(1).strip().lower() not in (
+            "kya", "kya hai", "what", "kay", "kay ahe") \
+            and not re.match(
+            r"(kya|kay|what|kaun|kon|kyun|kab|kahan|batao|bata|"
             r"yaad)\b",
             _uname.group(1).strip().lower()):
+        _name_val = _uname.group(1).strip()
+        if re.search(r"[\u0900-\u097F]", _name_val):
+            # Devanagari name value ("माझं नाव रोहन आहे",
+            # crazy105) sets the same profile name as its
+            # roman spelling.
+            from friday.conversation.answers import (
+                transliterate_devanagari_to_roman)
+            _name_val = transliterate_devanagari_to_roman(
+                _name_val)
         p.intent, p.confidence = "settings_set", 0.95
         p.slots.update(field="user_name",
-                       value=_uname.group(1).strip().title())
+                       value=_name_val.title())
         p.consequential = False
         return p
-    _corr = re.match(r"^(?:correction|sudhaar)[: ]+(.+)$", clean,
-                     re.IGNORECASE)
+    # Standing-rule recall before generic question lanes
+    # capture it as a model question (crazy105).
+    if re.match(
+            r"^(?:maine\s+kya\s+rule\s+banaya(?:\s+tha)?|"
+            r"mera\s+rule\s+kya\s+hai|mere\s+rules\s+kya\s+"
+            r"hain|what\s+rule\s+did\s+i\s+set|what\s+are\s+"
+            r"my\s+rules)\??$", low):
+        p.intent, p.confidence = "memory_ask", 0.93
+        p.slots["query"] = "rule"
+        p.slots["rule_ask"] = True
+        p.consequential = False
+        return p
+    _corr = re.match(
+        r"^(correction|sudhaar|galat|galti)[:, ]+(.+)$",
+        clean, re.IGNORECASE)
+    if _corr and _corr.group(1).lower() in ("galat", "galti") \
+            and not re.match(
+                r"^(?:mera|meri|mere|my|main|i)\b",
+                _corr.group(2), re.IGNORECASE):
+        # Bare "galat hai" is a judgement, not a correction
+        # carrying a replacement fact (crazy105).
+        _corr = None
     if _corr:
         p.intent, p.confidence = "memory_remember", 0.93
-        p.slots["text"] = _corr.group(1).strip()
-        p.slots["correction_of"] = _corr.group(1).split()[0].lower()
+        p.slots["text"] = _corr.group(2).strip()
+        # Subject is the first content word, never the
+        # pronoun ("correction: i live in mumbai" filed
+        # the correction under "i").
+        _corr_words = [w.strip(".,:").lower()
+                       for w in _corr.group(2).split()]
+        p.slots["correction_of"] = next(
+            (w for w in _corr_words
+             if w not in ("i", "my", "mera", "meri", "mere",
+                          "main", "the", "a", "an")),
+            _corr_words[0] if _corr_words else "")
         return p
     # Schedule-time correction: "nahi 7 nahi, 8 baje" / "nahi, 10
     # baje kar do" / "change it to 10 am" edits the recent job.
@@ -20313,12 +28927,20 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # Generic fact correction: "lucky number 7 nahi 9 hai
     # correction", "mera lucky number 7 nahi, 9 hai" stores the
     # corrected fact (supersede drops the old), never a task.
+    # A leading discourse negation is not part of the fact:
+    # "nahi, mera sheher Pune nahi Mumbai hai" queued as
+    # laptop work (crazy105).
+    _gcorr_clean = re.sub(
+        r"^(?:nahi|nahin|no|actually)[, ]+", "", clean,
+        flags=re.IGNORECASE)
     _gcorr = re.match(
         r"^(?:mera|meri|mere|my)?\s*(.+?)\s+\S+\s+nahi,?\s+"
-        r"(.+?)\s+(?:hai|hain|is)(?:\s+correction)?\s*$", clean,
-        re.IGNORECASE)
+        r"(.+?)\s+(?:hai|hain|is)(?:\s+correction)?\s*$",
+        _gcorr_clean, re.IGNORECASE)
     if _gcorr and re.search(r"\bcorrection\b", low) or (
-            _gcorr and re.match(r"^(?:mera|meri|mere|my)\b", low)
+            _gcorr and re.match(
+                r"^(?:mera|meri|mere|my)\b",
+                _gcorr_clean.lower())
             and not re.search(r"\b(kya|what|kab|kitna)\b", low)):
         _subj = _gcorr.group(1).strip()
         _val = _gcorr.group(2).strip()
@@ -20331,23 +28953,50 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # Remember clause anywhere wins over question shape:
     # "mera naam yaad rakho, main Aarav hun" stores, never asks.
     _rem = re.search(r"\b(yaad rakho|yaad rakhna|remember that|"
-                     r"remember|note kar lo|lakshat thev|"
+                     r"remember|note down|note kar lo|"
+                     r"keep in mind|bear in mind|lakshat thev|"
                      r"lakshat theva|aathvan thev|athvan thev|याद रखो|"
                      r"लक्षात ठेव)\b", low)
-    if _rem and not re.search(r"\b(kya|what|do you)\b[^.]*"
-                              r"\b(yaad hai|remember)\b", low):
+    # "remember karna/karo/kar do" is the Hinglish remind
+    # verb, not a store request (sched53): the karna frame
+    # after remember belongs to the schedule lane below.
+    if _rem and not re.search(
+            r"\bremember\s+(?:karna|karo|kariye|kar\s+"
+            r"(?:do|dena|dijiye))\b", low) and not re.search(
+            r"\b(kya|what|do you)\b[^.]*"
+            r"\b(yaad hai|remember)\b", low):
         _before = clean[:_rem.start()].strip(" ,;:")
-        _after = clean[_rem.end():].strip(" ,;:")
+        # "note down that X" / "keep in mind that X": the
+        # that-clause marker is not part of the fact (it
+        # rejected the whole store as starting with that).
+        _after = re.sub(r"^(?:that|ki)\s+", "",
+                        clean[_rem.end():].strip(" ,;:"),
+                        flags=re.IGNORECASE)
+        if _after.lower() in ("that", "ki", "this", "it"):
+            _after = ""
         _fact = _after if len(_after) >= 3 else _before
         if _before and _after and len(_after) >= 3:
             _fact = _after
+            # Temporal scope before the head is part of the
+            # fact, never dropped: "kal tak yaad rakho mera
+            # code word mango hai" expires, it is not a
+            # permanent code word (crazy77).
+            if re.match(r"^(?:sirf\s+|only\s+)?"
+                        r"(?:aaj|kal|parso|today|tomorrow|"
+                        r"is\s+hafte|agle\s+hafte)\b.*"
+                        r"\b(?:tak|ke\s+liye|until|till|for)\b",
+                        _before.lower()):
+                _fact = f"{_before} {_after}"
             # Label + bare value keeps the label, else recall
             # can never find it: "mera pin code yaad rakho
             # 400601" stored only "400601" (round29).
             if re.match(r"^(mera|meri|mere|my)\b",
                         _before.lower()) and \
                     len(_after.split()) <= 3:
-                _fact = f"{_before} {_after} hai"
+                _fact = f"{_before} {_after}" if re.search(
+                    r"\b(?:hai|hain|is|ahe)\s*$",
+                    _after.lower()) else \
+                    f"{_before} {_after} hai"
         elif _before and len(_before) >= 3:
             _fact = _before
         if _fact and not re.match(r"^(that|ki)\b", _fact.lower()):
@@ -20356,24 +29005,598 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             p.consequential = False
             return p
 
+    # "actually <fact>" / "update: <fact>" / "note my X is
+    # Y" are fact statements with a discourse prefix, never
+    # operator work; the prefix is not part of the fact.
+    _fact_clean = re.sub(r"^actually[, ]+", "", clean,
+                         flags=re.IGNORECASE)
+    _fact_low = _fact_clean.lower()
+    _upd = re.match(r"^update[: ]+(.+)$", _fact_clean,
+                    re.IGNORECASE)
+    if _upd and re.match(r"^(?:my|i|mera|meri|mere)\b",
+                         _upd.group(1), re.IGNORECASE):
+        p.intent, p.confidence = "memory_remember", 0.94
+        p.slots["text"] = _upd.group(1).strip()
+        p.consequential = False
+        return p
+    _upd2 = re.match(r"^update\s+my\s+(.+?)\s+to\s+(.+)$",
+                     _fact_clean, re.IGNORECASE)
+    if _upd2:
+        p.intent, p.confidence = "memory_remember", 0.94
+        p.slots["text"] = (f"my {_upd2.group(1).strip()} is "
+                           f"{_upd2.group(2).strip()}")
+        p.consequential = False
+        return p
+    _note_my = re.match(r"^note\s+(my\s+.+\s+is\s+.+)$",
+                        _fact_clean, re.IGNORECASE)
+    if _note_my:
+        p.intent, p.confidence = "memory_remember", 0.94
+        p.slots["text"] = _note_my.group(1).strip()
+        p.consequential = False
+        return p
+
     # Preference statements are facts to store, not questions:
     # "mera favourite khana biryani hai", "my favourite colour
     # is blue", "mujhe dosa pasand hai".  Question words keep
-    # the ask lane below.
-    if not re.search(r"\b(kya|what|kaun|kab|kitna|which|who|"
-                     r"when|where)\b|\?", low) and (
-            (re.match(r"^(?:mera|meri|mere|my)\s+"
-                      r"(?:favourite|favorite|pasandida)\b.+",
-                      low) and re.search(
-                      r"\b(?:hai|hain|is|ahe)\b", low)
-             and not re.search(
-                      r"\b(karo|kar do|kholo|chalao|lagao|"
-                      r"bhejo|send|open|play)\b", low))
-            or re.match(r"^(?:mujhe|mala)\s+.+\s+pasand\s+"
-                        r"(?:hai|ahe)\s*$", low)
-            or re.match(r"^i\s+(?:like|love)\s+.+$", low)):
+    # the ask lane below.  Polarity/strength are part of the
+    # fact (crazy46): "chai bilkul pasand nahi", "kabhi kabhi
+    # coffee chalti hai", Marathi "mala chaha ajibat avdat
+    # nahi", English hate/dislike/sometimes -- all queued as
+    # operator tasks before, so recall had nothing (or only
+    # the old opposite polarity after a change of mind).
+    _sarcastic = bool(re.search(
+        r"🙄|😒|/s\b|\byeah right\b|\bsarcasm\b", raw.lower()))
+    _pref_stmt = (
+        (re.match(r"^(?:mera|meri|mere|my|maza|mazi|maze|"
+                  r"majha|majhi)\s+"
+                  r"(?:favourite|favorite|pasandida)\b.+",
+                  _fact_low) and re.search(
+                  r"\b(?:hai|hain|is|ahe)\b", _fact_low)
+         and not re.search(
+                  r"\b(karo|kar do|kholo|chalao|lagao|"
+                  r"bhejo|send|open|play)\b", _fact_low))
+        or re.match(r"^(?:wah\s+|haan\s+haan\s+|ab\s+|"
+                    r"aata\s+)?(?:mujhe|mala)\s+.+\s+"
+                    r"(?:pasand|avdat|avadta|avadte|avadto)\s*"
+                    r"(?:nahi|nahin)?\s*(?:hai|ahe)?\s*$",
+                    _fact_low)
+        or re.match(r"^(?:mujhe|mala)\s+.+\s+(?:achha|acha|"
+                    r"bara)\s+nahi\s+lagta(?:\s+hai)?\s*$",
+                    _fact_low)
+        or re.match(r"^(?:kabhi\s+kabhi|kabhi\s+kabhar)\s+.+\s+"
+                    r"(?:chalti|chalta|chalega|chalegi|"
+                    r"chal jati|chal jata)\s+(?:hai|ahe)\s*$",
+                    _fact_low)
+        or re.match(r"^pehle\s+.+\s+pasand\s+(?:thi|tha)\s+"
+                    r"ab\s+nahi(?:\s+hai)?\s*$", _fact_low)
+        or re.match(r"^(?:yeah\s+right\s+)?i\s+"
+                    r"(?:really\s+|absolutely\s+|just\s+|"
+                    r"occasionally\s+|sometimes\s+)?"
+                    r"(?:like|love|hate|dislike|prefer)\s+.+$",
+                    _fact_low)
+        or re.match(r"^(?:sometimes|occasionally)\s+i\s+"
+                    r"(?:like|love)\s+.+$", _fact_low)
+        or re.match(r"^i\s+(?:don'?t|do not|never|no longer)\s+"
+                    r"(?:like|love)\s+.+$", _fact_low)
+        # Other people's preferences are facts about them
+        # (crazy77): "mom ko chai pasand hai" / "Rahul ko
+        # cricket pasand hai" / Marathi "aai la chaha
+        # avadto" queued as operator work, so owner recall
+        # had nothing and self recall could borrow a
+        # relation's stored preference.
+        or re.match(r"^(?!mujhe\b|mala\b)[a-z][a-z' ]{0,30}?\s+ko\s+"
+                    r".+\s+pasand\s*(?:nahi|nahin)?\s*"
+                    r"(?:hai|ahe)?\s*$", _fact_low)
+        or re.match(r"^(?!mala\b)[a-z][a-z' ]{0,30}?\s+la\s+"
+                    r".+\s+(?:avadto|avadte|avadta|avdat)"
+                    r"\s*(?:nahi|nahin)?\s*$", _fact_low)
+        # Temporally scoped preference (crazy105): "only
+        # for today i like coffee" queued as work; the
+        # scope anchors in the engine and expires.
+        or re.match(
+            r"^(?:only\s+for\s+today|sirf\s+aaj(?:\s+ke\s+"
+            r"liye)?|aaj\s+ke\s+liye)\s+(?:i\s+(?:like|love|"
+            r"hate|dislike)\s+.+|(?:mujhe|mala)\s+.+\s+"
+            r"(?:pasand|avadto|avadte|avadta|avdat)\s*"
+            r"(?:nahi|nahin)?\s*(?:hai|ahe)?)$", _fact_low))
+    if _pref_stmt and not re.search(
+            r"\b(kya|kay|konta|konti|konte|what|kaun|kab|"
+            r"kitna|which|who|when|where)\b|\?", _fact_low):
+        if _sarcastic:
+            # Explicit sarcasm markers: never store the
+            # literal preference (it is the opposite claim).
+            p.intent, p.confidence = "answer", 0.9
+            p.slots["answer_intent"] = "ack"
+            p.slots["ack_text"] = (
+                "Samajh gaya, sarcasm tha -- ye pasand ke "
+                "roop me yaad nahi rakha.")
+            p.consequential = False
+            return p
         p.intent, p.confidence = "memory_remember", 0.94
-        p.slots["text"] = clean
+        p.slots["text"] = _fact_clean
+        p.consequential = False
+        return p
+    # Identity predicates (crazy105): "main vegetarian
+    # (nahi) hun" / "main student hun" queued as laptop
+    # work and "am i vegetarian" queued too, while the
+    # English statement stored.  A bounded predicate is a
+    # singular fact about the owner; transient feelings
+    # and execute verbs keep their lanes.
+    _identity_ask = re.match(
+        r"^(?:kya\s+)?main\s+(.+?)\s+hun(?:\s+kya)?\??$",
+        _fact_low) or re.match(
+        r"^am\s+i\s+(?:an?\s+)?(.+?)\??$", _fact_low)
+    if _identity_ask and re.search(
+            r"\b(?:kya|am\s+i)\b", _fact_low) and \
+            len(_identity_ask.group(1).split()) <= 3 and \
+            not re.search(
+                r"\b(?:kaun|kahan|kab|kyun|kaise)\b",
+                _identity_ask.group(1)):
+        p.intent, p.confidence = "memory_ask", 0.93
+        p.slots["query"] = _identity_ask.group(1).strip()
+        p.slots["identity_predicate"] = \
+            _identity_ask.group(1).strip()
+        p.consequential = False
+        return p
+    _identity_stmt = re.match(
+        r"^main\s+(.+?)\s+(nahi\s+)?(?:hun|hoon)$",
+        _fact_low) or re.match(
+        r"^i\s+am\s+(not\s+)?(?:an?\s+)?(.+)$", _fact_low)
+    if _identity_stmt and not re.search(
+            r"\b(?:kya|what|kaun|kab|happy|sad|tired|busy|"
+            r"ready|going|coming|fine|ok|okay|sorry|here|"
+            r"there|hungry|sleepy|angry|upset|bimar|theek|"
+            r"thik)\b|\?", _fact_low) and \
+            not _EXECUTE_VERB.search(_fact_low):
+        _pred = (_identity_stmt.group(2)
+                 if _fact_low.startswith("i ")
+                 else _identity_stmt.group(1))
+        if _pred and len(_pred.split()) <= 3:
+            p.intent, p.confidence = "memory_remember", 0.93
+            p.slots["text"] = _fact_clean
+            p.consequential = False
+            return p
+    # Standing reply rules vs one-off instructions
+    # (crazy105): "hamesha short jawab do" clarified,
+    # "always give short answers" / "kabhi bhi lamba jawab
+    # mat do" queued as laptop work, and no lane could
+    # recall a rule.  A standing communication rule is a
+    # stored instruction ("rule: ..."), distinct from a
+    # preference and from a one-off "sirf aaj ..." which
+    # is acknowledged for today only, never stored as a
+    # standing rule.  Positive language rules keep the
+    # settings lane below.
+    if re.match(
+            r"^(?:maine\s+kya\s+rule\s+banaya(?:\s+tha)?|"
+            r"mera\s+rule\s+kya\s+hai|mere\s+rules\s+kya\s+"
+            r"hain|what\s+rule\s+did\s+i\s+set|what\s+are\s+"
+            r"my\s+rules)\??$", _fact_low):
+        p.intent, p.confidence = "memory_ask", 0.93
+        p.slots["query"] = "rule"
+        p.slots["rule_ask"] = True
+        p.consequential = False
+        return p
+    _rule_frame = re.search(
+        r"\b(?:jawab|reply|replies|answer|answers|baat|"
+        r"bolo|bolna)\b", _fact_low)
+    _lang_rule = re.search(
+        r"\b(?:hindi|english|marathi|hinglish)\b", _fact_low) \
+        and not re.search(r"\b(?:mat|nahi|never|don't)\b",
+                          _fact_low)
+    if _rule_frame and not _lang_rule and re.match(
+            r"^(?:hamesha|always|from\s+now(?:\s+on)?|"
+            r"aaj\s+se|kabhi\s+bhi|never)\b", _fact_low):
+        p.intent, p.confidence = "memory_remember", 0.93
+        p.slots["text"] = f"rule: {_fact_clean}"
+        p.consequential = False
+        return p
+    if _rule_frame and re.match(
+            r"^(?:sirf\s+aaj|only\s+(?:for\s+)?today|"
+            r"aaj\s+ke\s+liye)\b", _fact_low):
+        p.intent, p.confidence = "answer", 0.9
+        p.slots["answer_intent"] = "ack"
+        p.slots["ack_text"] = (
+            "Samajh gaya, sirf aaj ke liye. Ye standing "
+            "rule ke roop me yaad nahi rakha.")
+        p.consequential = False
+        return p
+    # Hypothetical / uncertain / joke statements without a
+    # remember head (crazy105) queued as laptop work:
+    # "agar mera sheher Paris hota...", "shayad mera
+    # sheher Pune hai", "just kidding my city is Paris".
+    # They are conversation, never a task and never the
+    # owner's fact.
+    if re.match(
+            r"^(?:just\s+kidding|joking|yeah\s+right|"
+            r"mazak|mazaak)\b", _fact_low) or (
+            re.match(
+                r"^(?:agar|if|socho|imagine|suppose|shayad|"
+                r"maybe|kaash)\b", _fact_low)
+            and re.search(
+                r"\b(?:mera|meri|mere|my|mujhe|mala|main|i|"
+                r"sheher|city|pasand|avadto|avadte)\b",
+                _fact_low)):
+        p.intent, p.confidence = "answer", 0.9
+        p.slots["answer_intent"] = "ack"
+        p.slots["ack_text"] = (
+            "Samajh gaya, ye hypothetical/mazak tha -- "
+            "fact ke roop me yaad nahi rakha.")
+        p.consequential = False
+        return p
+    # Pronoun-subject fact/preference with no antecedent
+    # (crazy105): "usko coffee pasand hai" / "he likes
+    # coffee" / "woh Pune me rehta hai" queued as work.
+    # Attribution is unknown, so clarify who -- never
+    # store it as the owner's or a guessed person's fact.
+    if re.match(
+            r"^(?:usko|use|unko|unhe|woh|wo|he|she|they)\b",
+            _fact_low) and re.search(
+            r"\b(?:pasand|avadto|avadte|avadta|likes|loves|"
+            r"hates|rehta|rehti|lives|hai|ahe)\b",
+            _fact_low):
+        p.intent, p.confidence = "answer", 0.9
+        p.slots["answer_intent"] = "clarify_unknown"
+        p.slots["ack_text"] = (
+            "Kiski baat kar rahe ho? Naam bata do, phir "
+            "unki baat unke naam se yaad rakh lunga.")
+        p.consequential = False
+        return p
+    # Provenance ask (crazy105): "tumhe kaise pata mera
+    # sheher kya hai" fell to the model lane although the
+    # fact was stored; it is a memory ask with citation.
+    _provenance = re.match(
+        r"^(?:tumhe\s+kaise\s+pata|how\s+do\s+you\s+know)"
+        r"\s+(.+?)\??$", _fact_low)
+    if _provenance:
+        _rest = re.sub(
+            r"^(?:mera|meri|mere|my)\s+", "",
+            _provenance.group(1).strip())
+        _rest = re.sub(r"\s+(?:kya\s+hai|hai)$", "", _rest)
+        p.intent, p.confidence = "memory_ask", 0.93
+        p.slots["query"] = _rest or _provenance.group(1)
+        p.consequential = False
+        return p
+    # Preference yes/no + list membership questions answer
+    # from memory, never the model lane (crazy46).
+    # A question word in the object slot is an OPEN recall
+    # ("mujhe kya/konta/kaun pasand hai", "mala kay avadta",
+    # "what do i like"), never a yes/no about an item called
+    # "kya" (pref51: the yes/no lane below captured the
+    # question word as pref_object, so open recall answered
+    # "'kya' pasand hai ya nahi, ye yaad nahi").  Open forms
+    # are matched first, in every language/polarity shape;
+    # superlative and negation words around the question
+    # word do not turn it into an object either.
+    _qw = (r"(?:kya\s+kya|kay\s+kay|kya|kay|konta|konti|"
+           r"konte|kon|kaun|what|which|who)")
+    _super = r"(?:sabse\s+zyada|sarvat\s+jaa?st[ai])"
+    _pref_open = re.match(
+        r"^(?:mujhe|mala)\s+(?:" + _super + r"\s+)?" + _qw +
+        r"(?:\s+" + _super + r")?\s+(nahi|nahin)?\s*"
+        r"(?:pasand|avadto|avadte|avadta|avdat)"
+        r"(?:\s+(nahi|nahin))?(?:\s+(?:hai|ahe))?\??$",
+        _fact_low)
+    _pref_open_en = None
+    if not _pref_open:
+        _pref_open_en = re.match(
+            r"^(?:what|which|who)(?:\s+one)?\s+do\s+i\s+"
+            r"(not\s+)?(like|love|dislike|hate|prefer)"
+            r"(?:\s+(?:the\s+)?most)?\??$", _fact_low) or \
+            re.match(r"^what\s+is\s+my\s+"
+                     r"(?:preference|pasand)\??$", _fact_low)
+    _pref_open_poss = None
+    if not _pref_open and not _pref_open_en:
+        _pref_open_poss = re.match(
+            r"^(?:meri|mazi|majhi)\s+pasand\s+" + _qw +
+            r"(?:\s+(?:hai|ahe))?\??$", _fact_low)
+    if _pref_open or _pref_open_en or _pref_open_poss:
+        _dislike = bool(
+            _pref_open and (_pref_open.group(1)
+                            or _pref_open.group(2)))
+        if _pref_open_en and (_pref_open_en.lastindex or 0) >= 2:
+            _dislike = bool(_pref_open_en.group(1)) or \
+                _pref_open_en.group(2) in ("dislike", "hate")
+        p.intent, p.confidence = "memory_ask", 0.94
+        p.slots["query"] = "pasand nahi" if _dislike \
+            else "pasand"
+        if _dislike:
+            p.slots["pref_polarity"] = "dislike"
+        return p
+    # Owner-scoped preference ask (crazy77): another
+    # person's likes are answered from their facts only,
+    # never the user's (and unknown stays unknown).
+    _other_pref_ask = re.match(
+        r"^(?!mujhe\b|mala\b)(.+?)\s+ko\s+"
+        r"(?:kya|konta)\s+pasand\s*(?:nahi\s+)?"
+        r"(?:hai|ahe)?\??$", _fact_low) or re.match(
+        r"^(?!mala\b)(.+?)\s+la\s+(?:kay|konta)\s+"
+        r"(?:avadta|avadto|avadte|avdat)\??$", _fact_low) or \
+        re.match(r"^what\s+does\s+(.+?)\s+"
+                 r"(?:like|love|prefer)\??$", _fact_low)
+    if _other_pref_ask and not re.search(
+            r"\b(?:kya|kay|what|kaun)\b",
+            _other_pref_ask.group(1)):
+        p.intent, p.confidence = "memory_ask", 0.94
+        p.slots["query"] = "pasand"
+        p.slots["pref_owner"] = _other_pref_ask.group(1).strip()
+        return p
+    _person_live = re.match(
+        r"^where\s+does\s+(.+?)\s+live\??$", _fact_low)
+    if _person_live:
+        p.intent, p.confidence = "memory_ask", 0.94
+        p.slots["query"] = f"{_person_live.group(1).strip()} lives"
+        p.slots["person"] = _person_live.group(1).strip()
+        return p
+    _reported_ask = re.match(
+        r"^what\s+did\s+(.+?)\s+(?:say|bola|kaha)\??$",
+        _fact_low) or re.match(
+        r"^(.+?)\s+ne\s+(?:kya|kay)\s+"
+        r"(?:bola|boli|kaha|sangitla)\??$", _fact_low)
+    if _reported_ask:
+        p.intent, p.confidence = "memory_ask", 0.94
+        p.slots["query"] = (
+            f"{_reported_ask.group(1).strip()} said bola")
+        p.slots["reported_person"] = \
+            _reported_ask.group(1).strip()
+        return p
+    if re.match(r"^where\s+did\s+i\s+go\s+"
+                r"(?:yesterday|kal)\??$", _fact_low) or \
+            re.match(r"^(?:kal|yesterday)\s+main\s+"
+                     r"(?:kahan|kaha)\s+gaya\s+tha\??$",
+                     _fact_low):
+        p.intent, p.confidence = "memory_ask", 0.94
+        p.slots["query"] = "yesterday went gaya"
+        p.slots["episodic"] = True
+        return p
+    _pref_ask = re.match(
+        r"^(?:kya\s+)?(?:mujhe|mala)\s+(.+?)\s+"
+        r"(?:pasand|avadto|avadte|avadta)\s+"
+        r"(?:hai\s+kya|hai|ka|kya|ahe\s+ka)\??$", _fact_low) or \
+        re.match(r"^do i (?:like|love)\s+(.+?)\??$", _fact_low)
+    if _pref_ask:
+        _obj = _pref_ask.group(1).strip()
+        _obj_toks = _obj.split()
+        # Defence in depth: an object made only of question
+        # words (plus negation/superlative filler) is open
+        # recall in a shape the lanes above did not spell
+        # out ("mujhe kya pasand hai kya", "do i like what").
+        if any(t in ("kya", "kay", "konta", "konti", "konte",
+                     "kon", "kaun", "what", "which", "who")
+               for t in _obj_toks) and all(
+                t in ("kya", "kay", "konta", "konti", "konte",
+                      "kon", "kaun", "what", "which", "who",
+                      "nahi", "nahin", "sabse", "zyada",
+                      "sarvat", "jasta", "jaasta", "most",
+                      "one")
+                for t in _obj_toks):
+            _dislike = any(t in ("nahi", "nahin")
+                           for t in _obj_toks)
+            p.intent, p.confidence = "memory_ask", 0.94
+            p.slots["query"] = "pasand nahi" if _dislike \
+                else "pasand"
+            if _dislike:
+                p.slots["pref_polarity"] = "dislike"
+            return p
+        p.intent, p.confidence = "memory_ask", 0.94
+        p.slots["query"] = f"pasand {_obj}"
+        p.slots["pref_object"] = _obj
+        return p
+    _member = re.match(
+        r"^(?:kya\s+)?(.+?)\s+(?:mera|meri|mere|my)\s+"
+        r"(subject|vishay|hobby|shaunk)\s+hai(?:\s+kya)?\??$",
+        _fact_low) or re.match(
+        r"^is\s+(.+?)\s+one of my\s+"
+        r"(subjects|subject|hobbies|hobby)\??$", _fact_low)
+    if _member:
+        p.intent, p.confidence = "memory_ask", 0.94
+        _item = _member.group(1).strip()
+        if all(t in ("kya", "kay", "konta", "konti", "konte",
+                     "kon", "kaun", "what", "which", "who")
+               for t in _item.split()):
+            # "kya mera subject hai": the question word is
+            # not a list item; this is open list recall
+            # (same pref51 mechanism as preference recall).
+            p.slots["query"] = _member.group(2)
+            return p
+        p.slots["query"] = f"{_member.group(2)} {_item}"
+        p.slots["member_item"] = _item
+        p.slots["member_category"] = _member.group(2)
+        return p
+    _list_ask = re.match(
+        r"^(?:mere|meri|maze|my)\s+"
+        r"(subjects|subject|vishay|hobbies|hobby|shaunk|dost|"
+        r"friends)\s+(?:kya\s+(?:hain|hai)|me\s+kya\s+kya\s+"
+        r"hai|batao|bata)\??$", _fact_low) or re.match(
+        r"^what are my\s+(subjects|hobbies|friends)\??$",
+        _fact_low)
+    if _list_ask:
+        p.intent, p.confidence = "memory_ask", 0.94
+        p.slots["query"] = _list_ask.group(1)
+        return p
+    # Temporal fact statements (crazy46): bare "kal exam hai"
+    # / "agle hafte trip hai" queued as tasks; anchored in
+    # the engine so recall can be honest after expiry.  An
+    # explicit reminder/schedule head anywhere in the clause
+    # makes it a request, never a fact (sched53): "kal shaam
+    # 5 baje remind karna gym jana hai" stored the whole
+    # command as a memory because the goal content ends in
+    # the copula.  The head list mirrors the schedule-create
+    # lane below (remind/yaad-dila/remember-karna/alarm/
+    # schedule/briefing/wake frames, mat bhoolna rewritten
+    # to remind-me earlier); yaad rakho/remember-that store
+    # frames are not heads and keep the fact lane.
+    if re.match(
+            r"^(?:kal|parso|aaj|agle\s+hafte|is\s+hafte|"
+            r"agle\s+mahine|is\s+mahine|tomorrow|next\s+week|"
+            r"this\s+week|next\s+month)\s+.+\s+"
+            r"(?:hai|hain|ahe|tha|thi|the)\s*$",
+            _fact_low) or re.match(
+            r"^(?:meri|mera|mere|my)\s+.+\s+(?:agle\s+hafte|"
+            r"is\s+hafte|agle\s+mahine|kal|parso)\s+"
+            r"(?:hai|hain)\s*$", _fact_low) or re.match(
+            r"^(?:tomorrow|next\s+week|next\s+month)\s+i\s+"
+            r"have\s+.+$", _fact_low) or re.match(
+            r"^(?:sirf\s+aaj(?:\s+ke\s+liye)?|"
+            r"only\s+for\s+today|aaj\s+ke\s+liye)\s+.+\s+"
+            r"(?:hai|hain|is|ahe)\s*$", _fact_low) or re.match(
+            r"^i\s+have\s+.+\s+(?:tomorrow|next\s+week|"
+            r"next\s+month)\s*$", _fact_low):
+        # A present feeling is conversation, not a dated
+        # fact: "aaj dil halka lag raha hai" / "aaj man
+        # bahut khush hai" stored as memories and never got
+        # the feeling ack (suite95).  Subjective sensation
+        # (lag raha/rahi) and dil/man/mood + emotion keep
+        # their feeling lane below.
+        if not re.search(
+                r"\b(?:lag raha|lag rahi)\b"
+                r"|\b(?:tension|stress)\s+ho\s+"
+                r"(?:raha|rahi)\s+hai\b"
+                r"|\b(?:dil|man|mann|mood)\b[^.]*"
+                r"\b(?:khush|bhaari|bhari|halka|dukhi|"
+                r"udaas|bechain|kharab|shaant|shant)\b",
+                _fact_low) and not re.search(
+                r"\b(kya|what|kab|kaun)\b|\?",
+                _fact_low) and not re.search(
+                r"\b(?:remind|reminder|yaad\s+dila\w*|"
+                r"remember\s+(?:karna|karo|kariye|kar\s+"
+                r"(?:do|dena|dijiye))|alarm|schedule|"
+                r"mat\s+bhoolna|bhoolna\s+mat|"
+                r"aathvan\s+(?:karo?|karun\s+de)|"
+                r"athvan\s+(?:karo?|karun\s+de)|"
+                r"briefing\s+do|utha\s+(?:dena|do)|uthav|"
+                r"uthva|jaga\s+(?:dena|do))\b", _fact_low):
+            p.intent, p.confidence = "memory_remember", 0.93
+            p.slots["text"] = _fact_clean
+            p.consequential = False
+            return p
+    # Relation-chain statements without a possessive head:
+    # "mom ki behen Sunita hai" (crazy46).  Chain = relation
+    # nouns linked by ka/ki/ke or 's; value + copula ends it.
+    _rel = (r"(?:mom|maa|aai|papa|dad|father|mother|dost|"
+            r"mitra|friend|bhai|bhau|behen|bahin|sister|"
+            r"brother|beta|beti|son|daughter|"
+            r"wife|husband|uncle|aunty|aunt|cousin|teacher|"
+            r"boss|girlfriend|boyfriend|partner|chacha|mama|"
+            r"mami|bua|mausi|dada|dadi|nana|nani|baba|kaka|"
+            "mavshi|atya|aaji|aajoba|vadil)")
+    if re.match(
+            r"^(?:mera|meri|mere|my|maza|mazi|majha|majhi)?\s*"
+            + _rel +
+            r"(?:\s+(?:ka|ki|ke|cha|chi|che)\s+" + _rel +
+            r"|\s*'s\s+" + _rel +
+            r")+\s+.+\s+(?:hai|hain|is|ahe)\s*$",
+            _fact_low) and not re.search(
+            r"\b(kya|kay|what|kaun|kon|kab)\b|\?", _fact_low):
+        p.intent, p.confidence = "memory_remember", 0.93
+        p.slots["text"] = _fact_clean
+        p.consequential = False
+        return p
+    # Single Marathi relation statement (crazy105): "maza
+    # bhau Aman ahe" clarified while "mera bhai Aman hai"
+    # stored.  Possessive + relation + name + copula.
+    if re.match(
+            r"^(?:maza|mazi|majha|majhi)\s+" + _rel +
+            r"\s+[a-z][a-z ]{0,30}?\s+(?:ahe|hai)\s*$",
+            _fact_low) and not re.search(
+            r"\b(kya|kay|what|kaun|kon|kab)\b|\?", _fact_low):
+        p.intent, p.confidence = "memory_remember", 0.93
+        p.slots["text"] = _fact_clean
+        p.consequential = False
+        return p
+    # List statements in English/Marathi order (crazy46):
+    # "my subjects are ...", "maze subjects ... ahet".
+    if re.match(r"^(?:ab\s+)?(?:my|mere|maze|majhe)\s+"
+                r"(?:subjects|subject|vishay|hobbies|hobby|"
+                r"shaunk|friends|dost)\s+(?:are\s+)?"
+                r".+\s*(?:hain|ahet|hai)?\s*$", _fact_low) \
+            and not re.search(r"\b(kya|kay|what|kaun)\b|\?",
+                              _fact_low) \
+            and re.search(r"\b(?:are|hain|ahet)\b", _fact_low):
+        p.intent, p.confidence = "memory_remember", 0.93
+        p.slots["text"] = _fact_clean
+        p.consequential = False
+        return p
+
+    # First-person fact statements store, never queue as
+    # laptop work: residence, birthday, dislikes/preferences,
+    # diet/allergy, study/work/language, named pet, school.
+    # Transient states ("i am happy", "i am going to
+    # school") and questions keep their lanes.
+    _note_that = re.match(r"^note that\s+(.+)$", _fact_clean,
+                          re.IGNORECASE)
+    if _note_that and not re.search(
+            r"\b(kya|what|kaun|kab|kitna|which|who|when|"
+            r"where)\b|\?", _fact_low):
+        p.intent, p.confidence = "memory_remember", 0.94
+        p.slots["text"] = _note_that.group(1).strip()
+        p.consequential = False
+        return p
+    if not re.search(r"\b(kya|what|kaun|kab|kitna|which|who|"
+                     r"when|where)\b|\?", _fact_low) and (
+            re.match(r"^i\s+live\s+in\s+.+$", _fact_low)
+            or re.match(r"^i\s+(?:don'?t|do not|never)\s+"
+                        r"(?:like|eat|drink|smoke)\s+.+$", _fact_low)
+            or re.match(r"^i\s+(?:hate|prefer|study|speak)\s+"
+                        r".+$", _fact_low)
+            or re.match(r"^i\s+work\s+(?:at|in|for)\s+.+$", _fact_low)
+            or re.match(r"^i\s+am\s+(?:a\s+)?(?:vegetarian|"
+                        r"vegan|allergic\s+to\s+.+|"
+                        r"[0-9]{1,3}\s+years?\s+old)$", _fact_low)
+            or re.match(r"^my\s+birthday\s+is\s+.+$", _fact_low)
+            or re.match(r"^my\s+(?:dog|cat|pet)\s+is\s+"
+                        r"(?:named|called)\s+.+$", _fact_low)
+            or re.match(r"^my\s+(?:school|college)\s+is\s+"
+                        r"(?:in|at)\s+.+$", _fact_low)
+            # Origin / relocation facts: born, hometown,
+            # from, moved/shifted, no-longer-live.
+            or re.match(r"^i\s+was\s+born\s+in\s+.+$",
+                        _fact_low)
+            or re.match(r"^my\s+hometown\s+is\s+.+$",
+                        _fact_low)
+            or re.match(r"^i\s+am\s+from\s+.+$", _fact_low)
+            or re.match(r"^(?:i|we)\s+(?:moved|shifted)\s+"
+                        r"to\s+.+$", _fact_low)
+            or re.match(r"^i\s+no\s+longer\s+live\s+in\s+"
+                        r".+$", _fact_low)
+            # English-order facts: "my mother's name is
+            # kanchan" / "my best friend is rahul" / "my
+            # school name is dav" queued as laptop work
+            # because the plain-fact lane only knew the
+            # Hindi order (is/hai at the end).  Bounded
+            # noun phrase + value; transient states
+            # ("my phone is ringing") and execute verbs
+            # keep their lanes via the guards below.
+            or (re.match(
+                r"^my\s+[a-z][a-z' ]{0,40}?\s+is\s+"
+                r"(?:called\s+|named\s+)?[a-z0-9][^.]*$",
+                _fact_low)
+                and not re.search(
+                    r"\b(?:ringing|running|open|closed|slow|"
+                    r"fast|hot|cold|dead|charging|loading|"
+                    r"working|broken|ready|done|here|there|"
+                    r"mood|feeling|password|otp|cvv|pin)\b",
+                    _fact_low)
+                and not _EXECUTE_VERB.search(_fact_low))
+            or re.match(
+                r"^my\s+(?:pet\s+)?(?:dog|cat|pet)\s+is\s+"
+                r"(?:named|called)\s+.+$", _fact_low)
+            or re.match(
+                r"^i\s+know\s+(?:hindi|english|marathi|"
+                r"gujarati|punjabi|bengali|tamil|telugu|"
+                r"kannada|malayalam|urdu|sanskrit|french|"
+                r"german|spanish)"
+                r"(?:\s+and\s+[a-z]+)?$", _fact_low)
+            or re.match(r"^i\s+live\s+with\s+.+$", _fact_low)
+            or re.match(
+                r"^i\s+go\s+to\s+.+\s+"
+                r"(?:school|college|university)$", _fact_low)
+            or re.match(
+                r"^i\s+am\s+an?\s+(?:student|teacher|"
+                r"engineer|doctor|developer|designer|"
+                r"musician|artist|writer|farmer|driver)$",
+                _fact_low)):
+        p.intent, p.confidence = "memory_remember", 0.94
+        p.slots["text"] = _fact_clean
         p.consequential = False
         return p
 
@@ -20392,7 +29615,8 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         return p
     if re.match(r"^(?:mera|meri|mere|my)\s+\w+(?:\s+\w+)?\s+"
                 r".+\b(?:hai|hain|is|ahe)\s*$", low) and \
-            not re.search(r"\b(kya|what|kaun|kab|kitna|kitni|"
+            not re.search(r"\b(kya|kay|konta|konti|konte|what|"
+                          r"kaun|kab|kitna|kitni|"
                           # Round97: "papa kitne ke hai" stored
                           # as fact (kitne missing).
                           r"kitne|"
@@ -20439,8 +29663,9 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.consequential = False
         return p
     # Files/folder show is a desktop task, never memory-ask.
-    if re.fullmatch(r"(meri |my )?(files|downloads|documents|"
-                    r"folder) (dikhao|show|kholo|open karo)", low):
+    if re.fullmatch(r"(meri |mere |my )?(files|downloads|"
+                    r"documents|folder)( folder)? "
+                    r"(dikhao|show|kholo|open karo|ughad)", low):
         p.intent, p.confidence = "operator_task", 0.92
         p.slots["goal"] = clean
         return p
@@ -21016,6 +30241,7 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                     r"what is my name|what'?s my name|"
                     r"do you remember my name|"
                     r"majha naav kay ahe|maza naav kay ahe|"
+                    r"maza naav kay|majha naav kay|"
                     r"mera naam क्या hai|मेरा नाम क्या hai|"
                     r"मेरा नाम क्या है)"
                     r"( jarvis)?( ab)?( batao| bata)?( jarvis)?"
@@ -21025,28 +30251,120 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.intent, p.confidence = "memory_ask", 0.96
         p.slots["answer_intent"] = "my_name"
         return p
+    # Calendar arithmetic (crazy44): age from a birth date,
+    # days/years between stated dates, date offsets from a
+    # stated date or by weeks/months/years.  Before the
+    # relative-day lane below, which read "25 december 2026
+    # ke 40 din baad" as today+40, and before the memory
+    # lanes, which claimed "meri umar ... janam 3 march
+    # 2009" as a stored-fact ask.  Stated numbers only.
+    try:
+        import datetime as _dt44
+        import time as _time44
+        _today44 = _dt44.datetime.fromtimestamp(
+            now if now is not None else _time44.time(),
+            tzinfo_for(tz) if tz else None).date()
+        from friday.human.arithmetic import semantic_arithmetic
+        _date44 = semantic_arithmetic(
+            low, today=_today44, dates_only=True)
+    except Exception:
+        _date44 = None
+    if _date44 is not None:
+        p.intent, p.confidence = "answer", 0.97
+        p.slots["answer_intent"] = "arithmetic"
+        p.slots.update(_date44)
+        p.consequential = False
+        return p
+    # City timezone conversion / current time (crazy45):
+    # "9 am London time matlab India mein kitne baje" went
+    # to the model (which can invent the offset) and "what
+    # time is it in London" answered the PROFILE zone.
+    # Deterministic ZoneInfo conversion, DST included;
+    # the date is today in the source zone, stated aloud.
+    _city_alt = "|".join(
+        re.escape(c) for c in sorted(_TZ_CITIES, key=len,
+                                      reverse=True))
+    _conv = re.search(
+        r"\b([0-9]{1,2})(?::([0-9]{2}))?\s*(am|pm)\s+"
+        r"(" + _city_alt + r"|ist|utc|gmt)"
+        r"(?:\s+time)?\b[^.]*?"
+        r"\b(?:matlab|convert(?:\s+to)?|to|in|mein|me)\b"
+        r"[^.]*?\b(" + _city_alt + r"|ist|utc|gmt)\b", low)
+    if _conv:
+        _src = _TZ_CITIES.get(_conv.group(4),
+                              _TZ_ABBREV.get(_conv.group(4)))
+        _dst = _TZ_CITIES.get(_conv.group(5),
+                              _TZ_ABBREV.get(_conv.group(5)))
+        if _src and _dst and _src != _dst:
+            try:
+                from zoneinfo import ZoneInfo as _ZI45
+                import datetime as _dt45
+                _ch = int(_conv.group(1)) % 12
+                if _conv.group(3) == "pm":
+                    _ch += 12
+                _today_src = _dt45.datetime.fromtimestamp(
+                    now if now is not None else
+                    __import__("time").time(),
+                    _ZI45(_src)).date()
+                _src_dt = _dt45.datetime(
+                    _today_src.year, _today_src.month,
+                    _today_src.day, _ch,
+                    int(_conv.group(2) or 0),
+                    tzinfo=_ZI45(_src))
+                _dst_dt = _src_dt.astimezone(_ZI45(_dst))
+                p.intent, p.confidence = "answer", 0.96
+                p.slots["answer_intent"] = "time_convert"
+                p.slots["answer_text"] = (
+                    f"{_src_dt.strftime('%I:%M %p')} "
+                    f"{_src} ({_src_dt.strftime('%d %b')}) "
+                    f"matlab {_dst_dt.strftime('%I:%M %p')} "
+                    f"{_dst} "
+                    f"({_dst_dt.strftime('%d %b')}).")
+                p.consequential = False
+                return p
+            except (KeyError, ValueError, OSError):
+                pass
+    _city_now = re.search(
+        r"\b(?:what time is it in|time in|abhi kitne baje|"
+        r"kitne baje hain)\b[^.]*?\b(" + _city_alt + r")\b"
+        r"|\b(" + _city_alt + r")\s+(?:mein|me|mai)\s+"
+        r"(?:abhi\s+)?kitne baje", low)
+    if _city_now:
+        _city = _city_now.group(1) or _city_now.group(2)
+        p.intent, p.confidence = "answer", 0.96
+        p.slots["answer_intent"] = "time"
+        p.slots["timezone"] = _TZ_CITIES[_city]
+        p.consequential = False
+        return p
     if re.search(r"(what time is it|abhi kitne baje|kitne baje hain|"
                  r"अभी कितने बजे|time kya hai|samay kya hai|"
                  r"time kya hua( hai)?|abhi time kya|"
+                 r"tell me the time|time batao|time sanga|"
                  r"aata kiti vajle|kiti vajle|आता किती वाजले|"
                  r"किती वाजले)", low):
         p.intent, p.confidence = "answer", 0.96
         p.slots["answer_intent"] = "time"
         return p
     if re.search(r"(aaj (ki )?date|today'?s date|aaj kya din|"
-                 r"aaj kaun sa din|aaj ka din|what day is it|"
+                 r"aaj kaun sa din|aaj kaunsa din|aaj ka din|"
+                 r"what day is it|aaj konta vaar|aaj kontya vaar|"
+                 r"aajchi tarikh|aaj chi tarikh|"
                  r"date kya hai( aaj ki)?|aaj ki tarikh|"
-                 r"tarikh kya hai|आज की तारीख|आज क्या दिन|"
+                 r"aaj ki tareekh|tareekh kya hai|"
+                 r"tarikh kya hai|tarikh kay aahe|"
+                 r"आज की तारीख|आज क्या दिन|"
                  r"आज कौन सा दिन)", low) and not re.search(
-            r"\b(kal|parso|parson|tomorrow|yesterday)\b", low):
+            r"\b(kal|parso|parson|tomorrow|yesterday|udya)\b",
+            low):
         p.intent, p.confidence = "answer", 0.96
         p.slots["answer_intent"] = "date"
         return p
     # Relative day questions answered from the same clock:
     # kal/tomorrow +1, parso +2, yesterday/beeta kal -1.
     _rel_day = re.search(
-        r"\b(kal|tomorrow|parso|parson|yesterday)\b[^?]*"
-        r"\b(din|day|date|tarikh|tareekh)\b|"
+        r"\b(kal|tomorrow|parso|parson|yesterday|udya|"
+        r"udyacha|parva)\b[^?]*"
+        r"\b(din|day|date|tarikh|tareekh|vaar|var)\b|"
         r"\bwhat day (?:is|will it be) (tomorrow|yesterday)\b|"
         r"\b(kal|parso) kaun sa din\b", low)
     if _rel_day and not re.search(
@@ -21058,7 +30376,7 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.intent, p.confidence = "answer", 0.96
         p.slots["answer_intent"] = "date"
         p.slots["date_offset_days"] = (
-            2 if re.search(r"\bparso|parson\b", low)
+            2 if re.search(r"\bparso|parson|parva\b", low)
             else -1 if "yesterday" in low else 1)
         return p
     # Date offset in days: "aaj se 45 din baad kaunsi date",
@@ -21098,7 +30416,8 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # so possessive and interrogative each accept both scripts.
     if re.search(r"(\b(?:maza|mazi|maze|mazha|majha|majhi)\b"
                  r"|माझा|माझी|माझे|माझं|मला)", low) \
-            and re.search(r"(\b(?:kiti|kevha|kadhi|kon|kuthe)\b"
+            and re.search(r"(\b(?:kiti|kevha|kadhi|kon|kuthe|"
+                          r"konta|konti|konte|kontya|kay)\b"
                           r"|किती|केव्हा|कधी|कोण|कुठे|काय आहे"
                           r"|नाव काय)", low) \
             and not re.search(r"\b(kay karu|kasa karu|kashi karu|"
@@ -21116,7 +30435,7 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         return p
     _advice = re.search(
         r"\b(kya karu|kya karun|kaise|kese|kasa|kashi|how do|"
-        r"how can|slow hai|slow ahe|theek kar|fix)\b|"
+        r"how can|slow hai|slow ahe|theek karo?|fix)\b|"
         r"(क्या करूँ|क्या करूं|कैसे|काय करू|कशी|कसा|धीमा है|"
         r"मंद आहे)", low)
     if not _advice and re.search(r"(मेरा|मेरी|मेरे|मुझे)", low) \
@@ -21129,8 +30448,9 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     _m = re.match(r"^(?:who is|who's)\s+(.+?)\??$", clean, re.I)
     if _m and _m.group(1).lower() not in ("jarvis", "friday"):
         _mq = _m.group(1)
-    _m = re.match(r"^(.+?)\s+(?:kaun hai|कौन है|kaun hain)\??$",
-                  clean, re.I)
+    _m = re.match(
+        r"^(.+?)\s+(?:kaun hai|कौन है|kaun hain|kon ahe|"
+        r"kon aahe)\??$", clean, re.I)
     if _m and _mq is None and "tum" not in low:
         _mq = _m.group(1)
     _m = re.match(
@@ -21193,6 +30513,19 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             r"^(main|mein) kahan (rehta|rehti|padhta|padhti|"
             r"kaam karta|kaam karti)\b.*\??$", low):
         _mq = clean.rstrip("?")
+    # Suffix forget ("mera favourite colour bhool jao") is a
+    # forget, never a recall, whatever possessive it carries.
+    _forget_sfx = re.match(
+        r"^(.+?)\s+(?:bhool jao|bhul jao|forget kar do|"
+        r"visarun ja|visrun ja|visar ja|visarun taka|visar|"
+        r"visra)$", clean, re.IGNORECASE)
+    if _forget_sfx:
+        p.intent, p.confidence, p.consequential = \
+            "memory_forget", 0.95, True
+        p.slots["query"] = _forget_sfx.group(1).strip()
+        p.slots["everything"] = _forget_everything(
+            p.slots["query"])
+        return p
     if _mq:
         p.intent, p.confidence = "memory_ask", 0.93
         p.slots["query"] = _mq.strip()
@@ -21200,11 +30533,15 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         return p
 
     # --- memory ---
+    # Prefix "remember karna/karo/kar do ..." is the remind
+    # verb (sched53), never a store of "karna ...".
     m = re.match(
         r"^(?:please\s+)?(?:remember|yaad rakho|yaad rakhna|"
         r"note kar lo|note karo|याद रखो|नोट कर लो)\s*"
         r"(?:that|ki|कि)?\s*[:,-]?\s*(.+)$", clean, re.IGNORECASE)
-    if m:
+    if m and not re.match(
+            r"(?:please\s+)?remember\s+(?:karna|karo|kariye|"
+            r"kar\s+(?:do|dena|dijiye))\b", low):
         p.intent, p.confidence = "memory_remember", 0.96
         p.slots["text"] = m.group(1).strip()
         if len(p.slots["text"]) < 3:
@@ -21221,6 +30558,30 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.slots["query"] = m.group(1).strip()
         p.slots["everything"] = False
         return p
+    # "delete/erase/remove that memory" is a memory
+    # forget with confirm, never a file delete task.
+    if re.fullmatch(
+            r"(?:please\s+)?(?:delete|erase|remove|clear)\s+"
+            r"(?:that|this|the)\s+memory", low):
+        p.intent, p.confidence, p.consequential = \
+            "memory_forget", 0.95, True
+        p.slots["query"] = "that memory"
+        p.slots["everything"] = False
+        return p
+    # "sab kuch bhool jao unnati ke baare me" is scoped
+    # forget (everything ABOUT unnati), never everything and
+    # never an operator task.
+    m = re.match(
+        r"^(?:sab kuch|sab|everything|all)\s+"
+        r"(?:bhool jao|bhul jao|forget)\s+(.+)$",
+        clean, re.IGNORECASE)
+    if m and re.search(r"\b(?:ke baare me|ke baare mein|about)\b",
+                       m.group(1), re.IGNORECASE):
+        p.intent, p.confidence, p.consequential = \
+            "memory_forget", 0.95, True
+        p.slots["query"] = m.group(1).strip()
+        p.slots["everything"] = False
+        return p
     m = re.match(
         r"^(?:please\s+)?(?:forget|bhul jao|bhool jao|"
         r"yaad se hata do|भूल जाओ)\s*(?:that|ki)?\s*[:,-]?\s*(.+)$",
@@ -21231,9 +30592,8 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.slots["query"] = re.sub(
             r"\s+(?:wala|wali|wale|वाला|वाली)$", "",
             m.group(1).strip(), flags=re.IGNORECASE)
-        p.slots["everything"] = bool(re.search(
-            r"\b(everything|all|sab|सब|poori memory)\b",
-            p.slots["query"].lower()))
+        p.slots["everything"] = _forget_everything(
+            p.slots["query"])
         return p
     if re.fullmatch(
             r"(show|list|dikhao)?\s*(my\s+)?"
@@ -21271,6 +30631,11 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # (jodo verb missing); list then read back empty.
     _shopadd = re.match(
         r"^(?:shopping list|list) me (.+?) "
+        r"(?:add karo|add kar do|daal do|likh do|jodo|"
+        r"jod do)$", low) or re.match(
+        # Item-first order is the same memory lane:
+        # "2 kilo aata shopping list me jodo" (crazy79).
+        r"^(.+?) (?:shopping list|list) me "
         r"(?:add karo|add kar do|daal do|likh do|jodo|"
         r"jod do)$", low)
     if _shopadd:
@@ -21365,11 +30730,62 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.slots["answer_intent"] = "numeric_followup"
         p.consequential = False
         return p
+    # Currency conversion needs a live rate: never a queued
+    # desktop task, never a deterministic (stale/fake)
+    # arithmetic result, and never a model-guessed rate
+    # either (crazy44) -- the honest lane says a live rate
+    # is needed.  Shapes: amount+currency to/in/kitne
+    # currency, bare pair rate asks ("usd to inr rate",
+    # "dollar ka rate kya hai"), reversed badlo order.
+    _curr = (r"(?:dollars?|usd|euros?|eur|pounds?|gbp|yen|"
+             r"rupees?|rupaye|rupee|inr|dirhams?|aed)")
+    if (re.search(r"\b[0-9][0-9,]*\.?[0-9]*\s*" + _curr +
+                  r"\s+(?:in|to|mein|me|kitne|kitna)\s+"
+                  r"(?:[a-z]+\s+)?" + _curr + r"\b", low)
+            or re.search(r"\b" + _curr + r"\s+(?:to|in)\s+"
+                         + _curr + r"\b[^.]*\b(rate|kitna|"
+                         r"kitne|conversion|convert)\b", low)
+            or re.search(r"\bconvert\s+[0-9][0-9,]*\.?[0-9]*"
+                         r"\s*" + _curr + r"\s+(?:to|in)\s+"
+                         + _curr + r"\b", low)
+            or re.search(r"\b" + _curr + r"\s+ka\s+rate\b",
+                         low)
+            or re.search(r"\b[0-9][0-9,]*\.?[0-9]*\s*"
+                         + _curr + r"\s+kitne\s+" + _curr
+                         + r"\b", low)
+            or re.search(r"\b" + _curr + r"\s+ko\s+" + _curr
+                         + r"\s+mein\s+(?:badlo|convert)\b",
+                         low)
+            or re.search(r"\b[0-9][0-9,]*\.?[0-9]*\s*"
+                         + _curr + r"\s+" + _curr
+                         + r"\s+(?:mein|me)\b", low)) \
+            and not re.search(
+                r"\b(bhejo|bhej|send|transfer|pay|kharido|"
+                r"buy|order|book)\b", low):
+        p.intent, p.confidence = "answer", 0.94
+        # answer_intent stays "question" (suite6 contract);
+        # the live_rate_needed slot + answer_text carry the
+        # honesty lane the engine renders deterministically.
+        p.slots["answer_intent"] = "question"
+        p.slots["live_rate_needed"] = True
+        p.slots["answer_text"] = (
+            "Currency conversion ke liye live rate chahiye; "
+            "bina live rate check kiye main koi number guess "
+            "nahi karunga. Rate live check karke bataun to "
+            "bolo, ya rate bata do to exact conversion kar "
+            "dunga.")
+        p.consequential = False
+        p.slots.pop("amount", None)
+        return p
     # --- arithmetic lane (deterministic, tough C10/B-D3) ---
-    _arith = _arithmetic(clean)
+    _arith = _arithmetic(clean, today=locals().get("_today44"))
     if _arith and re.search(
-            r"\b(kholo|khol do|open|chalao|play|bhejo|send)\b",
-            low) and re.search(r"\b(aur|and|phir|then)\b", low):
+            r"\b(kholo|khol do|open|chalao|play|bhejo|send|"
+            r"lagao|laga do|remind|alarm|timer|band karo|"
+            r"chalu karo|bajao|dikhao|delete karo|hatao|"
+            r"yaad rakho|ughad|thambav)\b",
+            low) and re.search(r"\b(aur|and|phir|then|ani)\b",
+                               low):
         # Multi-intent: calculation + laptop action. Answering
         # only the maths silently drops the action (round22:
         # "calculator kholo aur 5 plus 5 batao").
@@ -21381,6 +30797,31 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.slots["answer_intent"] = "arithmetic"
         p.slots.update(_arith)
         p.consequential = False
+        return p
+
+    # Draft-only / write-but-do-not-send on a messaging or
+    # email surface is the answer lane in every language shape
+    # (crazy69: "message X saying hi, draft only" queued an
+    # ungated operator send; Marathi "liha pan pathvu nako"
+    # likewise).  A send verb without the negation keeps the
+    # consequential lane below.
+    if re.search(r"\b(?:whatsapp|instagram|gmail|email|mail|"
+                 r"message|msg)\b", low) and (
+            re.search(r"\b(?:draft\s+only|just\s+draft|"
+                      r"only\s+draft|draft\s+rakho)\b", low)
+            or (re.search(r"\b(?:liha|likho|likh\s+do|write)\b",
+                          low) and re.search(
+                r"\b(?:pathvu\s+nako|pathav\w*\s+nako|"
+                r"bhejo\s+mat|mat\s+bhejo|don't\s+send|"
+                r"do\s+not\s+send)\b",
+                low + " " + " ".join(
+                    p.slots.get("constraints") or [])))):
+        p.intent, p.confidence = "answer", 0.94
+        p.slots["answer_intent"] = "draft"
+        p.slots["draft"] = True
+        p.slots["no_send"] = True
+        p.consequential = False
+        p.slots.pop("amount", None)
         return p
 
     # --- messaging send is never a toggle flip (tough C4/A2) ---
@@ -21430,11 +30871,46 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.consequential = True
         return p
 
+    # Explicit surface work is operator work even when it ends
+    # in a thinking verb: "search the web for X and
+    # summarise", "read this article and summarise",
+    # "summarise this page" name a surface/source to act on
+    # read-only. Bare "research X and summarise" (no surface)
+    # stays in the answer lane below.  A chrome-profile
+    # selection compound ("switch to chrome profile Personal
+    # and check youtube") keeps its dedicated lane below,
+    # which records the trailing goal.
+    if not (re.search(r"\bchrome profile\b", low) and re.search(
+            r"\b(use|using|set|switch|select|choose|stop|"
+            r"dedicated|wala)\b", low)) and (re.search(
+            r"\b(?:search|google|look up|read|padho|check)\b"
+            r"[^.]*\b(?:web|chrome|google|youtube|browser|"
+            r"this (?:page|article|tab|site|file|document)|"
+            r"article|page|tab)\b", low) or re.search(
+            r"\b(?:summari[sz]e|summary)\b[^.]*\bthis "
+            r"(?:page|article|tab|site|file|document)\b", low) \
+            or re.match(
+                r"^(?:search|google|look up)\b[^.]*"
+                r"\b(?:summari[sz]e|summary)\b", low)):
+        p.intent, p.confidence = "operator_task", 0.93
+        p.slots["goal"] = clean
+        p.consequential = False
+        return p
+
     # --- answer lane: thinking tasks never queue for desktop ---
     # (tough A5/C: study/plan/draft/translate/compare/research)
     if _ANSWER_VERB.search(low) and not _EXECUTE_VERB.search(
             _scan_text(low)) and not re.search(
-            r"\b(chatgpt|claude|gemini|big ai|generate)\b", low):
+            r"\b(chatgpt|claude|gemini|big ai|generate)\b", low) \
+            and not (re.search(
+                r"\b(remind|reminder|yaad dilana|yaad dilao|"
+                r"alarm)\b", low) and re.search(
+                r"\b(kal|tomorrow|aaj|today|roz|daily|har|"
+                r"every|par|pehle)\b"
+                r"|\b[0-9]{1,2}(?::[0-9]{2})?\s*"
+                r"(?:am|pm|baje)\b", low)):
+        # "remind me tomorrow 9am trip plan" schedules the
+        # plan; the answer verb is goal content (crazy45).
         p.intent, p.confidence = "answer", 0.92
         if re.search(r"\b(draft|likho|write)\b", low) and \
                 re.search(r"\b(email|mail|message|letter|reply|"
@@ -21466,14 +30942,33 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # --- schedule edit / correction (A-H4) ---
     if re.search(r"\b(reminder|job)\b.*\b(kar do|change|badal|"
                  r"move|shift)\b", low) and re.search(
-            r"([0-9]{1,2}\s*(baje|am|pm)|kal|parso|tomorrow)", low) \
+            r"([0-9]{1,2}\s*(baje|am|pm)|kal|parso|tomorrow|"
+            r"har\s+saal|every\s+year|yearly)", low) \
             and not re.search(r"^\s*(remind|schedule)\b", low):
         p.intent, p.confidence = "schedule_edit", 0.93
         _sel = re.sub(r"\b(reminder|job|ko|kar do|change|badal do|"
-                      r"move|shift|actually|instead|make|the)\b", "",
+                      r"move|shift|actually|instead|make|the|"
+                      # Edit-frame words are never selector
+                      # (crazy134): "gym reminder ka time
+                      # badal ke 10 am kar do" selected
+                      # "gym ka time badal ke".
+                      r"ka|ki|ke|time|badal|badlo|badalna|"
+                      r"karke|karo|kar|set)\b", "",
                       low)
         _sel = re.sub(r"\b(kal|parso|tomorrow|shaam|subah|raat|"
                       r"dopahar)\b", "", _sel)
+        # Recurrence/date words are the new schedule, never
+        # part of the job selector ("gym reminder ko har
+        # saal 15 august 9am kar do" selected "gym har saal
+        # august" and only matched by first-token fallback).
+        _sel = re.sub(
+            r"\b(har|saal|every|year|yearly|annually|roz|daily|"
+            r"weekly|monthly|mahine|tarikh|on|at|to|"
+            r"january|february|march|april|may|june|july|"
+            r"august|september|october|november|december|"
+            r"jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|"
+            r"dec|monday|tuesday|wednesday|thursday|friday|"
+            r"saturday|sunday)\b", "", _sel)
         _sel = re.sub(r"[0-9]{1,2}(:[0-9]{2})?\s*(baje|am|pm)?", "",
                       _sel)
         p.slots["selector"] = " ".join(_sel.split())
@@ -21483,8 +30978,9 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # --- schedule list / cancel ---
     if re.search(r"\b(scheduled|schedules?|jobs?|reminders?)\b",
                  low) and \
-            re.search(r"\b(list|show|dikhao|kya hai|batao|"
-                      r"upcoming)\b", low):
+            re.search(r"\b(list|show|dikhao|kya hai|kya hain|"
+                      r"batao|upcoming|konte|kontya|konti|"
+                      r"do i have|have i|aahet|ahet)\b", low):
         p.intent, p.confidence = "schedule_list", 0.94
         return p
     # Cancelling a scheduled briefing/alarm is the same
@@ -21496,8 +30992,28 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # immediate briefing or a gated operator task.  A
     # question frame ("band karna chahiye kya") asks, it
     # does not cancel.
-    if re.search(
+    # Clause binding: the cancel verb and the schedule noun
+    # must belong to the same clause, or there must be no
+    # create verb competing for the noun.  A compound
+    # "alarm lagao kal 7am aur light band karo" cancelled a
+    # schedule instead of creating the alarm and switching
+    # the light off, because "band karo" anywhere plus
+    # "alarm" anywhere matched.
+    _clauses = re.split(
+        r"[,;]|\b(?:aur|and|phir|then|lekin|but)\b", low)
+    _cancel_bound = any(
+        re.search(r"\b(?:cancel|hata do|delete|band karo|"
+                  r"band kar do|radda|band karna|band karni)\b",
+                  _c)
+        and re.search(r"\b(?:reminder|job|schedule|scheduled|"
+                      r"briefing|alarm)\b", _c)
+        for _c in _clauses)
+    _has_create = bool(re.search(
+        r"\b(?:lagao|laga do|set karo|set|remind|yaad dila|"
+        r"yaad dilana|schedule karo)\b", low))
+    if (_cancel_bound or not _has_create) and re.search(
             r"\b(cancel|hata do|delete|band karo|band kar do|"
+            r"radda\s+(?:kar|kara|karo|kar do)|radda|"
             r"band\s+(?:karna|karni|karne)"
             r"(?:\s+(?:hi|bhi|to|toh))?\s+"
             r"(?:hai|hain|chahiye|hoga|hogi|honge|padega|"
@@ -21519,6 +31035,7 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             r"band|karna|karni|karne|hai|hain|chahiye|hoga|"
             r"hogi|honge|padega|padegi|padenge|parega|paregi|zaroori|avashyak|lazmi|anivarya|majboori|hi|bhi|to|toh|"
             r"reminder|job|schedule|scheduled|briefing|alarm|"
+            r"radda|kar|kara|majha|majhi|mera|meri|my|"
             r"the|wala|karo|kar do|वाला)\b", "", low).strip()
         p.slots["selector"] = sel
         return p
@@ -21544,11 +31061,39 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         _mult = 3600 if _snooze.group(2).startswith(
             ("hour", "ghant")) else 60
         p.intent, p.confidence = "schedule_edit", 0.94
-        p.slots["selector"] = ""
+        p.slots["selector"] = _sched_selector110(low)
         p.slots["recent"] = True
         p.slots["snooze_seconds"] = int(_n * _mult)
         return p
 
+    # Scheduled message (crazy110): "kal subah 9 baje
+    # unnati ko message karna hi" queued as an immediate
+    # operator task (send-now risk, no job).  A future time
+    # + recipient + message verb is a gated scheduled send:
+    # confirm at create (send_consequential), messaging
+    # toggle + approval re-check at fire time.
+    _smsg110 = re.fullmatch(
+        r"(?:kal|tomorrow|parso|aaj|today|roz|daily)?\s*"
+        r"(?:subah|shaam|raat|morning|evening)?\s*"
+        r"[0-9]{1,2}(?::[0-9]{2})?\s*(?:am|pm|baje)\s+"
+        r"([a-z][a-z\-]*)\s+ko\s+message\s+"
+        r"(?:karna|karo|kar do|bhejna|bhejo)\s*(.*)", low)
+    if _smsg110:
+        _mwhen110 = parse_when(clean, now=now, tz=tz)
+        if _mwhen110["kind"] in ("once", "daily", "ambiguous"):
+            _content110 = (_smsg110.group(2) or "").strip()
+            p.intent, p.confidence = "schedule_create", 0.94
+            p.slots["goal"] = (
+                f"message {_smsg110.group(1)}"
+                + (f": {_content110}" if _content110 else ""))
+            p.slots["when"] = _mwhen110
+            p.slots["toggle"] = "messaging"
+            p.slots["send_consequential"] = True
+            p.consequential = True
+            if _mwhen110["kind"] == "ambiguous":
+                p.needs.append("when")
+                p.ambiguous = _mwhen110["question"]
+            return p
     # --- schedule / remind create ---
     # A briefing with a recurring or future marker is a
     # scheduled briefing, not an immediate one: "har roz
@@ -21556,8 +31101,35 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # "kal subah briefing do".  Bare / aaj briefing keeps
     # the immediate lane below.
     if re.search(r"\b(remind|reminder|yaad dilana|yaad dilao|"
-                 r"yaad dila dena|yaad dila|aathvan kar|aathvan thev|athvan kar|athvan thev|"
-                 r"aathvan karun de|athvan karun de)\b", low) \
+                 r"yaad dila dena|yaad dila|aathvan karo?|aathvan thev|athvan karo?|athvan thev|"
+                 r"aathvan karun de|athvan karun de|"
+                 r"remember\s+(?:karna|karo|kariye|kar\s+"
+                 r"(?:do|dena|dijiye)))\b", low) \
+            or ((re.match(
+                r"^(?:please\s+)?(?:nudge|ping|alert|notify)"
+                r"\s+me\b", low)
+                or (re.match(
+                r"^(?:please\s+)?(?:buzz|ring|text|message)"
+                r"\s+me\b", low)
+                # Buzz/ring/text/message-me is a reminder
+                # only with a named time AND a to-goal:
+                # "message me the address tomorrow" is an
+                # immediate send of the address, never a
+                # scheduled job about "the address".
+                and re.search(r"\bto\s+\w", low)))
+                # Same reminder shape, synonym verb; a
+                # named time is required so "ping mom on
+                # whatsapp" stays an immediate send.
+                and re.search(
+                    r"\b(?:tomorrow|kal|today|aaj|tonight|"
+                    r"daily|roz|every|har|monday|tuesday|"
+                    r"wednesday|thursday|friday|saturday|"
+                    r"sunday|next|agle)\b"
+                    r"|\b[0-9]{1,2}(?::[0-9]{2})?\s*"
+                    r"(?:am|pm|baje)\b"
+                    r"|\b(?:in|after)\s+[0-9]+\s+"
+                    r"(?:minutes?|hours?|days?|weeks?)\b",
+                    low)) \
             or re.search(r"याद दिला(ना|ओ|इए|ये|देना)?", low) \
             or "आठवण" in low \
             or re.search(r"\bschedule\s+(karo|karna|kar do|a\b|"
@@ -21567,7 +31139,8 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             or re.search(r"\b(kal|tomorrow|roz|daily|har din)\b.*"
                          r"\bschedule\s+(karo|karna)\b", low) or \
             re.search(r"\b(every day|daily|roz|हर दिन)\b.*\b"
-                      r"(karna|karo|check|bhejo|open)\b", low) or \
+                      r"(karna|karo|check|bhejo|open|ghe|ghya|"
+                      r"kara)\b", low) or \
             (re.search(r"\bbriefing\b", low) and re.search(
                 r"\b(har\s+roz|har\s+din|roz|daily|every|"
                 r"weekly|kal|tomorrow|parso|parva|udya|"
@@ -21590,8 +31163,17 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             # Alarm: "set alarm for 6 am tomorrow",
             # "kal subah 6 baje alarm lagao".
             or (re.search(r"\balarm\b", low) and re.search(
-                r"\b(set|lagao|laga do|karo|baje|am|pm|kal|"
-                r"tomorrow|subah)\b", low))
+                r"\b(set|lagao|laga do|karo|baje|kal|"
+                r"tomorrow|subah|every|daily|roz|har)\b"
+                r"|[0-9]\s*(?:am|pm)\b", low))
+            # Timer: "set a timer for 10 minutes", "timer
+            # lagao 10 minute ka" schedules once, like alarm.
+            or (re.search(r"\btimer\b", low) and re.search(
+                r"\b(set|lagao|laga do|karo)\b"
+                r"|\b[0-9]+\s*(?:seconds?|minutes?|mins?|"
+                r"hours?)\b", low)
+                and not re.search(
+                    r"\b(kya|what|how)\b", low))
             # Relative-time tell-me: "20 minute baad paani
             # peene ko bolo".
             or (re.search(
@@ -21600,12 +31182,49 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                 r"(?:baad|bad|mein|me|later)\b", low)
                 and re.search(
                     r"\b(bolo|bol dena|bata dena|yaad|remind)\b",
+                    low))
+            # Deferred ACTION: a relative duration plus an
+            # imperative is a scheduled job, never work to run
+            # now ("in 90 minutes open chrome", "aadhe ghante
+            # baad chrome kholo", "2 ghante baad spotify
+            # kholo" all queued immediately).  A question
+            # frame keeps its answer lane.
+            or (re.search(
+                r"\b(?:in|after)\s+(?:[0-9]+|[a-z\-]+)\s+"
+                r"(?:seconds?|minutes?|mins?|hours?|hrs?)\b"
+                r"|\b(?:[0-9]+|[a-z\-]+)\s+"
+                r"(?:minutes?|mins?|hours?|ghante|ghanta)\s+"
+                r"(?:baad|bad|mein|me|later)\b"
+                r"|\b(?:aadhe ghante|aadha ghanta|"
+                r"half an hour)\s+(?:baad|bad|mein|me|later)\b"
+                r"|\b(?:[0-9]+|[a-z]+)\s*"
+                r"(?:taasani|tasani|minitat|minitaat)\b", low)
+                and re.search(
+                    r"\b(open|kholo|khol|ughad|play|chalao|"
+                    r"bajao|send|bhejo|call|band|chalu|likho|"
+                    r"search|download|pause|resume|skip|"
+                    r"lagao|karo|kar do|bolo|remind|reminder)\b",
+                    low)
+                and "?" not in low
+                and not re.match(
+                    r"^(?:what|how|why|when|kya|kaise|kab)\b",
                     low))):
-        when = parse_when(clean, now=now, tz=tz)
-        goal = _goal_from_schedule(clean)
+        # Event+remind-before / invite-send compound
+        # (crazy96): strip the reminder clause before
+        # parse_when so the event keeps its own time, and
+        # gate attendee sends behind confirmation.
+        _clean96, _before96, _send96 = _schedule_extras96(
+            clean, low)
+        when = parse_when(_clean96, now=now, tz=tz)
+        goal = _goal_from_schedule(_clean96)
         p.intent, p.confidence = "schedule_create", 0.95
         p.slots["goal"] = goal
         p.slots["when"] = when
+        if _before96:
+            p.slots["remind_before_seconds"] = _before96
+        if _send96:
+            p.consequential = True
+            p.slots["send_consequential"] = True
         if when["kind"] == "ambiguous":
             p.needs.append("when")
             p.ambiguous = when["question"]
@@ -21641,6 +31260,37 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.intent, p.confidence = "briefing", 0.94
         return p
 
+    # Deferred/reported setting changes are inert
+    # (crazy113): "kal email band karna", "udya browser band
+    # kara", "he said turn off email", "usne kaha email band
+    # karo" flipped toggles/presets/identity immediately, and
+    # "mera naam kal Rohan karna" saved the name "Kal Rohan
+    # Karna". A future or second-hand instruction is not a
+    # present-tense command to this assistant.
+    _deferred113 = re.search(
+        r"\b(kal|udya|parso|tomorrow|later|baad\s+mein|"
+        r"abhi\s+nahi|next\s+week|agle\s+hafte)\b", low)
+    _reported113 = re.search(
+        r"\b(?:he|she|they)\s+(?:said|told|asked)\b"
+        r"|\b(?:usne|unhone|tyane|tine|mom\s+ne|mummy\s+ne|"
+        r"papa\s+ne)\s+(?:kaha|bola|sangitle|sangitla)\b"
+        r"|\b(?:bola|kaha)\s+tha\b", low)
+    if (_deferred113 or _reported113) and (
+            re.search(r"\b(cautious|balanced|limitless|preset|"
+                      r"language|bhasha|timezone|mera\s+naam|"
+                      r"assistant\s+ka\s+naam|wake\s+"
+                      r"(?:phrase|word))\b", low)
+            or (_toggle_in(low) and re.search(
+                r"\b(on|off|enable|disable|chalu|band|bandh|"
+                r"ask|notify|free|pooch)\b|बंद|चालू", low))):
+        p.intent, p.confidence = "answer", 0.94
+        p.slots["answer_intent"] = "deferred_setting"
+        p.slots["answer_text"] = (
+            "Ye setting abhi nahi badli -- ye kal/baad ki ya "
+            "kisi aur ki kahi baat lagi. Jab abhi badalna ho, "
+            "seedha bolo, main tabhi kar dunga.")
+        p.consequential = False
+        return p
     # --- preset / settings ---
     m = re.search(r"\b(cautious|balanced|limitless)\b", low)
     if m and re.search(r"\b(preset|autonomy|mode|kar do|set)\b", low):
@@ -21682,20 +31332,50 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.intent, p.confidence = "settings_set", 0.93
         p.slots.update(field="wake_phrase", value=m.group(1).strip())
         return p
-    m = re.search(r"\btimezone\b.*?\b(asia/kolkata|ist|utc|"
-                  r"[a-z]+/[a-z_]+)\b", low) or re.search(
+    m = re.search(
+        r"\btimezone\b.*?\b(asia/kolkata|asia\s+kolkata|ist|utc|"
+        r"[a-z]+(?:/[a-z0-9_+\-]+)+)\b", low) or re.search(
         r"\b(asia/kolkata)\b.*\b(timezone|kar do|set)\b", low)
     if m:
         p.intent, p.confidence = "settings_set", 0.94
-        _tzv = m.group(1)
-        p.slots.update(field="timezone",
-                       value="Asia/Kolkata" if _tzv in
-                       ("ist", "asia/kolkata") else _tzv.title())
+        _tzv = m.group(1).replace(" ", "/")
+        if _tzv in ("ist", "asia/kolkata"):
+            _tzv = "Asia/Kolkata"
+        elif _tzv == "utc":
+            _tzv = "UTC"
+        else:
+            # Canonical case from the tz database itself
+            # (crazy136): title() truncated multi-segment
+            # zones (America/Indiana/Indianapolis lost its
+            # tail to the old one-slash pattern) and mangled
+            # Etc/GMT+5 into Etc/Gmt. Unknown zones keep the
+            # spoken spelling so the engine refuses them
+            # honestly instead of saving a mangled name.
+            global _TZ_CANON
+            try:
+                _canon = _TZ_CANON
+            except NameError:
+                from zoneinfo import available_timezones
+                _canon = _TZ_CANON = {
+                    z.lower(): z
+                    for z in available_timezones()}
+            _tzv = _canon.get(_tzv.lower(), _tzv)
+        p.slots.update(field="timezone", value=_tzv)
         return p
     m = re.search(r"\b(?:language|bhasha|भाषा)\b.*?\b(english|hindi|"
                   r"marathi|hinglish)\b", low) or re.search(
         r"\b(hinglish|hindi|marathi|english)\s+(?:mein|me|"
-        r"madhe|madhye|में)\s+(?:baat|bolo|bol|jawab|sang)", low)
+        r"madhe|madhye|में)\s+(?:baat|bolo|bol|jawab|sang)",
+        low) or (
+        # English order (crazy105): "always answer in
+        # hindi" / "from now on reply in marathi" queued
+        # as work; a standing language rule is a setting.
+        re.search(
+            r"\b(?:always|from now|hamesha)\b.*\b(?:answer|"
+            r"reply|respond|speak|talk)\s+in\s+"
+            r"(english|hindi|marathi|hinglish)\b", low)
+        if not re.search(r"\b(?:mat|never|don't|nahi)\b", low)
+        else None)
     # Per-answer request ("hindi mein jawab do, aakash nila ka
     # asta") is a question in a requested language, not a
     # persistent setting. Only a standing instruction (no topic
@@ -21777,12 +31457,12 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         r"^(?:please\s+)?(?:use|switch to|set|select)\s+"
         r"(?:my\s+)?(.+?)\s+chrome profile(?:\s+please)?$",
         clean, re.IGNORECASE) or re.match(
+        r"^chrome profile\s+(.+?)\s+wala\s+"
+        r"(?:use karo|set karo|select karo)$", clean,
+        re.IGNORECASE) or re.match(
         r"^chrome profile\s+(.+?)\s+(?:use karo|set karo|"
         r"select karo)$", clean, re.IGNORECASE) or re.match(
         r"^(?:mera\s+)?(.+?)\s+wala\s+chrome profile\s+"
-        r"(?:use karo|set karo|select karo)$", clean,
-        re.IGNORECASE) or re.match(
-        r"^chrome profile\s+(.+?)\s+wala\s+"
         r"(?:use karo|set karo|select karo)$", clean,
         re.IGNORECASE) or re.match(
         r"^mera\s+(.+?)\s+chrome profile\s+"
@@ -21831,30 +31511,100 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                    r"allow karo)\b", low) or \
         (re.search(r"चालू", low) and "फिर से" not in low
          and "phir se" not in low)
-    off = re.search(r"\b(off|disable|band|stop karo|"
+    off = re.search(r"\b(off|disable|band|bandh|stop karo|"
                     r"mat use karo)\b", low) or re.search(
         r"बंद", low)
-    level = re.search(r"\b(ask|notify|free|pooch|bata kar|"
+    level = re.search(r"\b(ask|notify|free|pooch|bata karo?|"
                       r"bina pooche)\b", low)
-    _alias_bound = bool(re.search(
-        r"(बंद|चालू|band|chalu)\s*(करो|कर|करू|karo|kar)", low)) or any(
-        re.search(rf"\b(enable|disable|turn on|turn off|start|stop)"
-                  rf"\s+(the\s+)?{re.escape(a)}\b", low) or
-        re.search(rf"\b{re.escape(a)}\s+(on|off|band|chalu)\b", low)
-        or re.search(rf"\b(on|off)\s+(the\s+)?{re.escape(a)}\b", low)
-        or re.search(rf"\b{re.escape(a)}\b[^.]*\b(kar do|karo|"
-                     r"band|chalu|enable|disable|set)\b", low)
-        for a in TOGGLE_ALIASES if TOGGLE_ALIASES[a] == toggle)
+    # Only computed when it can matter (speed28): it used to
+    # run 4 regex searches per matching alias over the full
+    # text even with no toggle present.
+    _alias_bound = bool(toggle and (on or off or level)) and (
+        bool(re.search(
+            r"(बंद|चालू|band|bandh|chalu)\s*"
+            r"(करो|करा|कर|करू|karo|kara|kar)",
+            low)) or any(
+            a in low and any(pat.search(low) for pat in
+                             _toggle_bound_patterns(a))
+            for a in TOGGLE_ALIASES
+            if TOGGLE_ALIASES[a] == toggle))
     if toggle and (on or off or level) and _alias_bound and \
             not _cons_question and not re.search(
                 r"\b(account|card|sim)\b[^.]*"
                 r"\b(band|close|delete|block|cancel)\b",
                 low) and \
-            not re.search(r"\b(message|send|bhej|that|saying)\b",
-                          low) and not re.search(
-                r"\b(band|chalu) ho gaya( hai)?\b", low):
-        # Guard: "open gmail" is a task, not email toggle on.
-        if not re.match(r"^(open|check|show|play)\b", low):
+            not re.search(
+                # A qualified sub-object is scoped to its
+                # app/surface, never the broad toggle:
+                # "whatsapp notifications band karo",
+                # "email che notifications band kara",
+                # "whatsapp permission band karo" (crazy60/76).
+                r"\b(notifications?|alerts?|reminders?|bell|"
+                r"ghanti|permission)\b",
+                low) and not re.search(
+                # A system-setting sub-object owns the command
+                # (crazy136): "chrome dark mode band karo"
+                # disabled the browser capability and "system
+                # dark mode chalu kara" enabled system
+                # control; the dark/theme/wifi object is the
+                # setting, never the broad profile toggle.
+                r"\b(dark\s?mode|dark\s+theme|light\s?mode|"
+                r"night\s?light|airplane|flight\s+mode|wifi|"
+                r"bluetooth|brightness|theme)\b",
+                low) and not re.search(
+                # Chat actions name a person/group on a
+                # surface ("mute Aarav on whatsapp"); the
+                # "on <app>" is a place, never enabling the
+                # messaging toggle (crazy69).  The alias noun
+                # itself is not a chat object: bare "email/
+                # message/mail band karo" is the capability
+                # subject (crazy83), so only action verbs and
+                # chat/group objects guard here.
+                r"\b(send|bhej\w*|pathav\w*|that|saying|mute|"
+                r"unmute|block|unblock|archive|unarchive|pin|"
+                r"unpin|clear|leave|reply|forward|chat|group|"
+                r"unsend)\b",
+                low) and not re.search(
+                # A recipient before the service makes it a
+                # person-scoped action, not a capability
+                # flip: "Priya ko email band karo", "Aarav la
+                # message band kara".  Object-marked bare
+                # service ("email ko band karo") still flips.
+                r"\b(?!(?:email|mail|message|messaging|"
+                r"whatsapp|instagram|gmail|browser|chrome|"
+                r"files?|folders?|documents|coding|shopping|"
+                r"payments?|voice|system|proactive|internet|"
+                r"web|inbox|dms)\b)[a-z]+\s+(?:ko|la)\b[^.]*"
+                r"\b(?:band|bandh|chalu|off|on)\b",
+                low) and not re.search(
+                # Gerund + person is messaging that person
+                # ("messaging Aarav band karo"), never the
+                # bare capability frame.
+                r"\b(?:emailing|messaging|texting)\s+"
+                # Level words are capability frames too
+                # (crazy113): "messaging ask karo" was read
+                # as messaging a person named Ask.
+                r"(?!(?:band|bandh|chalu|on|off|karo|kara|"
+                r"ask|notify|free|pooch)\b)"
+                r"[a-z]+\b",
+                low) and not re.search(
+                r"\b(band|chalu) ho gaya( hai)?\b", low) and \
+            not re.search(
+                # A sequenced/conditional task compound is
+                # work, not a capability flip: "file save
+                # karo phir band karo" closed the file, it
+                # did not disable the files toggle.  The
+                # alias there is the task object and band
+                # belongs to a later clause.
+                r"\b(?:phir|then|agar|fail)\b[^.]*"
+                r"\b(?:band|chalu|off|on)\b", low):
+        # Guard: a task verb makes the alias a place/object,
+        # not a capability flip -- "open gmail", and the
+        # locative "search cats on chrome" ("on chrome" is
+        # where to search, never "browser on").
+        if not re.match(
+                r"^(open|check|show|play|search|google|read|"
+                r"find|look|watch|listen|browse)\b", low):
             p.intent, p.confidence = "toggle_set", 0.93
             p.slots["toggle"] = toggle
             if level and not (on or off):
@@ -21868,12 +31618,21 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                     p.needs = ["enabled"]
                     p.ambiguous = (f"{toggle} on karun ya off? "
                                    "Both words mile.")
-            if toggle == "shopping_payments" and \
-                    p.slots.get("enabled"):
-                p.consequential = True
-            if toggle == "voice_listening" and \
-                    p.slots.get("enabled"):
-                p.consequential = True
+            # A capability flip is not itself a consequential
+            # external action (the initial scan marks any
+            # "email ..." text consequential); only enabling
+            # shopping/payments or voice listening gates.
+            # Level-set enables exactly like enabled-set
+            # (crazy113): "voice free karo" opened the mic
+            # lane and "payments free karo" raised the
+            # payment toggle with no confirm, while the
+            # enabled forms gated. Any enabling shape for
+            # voice/payments confirms first.
+            p.consequential = bool(
+                toggle in ("shopping_payments",
+                           "voice_listening")
+                and (p.slots.get("enabled")
+                     or p.slots.get("level", 0) > 0))
             return p
     if (toggle and re.search(
             r"\b(is|hai kya|status|on hai|off hai)\b", low)) or \
@@ -22009,8 +31768,8 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         return p
     _app = re.fullmatch(
         r"([a-z][a-z0-9 ]{1,30}?)\s+"
-        r"(kholo|khol do|chalao|band kar do|band karo|"
-        r"close kar do|open karo)", low)
+        r"(kholo|khol do|ughad|chalao|band kar do|band karo|"
+        r"band kara|close kar do|open karo)", low)
     if _app and _app.group(1) not in ("sab", "ye", "wo", "ise"):
         p.intent, p.confidence = "operator_task", 0.92
         p.slots["goal"] = clean
@@ -22051,7 +31810,7 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # maybe: "maybe delete it", "shayad file delete kar do".
     if re.search(r"\b(maybe|perhaps|shayad|shaayad|kadachit|"
                  r"कदाचित|शायद)\b", low) and \
-            (_CONSEQUENTIAL.search(_scan_text(low)) or
+            (_consequential_search(_scan_text(low)) or
              _EXECUTE_VERB.search(low)):
         p.intent, p.confidence = "operator_task", 0.85
         p.slots["goal"] = clean
@@ -22111,7 +31870,7 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                  r"kase|kiti|kevha|kon|asta|aste|ast|mhanje|"
                  r"yete|yeto|banavtat|banavta|karu|karun|"
                  r"mausam|hawaman|vinod|joke sunao)\b", low) and not \
-            _EXECUTE_VERB.search(low) and not _CONSEQUENTIAL.search(low) and not re.search(r"\b(gmail|instagram|whatsapp|email|mail|chrome|youtube|maps|file|folder|check|kholo|open|send|message)\b", low):
+            _EXECUTE_VERB.search(low) and not _consequential_search(low) and not re.search(r"\b(gmail|instagram|whatsapp|email|mail|chrome|youtube|maps|file|folder|check|kholo|open|send|message)\b", low):
         p.intent, p.confidence = "answer", 0.86
         p.slots["answer_intent"] = "question"
         return p
@@ -22119,17 +31878,59 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                  r"कहाँ|काय|कसा|कशी|कसे|कसं|किती|केव्हा|कोण|"
                  r"म्हणजे|सांग|बताओ|सुनाओ|असतं|असते|आहे|येते|"
                  r"बनवतात|विनोद|चुटकुला|हवामान|मौसम)", low) and not \
-            _EXECUTE_VERB.search(low) and not _CONSEQUENTIAL.search(low) and not re.search(r"\b(gmail|instagram|whatsapp|email|mail|chrome|youtube|maps|file|folder|check|kholo|open|send|message)\b", low):
+            _EXECUTE_VERB.search(low) and not _consequential_search(low) and not re.search(r"\b(gmail|instagram|whatsapp|email|mail|chrome|youtube|maps|file|folder|check|kholo|open|send|message)\b", low):
         p.intent, p.confidence = "answer", 0.86
         p.slots["answer_intent"] = "question"
         return p
-    if clean.endswith("?") and not _CONSEQUENTIAL.search(low):
+    if clean.endswith("?") and not _consequential_search(low):
         p.intent, p.confidence = "answer", 0.75
         p.slots["answer_intent"] = "question"
         return p
+    # Demonstrative + noun + imperative is a command in every
+    # language (crazy52): "woh wala gaana bajao" / "ye gaana
+    # bajao" / "te gaana lav" clarified while "to gaana lav"
+    # ran.  The referent stays in the goal for the planner.
+    if re.fullmatch(
+            r"(?:woh|wo|ye|yeh|to|te|he|ti|ha|this|that)"
+            r"(?:\s+(?:wala|wali|wale))?\s+[a-z]+"
+            r"(?:\s+[a-z]+)?\s+(?:kholo|khol|chalao|bajao|"
+            r"lagao|band karo|band kar|chalu karo|vajav|"
+            r"thambav|ghe|likho|bhejo|dikhao|sunao|hatao|"
+            r"open|close|play|pause|stop|delete|send)", low):
+        p.intent, p.confidence = "operator_task", 0.9
+        p.slots["goal"] = clean
+        return p
+    # Additive ellipsis names no action (crazy52): "volume
+    # bhi" / "sirf volume" / "aur volume bhi" queued as blind
+    # operator goals while "chrome bhi" clarified.  A verb
+    # anywhere keeps the command lane; follow-up shapes
+    # ("aur batao", "ani sang") keep theirs.
+    if re.fullmatch(
+            r"(?:aur|ani|ankhi|aanakhi)\s+[a-z]+"
+            r"(?:\s+(?:bhi|pan|suddha))?"
+            r"|[a-z]+(?:\s+[a-z]+)?\s+(?:bhi|pan|suddha)"
+            r"|(?:sirf|fakt|bas)\s+[a-z]+"
+            r"|(?:maybe|perhaps|shayad|shaayad|kadachit)",
+            low) and not \
+            re.search(
+                r"\b(?:batao|bolo|sunao|sang|sanga|karo|kar|"
+                r"kholo|ughad|chalao|bajao|lagao|lav|band|"
+                r"chalu|badhao|vadhav|kam|kami|ghe|vajav|"
+                r"open|close|play|pause|stop|delete|send|"
+                r"search|likho|bhejo|dikhao|hatao|rakho|padho|"
+                r"dekho|suno|vach)\b", low):
+        p.intent, p.confidence = "answer", 0.85
+        p.slots["answer_intent"] = "clarify_unknown"
+        p.needs = ["referent"]
+        p.ambiguous = ("Kya karna hai iske saath? "
+                       "Poora bolo, phir karunga.")
+        p.consequential = False
+        return p
     # Vague act commands need one clarification, not a blind task.
     if re.fullmatch(r"(do it|kar do|kuch karo|help karo|"
-                    r"that thing|wo wala|वो वाला)", low):
+                    r"that thing|wo wala|वो वाला"
+                    r"|(?:woh|wo|ye|yeh|to|te|he|ti|ha)"
+                    r"(?: wala| wali| wale)?)", low):
         p.intent, p.confidence = "operator_task", 0.4
         p.needs = ["goal"]
         p.ambiguous = "Kya karun exactly? Thoda detail batao."
@@ -22148,6 +31949,8 @@ def parse(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                  "run launch click type fill submit order gmail "
                  "whatsapp youtube maps file folder window volume "
                  "screenshot lock call show tell explain describe "
+                 "turn switch disable enable off band bandh chalu "
+                 "kara kholo ughad music media spotify mail "
                  "karo karna hai mera meri mujhe tum aap please "
                  "the a an to in on for and or of with from at by "
                  "this that it is are was were be been have has "

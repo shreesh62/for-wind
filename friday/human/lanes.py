@@ -479,7 +479,9 @@ class FocusGuard:
 
 
 def clipboard_hash(text: str) -> str:
-    if not isinstance(text, str):
+    if not isinstance(text, str) or len(text) > 1_000_000:
+        # Huge payload: unverified, never encode megabytes for
+        # a guard hash (and never truncate into a collision).
         return ""
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 

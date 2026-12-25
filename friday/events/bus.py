@@ -186,6 +186,28 @@ class EventBus:
         for handler in self.route(event):
             try:
                 result = handler(event)
+                # A coroutine/generator result means the handler
+                # body never ran (async def / yield): counting it
+                # delivered fabricates fan-out and leaks a
+                # never-awaited coroutine. Close it, count error.
+                import inspect as _inspect
+                if _inspect.isawaitable(result) or \
+                        _inspect.isgenerator(result) or \
+                        _inspect.isasyncgen(result):
+                    close = getattr(result, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    with self._lock:
+                        self._error_count += 1
+                    logger.warning(
+                        "Event handler for %s returned an "
+                        "un-awaited %s; not delivered",
+                        str(event.event_type)[:100],
+                        type(result).__name__)
+                    continue
                 # An explicit failure verdict is not delivery:
                 # False / {"ok": False} / {"verified": False} /
                 # a timeout status / non-empty errors counted

@@ -21,20 +21,39 @@ from __future__ import annotations
 
 import re
 
-from friday.secrets_text import redact as _redact
+_redact_fn = None
+
+
+def _redact(text: str) -> str:
+    # Lazy (speed28): secrets_text compiles ~50 patterns
+    # (~23ms) and exc_note sits on the server startup path;
+    # the first diagnostic pays it instead.  An import
+    # failure raises into exc_note's existing guards, which
+    # withhold the message rather than leak it raw.
+    global _redact_fn
+    if _redact_fn is None:
+        from friday.secrets_text import redact
+        _redact_fn = redact
+    return _redact_fn(text)
 
 _LIMIT = 300
 _URL_QUERY = re.compile(
     r"([a-z][a-z0-9+.-]*://[^\s?#'\"]+)[?#][^\s'\"]*",
     re.IGNORECASE)
-# Home prefixes, including names with spaces (terminated by
-# the next path separator) and UNC \\server\Users\<name>.
+# Home prefixes in every separator spelling (C:\Users\, the
+# equally common C:/Users/, UNC \\server\share\Users\ and
+# //server/share/Users/), including names with spaces or an
+# apostrophe, terminated by the next path separator.  The old
+# patterns only knew backslash drive paths, and the browser
+# copy stopped a spaced name at the space, leaking the rest.
 _HOME = re.compile(
-    r"(?:[A-Za-z]:\\Users\\|\\\\[^\\\s]+\\Users\\)"
-    r"[^\\/'\"]+?(?=\\)"
-    r"|(?:/home/|/Users/)[^/'\"]+?(?=/)"
-    r"|(?:[A-Za-z]:\\Users\\|/home/|/Users/)"
-    r"[^\\/'\"\s]+")
+    r"(?:[A-Za-z]:[\\/]Users[\\/]"
+    r"|(?:\\\\|//)[^\\/\s'\"]+[\\/]"
+    r"(?:[^\\/\s'\"]+[\\/])?Users[\\/]"
+    r"|/(?:home|Users)/)"
+    r"[^\\/'\"]+?(?:'[^\\/'\"]+?)*(?=[\\/])"
+    r"|(?:[A-Za-z]:[\\/]Users[\\/]|/(?:home|Users)/)"
+    r"[^\\/'\"\s]+", re.IGNORECASE)
 _USERINFO = re.compile(r"([a-z][a-z0-9+.-]*://)[^\s/@]+@",
                        re.IGNORECASE)
 _WS = re.compile(r"\s+")

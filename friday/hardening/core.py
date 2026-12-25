@@ -9,7 +9,6 @@ quota guards.
 """
 from __future__ import annotations
 
-import json
 import math
 import re
 import time
@@ -17,7 +16,6 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Callable, Optional
 
-from friday.escalation.core import leak_scan
 from friday.exc_note import exc_note
 
 SECRET_NAME_HINTS = ("credential", "secret", "password", "passwd",
@@ -206,22 +204,672 @@ def _unsafe_member_name(name: str) -> Optional[str]:
     return None
 
 
+_SECRET_TRIGGERS = (
+    b"password", b"passwd", b"pwd", b"passcode", b"pin",
+    b"otp", b"secret", b"passphrase", b"pass phrase",
+    b"token", b"bearer", b"private", b"seed",
+    b"mnemonic", b"recovery", b"cvv", b"cvc", b"card",
+    b"cookie", b"session", b"credential", b"auth",
+    b"totp", b"2fa", b"mfa", b"key", b"security",
+    b"verification", b"login", b"sign", b"one-time",
+    b"one time", b"sk-",
+    b"sk_", b"ghp_", b"gho_", b"github_pat", b"nvapi",
+    b"xox", b"akia", b"aiza", b"xai-", b"eyj",
+    "पासवर्ड".encode())
+
+
 def _data_has_secret(data: bytes) -> bool:
-    """Chunked secret scan for any file size. ``leak_scan``
-    refuses text over 200k chars as unscannable, so scan in
-    overlapping chunks; a scanner failure fails closed."""
-    chunk = 100_000
-    overlap = 8192
+    """Chunked credential scan for any file size; a scanner
+    failure fails closed. Credential-focused on purpose:
+    ``leak_scan`` also flags emails/phone numbers, which are
+    profile data a backup exists to preserve, not secrets.
+    ``contains_secret`` detects actual credential values."""
+    # Small pieces: a short trigger word occurs by chance
+    # in ~half of 100k random-binary pieces, but rarely
+    # in 16k ones, so most binary data skips the regex
+    # scan entirely. Overlap covers label+value spans.
+    chunk = 16_384
+    overlap = 2048
     try:
+        from friday.secrets_text import contains_secret
         for start in range(0, max(len(data), 1), chunk):
             piece = data[start:start + chunk + overlap]
-            if leak_scan(piece.decode("utf-8", errors="replace")):
+            # Fast byte prefilter: contains_secret is regex-
+            # heavy on binary garbage (~0.5s/100k), and every
+            # credential form it knows needs one of these
+            # trigger words/prefixes present first.
+            lowered = piece.lower()
+            if not any(t in lowered for t in _SECRET_TRIGGERS):
+                if start + chunk >= len(data):
+                    break
+                continue
+            text = piece.decode("utf-8", errors="replace")
+            printable = sum(
+                1 for b in piece
+                if 32 <= b < 127 or b in (9, 10, 13))
+            if printable < 0.85 * max(len(piece), 1) \
+                    and "\ufffd" in text:
+                # Binary piece: credential values stored in it
+                # are text runs; scanning raw noise only
+                # false-positives on random digit sequences.
+                text = "\n".join(re.findall(
+                    r"[ -~\t]{8,}", text))
+                if not text:
+                    if start + chunk >= len(data):
+                        break
+                    continue
+            if contains_secret(text):
                 return True
             if start + chunk >= len(data):
                 break
     except Exception:  # noqa: BLE001 - unscanned is not clean
         return True
     return False
+
+
+# ------------------------------------------------------- profile backup
+# Archive format v1: a zip whose members are profile-relative
+# POSIX paths plus MANIFEST_NAME (JSON: format/version, per-file
+# size + sha256, exclusions). Secrets, credential stores and
+# runtime state never enter the archive; restore refuses any
+# archive that tries to smuggle them back in.
+BACKUP_FORMAT = "jarvis-profile-backup"
+BACKUP_VERSION = 1
+MANIFEST_NAME = "jarvis-backup-manifest.json"
+_MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+
+# Runtime/browser/model state: large, machine-bound, or unsafe
+# to resurrect on another install (a restored kill-switch or
+# pending-approval file would silently change safety state).
+_RUNTIME_DIRS = {"chrome-jarvis", "models", "daemon",
+                 "repair-work", "__pycache__", ".git"}
+_RUNTIME_FILES = {"kill-switch.state", "provider-status.json",
+                  "router-health.json", "approvals-tasks.json",
+                  "unknown-ui-cache.json", "active-profile.txt"}
+_RUNTIME_SUFFIXES = (".lock", ".tmp", ".part", ".pyc",
+                     "-wal", "-shm", "-journal")
+
+
+def _member_exclusion(rel: str) -> Optional[str]:
+    """Why ``rel`` (POSIX profile-relative) must not be in a
+    backup, or None if it may. Shared by backup (exclude +
+    report) and restore (refuse the whole archive)."""
+    parts = rel.split("/")
+    if rel == MANIFEST_NAME:
+        return "reserved manifest name"
+    for part in parts:
+        if _is_secret_name(part):
+            return "secret-named path"
+    if parts[0].lower() in _RUNTIME_DIRS:
+        return "runtime/browser/model state"
+    if parts[-1].lower() in _RUNTIME_FILES:
+        return "runtime state"
+    if rel.lower().endswith(_RUNTIME_SUFFIXES):
+        return "runtime/lock/temp file"
+    return None
+
+
+class _SecretScanner:
+    """Streaming credential scan with chunk-boundary overlap."""
+
+    def __init__(self) -> None:
+        self._tail = b""
+        self.hit = False
+
+    def feed(self, chunk: bytes) -> bool:
+        if self.hit:
+            return True
+        data = self._tail + chunk
+        self._tail = data[-8192:]
+        self.hit = _data_has_secret(data)
+        return self.hit
+
+
+def _sqlite_snapshot(src: Path, scratch: Path) -> Optional[Path]:
+    """Consistent snapshot of a live SQLite db (WAL included)
+    via the backup API; None if ``src`` is not SQLite."""
+    try:
+        with open(src, "rb") as fh:
+            if fh.read(16) != b"SQLite format 3\x00":
+                return None
+    except OSError:
+        return None
+    import sqlite3
+    snap = scratch / (src.name + ".snapshot")
+    try:
+        source = sqlite3.connect(
+            f"file:{src}?mode=ro", uri=True, timeout=5.0)
+        try:
+            dest = sqlite3.connect(snap)
+            try:
+                source.backup(dest)
+            finally:
+                dest.close()
+        finally:
+            source.close()
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(
+            f"could not snapshot database {src.name} "
+            f"({exc_note(exc)}); backup aborted rather than "
+            "copying a torn database") from exc
+    return snap
+
+
+def _stripped_profile_toml(folder: Path):
+    """(bytes, user_name) for profile.toml with secrets
+    stripped exactly as profile export strips them, or
+    (None, None) when missing/corrupt."""
+    target = folder / "profile.toml"
+    if not target.is_file() or target.is_symlink():
+        return None, None
+    try:
+        import tomllib
+        from friday.bounded_io import read_bytes_capped
+        from friday.profile.store import _strip_secrets, dumps_toml
+        raw = read_bytes_capped(target, 1024 * 1024)
+        data = tomllib.loads(raw.decode("utf-8-sig"))
+        identity = data.get("identity")
+        name = (identity or {}).get("user_name") \
+            if isinstance(identity, dict) else None
+        name = name or data.get("user_name")
+        if not (isinstance(name, str) and name.strip()):
+            return None, None
+        return dumps_toml(_strip_secrets(data)).encode(), name
+    except Exception:  # noqa: BLE001 - reported as warning
+        return None, None
+
+
+def backup_profile(profile_dir, dest, *, overwrite: bool = False) -> dict:
+    """Write a secret-free backup archive of one profile folder.
+
+    Excludes (and reports) secret-named paths, credential
+    stores, browser/model/runtime state, symlinks, hardlinks,
+    Windows-unsafe names, case-colliding names and any file
+    whose contents carry a credential value. ``profile.toml``
+    is stored secret-stripped, as in profile export. The
+    archive is written to a temp file beside ``dest`` and
+    atomically replaced into place only after every included
+    byte has passed the secret scan again during the write, so
+    a failed backup never truncates a previous archive.
+    """
+    import hashlib
+    import os
+    import tempfile
+    import zipfile
+    from datetime import datetime, timezone
+
+    if not isinstance(overwrite, bool):
+        raise ValueError("overwrite must be a boolean")
+    folder = Path(profile_dir)
+    dest = Path(dest)
+    if folder.is_symlink() or not folder.is_dir():
+        raise ValueError("profile folder does not exist")
+    if dest.is_symlink():
+        raise ValueError("backup destination is a symlink; "
+                         "refusing to write through it")
+    try:
+        dest_resolved = dest.resolve()
+        folder_resolved = folder.resolve()
+    except OSError as exc:
+        raise ValueError(
+            f"backup paths unresolvable ({exc_note(exc)})") from exc
+    if dest_resolved == folder_resolved or \
+            folder_resolved in dest_resolved.parents:
+        raise ValueError("backup destination is inside the "
+                         "profile being backed up")
+    if dest.exists() and not overwrite:
+        raise FileExistsError(f"backup already exists: {dest}")
+    if dest.exists() and not dest.is_file():
+        raise ValueError("backup destination is not a file")
+
+    excluded: list = []
+    warnings: list = []
+    candidates: list = []  # (rel_posix, source_path|None, bytes|None)
+    seen_casefold: set = set()
+    total = 0
+
+    toml_bytes, profile_name = _stripped_profile_toml(folder)
+    if toml_bytes is None:
+        warnings.append(
+            "profile.toml missing or corrupt; archive has no "
+            "identity and restore will refuse it")
+        excluded.append({"path": "profile.toml",
+                         "reason": "missing or corrupt"})
+    else:
+        candidates.append(("profile.toml", None, toml_bytes))
+        seen_casefold.add("profile.toml")
+        total += len(toml_bytes)
+
+    with tempfile.TemporaryDirectory(
+            prefix="jarvis-backup-scratch-") as scratch:
+        scratch = Path(scratch)
+        for dirpath, dirnames, filenames in os.walk(folder):
+            dirnames.sort()
+            keep = []
+            for d in dirnames:
+                full = Path(dirpath) / d
+                rel = full.relative_to(folder).as_posix()
+                reason = _member_exclusion(rel + "/x")
+                if full.is_symlink():
+                    reason = "symlinked directory"
+                elif _unsafe_member_name(rel):
+                    reason = _unsafe_member_name(rel)
+                if reason:
+                    excluded.append({"path": rel, "reason": reason})
+                else:
+                    keep.append(d)
+            dirnames[:] = keep
+            for name in sorted(filenames):
+                full = Path(dirpath) / name
+                rel = full.relative_to(folder).as_posix()
+                if rel == "profile.toml":
+                    continue  # handled stripped, above
+                reason = _unsafe_member_name(rel) \
+                    or _member_exclusion(rel)
+                if reason is None and rel.casefold() in seen_casefold:
+                    reason = "case-colliding name"
+                if reason is None:
+                    try:
+                        st = full.lstat()
+                    except OSError:
+                        reason = "unreadable"
+                    else:
+                        import stat as _stat
+                        if full.is_symlink():
+                            reason = "symlink"
+                        elif not _stat.S_ISREG(st.st_mode):
+                            reason = "not a regular file"
+                        elif st.st_nlink > 1:
+                            reason = "hardlinked file"
+                if reason:
+                    excluded.append({"path": rel, "reason": reason})
+                    continue
+                source = full
+                if full.suffix.lower() in (
+                        ".db", ".sqlite", ".sqlite3"):
+                    snap = _sqlite_snapshot(full, scratch)
+                    if snap is not None:
+                        source = snap
+                # Pre-scan: one credential-carrying file is
+                # excluded and reported, not fatal.
+                scanner = _SecretScanner()
+                size = 0
+                try:
+                    with open(source, "rb") as fh:
+                        while chunk := fh.read(262144):
+                            size += len(chunk)
+                            if scanner.feed(chunk):
+                                break
+                except OSError:
+                    excluded.append({"path": rel,
+                                     "reason": "unreadable"})
+                    continue
+                if scanner.hit:
+                    excluded.append(
+                        {"path": rel,
+                         "reason": "contents carry a credential "
+                                   "value"})
+                    continue
+                if len(candidates) + 1 > MAX_BACKUP_FILES:
+                    raise ValueError(
+                        f"profile has more than {MAX_BACKUP_FILES} "
+                        "files; backup refused")
+                total += size
+                if total > MAX_BACKUP_BYTES:
+                    raise ValueError(
+                        "profile backup exceeds "
+                        f"{MAX_BACKUP_BYTES} bytes; refused")
+                seen_casefold.add(rel.casefold())
+                candidates.append((rel, source, None))
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".jarvis-backup-", suffix=".tmp",
+            dir=dest.parent)
+        os.close(fd)
+        tmp = Path(tmp_name)
+        entries = []
+        try:
+            with zipfile.ZipFile(
+                    tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+                for rel, source, data in sorted(candidates):
+                    digest = hashlib.sha256()
+                    scanner = _SecretScanner()
+                    size = 0
+                    info = zipfile.ZipInfo(rel)
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    info.external_attr = 0o100600 << 16
+                    with zf.open(info, "w") as out:
+                        chunks = [data] if data is not None else None
+                        if chunks is None:
+                            fh = open(source, "rb")
+                            chunks = iter(
+                                lambda: fh.read(262144), b"")
+                        try:
+                            for chunk in chunks:
+                                # Gate: bytes are re-scanned as
+                                # written; a file that changed
+                                # since the pre-scan aborts the
+                                # whole backup, dest untouched.
+                                if rel != "profile.toml" and \
+                                        scanner.feed(chunk):
+                                    raise ValueError(
+                                        "secret scan gate: "
+                                        f"{rel} carries a "
+                                        "credential value; "
+                                        "backup aborted")
+                                digest.update(chunk)
+                                size += len(chunk)
+                                out.write(chunk)
+                        finally:
+                            if data is None:
+                                fh.close()
+                    entries.append({"path": rel, "size": size,
+                                    "sha256": digest.hexdigest()})
+                manifest = {
+                    "format": BACKUP_FORMAT,
+                    "version": BACKUP_VERSION,
+                    "created_at": datetime.now(
+                        timezone.utc).isoformat(),
+                    "profile_name": profile_name,
+                    "files": entries,
+                    "excluded": excluded,
+                }
+                import json as _json
+                zf.writestr(MANIFEST_NAME,
+                            _json.dumps(manifest, indent=1))
+            with open(tmp, "rb") as fh:
+                os.fsync(fh.fileno())
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            from friday.atomic_io import replace_atomic
+            if dest.exists() and not overwrite:
+                raise FileExistsError(
+                    f"backup already exists: {dest}")
+            replace_atomic(tmp, dest)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    return {"dest": str(dest), "profile_name": profile_name,
+            "files": len(entries),
+            "bytes": sum(e["size"] for e in entries),
+            "excluded": excluded, "warnings": warnings}
+
+
+def restore_profile(archive, profiles_root, *,
+                    on_collision: str = "refuse") -> dict:
+    """Restore a backup archive as a NEW profile folder.
+
+    Never overwrites a live profile: an identity/folder
+    collision refuses (default) or, with
+    ``on_collision="rename"``, lands in ``<slug>-restored``
+    (then ``-2``, ...). The archive is fully validated before
+    anything lands: format/version, manifest hashes, member
+    names (traversal/absolute/drive/ADS/reserved/symlink),
+    secret-named or runtime members, credential values in
+    contents, and file/byte quotas. Extraction happens in a
+    staging folder inside the root and is renamed into place
+    only when complete, so a refused/corrupt archive leaves
+    no partial profile. The restored ``profile.toml`` passes
+    through the same authority stripping as profile import
+    (standing rules, limitless preset, mic opt-in and consent
+    settings never survive), and the active-profile pointer
+    is never touched.
+    """
+    import hashlib
+    import json
+    import os
+    import shutil
+    import uuid
+    import zipfile
+
+    if on_collision not in ("refuse", "rename"):
+        raise ValueError(
+            'on_collision must be "refuse" or "rename"')
+    archive = Path(archive)
+    root = Path(profiles_root)
+    if archive.is_symlink() or not archive.is_file():
+        raise ValueError("backup archive does not exist")
+    if root.exists() and not root.is_dir():
+        raise ValueError("profiles root is not a folder")
+    root.mkdir(parents=True, exist_ok=True)
+
+    try:
+        zf = zipfile.ZipFile(archive)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(
+            f"not a readable backup archive ({exc_note(exc)})"
+        ) from exc
+    with zf:
+        infos = zf.infolist()
+        names = [i.filename for i in infos]
+        if len(names) != len(set(names)):
+            raise ValueError("archive has duplicate members; "
+                             "refusing")
+        if MANIFEST_NAME not in names:
+            raise ValueError("archive has no backup manifest; "
+                             "refusing")
+        manifest_info = zf.getinfo(MANIFEST_NAME)
+        if manifest_info.file_size > _MAX_MANIFEST_BYTES:
+            raise ValueError("backup manifest too large; refusing")
+        try:
+            manifest = json.loads(zf.read(MANIFEST_NAME))
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(
+                f"backup manifest unreadable ({exc_note(exc)})"
+            ) from exc
+        if not isinstance(manifest, dict) or \
+                manifest.get("format") != BACKUP_FORMAT:
+            raise ValueError("not a JARVIS profile backup "
+                             "(format mismatch); refusing")
+        version = manifest.get("version")
+        if not isinstance(version, int) or isinstance(version, bool) \
+                or version < 1 or version > BACKUP_VERSION:
+            raise ValueError(
+                f"unsupported backup version {version!r}; "
+                f"this build reads up to v{BACKUP_VERSION}")
+        entries = manifest.get("files")
+        if not isinstance(entries, list) or \
+                len(entries) > MAX_BACKUP_FILES:
+            raise ValueError("backup manifest file list invalid "
+                             "or over quota; refusing")
+        declared = {}
+        declared_total = 0
+        for entry in entries:
+            if not isinstance(entry, dict) or \
+                    not isinstance(entry.get("path"), str) or \
+                    not isinstance(entry.get("size"), int) or \
+                    isinstance(entry.get("size"), bool) or \
+                    entry["size"] < 0 or \
+                    not isinstance(entry.get("sha256"), str) or \
+                    not re.fullmatch(r"[0-9a-f]{64}",
+                                     entry["sha256"]):
+                raise ValueError("backup manifest entry invalid; "
+                                 "refusing")
+            if entry["path"] in declared:
+                raise ValueError("backup manifest lists a file "
+                                 "twice; refusing")
+            declared[entry["path"]] = entry
+            declared_total += entry["size"]
+        if declared_total > MAX_BACKUP_BYTES:
+            raise ValueError("backup exceeds byte quota; refusing")
+        members = {}
+        for info in infos:
+            name = info.filename
+            if name == MANIFEST_NAME:
+                continue
+            if name.endswith("/"):
+                if _unsafe_member_name(name[:-1]):
+                    raise ValueError(
+                        f"unsafe directory member {name!r}; "
+                        "refusing")
+                continue
+            reason = _unsafe_member_name(name) \
+                or _member_exclusion(name)
+            if reason:
+                raise ValueError(
+                    f"archive member {name!r} refused: {reason}")
+            if "\\" in name:
+                raise ValueError(
+                    f"archive member {name!r} refused: "
+                    "backslash path")
+            if info.flag_bits & 0x1:
+                raise ValueError("archive member is encrypted; "
+                                 "refusing")
+            if info.create_system == 3:
+                import stat as _stat
+                mode = info.external_attr >> 16
+                if _stat.S_IFMT(mode) and not _stat.S_ISREG(mode):
+                    raise ValueError(
+                        f"archive member {name!r} is not a "
+                        "regular file (link/device); refusing")
+            members[name] = info
+        folded = [n.casefold() for n in members]
+        if len(folded) != len(set(folded)):
+            raise ValueError(
+                "archive has case-colliding members; refusing")
+        if set(members) != set(declared):
+            raise ValueError(
+                "archive members do not match its manifest; "
+                "refusing (tampered or corrupt)")
+        if "profile.toml" not in members:
+            raise ValueError("archive has no profile.toml "
+                             "identity; refusing")
+        for name, info in members.items():
+            if info.file_size != declared[name]["size"]:
+                raise ValueError(
+                    f"archive member {name!r} size does not "
+                    "match manifest; refusing")
+
+        staging = root / f".jarvis-restore-{uuid.uuid4().hex[:12]}"
+        staged_profile = staging / "profile"
+        try:
+            staged_profile.mkdir(parents=True)
+            try:
+                os.chmod(staging, 0o700)
+            except OSError:
+                pass
+            written_total = 0
+            for name in sorted(members):
+                target = staged_profile.joinpath(
+                    *PurePosixPath(name).parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                digest = hashlib.sha256()
+                scanner = _SecretScanner()
+                size = 0
+                try:
+                    src = zf.open(members[name])
+                except Exception as exc:  # noqa: BLE001
+                    raise ValueError(
+                        f"archive member {name!r} unreadable "
+                        f"({exc_note(exc)}); refusing") from exc
+                with src, open(target, "wb") as out:
+                    while chunk := src.read(262144):
+                        size += len(chunk)
+                        written_total += len(chunk)
+                        if written_total > MAX_BACKUP_BYTES or \
+                                size > declared[name]["size"]:
+                            raise ValueError(
+                                "archive expands past its "
+                                "declared size/quota; refusing")
+                        if name != "profile.toml" and \
+                                scanner.feed(chunk):
+                            raise ValueError(
+                                f"archive member {name!r} "
+                                "carries a credential value; "
+                                "refusing")
+                        digest.update(chunk)
+                        out.write(chunk)
+                if size != declared[name]["size"] or \
+                        digest.hexdigest() != \
+                        declared[name]["sha256"]:
+                    raise ValueError(
+                        f"archive member {name!r} fails its "
+                        "manifest hash; refusing (tampered "
+                        "or corrupt)")
+                try:
+                    os.chmod(target, 0o600)
+                except OSError:
+                    pass
+
+            # Authority stripping identical to profile import:
+            # import into a throwaway store and keep its
+            # sanitised profile.toml + identity.
+            from friday.profile.model import slugify
+            from friday.profile.store import ProfileStore
+            probe = ProfileStore(staging / "import-probe")
+            try:
+                profile = probe.import_profile(
+                    staged_profile / "profile.toml")
+            except Exception as exc:  # noqa: BLE001
+                raise ValueError(
+                    "archived profile.toml is not a valid "
+                    f"profile ({exc_note(exc)}); refusing"
+                ) from exc
+            stripped = list(getattr(
+                profile, "import_stripped", []) or [])
+            sanitised = probe.profile_dir(
+                profile.user_name) / "profile.toml"
+            if not sanitised.is_file():
+                # Slug-collision hashed folder inside probe.
+                found = [p / "profile.toml" for p in
+                         (staging / "import-probe").iterdir()
+                         if (p / "profile.toml").is_file()]
+                if len(found) != 1:
+                    raise ValueError(
+                        "could not sanitise archived profile; "
+                        "refusing")
+                sanitised = found[0]
+            shutil.copyfile(
+                sanitised, staged_profile / "profile.toml")
+
+            slug = slugify(profile.user_name) or "profile"
+            final = root / slug
+            if final.exists() or final.is_symlink():
+                if on_collision == "refuse":
+                    raise FileExistsError(
+                        f"profile already exists: {slug}; "
+                        "restore never overwrites a live "
+                        "profile (use on_collision='rename')")
+                n = 1
+                while True:
+                    candidate = root / (
+                        f"{slug}-restored" if n == 1
+                        else f"{slug}-restored-{n}")
+                    if not candidate.exists() and \
+                            not candidate.is_symlink():
+                        final = candidate
+                        break
+                    n += 1
+            if final.exists() or final.is_symlink():
+                raise FileExistsError(
+                    f"profile already exists: {final.name}")
+            os.rename(staged_profile, final)
+        except FileExistsError as exc:
+            if exc.errno is None:
+                raise  # our collision refusal, not an FS error
+            raise ValueError(
+                f"backup archive could not be restored "
+                f"({exc_note(exc)}); refusing") from exc
+        except (OSError, RuntimeError,
+                zipfile.BadZipFile) as exc:
+            # CRC failure, dir/file member conflict, torn
+            # archive: a refusal, never a partial profile
+            # (staging is removed in finally).
+            raise ValueError(
+                f"backup archive could not be restored "
+                f"({exc_note(exc)}); refusing") from exc
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+    return {"profile_name": profile.user_name,
+            "folder": final.name,
+            "files": len(members),
+            "bytes": declared_total,
+            "stripped_authority": stripped,
+            "note": "active profile unchanged; switch to the "
+                    "restored profile to use it"}
 
 
 class HardeningController:

@@ -63,6 +63,17 @@ def _canonical_key(value):
     bool/int/float values that compare equal canonicalise
     alike (exact rationals, so huge ints stay exact)."""
     from fractions import Fraction
+    from decimal import Decimal
+    if isinstance(value, Decimal):
+        # Decimal(1) == 1 == Fraction(1): equal values must
+        # hash alike or FrozenDict breaks the hash contract.
+        if value.is_nan():
+            return ("nan",)
+        if value.is_infinite():
+            return ("inf", value > 0)
+        return ("num", Fraction(value))
+    if isinstance(value, Fraction):
+        return ("num", value)
     if isinstance(value, bool):
         return ("num", Fraction(int(value)))
     if isinstance(value, int):
@@ -419,4 +430,9 @@ def make_event(
 
 
 def verify_signature(event: Event) -> bool:
-    return event.verify()
+    # A corrupt/missing event is unverified, never a crash
+    # into a caller checking provenance defensively.
+    try:
+        return event.verify() is True
+    except Exception:  # noqa: BLE001
+        return False

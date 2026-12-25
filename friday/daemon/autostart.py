@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import xml.sax.saxutils as sax
@@ -135,15 +136,18 @@ def _validate_spec(spec: "AutostartSpec") -> None:
                 f"autostart {field_name} must be a boolean")
 
 
-def _ps_single_quote(value: str) -> str:
-    """PowerShell single-quoted literal: '' escapes a quote."""
-    return "'" + str(value).replace("'", "''") + "'"
 
 
 def default_spec(root: Path, *, python: Optional[str] = None,
                  profile_dir: Optional[Path] = None) -> AutostartSpec:
     """Prefer the frozen daemon exe; else pythonw -m friday.daemon."""
-    root = Path(root)
+    # A logon task runs with an unknown cwd: relative root /
+    # profile paths baked into the task would point somewhere
+    # else at logon. Resolve them against the caller's cwd
+    # now, while that is still what the caller means.
+    root = Path(root).expanduser()
+    if not root.is_absolute():
+        root = (Path.cwd() / root).resolve()
     frozen = root / "jarvis-daemon.exe"
     if not frozen.exists():
         # Installer layout: $INSTDIR\jarvis-daemon\jarvis-daemon.exe
@@ -162,12 +166,17 @@ def default_spec(root: Path, *, python: Optional[str] = None,
     if profile_dir is not None:
         # Windows command-line quoting: embedded quotes and
         # trailing backslashes escaped, never raw interpolation.
-        raw = str(profile_dir)
+        _profile = Path(profile_dir).expanduser()
+        if not _profile.is_absolute():
+            _profile = (Path.cwd() / _profile).resolve()
+        raw = str(_profile)
         if any(ord(ch) < 0x20 for ch in raw):
             raise ValueError("profile_dir contains control chars")
-        quoted = raw.replace("\\", "\\\\").replace(
-            '"', '\\"')
-        args += f' --profile-dir "{quoted}"'
+        # list2cmdline implements CommandLineToArgvW rules:
+        # backslashes are literal unless they precede a quote,
+        # so doubling every separator (the old code) handed the
+        # daemon a different path than the one configured.
+        args += " --profile-dir " + subprocess.list2cmdline([raw])
     spec = AutostartSpec(command=command, arguments=args,
                          working_dir=str(root))
     _validate_spec(spec)
@@ -347,7 +356,7 @@ class AutostartManager:
                                f"not verified: {_safe_detail(verify_out)[:400]}")}
         name_match = re.search(
             r"(?im)^\s*TaskName:\s*(.+?)\s*$", str(verify_out))
-        if name_match and name_match.group(1).strip().lstrip(
+        if not name_match or name_match.group(1).strip().lstrip(
                 "\\").casefold() != spec.task_name.casefold():
             return {"installed": False, "task": spec.task_name,
                     "xml": str(xml_path),
@@ -355,7 +364,7 @@ class AutostartManager:
                               "different task; not verified"}
         state_match = re.search(
             r"(?im)^\s*Status:\s*(\S+)", str(verify_out))
-        if state_match and state_match.group(1).casefold() \
+        if not state_match or state_match.group(1).casefold() \
                 == "disabled":
             return {"installed": False, "task": spec.task_name,
                     "xml": str(xml_path),
@@ -405,20 +414,8 @@ class AutostartManager:
             # body is not an uninstall.
             return {"uninstalled": False, "task": task_name,
                     "detail": _safe_detail(out)[:500]}
-        return {"uninstalled": True, "task": task_name,
-                    "detail": ("autostart task not present; "
-                               "nothing to remove: "
-                               f"{_safe_detail(query_out)[:400]}")}
-        try:
-            code, out = self._run(
-                schtasks_uninstall_argv(task_name))
-        except Exception as exc:  # noqa: BLE001
-            return {"uninstalled": False, "task": task_name,
-                    "detail": f"schtasks /Delete failed: "
-                              f"{exc_note(exc)}"}
-        if code != 0:
-            return {"uninstalled": False, "task": task_name,
-                    "detail": _safe_detail(out)[:500]}
+        # A delete exit code is not the end state: verify the
+        # task is actually gone before claiming uninstall.
         try:
             verify_code, verify_out = self._run(
                 schtasks_status_argv(task_name))
@@ -435,9 +432,11 @@ class AutostartManager:
             return {"uninstalled": False, "task": task_name,
                     "detail": "delete reported success but the "
                               "task is still present"}
-        if verify_code != 0 and not re.search(
+        if not (verify_code != 0 and re.search(
                 r"(?i)cannot find|does not exist|not found|"
-                r"no such|the system cannot find", verify_out):
+                r"no such|the system cannot find", verify_out)):
+            # Garbage/empty success proves nothing either: only
+            # schtasks explicitly saying absent verifies removal.
             return {"uninstalled": False, "task": task_name,
                     "detail": "delete reported success but "
                               "absence is unknown: "
@@ -451,12 +450,14 @@ class AutostartManager:
         except Exception as exc:  # noqa: BLE001
             # Unknown is not "not installed": timeout/missing
             # schtasks/non-Windows all land here, flagged.
-            return {"installed": False, "unknown": True,
+            return {"installed": False, "enabled": None,
+                    "state": None, "unknown": True,
                     "task": task_name, "detail": exc_note(exc)}
         if code == 0 and not out.strip():
             # schtasks LIST always prints fields; an empty
             # success proves nothing about the task.
-            return {"installed": False, "unknown": True,
+            return {"installed": False, "enabled": None,
+                    "state": None, "unknown": True,
                     "task": task_name,
                     "detail": "schtasks query returned no output; "
                               "presence unknown"}
@@ -464,7 +465,8 @@ class AutostartManager:
                 r"(?i)cannot find|does not exist|not found|"
                 r"no such|the system cannot find", out):
             # Access-denied/timeout is unknown, not absent.
-            return {"installed": False, "unknown": True,
+            return {"installed": False, "enabled": None,
+                    "state": None, "unknown": True,
                     "task": task_name,
                     "detail": _safe_detail(out)[:1000]}
         if code == 0:
@@ -472,14 +474,18 @@ class AutostartManager:
                 r"(?im)^\s*TaskName:\s*(.+?)\s*$", out)
             _state_m = re.search(
                 r"(?im)^\s*Status:\s*(\S+)", out)
-            if not _state_m or (_name_m and
+            if not _state_m or not _name_m or (
                     _name_m.group(1).strip().lstrip(
                         "\\").casefold() != task_name.casefold()):
-                return {"installed": False, "unknown": True,
+                return {"installed": False, "enabled": None,
+                    "state": None, "unknown": True,
                         "task": task_name,
                         "detail": "schtasks query did not verify "
                                   "this task; presence unknown"}
-        result = {"installed": code == 0, "task": task_name,
+        result = {"installed": code == 0,
+                  "enabled": None if code == 0 else False,
+                  "state": None, "unknown": False,
+                  "task": task_name,
                   "detail": _safe_detail(out)[:1000]}
         if code == 0:
             # LIST output carries "Status: Ready|Disabled|

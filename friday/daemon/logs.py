@@ -153,28 +153,11 @@ def _is_secret_key(key: str) -> bool:
     xtoken, token2, my_token_value, accessToken, clientSecret.
     Metadata names (token_count, password_length) and ordinary
     words containing a label (secretary, tokenizer) stay usable."""
-    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key)
-    spaced = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", spaced)
-    segments = [s for s in re.split(
-        r"[^a-z0-9]+", spaced.lower()) if s]
-    if not segments:
-        return False
-    if len(segments) > 1 and segments[-1] in _METADATA_SEGMENTS:
-        return False
-    if any(re.fullmatch(r"(?:pin|otp|cvv|cvc|sid|totp)\d*",
-                        seg) for seg in segments):
-        return True
-    compact = "".join(segments)
-    if compact in ("auth", "bearer", "jwt", "signature", "sig"):
-        return True
-    for label in _SECRET_LABELS:
-        idx = compact.find(label)
-        while idx >= 0:
-            tail = compact[idx + len(label):]
-            if tail in _LABEL_TAILS or tail.isdigit():
-                return True
-            idx = compact.find(label, idx + 1)
-    return False
+    from friday.secrets_text import secret_key_by_labels
+    return secret_key_by_labels(
+        key, _SECRET_LABELS,
+        metadata_segments=_METADATA_SEGMENTS,
+        label_tails=_LABEL_TAILS, credential_compounds=True)
 
 
 _SEP_RE = re.compile(r"[:=]")
@@ -269,6 +252,13 @@ def _mask_assignments(out: str) -> str:
             pos = sep_end
             continue
         value_end = value_match.end()
+        if re.search(r"(?i)connection[_-]?string|dsn", key) \
+                and not query:
+            line_end = out.find("\n", value_start)
+            value_end = len(out) if line_end < 0 else line_end
+            pieces.append(out[pos:value_start] + "[redacted]")
+            pos = value_end
+            continue
         if value_match.group(0).lower() in _ASSIGN_FILLER \
                 and not query:
             # Filler, not the value: scan past a short filler
@@ -707,6 +697,103 @@ def redact(text: str) -> str:
 
 
 
+def _cap_record_text(text: str) -> str:
+    if len(text) <= _MAX_RECORD_CHARS:
+        return text
+    head = _MAX_RECORD_CHARS // 3
+    tail = _MAX_RECORD_CHARS - head
+    return (text[:head] + "\n[truncated]\n" + text[-tail:])
+
+
+class _CappedRotatingFileHandler(RotatingFileHandler):
+    """Rotating handler whose single records cannot exceed
+    the rotation cap: RotatingFileHandler happily writes a
+    record larger than maxBytes whole into a fresh file, so
+    the size cap was a suggestion for huge records."""
+
+    def format(self, record):  # noqa: A003 - logging API
+        text = super().format(record)
+        cap = max(256, int(self.maxBytes or 0) - 64)
+        encoded = text.encode("utf-8", "replace")
+        if len(encoded) <= cap:
+            return text
+        marker = b"\n[truncated]\n"
+        head = (cap - len(marker)) // 3
+        tail = cap - len(marker) - head
+        clipped = encoded[:head] + marker + encoded[-tail:]
+        return clipped.decode("utf-8", "ignore")
+
+    def doRollover(self):  # noqa: N802 - logging API
+        if self.backupCount > 0:
+            super().doRollover()
+            return
+        # backupCount=0 in the stdlib handler closes and
+        # reopens in append mode: the file grows unbounded
+        # despite maxBytes. Truncate instead.
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+        try:
+            with open(self.baseFilename, "w",
+                      encoding="utf-8"):
+                pass
+        except OSError:
+            pass
+        if not self.delay:
+            self.stream = self._open()
+
+
+def _enforce_log_caps(log_dir: Path, max_bytes: int,
+                      backups: int) -> None:
+    """Bring pre-existing log files inside the caps.
+
+    Rotation only bounds files this handler writes going
+    forward: stale daemon.log.N beyond the backup count (an
+    older, larger config) and oversized files from before
+    the caps existed otherwise kept the total footprint
+    unbounded forever. Oversized kept files keep their tail
+    (newest lines); symlinked backups are unlinked, never
+    followed/truncated through."""
+    import re as _re
+    try:
+        entries = list(log_dir.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        match = _re.fullmatch(r"daemon\.log\.(\d+)", entry.name)
+        if match and int(match.group(1)) > backups:
+            try:
+                if entry.is_symlink() or entry.is_file():
+                    entry.unlink()
+            except OSError:
+                pass
+    keep = [log_dir / "daemon.log"] + [
+        log_dir / f"daemon.log.{i}"
+        for i in range(1, backups + 1)]
+    for path in keep:
+        try:
+            if path.is_symlink():
+                path.unlink()
+                continue
+            if not path.is_file():
+                continue
+            size = path.stat().st_size
+            if size <= max_bytes:
+                continue
+            with path.open("r+b") as fh:
+                fh.seek(size - max_bytes)
+                tail = fh.read(max_bytes)
+                # Drop the partial first line.
+                cut = tail.find(b"\n")
+                if 0 <= cut < len(tail) - 1:
+                    tail = tail[cut + 1:]
+                fh.seek(0)
+                fh.write(tail)
+                fh.truncate(len(tail))
+        except OSError:
+            continue
+
+
 class RedactingFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         try:
@@ -734,12 +821,20 @@ class RedactingFilter(logging.Filter):
                 # redact() windows past its cap and marks
                 # truncation itself; slicing here first would
                 # slice a straddling secret into a prefix.
-                record.exc_text = redact(_full)
+                # The rendered traceback is capped like the
+                # message: redact() alone allows ~256K, so one
+                # huge exception blew straight past the
+                # rotation size cap. Keep head + tail (the
+                # exception line lives at the tail).
+                record.exc_text = _cap_record_text(
+                    redact(_full))
                 record.exc_info = None
             elif record.exc_text:
-                record.exc_text = redact(record.exc_text)
+                record.exc_text = _cap_record_text(
+                    redact(record.exc_text))
             if record.stack_info:
-                record.stack_info = redact(record.stack_info)
+                record.stack_info = _cap_record_text(
+                    redact(record.stack_info))
         except Exception:
             # Unredacted record must never reach a handler:
             # drop the line rather than leak a secret shape
@@ -775,6 +870,7 @@ def setup_daemon_logging(log_dir: Path, *, max_bytes: int = 2_000_000,
     log_file = log_dir / "daemon.log"
     if log_file.is_symlink():
         log_file.unlink()
+    _enforce_log_caps(log_dir, max_bytes, backups)
     logger = logging.getLogger("jarvis.daemon")
     logger.setLevel(level)
     logger.propagate = False
@@ -782,8 +878,8 @@ def setup_daemon_logging(log_dir: Path, *, max_bytes: int = 2_000_000,
     parent = logging.getLogger("jarvis")
     handler = None
     for existing in list(logger.handlers):
-        if isinstance(existing, RotatingFileHandler) and \
-                existing.baseFilename == target and \
+        if isinstance(existing, _CappedRotatingFileHandler) \
+                and existing.baseFilename == target and \
                 getattr(existing, "stream", None) is not None:
             handler = existing
             break
@@ -807,7 +903,7 @@ def setup_daemon_logging(log_dir: Path, *, max_bytes: int = 2_000_000,
                 except Exception:  # noqa: BLE001
                     pass
     if handler is None:
-        handler = RotatingFileHandler(
+        handler = _CappedRotatingFileHandler(
             target, maxBytes=max_bytes, backupCount=backups,
             encoding="utf-8")
         handler.setFormatter(logging.Formatter(

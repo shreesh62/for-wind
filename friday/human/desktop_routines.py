@@ -29,7 +29,8 @@ from urllib.parse import quote_plus
 from friday.human.routines import RoutineStep
 from friday.windows.app_launch import (
     KNOWN_FOLDERS, canonical_app_name, display_name,
-    is_generic_role_target, known_display_name, near_miss_app)
+    is_generic_role_target, known_display_name, near_miss_app,
+    preferred_file_manager)
 
 # Apps whose "open X and search for Y" launches the browser with
 # a search URL argument (real installed browser, real profile).
@@ -82,6 +83,27 @@ def _resolve_open_app(part: str) -> Optional[str]:
     if known_display_name(part) is not None \
             or is_generic_role_target(part):
         return app
+    # A recency description ("recent file", "latest
+    # download") names no app and no file identity; which
+    # file it is needs a listing/read-back, not a launch of
+    # an app named the description (crazy75).
+    if re.fullmatch(
+            r"(?:the\s+)?(?:recent|latest|newest|last|"
+            r"downloaded)\s+(?:file|download|document|photo|"
+            r"image|video|folder)", part.lower()):
+        return None
+    # An unknown multi-word phrase carrying an action verb is
+    # a compound command the planner must decompose (or leave
+    # honestly unplanned), never an app named the whole tail:
+    # "notepad write hello", "chrome then youtube",
+    # "report.pdf download karke", "downloaded file".
+    if " " in part and set(part.lower().split()) & {
+            "write", "play", "then", "download", "downloaded",
+            "install", "print", "scan", "paste", "copy", "cut",
+            "undo", "redo", "share", "send", "search", "save",
+            "screenshot", "compare", "snap", "likho", "liha",
+            "chalao", "kholo", "ughda", "karke", "side"}:
+        return None
     corrected = near_miss_app(part, extra=_SITE_NAMES)
     if corrected is not None:
         if corrected in _SITE_NAMES:
@@ -224,13 +246,11 @@ def _preferred_file_manager(preferred_apps) -> Optional[str]:
     """Profile's chosen file manager as a canonical app, or
     None.  Generic/explicit Explorer names resolve to it --
     the preference is the user's, never hardcoded here."""
-    if not isinstance(preferred_apps, dict):
-        return None
-    _pref = preferred_apps.get("file_manager") \
-        or preferred_apps.get("apps.file_manager")
-    pref = _pref.strip() \
-        if isinstance(_pref, str) and len(_pref.strip()) <= 100 \
-        else ""
+    # One validated identity everywhere (files25): the local
+    # copy accepted "RustyFiles.exe" (identity never matches a
+    # window), "explorer.exe" as a preference, and path-shaped
+    # values canonicalised into spawnable app names.
+    pref = preferred_file_manager(preferred_apps)
     if not pref:
         return None
     app = canonical_app_name(pref.lower())
@@ -321,6 +341,12 @@ def match_desktop_command(text: str,
                 _main.args["constraints"] = [_split[1].strip()]
                 return _main
         if not re.match(r"^(?:stop|pause)\b", low):
+            # "play X and stop after 30 minutes" / "play
+            # music for 30 minutes then stop": the stop is
+            # a sleep timer, not a negation (crazy108).
+            _compound = _match_media_compound(raw, low)
+            if _compound is not None:
+                return _compound
             return None
     if re.search(r"\b(?:if|when|unless)\b", low):
         return None
@@ -335,13 +361,25 @@ def match_desktop_command(text: str,
     # Simple window controls before open: "show desktop" is
     # Win+D, not the Desktop folder, and "close the window" is
     # Alt+F4, not an app named window.
+    # A deferred play ("play X by Y later / tomorrow / at
+    # 9 pm / baad me chalao") schedules, it never plays
+    # now, and the deferral words are never part of the
+    # artist identity (crazy108).  Compound tails (volume /
+    # device / timer / like / repeat) are exact extra
+    # steps, never artist words either.
+    if _is_deferred_play(raw, low):
+        return None
+    if _play_tail_veto(raw, low):
+        return None
     plan = (_match_chrome_profile(
                 raw, low, primary_chrome_directory)
             or _match_capcut(raw, low)
             or _match_paint(raw, low)
+            or _match_media_compound(raw, low)
             or _match_spotify_play(raw, low)
             or _match_media(raw, low)
             or _match_volume(raw, low)
+            or _match_form(raw, low)
             or _match_container_site(raw, low)
             or _match_site_search(raw, low)
             or _match_settings_page(raw, low)
@@ -524,7 +562,7 @@ _TITLE_OPENERS = {
     "dil", "mera", "meri", "mere", "tum", "ye", "yeh", "wo",
     "woh", "ek", "koi", "pyaar", "pyar", "ishq", "zindagi",
     "raat", "subah", "shaam", "aaj", "kal", "jab", "tere",
-    "teri", "mere", "hamara", "apna", "suno", "dekho"}
+    "teri", "hamara", "apna", "suno", "dekho"}
 
 
 def _split_track(query: str) -> tuple:
@@ -801,7 +839,969 @@ _MEDIA_PATTERNS = (
 )
 
 
+def _is_deferred_play(raw: str, low: str) -> bool:
+    """Play-later shapes: the schedule lane owns these, so
+    no deterministic plan may play them now (crazy108).
+    A compound stop-after timer is not a deferral."""
+    if re.search(r"\band\s+(?:stop|pause)\s+after\s+\d+\s+"
+                 r"minutes?$", low):
+        return False
+    # "play X by Y after this song" is queue-next, an
+    # exact compound step, not a schedule (crazy130).
+    if re.match(r"^play\s+.+\s+by\s+.+\s+after\s+this\s+"
+                r"(?:song|track|gaana|episode)$", low):
+        return False
+    return bool(
+        re.match(r"^play\s+.+\s+by\s+.+\s+(?:later|tomorrow|"
+                 r"tonight|twice|but\s+not\s+now|not\s+now|"
+                 r"at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?|"
+                 r"after\s+.+)$", low)
+        or re.match(r"^.+\s+by\s+.+\s+baad\s+(?:me|mein)\s+"
+                    r"(?:chalao|bajao|lagao)$", low)
+        or re.match(r"^(?:kal|tomorrow)\s+.+\s+by\s+.+\s+"
+                    r"(?:chalao|bajao|lagao)$", low))
+
+
+def _play_tail_veto(raw: str, low: str) -> bool:
+    """Play tails no step can express (crazy130): an
+    exception naming what NOT to play, a deferral, a
+    repeat count, an unquantified manner, or a gated
+    messaging tail.  Swallowing any of these into the
+    artist identity plays the wrong thing now; honest
+    no-plan leaves them to the general lane."""
+    if not re.match(r"^play\s+.+\s+by\s+.+", low):
+        return False
+    if re.search(
+            r"(?:\s+but\s+not|,\s*not|\s+except|"
+            r"\s+in\s+\d+\s+minutes?|"
+            r"\s+twice(?:\s+in\s+a\s+row)?|\s+quietly|"
+            r"\s+loudly)\b.*$", low):
+        return True
+    if re.search(r"\s+(?:and|aur)\s+(?:message|send|text|"
+                 r"call|whatsapp|dm)\b.*$", low):
+        return True
+    m = re.search(r"\s+at\s+(\d+(?:\.\d+)?)x\s+speed$", low)
+    if m and not 0.25 <= float(m.group(1)) <= 4.0:
+        return True
+    m = re.search(r"\s+and\s+open\s+([a-z]+)$", low)
+    if m:
+        app = canonical_app_name(m.group(1))
+        if not app or app in _NOT_APPS:
+            return True
+    return False
+
+
+def _match_media_compound(raw: str, low: str
+                          ) -> Optional[DesktopPlan]:
+    """Compound media commands (crazy108): play + exact
+    volume / cast device / repeat / like / sleep timer.
+    Each tail is its own verified step; contradictory or
+    gated tails (pause + message) plan nothing here."""
+    m = re.match(
+        r"^play\s+(?:the\s+)?(?:music|song|gaana|track)\s+"
+        r"for\s+(?P<n>[0-9]+)\s+minutes?\s+(?:then|and\s+then)"
+        r"\s+stop$", low)
+    if m and 1 <= int(m.group("n")) <= 720:
+        return DesktopPlan(
+            "media_control", "system_control",
+            [_media_step("play", expect="playing"),
+             _media_step("sleep_timer", text=m.group("n"),
+                         expect="sleep timer")],
+            {"action": "play_sleep_timer",
+             "value": m.group("n")})
+    m = re.match(
+        r"^play\s+(?P<q>.+?\s+by\s+.+?)\s+(?:and|aur)\s+"
+        r"(?:set\s+)?volume\s+(?:to\s+)?(?P<n>[0-9]{1,3})"
+        r"\s*(?:%|percent)?(?:\s+karo)?$", raw,
+        re.IGNORECASE) or re.match(
+        r"^play\s+(?P<q>.+?\s+by\s+.+?)\s+at\s+volume\s+"
+        r"(?P<n>[0-9]{1,3})\s*(?:%|percent)?$", raw,
+        re.IGNORECASE)
+    if m:
+        if int(m.group("n")) > 100:
+            return None
+        plan = _spotify_plan(m.group("q").strip(" \"'"))
+        return DesktopPlan(
+            plan.routine, plan.toggle,
+            list(plan.steps) + [RoutineStep(
+                "volume", "set", text=m.group("n"),
+                expect="volume")],
+            {**plan.args, "volume": m.group("n")})
+    m = re.match(
+        r"^play\s+(?P<q>.+?\s+by\s+.+?)\s+(?:and|aur)\s+"
+        r"(?:stop|pause)\s+after\s+(?P<n>[0-9]+)\s+minutes?$",
+        raw, re.IGNORECASE)
+    if m and 1 <= int(m.group("n")) <= 720:
+        plan = _spotify_plan(m.group("q").strip(" \"'"))
+        return DesktopPlan(
+            plan.routine, plan.toggle,
+            list(plan.steps) + [_media_step(
+                "sleep_timer", text=m.group("n"),
+                expect="sleep timer")],
+            {**plan.args, "sleep_timer": m.group("n")})
+    m = re.match(
+        r"^play\s+(?P<q>.+?\s+by\s+.+?)\s+on\s+repeat$",
+        raw, re.IGNORECASE)
+    if m:
+        plan = _spotify_plan(m.group("q").strip(" \"'"))
+        return DesktopPlan(
+            plan.routine, plan.toggle,
+            list(plan.steps) + [_media_step(
+                "loop_one", expect="repeat one")],
+            {**plan.args, "loop": "one"})
+    m = re.match(
+        r"^play\s+(?P<q>.+?\s+by\s+.+?)\s+(?:and\s+like\s+it|"
+        r"aur\s+like\s+karo)$", raw, re.IGNORECASE)
+    if m:
+        plan = _spotify_plan(m.group("q").strip(" \"'"))
+        return DesktopPlan(
+            plan.routine, plan.toggle,
+            list(plan.steps) + [_media_step(
+                "like", expect="like")],
+            {**plan.args, "like": True})
+    # Round-6 tails (crazy130): shuffle / loop / speed /
+    # queue-add / after-this-song / open-app are exact
+    # extra steps, never artist words.
+    m = re.match(
+        r"^play\s+(?P<q>.+?\s+by\s+.+?)\s+after\s+this\s+"
+        r"(?:song|track|gaana|episode)$", raw, re.IGNORECASE)
+    if m:
+        query = m.group("q").strip(" \"'")
+        title, artist = _split_track(query)
+        search = f"{title} by {artist}" if artist else title
+        return DesktopPlan(
+            "media_control", "system_control",
+            [_open_step("spotify"),
+             _media_step("queue_next", text=search,
+                         expect="up next")],
+            {"app": "spotify", "query": search,
+             "action": "queue_next"})
+    for pattern, action, expect in (
+            (r"^play\s+(?P<q>.+?\s+by\s+.+?)\s+"
+             r"(?:on\s+shuffle|shuffled)$",
+             "shuffle_on", "shuffle on"),
+            (r"^play\s+(?P<q>.+?\s+by\s+.+?)\s+on\s+loop$",
+             "loop_one", "repeat one")):
+        m = re.match(pattern, raw, re.IGNORECASE)
+        if m:
+            plan = _spotify_plan(m.group("q").strip(" \"'"))
+            return DesktopPlan(
+                plan.routine, plan.toggle,
+                list(plan.steps) + [_media_step(
+                    action, expect=expect)],
+                {**plan.args, action: True})
+    m = re.match(
+        r"^play\s+(?P<q>.+?\s+by\s+.+?)\s+at\s+"
+        r"(?:speed\s+)?(?P<r>[0-9]+(?:\.[0-9]+)?)x"
+        r"(?:\s+speed)?$", raw, re.IGNORECASE)
+    if m and 0.25 <= float(m.group("r")) <= 4.0:
+        plan = _spotify_plan(m.group("q").strip(" \"'"))
+        rate = "%g" % float(m.group("r"))
+        return DesktopPlan(
+            plan.routine, plan.toggle,
+            list(plan.steps) + [_media_step(
+                "set_speed", text=rate,
+                expect=f"speed {rate}x")],
+            {**plan.args, "speed": rate})
+    m = re.match(
+        r"^play\s+(?P<q>.+?\s+by\s+.+?)\s+(?:and|aur)\s+"
+        r"(?:add\s+(?:it|this)\s+to\s+(?:the\s+)?queue|"
+        r"queue\s+(?:it|this))$", raw, re.IGNORECASE)
+    if m:
+        plan = _spotify_plan(m.group("q").strip(" \"'"))
+        return DesktopPlan(
+            plan.routine, plan.toggle,
+            list(plan.steps) + [_media_step(
+                "queue_add", text=plan.args["query"],
+                expect="queue")],
+            {**plan.args, "queue_add": True})
+    m = re.match(
+        r"^play\s+(?P<q>.+?\s+by\s+.+?)\s+(?:and|aur)\s+"
+        r"open\s+(?P<app>[a-z]+)$", raw, re.IGNORECASE)
+    if m:
+        app = canonical_app_name(m.group("app").lower())
+        if app and app not in _NOT_APPS:
+            plan = _spotify_plan(m.group("q").strip(" \"'"))
+            return DesktopPlan(
+                plan.routine, plan.toggle,
+                list(plan.steps) + [_open_step(app)],
+                {**plan.args, "open": app})
+        return None
+    m = re.match(
+        r"^play\s+(?P<q>.+?\s+by\s+.+?)\s+on\s+(?P<dev>.+)$",
+        raw, re.IGNORECASE)
+    if m:
+        device = m.group("dev").strip(" \"'")
+        if device.lower() in ("spotify", "youtube"):
+            return None  # app context, spotify lane owns it
+        if re.search(r"\b(?:speaker|headphones?|tv|"
+                     r"chromecast|soundbar|echo|homepod|"
+                     r"earbuds?)\b", device, re.IGNORECASE) \
+                or (len(device.split()) >= 2 and all(
+                    w[:1].isupper() for w in device.split())):
+            plan = _spotify_plan(m.group("q").strip(" \"'"))
+            return DesktopPlan(
+                plan.routine, plan.toggle,
+                list(plan.steps) + [_media_step(
+                    "cast_to", text=device,
+                    expect="casting")],
+                {**plan.args, "cast_to": device})
+    return None
+
+
 def _match_media(raw: str, low: str) -> Optional[DesktopPlan]:
+    # Playback-state shapes (crazy57): speed, loop-one vs
+    # loop-all, shuffle, download-for-offline and chapter
+    # steps are state changes on the current item, verified
+    # by read-back of that state -- never a search for a song
+    # named "1.5x", never a one-off restart for loop-one, and
+    # never a generic next for a chapter step.  Anchored
+    # shapes only; a bare "loop karo" (one or all?) and a
+    # named chapter ("chapter 12 chalao") stay unplanned for
+    # the general lane rather than guessing the state.
+    def _state_plan(action, text="", expect=""):
+        return DesktopPlan(
+            "media_control", "system_control",
+            [_media_step(action, text=text, expect=expect)],
+            {"action": action,
+             **({"value": text} if text else {})})
+
+    # Media round 6 (crazy130): skip-ad, playlist play,
+    # shuffle-queue, queue move-to-bottom, Hinglish named
+    # queue-add, named like/unlike, watch-later remove,
+    # language-first subtitle/audio, hour sleep timers,
+    # show-first episode, chapter play, play-from and
+    # device-switch shapes.  Anchored only; an unnamed
+    # playlist/language/device stays unplanned.
+    if re.match(r"^(?:skip\s+(?:this\s+)?(?:ad|ads|"
+                r"advertisement|advertisements)|"
+                r"(?:ye|yeh|is|iss)\s+ad\s+skip\s+"
+                r"(?:karo|kar\s+do)|ad\s+skip\s+"
+                r"(?:karo|kar\s+do))$", low):
+        return _state_plan("skip_ad", expect="ad skipped")
+    _m6 = re.match(
+        r"^(?:shuffle\s+play|play)\s+playlist\s+(?P<x>.+?)"
+        r"(?P<sh>\s+(?:shuffled|on\s+shuffle))?$", raw,
+        re.IGNORECASE) or re.match(
+        r"^shuffle\s+playlist\s+(?P<x>.+)$", raw,
+        re.IGNORECASE) or re.match(
+        r"^(?P<x>.+?)\s+playlist\s+(?P<sh>shuffle\s+)?"
+        r"(?:chalao|bajao|lagao|play\s+karo)$", raw,
+        re.IGNORECASE) or re.match(
+        r"^play\s+(?P<x>.+?)\s+playlist"
+        r"(?P<sh>\s+(?:shuffled|on\s+shuffle))?$", raw,
+        re.IGNORECASE)
+    if _m6:
+        _name = _m6.group("x").strip(" \"'")
+        if _name and _name.lower() not in (
+                "the", "a", "my", "this"):
+            _steps = [_media_step(
+                "playlist_play", text=_name,
+                expect="playlist playing")]
+            if _m6.groupdict().get("sh") or \
+                    low.startswith("shuffle"):
+                _steps.append(_media_step(
+                    "shuffle_on", expect="shuffle on"))
+            return DesktopPlan(
+                "media_control", "system_control", _steps,
+                {"action": "playlist_play", "value": _name})
+    if re.match(r"^(?:shuffle\s+(?:the\s+)?queue|queue\s+"
+                r"shuffle\s+(?:karo|kar\s+do))$", low):
+        return _state_plan("shuffle_on", expect="shuffle on")
+    _m6 = re.match(
+        r"^move\s+(?P<q>.+?)\s+to\s+(?:the\s+)?bottom\s+"
+        r"of\s+(?:the\s+)?queue$", raw, re.IGNORECASE)
+    if _m6:
+        return _state_plan(
+            "queue_move_bottom",
+            _m6.group("q").strip(" \"'"),
+            expect="queue order")
+    _m6 = re.match(
+        r"^queue\s+(?:me|mein)\s+(?P<q>.+?)\s+add\s+"
+        r"(?:karo|kar\s+do)$", raw, re.IGNORECASE) or \
+        re.match(
+            r"^(?P<q>.+?)\s+ko\s+queue\s+(?:me|mein)\s+"
+            r"(?:daalo|dalo|add\s+karo|lagao)$", raw,
+            re.IGNORECASE)
+    if _m6:
+        return _state_plan(
+            "queue_add", _m6.group("q").strip(" \"'"),
+            expect="queue")
+    if re.match(r"^(?:unlike\s+(?:this|the)\s+"
+                r"(?:song|track|gaana|video)|remove\s+like\s+"
+                r"from\s+(?:this|the)\s+(?:song|track|gaana))$",
+                low):
+        return _state_plan("unlike", expect="not liked")
+    _m6 = re.match(
+        r"^(?:like\s+(?P<q>.+?\s+by\s+.+)|add\s+"
+        r"(?P<r>.+?)\s+to\s+liked\s+songs)$", raw,
+        re.IGNORECASE)
+    if _m6:
+        return _state_plan(
+            "like",
+            (_m6.group("q") or _m6.group("r")).strip(" \"'"),
+            expect="liked")
+    _this6 = (r"(?:this|the|ye|yeh|is|iss)\s+"
+              r"(?:gaana|gana|song|track|music|video|episode)")
+    _m6 = re.match(
+        rf"^remove\s+{_this6}\s+from\s+watch\s+later$",
+        low) or re.match(
+        r"^watch\s+later\s+(?:se|mein\s+se)\s+"
+        rf"(?:{_this6}\s+)?(?:hatao|nikalo)$", low)
+    if _m6:
+        return _state_plan("watch_later_remove",
+                           expect="watch later")
+    _m6 = re.match(
+        r"^remove\s+(?P<q>.+?)\s+from\s+watch\s+later$",
+        raw, re.IGNORECASE)
+    if _m6:
+        return _state_plan(
+            "watch_later_remove",
+            _m6.group("q").strip(" \"'"),
+            expect="watch later")
+    _m6 = re.match(
+        r"^(?P<x>[A-Za-z]+(?:\s+[A-Za-z]+)?)\s+"
+        r"(?:subtitles|captions)\s+(?:lagao|karo|kar\s+do)$",
+        raw) or re.match(
+        r"^(?:subtitles|captions)\s+(?P<x>[A-Za-z]+"
+        r"(?:\s+[A-Za-z]+)?)\s+(?:karo|kar\s+do|lagao)$",
+        raw)
+    if _m6:
+        _name = " ".join(_m6.group("x").split())
+        if _name.lower() not in ("on", "off", "band") and \
+                not _name.lower().endswith((" me", " mein")):
+            return _state_plan("subtitles_language", _name,
+                               expect="subtitles")
+    _m6 = re.match(
+        r"^(?P<x>[A-Za-z]+(?:\s+[A-Za-z]+)?)\s+audio\s+"
+        r"(?:lagao|karo|kar\s+do)$", raw) or re.match(
+        r"^audio\s+(?P<x>[A-Za-z]+(?:\s+[A-Za-z]+)?)\s+"
+        r"(?:me|mein)\s+(?:sunao|karo|kar\s+do|lagao)$",
+        raw)
+    if _m6:
+        _name = " ".join(_m6.group("x").split())
+        if _name.lower() not in (
+                "track", "language", "original"):
+            return _state_plan("audio_track", _name,
+                               expect="audio track")
+    _m6 = re.match(
+        r"^(?:set\s+)?sleep\s+timer\s+(?:for\s+)?"
+        r"(?P<n>[0-9]+(?:\.[0-9]+)?)\s+hours?"
+        r"(?:\s+(?:lagao|karo|kar\s+do))?$", low) or \
+        re.match(
+            r"^(?P<n>[0-9]+)\s+ghante?\s+baad\s+"
+            r"(?:gaana|song|music)\s+(?:band|stop)\s+"
+            r"(?:karo|kar\s+do)$", low) or re.match(
+            r"^(?:stop|pause)(?:\s+(?:the\s+)?(?:music|"
+            r"song|gaana))?\s+after\s+(?P<n>[0-9]+)\s+"
+            r"hours?$", low)
+    if _m6:
+        _mins = int(round(float(_m6.group("n")) * 60))
+        if not 1 <= _mins <= 720:
+            return None
+        return _state_plan("sleep_timer", str(_mins),
+                           expect="sleep timer")
+    _m6 = re.match(
+        r"^(?:play\s+)?season\s+(?P<s>[0-9]{1,2})\s+"
+        r"episode\s+(?P<e>[0-9]{1,3})\s+of\s+(?P<show>.+)$",
+        raw, re.IGNORECASE) or re.match(
+        r"^(?:play\s+)?episode\s+(?P<e>[0-9]{1,3})\s+of\s+"
+        r"season\s+(?P<s>[0-9]{1,2})"
+        r"(?:\s+of\s+(?P<show>.+))?$", raw,
+        re.IGNORECASE) or re.match(
+        r"^(?P<show>.+?)\s+season\s+(?P<s>[0-9]{1,2})\s+"
+        r"episode\s+(?P<e>[0-9]{1,3})"
+        r"(?:\s+(?:chalao|lagao|karo))?$", raw,
+        re.IGNORECASE)
+    if _m6:
+        _code = "S%02dE%02d" % (int(_m6.group("s")),
+                                int(_m6.group("e")))
+        _show = (_m6.groupdict().get("show") or "").strip(
+            " \"'")
+        if not _show.lower().startswith(
+                ("go to", "play ", "chalao")):
+            return _state_plan(
+                "episode_to",
+                _code + (f"|{_show}" if _show else ""),
+                expect="episode")
+    _m6 = re.match(
+        r"^(?:play\s+chapter|chapter)\s+(?P<n>[0-9]+)"
+        r"(?:\s+(?:chalao|lagao|sunao))?$", low)
+    if _m6 and low.startswith(("play chapter", "chapter")) \
+            and ("chalao" in low or "lagao" in low
+                 or "sunao" in low
+                 or low.startswith("play chapter")):
+        if int(_m6.group("n")) < 1:
+            return None
+        return _state_plan("chapter_to", _m6.group("n"),
+                           expect="chapter")
+    _m6 = re.match(
+        r"^(?:play|resume|continue)\s+from\s+"
+        r"(?:(?P<h>[0-9]{1,2}):(?P<hm>[0-9]{2})"
+        r"|(?P<m>[0-9]{1,3})):(?P<s>[0-9]{2})$", low)
+    if _m6:
+        _g = _m6.groupdict()
+        _minutes = int(_g["h"]) * 60 + int(_g["hm"]) \
+            if _g.get("h") else int(_g["m"])
+        _secs = _minutes * 60 + int(_g["s"])
+        if int(_g["s"]) > 59 or _secs > 36000:
+            return None
+        return DesktopPlan(
+            "media_control", "system_control",
+            [_media_step("seek_to", text=str(_secs),
+                         expect="position"),
+             _media_step("play", expect="playing")],
+            {"action": "play_from", "seconds": _secs})
+    if re.match(r"^restart\s+(?:the\s+|this\s+)?episode$",
+                low):
+        return DesktopPlan(
+            "media_control", "system_control",
+            [_media_step("seek_to", text="0",
+                         expect="position"),
+             _media_step("play", expect="playing")],
+            {"action": "restart_episode"})
+    if re.match(r"^(?:disconnect\s+cast|cast\s+disconnect"
+                r"\s*(?:karo|kar\s+do)?)$", low):
+        return _state_plan("cast_stop", expect="cast_stop")
+    _dev6 = (r"(?:headphones?|earbuds?|speaker|soundbar|"
+             r"tv|chromecast|bluetooth\s+\w+|"
+             r"\w+\s+(?:speaker|headphones?|tv))")
+    _m6 = re.match(
+        rf"^switch\s+(?:audio\s+)?to\s+(?P<x>{_dev6})$",
+        raw, re.IGNORECASE) or re.match(
+        rf"^(?P<x>{_dev6})\s+(?:par|pe)\s+"
+        rf"(?:sunao|chalao|bajao)$", raw, re.IGNORECASE)
+    if _m6:
+        return _state_plan(
+            "audio_output",
+            _m6.group("x").strip(" \"'"),
+            expect="audio output")
+    _m6 = re.match(
+        r"^add\s+(?:this\s+|it\s+)?to\s+(?:the\s+)?"
+        r"playlist\s+(?P<x>.+)$", raw, re.IGNORECASE) or \
+        re.match(
+            r"^save\s+(?:this\s+|it\s+)?to\s+(?P<x>.+?)\s+"
+            r"playlist$", raw, re.IGNORECASE)
+    if _m6:
+        return _state_plan(
+            "playlist_add", _m6.group("x").strip(" \"'"),
+            expect="playlist")
+
+    # Media round 5 (crazy108): queue remove/clear/move,
+    # playlist remove, audio-track language, percent seek,
+    # fullscreen, quality, skip segment, watch-later,
+    # sleep timer and exact episode shapes.  Anchored only;
+    # an unnamed identity/language/rung/duration stays
+    # unplanned rather than guessing.
+    _this5 = (r"(?:this|the|ye|yeh|is|iss)\s+"
+              r"(?:gaana|gana|song|track|music|video|episode)")
+    _m5 = re.match(
+        r"^remove\s+(?P<q>.+?)\s+from\s+(?:the\s+)?queue$",
+        raw, re.IGNORECASE)
+    if _m5:
+        _query = _m5.group("q").strip(" \"'")
+        if re.fullmatch(_this5, _query, re.IGNORECASE):
+            _query = ""
+        return _state_plan("queue_remove", _query,
+                           expect="queue")
+    if re.match(rf"^(?:{_this5}\s+queue\s+(?:se|mein\s+se)\s+"
+                rf"(?:hatao|nikalo)|queue\s+se\s+{_this5}\s+"
+                rf"(?:hatao|nikalo))$", low):
+        return _state_plan("queue_remove", expect="queue")
+    if re.match(r"^(?:clear\s+(?:the\s+|my\s+)?queue|queue\s+"
+                r"(?:clear|khali|khaali)\s+(?:karo|kar\s+do))$",
+                low):
+        return _state_plan("queue_clear", expect="queue")
+    _m5 = re.match(
+        r"^move\s+(?P<q>.+?)\s+to\s+(?:the\s+)?top\s+of\s+"
+        r"(?:the\s+)?queue$", raw, re.IGNORECASE) or re.match(
+        r"^queue\s+(?:me|mein)\s+(?P<q>.+?)\s+ko\s+pehle\s+"
+        r"(?:lagao|rakho)$", raw, re.IGNORECASE)
+    if _m5:
+        return _state_plan(
+            "queue_move_top", _m5.group("q").strip(" \"'"),
+            expect="queue order")
+    _m5 = re.match(
+        rf"^remove\s+{_this5}\s+from\s+(?:the\s+)?playlist\s+"
+        r"(?P<x>.+)$", raw, re.IGNORECASE)
+    if _m5:
+        return _state_plan(
+            "playlist_remove", _m5.group("x").strip(" \"'"),
+            expect="playlist")
+    _m5 = re.match(
+        r"^(?P<x>.+?)\s+playlist\s+(?:se|mein\s+se)\s+"
+        rf"(?:{_this5}\s+)?(?:hatao|nikalo)$", raw,
+        re.IGNORECASE)
+    if _m5:
+        return _state_plan(
+            "playlist_remove", _m5.group("x").strip(" \"'"),
+            expect="playlist")
+    _m5 = re.match(
+        r"^remove\s+(?P<q>.+?)\s+from\s+(?:the\s+)?playlist"
+        r"\s+(?P<x>.+)$", raw, re.IGNORECASE)
+    if _m5:
+        return _state_plan(
+            "playlist_remove",
+            _m5.group("x").strip(" \"'") + "|"
+            + _m5.group("q").strip(" \"'"),
+            expect="playlist")
+    _m5 = re.match(
+        r"^(?:set\s+)?audio\s+(?:track|language)\s+"
+        r"(?:to\s+)?(?P<x>[A-Za-z][A-Za-z \-]*?"
+        r"(?:\s*\([A-Za-z \-]+\))?)(?:\s+(?:karo|kar\s+do))?$",
+        raw) or re.match(
+        r"^audio\s+(?:track\s+)?(?P<x>[A-Za-z]+"
+        r"(?:\s+[A-Za-z]+)?)\s+(?:me|mein)\s+"
+        r"(?:karo|kar\s+do|lagao)$", raw)
+    if _m5:
+        _name = " ".join(_m5.group("x").split())
+        if _name.lower() not in ("track", "language", "karo"):
+            return _state_plan("audio_track", _name,
+                               expect="audio track")
+    if re.match(r"^original\s+audio\s+(?:karo|kar\s+do|"
+                r"lagao)$", low):
+        return _state_plan("audio_track", "Original",
+                           expect="audio track")
+    _m5 = re.match(
+        r"^(?:seek|go)\s+to\s+(?P<n>[0-9]{1,3})\s*"
+        r"(?:%|percent)$", low) or re.match(
+        r"^(?:video|gaana|song|music|track)\s+"
+        r"(?P<n>[0-9]{1,3})\s*(?:%|percent)\s+(?:par|pe)\s+"
+        r"(?:le\s+jao|chalao|karo)$", low)
+    if _m5:
+        if int(_m5.group("n")) > 100:
+            return None  # past the end is not a position
+        return _state_plan("seek_percent", _m5.group("n"),
+                           expect="position")
+    if re.match(r"^(?:skip|go)\s+to\s+(?:the\s+)?"
+                r"(?:halfway|middle)(?:\s+of\s+(?:the\s+)?"
+                r"(?:song|track|video|gaana))?$", low):
+        return _state_plan("seek_percent", "50",
+                           expect="position")
+    for _pattern, _action in (
+            (r"^(?:turn\s+)?full[-\s]?screen\s+(?:on|chalu)\s*"
+             r"(?:karo|kar\s+do)?$|^full[-\s]?screen\s+"
+             r"(?:karo|kar\s+do)$|^(?:open|go)\s+"
+             r"full[-\s]?screen$", "fullscreen_on"),
+            (r"^(?:turn\s+)?full[-\s]?screen\s+(?:off|band)\s*"
+             r"(?:karo|kar\s+do)?$|^exit\s+full[-\s]?screen$|"
+             r"^close\s+full[-\s]?screen$",
+             "fullscreen_off")):
+        if re.match(_pattern, low):
+            return _state_plan(_action, expect="fullscreen")
+    _m5 = re.match(
+        r"^(?:set\s+)?(?:video\s+)?quality\s+(?:to\s+)?"
+        r"(?P<x>144p|240p|360p|480p|720p|1080p|1440p|"
+        r"2160p|4k|auto)(?:\s+(?:karo|kar\s+do))?$", low)
+    if _m5:
+        return _state_plan("quality_set", _m5.group("x"),
+                           expect="quality")
+    _m5 = re.match(
+        r"^(?:skip\s+(?P<x>intro|recap|credits|outro)|"
+        r"(?P<y>intro|recap|credits|outro)\s+skip\s+"
+        r"(?:karo|kar\s+do))(?:\s+of\s+(?:this|the)\s+"
+        r"(?:episode|video|song))?$", low)
+    if _m5:
+        return _state_plan(
+            "skip_segment",
+            _m5.group("x") or _m5.group("y"),
+            expect="skipped")
+    _m5 = re.match(
+        r"^add\s+(?P<q>.+?)\s+to\s+watch\s+later$", raw,
+        re.IGNORECASE)
+    if _m5:
+        _query = _m5.group("q").strip(" \"'")
+        if re.fullmatch(_this5, _query, re.IGNORECASE):
+            _query = ""
+        return _state_plan("watch_later_add", _query,
+                           expect="watch later")
+    if re.match(rf"^(?:watch\s+later\s+(?:me|mein)\s+add\s+"
+                rf"(?:karo|kar\s+do)|save\s+{_this5}\s+for\s+"
+                rf"later)$", low):
+        return _state_plan("watch_later_add",
+                           expect="watch later")
+    if re.match(r"^(?:sleep\s+timer\s+(?:off|band)\s*"
+                r"(?:karo|kar\s+do)?|cancel\s+(?:the\s+)?"
+                r"sleep\s+timer)$", low):
+        return _state_plan("sleep_timer_off",
+                           expect="sleep timer")
+    if re.match(r"^(?:stop|pause)\s+after\s+this\s+"
+                r"(?:song|track|episode|gaana)$|"
+                r"^(?:gaana|song)\s+khatam\s+hone\s+par\s+"
+                r"(?:band|stop)\s+(?:karo|kar\s+do)$", low):
+        return _state_plan("sleep_timer", "end_of_track",
+                           expect="sleep timer")
+    _m5 = re.match(
+        r"^(?:set\s+)?sleep\s+timer\s+(?:for\s+)?"
+        r"(?P<n>[0-9]+)\s+minutes?(?:\s+(?:lagao|karo|"
+        r"kar\s+do|set\s+karo))?$", low) or re.match(
+        r"^(?:stop|pause)(?:\s+(?:the\s+)?(?:music|song|"
+        r"gaana|track|playback))?\s+after\s+(?P<n>[0-9]+)\s+"
+        r"minutes?$", low) or re.match(
+        r"^(?P<n>[0-9]+)\s+minutes?\s+baad\s+(?:gaana|song|"
+        r"music)\s+(?:band|stop)\s+(?:karo|kar\s+do)$", low)
+    if _m5:
+        if not 1 <= int(_m5.group("n")) <= 720:
+            return None
+        return _state_plan("sleep_timer", _m5.group("n"),
+                           expect="sleep timer")
+    if re.match(r"^(?:play\s+)?(?:next|agla)\s+episode"
+                r"(?:\s+(?:chalao|lagao|karo))?$", low):
+        return _state_plan("episode_next", expect="episode")
+    if re.match(r"^(?:play\s+)?(?:previous|prev|pichla)\s+"
+                r"episode(?:\s+(?:chalao|lagao|karo))?$", low):
+        return _state_plan("episode_previous",
+                           expect="episode")
+    _m5 = re.match(
+        r"^(?:go\s+to\s+|play\s+)?season\s+(?P<s>[0-9]{1,2})"
+        r"\s+episode\s+(?P<e>[0-9]{1,3})"
+        r"(?:\s+(?:chalao|lagao|karo))?$", low) or re.match(
+        r"^(?:go\s+to\s+)?s(?P<s>[0-9]{1,2})e(?P<e>[0-9]{1,3})"
+        r"(?:\s+(?:chalao|lagao|karo))?$", low)
+    if _m5:
+        return _state_plan(
+            "episode_to",
+            "S%02dE%02d" % (int(_m5.group("s")),
+                            int(_m5.group("e"))),
+            expect="episode")
+    _m5 = re.match(
+        r"^play\s+(?P<show>.+?)\s+s(?P<s>[0-9]{1,2})"
+        r"e(?P<e>[0-9]{1,3})$", raw, re.IGNORECASE)
+    if _m5:
+        return _state_plan(
+            "episode_to",
+            "S%02dE%02d|%s" % (
+                int(_m5.group("s")), int(_m5.group("e")),
+                _m5.group("show").strip(" \"'")),
+            expect="episode")
+
+    # Media round 4 (crazy82): queue/up-next, autoplay,
+    # crossfade/gapless, lyrics/karaoke, subtitles, audio
+    # output, cast, miniplayer/PiP, like/dislike/save,
+    # playlist create/add, resume-position, live-edge,
+    # premiere notify and exact-chapter shapes.  Anchored
+    # only; an unnamed device/language/playlist/chapter
+    # stays unplanned rather than guessing the identity.
+    _this = (r"(?:this|the|ye|yeh|is|iss)\s+"
+             r"(?:gaana|gana|song|track|music|video|episode)")
+    _q = re.match(r"^add\s+(?P<q>.+?)\s+to\s+(?:the\s+)?"
+                  r"queue$", raw, re.IGNORECASE) or re.match(
+        r"^play\s+(?P<q>.+?)\s+next$", raw, re.IGNORECASE)
+    if _q and _q.group("q").strip().lower() not in (
+            "next", "the next", "agla"):
+        _query = _q.group("q").strip(" \"'")
+        _action = ("queue_next" if low.startswith("play ")
+                   else "queue_add")
+        if re.fullmatch(_this, _query, re.IGNORECASE):
+            _query = ""
+        return _state_plan(_action, _query, expect="queue")
+    if re.match(rf"^(?:queue\s+{_this}|{_this}\s+queue\s+"
+                rf"(?:me|mein)\s+(?:add\s+)?(?:karo|kar\s+do)|"
+                rf"add\s+this\s+to\s+(?:the\s+)?queue)$", low):
+        return _state_plan("queue_add", expect="queue")
+    if re.match(rf"^play\s+{_this}\s+next$", low):
+        return _state_plan("queue_next", expect="up next")
+    if re.match(r"^(?:what(?:'s| is)\s+up\s+next|up\s+next\s+"
+                r"kya\s+hai|agla\s+(?:gaana\s+)?kya\s+hai)$",
+                low):
+        return _state_plan("up_next", expect="up next")
+    if re.match(r"^(?:show|open)\s+(?:the\s+)?queue|"
+                r"queue\s+(?:dikhao|kholo)$", low):
+        return _state_plan("queue_show", expect="queue")
+    for _pattern, _action in (
+            (r"^(?:turn\s+)?autoplay\s+(?:on|chalu)\s*"
+             r"(?:karo|kar\s+do)?$|^autoplay\s+on\s+karo$",
+             "autoplay_on"),
+            (r"^(?:turn\s+)?autoplay\s+(?:off|band)\s*"
+             r"(?:karo|kar\s+do)?$", "autoplay_off"),
+            (r"^(?:turn\s+)?crossfade\s+(?:on|chalu)\s*"
+             r"(?:karo|kar\s+do)?$", "crossfade_on"),
+            (r"^(?:turn\s+)?crossfade\s+(?:off|band)\s*"
+             r"(?:karo|kar\s+do)?$", "crossfade_off"),
+            (r"^(?:turn\s+)?gapless(?:\s+playback)?\s+"
+             r"(?:on|chalu)\s*(?:karo|kar\s+do)?$",
+             "gapless_on"),
+            (r"^(?:turn\s+)?gapless(?:\s+playback)?\s+"
+             r"(?:off|band)\s*(?:karo|kar\s+do)?$",
+             "gapless_off"),
+            (r"^(?:show|open)\s+(?:the\s+)?lyrics|"
+             r"lyrics\s+(?:dikhao|kholo)$", "lyrics_show"),
+            (r"^(?:hide|close)\s+(?:the\s+)?lyrics|"
+             r"lyrics\s+(?:band|hide)\s+(?:karo|kar\s+do)$",
+             "lyrics_hide"),
+            (r"^(?:turn\s+)?karaoke(?:\s+mode)?\s+"
+             r"(?:on|chalu)\s*(?:karo|kar\s+do)?$",
+             "karaoke_on"),
+            (r"^(?:turn\s+)?karaoke(?:\s+mode)?\s+"
+             r"(?:off|band)\s*(?:karo|kar\s+do)?$",
+             "karaoke_off"),
+            (r"^(?:turn\s+)?(?:subtitles|captions|cc)\s+"
+             r"(?:on|chalu)\s*(?:karo|kar\s+do)?$",
+             "subtitles_on"),
+            (r"^(?:turn\s+)?(?:subtitles|captions|cc)\s+"
+             r"(?:off|band)\s*(?:karo|kar\s+do)?$",
+             "subtitles_off"),
+            (r"^(?:turn\s+)?miniplayer\s+(?:on|chalu)\s*"
+             r"(?:karo|kar\s+do)?$|^(?:open|show)\s+"
+             r"(?:the\s+)?miniplayer$", "miniplayer_on"),
+            (r"^(?:turn\s+)?miniplayer\s+(?:off|band)\s*"
+             r"(?:karo|kar\s+do)?$|^(?:close|hide)\s+"
+             r"(?:the\s+)?miniplayer$", "miniplayer_off"),
+            (r"^(?:turn\s+)?picture[-\s]in[-\s]picture\s+"
+             r"(?:on|chalu)\s*(?:karo|kar\s+do)?$|^pip\s+"
+             r"(?:on|chalu)\s*(?:karo|kar\s+do)?$", "pip_on"),
+            (r"^(?:turn\s+)?picture[-\s]in[-\s]picture\s+"
+             r"(?:off|band)\s*(?:karo|kar\s+do)?$|^pip\s+"
+             r"(?:off|band)\s*(?:karo|kar\s+do)?$", "pip_off"),
+            (r"^stop\s+casting$|^cast\s+(?:band|off)\s+"
+             r"(?:karo|kar\s+do)$|^casting\s+band\s+karo$",
+             "cast_stop"),
+            (rf"^like\s+{_this}$|^(?:ye|yeh|is|iss)\s+"
+             rf"(?:gaana|gana|song|track)\s+like\s+"
+             rf"(?:karo|kar\s+do)$", "like"),
+            (rf"^dislike\s+{_this}$|^(?:ye|yeh|is|iss)\s+"
+             rf"(?:gaana|gana|song|track)\s+dislike\s+"
+             rf"(?:karo|kar\s+do)$", "dislike"),
+            (rf"^save\s+{_this}\s+to\s+(?:my\s+|the\s+)?"
+             rf"library$|^(?:ye|yeh|is|iss)\s+"
+             rf"(?:gaana|gana|song|track)\s+library\s+"
+             rf"(?:me|mein)\s+save\s+(?:karo|kar\s+do)$",
+             "save_library"),
+            (r"^resume\s+where\s+i\s+left\s+off$|^continue\s+"
+             r"where\s+i\s+left\s+off$|^jahan\s+chhoda\s+tha\s+"
+             r"wahan\s+se\s+(?:resume|chalao|continue)\s*"
+             r"(?:karo|kar\s+do)?$", "resume_position"),
+            (r"^(?:jump|go)\s+to\s+(?:the\s+)?live(?:\s+edge)?$"
+             r"|^live(?:\s+edge)?\s+(?:par|pe)\s+jao$",
+             "live_edge"),
+            (r"^notify\s+me\s+for\s+(?:the\s+)?premiere$|"
+             r"^premiere\s+ka\s+reminder\s+lagao$|"
+             r"^set\s+(?:a\s+)?reminder\s+for\s+(?:the\s+)?"
+             r"premiere$", "premiere_notify")):
+        if re.match(_pattern, low):
+            return _state_plan(_action, expect=_action)
+    _xf = re.match(r"^crossfade\s+(?P<n>[0-9]+(?:\.[0-9]+)?)"
+                   r"\s*(?:seconds?|secs?|s)\s*"
+                   r"(?:karo|kar\s+do)?$", low)
+    if _xf:
+        _secs = float(_xf.group("n"))
+        if not 1 <= _secs <= 12:
+            return None  # no player offers a 60s crossfade
+        return _state_plan("crossfade_on", "%g" % _secs,
+                           expect="crossfade")
+    _lang = re.match(
+        r"^(?:set\s+)?(?:subtitles|captions)\s+(?:to\s+)"
+        r"(?P<x>[A-Za-z][A-Za-z \-]*"
+        r"(?:\s*\([A-Za-z \-]+\))?)$", raw) or re.match(
+        r"^(?:subtitles|captions)\s+(?P<x>[A-Za-z]+"
+        r"(?:\s+[A-Za-z]+)?)\s+(?:me|mein)\s+"
+        r"(?:karo|kar\s+do|lagao)$", raw)
+    if _lang:
+        _name = " ".join(_lang.group("x").split())
+        if _name.lower() not in ("on", "off", "band"):
+            return _state_plan("subtitles_language", _name,
+                               expect="subtitles")
+    _dev = re.match(
+        r"^(?:switch\s+)?audio\s+output\s+(?:to\s+)"
+        r"(?P<x>.+)$", raw, re.IGNORECASE) or re.match(
+        r"^audio\s+output\s+(?P<x>.+?)\s+(?:par|pe)\s+"
+        r"(?:karo|kar\s+do|lagao)$", raw, re.IGNORECASE)
+    if _dev:
+        _name = _dev.group("x").strip(" \"'")
+        if _name.lower() not in ("change", "change karo"):
+            return _state_plan("audio_output", _name,
+                               expect="audio output")
+    _cast = re.match(r"^cast\s+(?:to\s+)(?P<x>.+)$", raw,
+                     re.IGNORECASE) or re.match(
+        r"^(?P<x>.+?)\s+(?:par|pe)\s+cast\s+"
+        r"(?:karo|kar\s+do)$", raw, re.IGNORECASE)
+    if _cast:
+        _name = _cast.group("x").strip(" \"'")
+        if _name.lower() not in ("karo", "kar do"):
+            return _state_plan("cast_to", _name,
+                               expect="casting")
+    _pl = re.match(
+        rf"^add\s+{_this}\s+to\s+(?:the\s+)?playlist\s+"
+        r"(?P<x>.+)$", raw, re.IGNORECASE) or re.match(
+        r"^(?P<x>.+?)\s+playlist\s+(?:me|mein)\s+"
+        rf"(?:{_this}\s+)?add\s+(?:karo|kar\s+do)$",
+        raw, re.IGNORECASE)
+    if _pl:
+        return _state_plan(
+            "playlist_add",
+            _pl.group("x").strip(" \"'"), expect="playlist")
+    _pl = re.match(
+        r"^(?:create|make|banao)\s+(?:a\s+)?playlist\s+"
+        r"(?P<x>.+)$", raw, re.IGNORECASE) or re.match(
+        r"^(?P<x>.+?)\s+naam\s+ki\s+playlist\s+"
+        r"(?:banao|create\s+karo)$", raw, re.IGNORECASE)
+    if _pl:
+        _name = _pl.group("x").strip(" \"'")
+        if _name:
+            return _state_plan("playlist_create", _name,
+                               expect="playlist")
+    _ch = re.match(r"^(?:go\s+to\s+)?chapter\s+(?P<n>[0-9]+)$",
+                   low) if low.startswith("go to") else \
+        re.match(r"^chapter\s+(?P<n>[0-9]+)\s+(?:par|pe)\s+"
+                 r"(?:jao|le\s+jao)$", low)
+    if _ch:
+        if int(_ch.group("n")) < 1:
+            return None
+        return _state_plan("chapter_to", _ch.group("n"),
+                           expect="chapter")
+
+    _rate = r"(?P<r>[0-9]+(?:\.[0-9]+)?)\s*x"
+    _speed = (
+        re.match(rf"^(?:play|chalao|bajao)\s+(?:at\s+)?{_rate}"
+                 rf"(?:\s+speed)?$", low)
+        or re.match(rf"^(?:set\s+)?(?:playback\s+)?speed\s+"
+                    rf"(?:to\s+|par\s+|pe\s+)?{_rate}$", low)
+        or re.match(rf"^speed\s+{_rate}\s+(?:karo|kar\s+do)$",
+                    low)
+        or re.match(rf"^(?:gaana|song|music|track|podcast|"
+                    rf"video|episode|audiobook)\s+{_rate}\s+"
+                    rf"(?:speed\s+)?(?:pe|par)\s+"
+                    rf"(?:chalao|bajao|lagao|sunao)$", low)
+        or re.match(rf"^{_rate}\s+(?:speed\s+)?(?:par|pe)\s+"
+                    rf"(?:chalao|bajao|lagao|sunao)$", low)
+        or re.match(rf"^{_rate}\s+speed\s+(?:karo|kar\s+do)$",
+                    low)
+        or re.match(r"^(?:set\s+)?(?:playback\s+)?speed\s+"
+                    r"(?:to\s+)?(?P<r>[0-9]+(?:\.[0-9]+)?)$",
+                    low))
+    if _speed:
+        _value = float(_speed.group("r"))
+        if not 0.25 <= _value <= 4.0:
+            return None  # no player offers 0x/10x; not a rate
+        _text = ("%g" % _value)
+        return _state_plan("set_speed", _text,
+                           expect=f"speed {_text}x")
+    for _pattern, _value in (
+            (r"^(?:double|2\s*times?)\s+speed\s+"
+             r"(?:par\s+|pe\s+)?(?:chalao|bajao|karo)$", "2"),
+            (r"^half\s+speed\s+(?:par\s+|pe\s+)?"
+             r"(?:chalao|bajao|karo)$", "0.5"),
+            (r"^(?:playback\s+)?speed\s+normal\s+"
+             r"(?:karo|kar\s+do)$", "1"),
+            (r"^normal\s+speed\s+(?:par\s+|pe\s+)?"
+             r"(?:chalao|bajao|karo)$", "1")):
+        if re.match(_pattern, low):
+            return _state_plan("set_speed", _value,
+                               expect=f"speed {_value}x")
+    if re.match(r"^(?:speed\s+(?:badhao|increase|up)|"
+                r"play\s+faster|faster\s+karo)$", low):
+        return _state_plan("speed_up", expect="speed")
+    if re.match(r"^(?:speed\s+(?:kam\s+karo|decrease|down)|"
+                r"play\s+slower|slower\s+karo)$", low):
+        return _state_plan("speed_down", expect="speed")
+    _obj = (r"(?:gaana|gana|song|track|music|video|podcast|"
+            r"episode)")
+    if re.match(rf"^(?:loop\s+(?:this\s+)?{_obj}|"
+                rf"put\s+(?:this\s+)?{_obj}\s+on\s+repeat|"
+                rf"(?:ye|yeh|is|iss)\s+{_obj}\s+loop\s+"
+                rf"(?:par|pe)\s+(?:lagao|chalao|karo)|"
+                rf"{_obj}\s+loop\s+(?:par|pe)\s+"
+                rf"(?:lagao|chalao|karo)|"
+                r"repeat\s+one(?:\s+on)?(?:\s+karo)?|"
+                r"loop\s+one(?:\s+on)?(?:\s+karo)?)$", low):
+        return _state_plan("loop_one", expect="repeat one")
+    if re.match(r"^(?:loop\s+(?:the\s+)?(?:playlist|album|"
+                r"queue|all)|repeat\s+all(?:\s+karo)?|"
+                r"loop\s+all(?:\s+karo)?|"
+                r"(?:playlist|album)\s+loop\s+"
+                r"(?:par\s+|pe\s+)?(?:lagao|chalao|karo))$",
+                low):
+        return _state_plan("loop_all", expect="repeat all")
+    if re.match(r"^(?:loop|repeat)\s+(?:off|band)\s*"
+                r"(?:karo|kar\s+do)?$|"
+                r"^(?:loop|repeat)\s+band\s+karo$", low):
+        return _state_plan("loop_off", expect="repeat off")
+    if re.match(r"^shuffle\s+(?:on|chalu)\s*"
+                r"(?:karo|kar\s+do)?$", low):
+        return _state_plan("shuffle_on", expect="shuffle on")
+    if re.match(r"^shuffle\s+(?:off|band)\s*"
+                r"(?:karo|kar\s+do)?$", low):
+        return _state_plan("shuffle_off", expect="shuffle off")
+    # Download-for-offline is the audio item's own control;
+    # "download this video" is a file download with no
+    # verified surface and stays an honest no-plan (crazy48).
+    _dl_obj = (r"(?:gaana|gana|song|track|music|podcast|"
+               r"episode)")
+    if re.match(rf"^(?:download\s+(?:this\s+|the\s+)?{_dl_obj}|"
+                rf"(?:ye|yeh|is|iss)\s+{_dl_obj}\s+download\s+"
+                rf"(?:karo|kar\s+do)|{_dl_obj}\s+download\s+"
+                rf"(?:karo|kar\s+do)|"
+                r"make\s+(?:this|it)\s+available\s+offline|"
+                r"offline\s+(?:ke\s+liye\s+)?download\s+"
+                r"(?:karo|kar\s+do))$", low):
+        return _state_plan("download", expect="downloaded")
+    if re.match(r"^(?:(?:skip\s+to\s+)?(?:the\s+)?next\s+"
+                r"chapter|agla\s+chapter|"
+                r"agla\s+chapter\s+(?:chalao|lagao|sunao)|"
+                r"next\s+chapter\s+(?:chalao|lagao|sunao))$",
+                low):
+        return _state_plan("chapter_next", expect="chapter")
+    if re.match(r"^(?:(?:go\s+to\s+)?(?:the\s+)?previous\s+"
+                r"chapter|pichla\s+chapter|"
+                r"pichla\s+chapter\s+(?:chalao|lagao|sunao)|"
+                r"previous\s+chapter\s+"
+                r"(?:chalao|lagao|sunao))$", low):
+        return _state_plan("chapter_previous",
+                           expect="chapter")
+    # Counted transport: "skip 2 songs", "2 gaane skip karo",
+    # "do baar next karo", "next gaana do baar chalao" are
+    # exactly N next steps (each identity-verified), never
+    # one next and never a search for a song named "2".
+    _count = (
+        re.match(rf"^skip\s+(?P<n>{_NUM})\s+"
+                 rf"(?:songs?|tracks?|gaane|gaana)$", low)
+        or re.match(rf"^(?P<n>{_NUM})\s+"
+                    rf"(?:gaane|gaana|songs?|tracks?)\s+skip\s+"
+                    rf"(?:karo|kar\s+do)$", low)
+        or re.match(rf"^(?P<n>{_NUM})\s+baar\s+"
+                    rf"(?P<d>next|previous|prev)\s+"
+                    rf"(?:karo|kar\s+do|chalao)$", low)
+        or re.match(rf"^(?P<d>next|previous|prev)\s+"
+                    rf"(?:gaana|gaane|song|track)\s+"
+                    rf"(?P<n>{_NUM})\s+baar\s+"
+                    rf"(?:chalao|karo|kar\s+do)$", low))
+    if _count:
+        _n = _num_value(_count.group("n"))
+        if 2 <= _n <= 10:
+            _action = "previous" if _count.groupdict().get(
+                "d") in ("previous", "prev") else "next"
+            return DesktopPlan(
+                "media_control", "system_control",
+                [_media_step(_action) for _ in range(_n)],
+                {"action": _action, "count": _n})
+        return None
+    # Seek-to timestamp: "seek to 1:30", "gaana 2:05 par le
+    # jao" is an absolute position, not a relative seek and
+    # not a search.
+    # m:ss (minutes keep counting past the hour: 62:03) and
+    # h:mm:ss (1:02:03) name the same absolute position.
+    _ts = (r"(?:(?P<h>[0-9]{1,2}):(?P<hm>[0-9]{2})"
+           r"|(?P<m>[0-9]{1,3})):(?P<s>[0-9]{2})")
+    _seek_to = re.match(
+        r"^(?:seek\s+to|go\s+to)\s+" + _ts + r"$", low) \
+        or re.match(
+            r"^(?:gaana|song|music|track|spotify)\s+" + _ts
+            + r"\s+(?:par|pe)\s+(?:le\s+jao|chalao|karo)$",
+            low)
+    if _seek_to:
+        _g = _seek_to.groupdict()
+        _minutes = int(_g["h"]) * 60 + int(_g["hm"]) \
+            if _g.get("h") else int(_g["m"])
+        _secs = _minutes * 60 + int(_g["s"])
+        if int(_g["s"]) > 59 or (
+                _g.get("hm") and int(_g["hm"]) > 59) \
+                or _secs > 36000:
+            return None
+        return DesktopPlan(
+            "media_control", "system_control",
+            [_media_step("seek_to", text=str(_secs),
+                         expect="position")],
+            {"action": "seek_to", "seconds": _secs})
     # Direction-aware transport with trailing app context:
     # "pichla gaana chalao spotify pe" is previous, never a
     # search for a song literally called "pichla gaana".
@@ -835,7 +1835,7 @@ def _match_media(raw: str, low: str) -> Optional[DesktopPlan]:
     # A direction word first ("pichla gaana phir se chalao")
     # is previous, handled by the transport patterns below:
     # this shape anchors on the repeat word / media object.
-    if re.match(
+    if (re.match(
             r"^(?:gaana|gana|song|music|track|spotify)?\s*"
             r"(?:dobara|dubara|phir\s+se|restart|shuru\s+se)\b.*"
             r"\b(?:chalao|bajao|lagao|sunao|play|karo|kar\s+do|"
@@ -861,7 +1861,13 @@ def _match_media(raw: str, low: str) -> Optional[DesktopPlan]:
             r"(?:gaana|gana|song|track|music))$", low) or \
             re.match(
             r"^play\s+(?:it\s+)?from\s+the\s+"
-            r"(?:start|beginning)$", low):
+            r"(?:start|beginning)$", low)) and not (
+            # Bare "restart karo" is power-ambiguous (the PC,
+            # not the track): power shapes are gated, never
+            # faked as a media seek (crazy43).
+            re.match(r"^restart\b", low) and not re.search(
+                r"\b(?:gaana|gana|song|music|track|spotify)\b",
+                low)):
         return DesktopPlan(
             "media_control", "system_control",
             [_media_step("seek_back", text="3600",
@@ -898,6 +1904,8 @@ def _match_media(raw: str, low: str) -> Optional[DesktopPlan]:
         _action = ("seek_back" if _dir in (
             "peeche", "pichhe", "back", "ahead") and
             _dir != "ahead" else "seek_forward")
+        if _secs <= 0:
+            return None  # zero seek moves nothing; never 1s
         _secs = max(1, min(3600, _secs))
         return DesktopPlan(
             "media_control", "system_control",
@@ -945,6 +1953,8 @@ def _match_media(raw: str, low: str) -> Optional[DesktopPlan]:
             "back" if low.startswith("rewind") else "forward")
         _action = ("seek_back" if _dir in (
             "peeche", "pichhe", "back") else "seek_forward")
+        if _num_value(_seek.group("n")) <= 0:
+            return None  # zero seek moves nothing; never 1s
         _secs = max(1, min(3600, _num_value(_seek.group("n"))))
         return DesktopPlan(
             "media_control", "system_control",
@@ -981,6 +1991,8 @@ def _match_media(raw: str, low: str) -> Optional[DesktopPlan]:
 # ------------------------------------------------------------- volume
 def _match_volume(raw: str, low: str) -> Optional[DesktopPlan]:
     def plan(action: str, text: str = "") -> DesktopPlan:
+        # Out-of-range amounts are refused by callers
+        # returning None; plan() itself never clamps.
         return DesktopPlan(
             "volume", "system_control",
             [RoutineStep("volume", action, text=text,
@@ -1083,16 +2095,20 @@ def _match_volume(raw: str, low: str) -> Optional[DesktopPlan]:
             "kam", "kum", "dhire", "dheere") else "up", "10")
     # Signed relative: "volume minus 20 kar do",
     # "awaaz plus das kar do".
+    # Only the spoken plus/minus words are relative signs
+    # (crazy136): "volume -10 karo" is an out-of-range
+    # absolute level, refused like 101, not a down-step.
     _signed = re.match(
-        rf"^(?:volume|awaaz|awaz)\s+(?P<sign>plus|minus|"
-        rf"\+|-)\s*(?P<n>{_NUM})\s*(?:%|percent)?\s*"
+        rf"^(?:volume|awaaz|awaz)\s+(?P<sign>plus|minus)"
+        rf"\s*(?P<n>{_NUM})\s*(?:%|percent)?\s*"
         rf"(?:kar\s+do|karo)?$", low)
     if _signed:
+        _v = _num_value(_signed.group("n"))
+        if not 1 <= _v <= 100:
+            return None
         return plan(
             "down" if _signed.group("sign") in ("minus", "-")
-            else "up",
-            str(max(1, min(100,
-                           _num_value(_signed.group("n"))))))
+            else "up", str(_v))
     m = re.match(
         r"^(?:volume|awaaz|awaz)\s+(?:set|change)\s+"
         r"(?:karo|kar\s+do)\s+(?P<n>\d{1,3})\s*"
@@ -1101,20 +2117,28 @@ def _match_volume(raw: str, low: str) -> Optional[DesktopPlan]:
         r"\s+(?:to\s+)?(?P<n>\d{1,3})\s*(?:%|percent)?"
         r"(?:\s+karo|\s+kar\s+do)?$", low)
     if m:
-        return plan("set", str(min(100, int(m.group("n")))))
+        return plan("set", str(int(m.group("n")))) \
+            if int(m.group("n")) <= 100 else None
     if re.match(r"^(?:mute)(?:\s+the)?(?:\s+volume|\s+sound|"
                 r"\s+audio|\s+music|\s+pc|\s+laptop)?"
-                r"(?:\s+karo|\s+kar do|\s+le jao|\s+badhao)?$", low):
+                r"(?:\s+karo|\s+kara|\s+kar do|\s+le jao|"
+                r"\s+badhao)?$", low) or re.match(
+            r"^(?:volume|awaaz|awaz|sound)\s+mute"
+            r"(?:\s+karo|\s+kara|\s+kar\s+do)?$", low):
         return plan("mute")
     if re.match(r"^(?:unmute)(?:\s+the)?(?:\s+volume|\s+sound|"
                 r"\s+audio|\s+music|\s+pc|\s+laptop)?"
-                r"(?:\s+karo|\s+kar do|\s+le jao|\s+badhao)?$", low):
+                r"(?:\s+karo|\s+kara|\s+kar do|\s+le jao|"
+                r"\s+badhao)?$", low) or re.match(
+            r"^(?:volume|awaaz|awaz|sound)\s+unmute"
+            r"(?:\s+karo|\s+kara|\s+kar\s+do)?$", low):
         return plan("unmute")
     m = re.match(
         r"^(?:set|change)?\s*(?:the\s+)?volume\s+(?:to\s+)?"
         r"(?P<n>\d{1,3})\s*(?:%|percent)?$", low)
     if m:
-        return plan("set", str(min(100, int(m.group("n")))))
+        return plan("set", str(int(m.group("n")))) \
+            if int(m.group("n")) <= 100 else None
     m = re.match(
         r"^(?:turn\s+)?(?:the\s+)?volume\s+"
         r"(?P<dir>up|down|louder|quieter|lower|higher)"
@@ -1122,8 +2146,9 @@ def _match_volume(raw: str, low: str) -> Optional[DesktopPlan]:
     if m:
         direction = "up" if m.group("dir") in (
             "up", "louder", "higher") else "down"
-        return plan(direction, str(max(1, min(
-            100, int(m.group("n"))))) if m.group("n") else "10")
+        if m.group("n") and not 1 <= int(m.group("n")) <= 100:
+            return None
+        return plan(direction, m.group("n") or "10")
     m = re.match(
         r"^(?:increase|raise|decrease|lower|reduce)\s+"
         r"(?:the\s+)?volume(?:\s+by\s+(?P<n>\d{1,3})"
@@ -1131,22 +2156,29 @@ def _match_volume(raw: str, low: str) -> Optional[DesktopPlan]:
     if m:
         direction = "down" if low.split()[0] in (
             "decrease", "lower", "reduce") else "up"
-        return plan(direction, str(max(1, min(
-            100, int(m.group("n"))))) if m.group("n") else "10")
+        if m.group("n") and not 1 <= int(m.group("n")) <= 100:
+            return None
+        return plan(direction, m.group("n") or "10")
     m = re.match(
         r"^(?:volume|awaaz|awaz)\s+(?P<n>\d{1,3})\s*"
-        r"(?:%|percent)?\s*(?:set\s+karo|set\s+kar\s+do|"
-        r"kar\s+do|karo|rakho)?$", low)
+        r"(?:%|percent)?\s*(?:(?:var|par)\s+)?"
+        r"(?:set\s+karo|set\s+kara|set\s+kar\s+do|"
+        r"kar\s+do|karo|kara|rakho|theva)?$", low)
     if m:
-        return plan("set", str(min(100, int(m.group("n")))))
+        return plan("set", str(int(m.group("n")))) \
+            if int(m.group("n")) <= 100 else None
     if re.match(r"^(?:volume|awaaz|awaz)\s+"
                 r"(?:badhao|badao|badha\s+do|"
                 r"tez\s+(?:karo|kar\s+do|kar))$",
                 low):
         return plan("up", "10")
     if re.match(r"^(?:volume|awaaz|awaz)\s+"
-                r"(?:ghatao|ghata\s+do)$", low):
+                r"(?:ghatao|ghata\s+do|kami\s+(?:kara|karo|kar)|"
+                r"kam\s+(?:kara|karo))$", low):
         return plan("down", "10")
+    if re.match(r"^(?:volume|awaaz|awaz)\s+"
+                r"(?:vadha|vadhav|vadhva)$", low):
+        return plan("up", "10")
     # Dheere (slowly/softly) is the down direction word,
     # either spelling, karo or kar do: "awaaz dheere
     # karo", "sound dheere kar do" (sound normalised
@@ -1161,13 +2193,23 @@ def _match_volume(raw: str, low: str) -> Optional[DesktopPlan]:
                 r"(?:zyada|jada)(?:\s+se)?\s+"
                 r"(?:karo|kar\s+do|kar|करो|कर)$", low):
         return plan("up", "10")
+    # Marathi intensifiers (crazy136): jast canonicalises to
+    # zyada, so "volume jast vadha" arrives as zyada+badhao;
+    # "volume khup kami kara" as khup+kam+kara.
+    if re.match(r"^(?:volume|awaaz|awaz)\s+"
+                r"(?:zyada|khup)\s+(?:badhao|vadha|vadhav)$",
+                low):
+        return plan("up", "10")
+    if re.match(r"^(?:volume|awaaz|awaz)\s+khup\s+"
+                r"(?:kam|kami)\s+(?:kara|karo|kar)$", low):
+        return plan("down", "10")
     _set = re.match(
         rf"^(?:volume|awaaz|awaz)\s+(?P<n>{_NUM})\s*"
         rf"(?:%|percent)?\s+(?:set karo|set kar do|karo|"
         rf"kar do|rakho)$", low)
     if _set:
-        return plan("set", str(min(100, _num_value(
-            _set.group("n")))))
+        _v = _num_value(_set.group("n"))
+        return plan("set", str(_v)) if _v <= 100 else None
     # Relative by amount, digits or word numbers, either order:
     # "volume das percent badhao", "volume 25 percent kam karo",
     # "increase the volume by fifteen percent".
@@ -1186,9 +2228,10 @@ def _match_volume(raw: str, low: str) -> Optional[DesktopPlan]:
         _d = _rel.groupdict().get("d") or low.split()[0]
         _down = _d.startswith(("kam", "kum", "ghata",
                                "decrease", "lower", "reduce"))
-        return plan("down" if _down else "up",
-                    str(max(1, min(100,
-                                    _num_value(_rel.group("n"))))))
+        _v = _num_value(_rel.group("n"))
+        if not 1 <= _v <= 100:
+            return None
+        return plan("down" if _down else "up", str(_v))
     if re.match(r"^(?:volume|awaaz|awaz)\s+"
                 r"(?:full|max|maximum|poora|pura)"
                 r"(?:\s+(?:kar\s+do|karo|rakho))?$", low):
@@ -1204,6 +2247,290 @@ def _match_volume(raw: str, low: str) -> Optional[DesktopPlan]:
         return plan("mute")
     if re.match(r"^(?:louder|quieter)$", low):
         return plan("up" if low == "louder" else "down", "10")
+    # Trailing amount: "volume badhao 10 percent",
+    # "volume kam karo 20" -- the amount after the verb is
+    # the same relative step as before it.
+    _trail = re.match(
+        rf"^(?:volume|awaaz|awaz)\s+"
+        rf"(?P<d>badhao|badao|badha\s+do|kam\s+karo|"
+        rf"kum\s+karo|ghatao|ghata\s+do)\s+"
+        rf"(?P<n>{_NUM})\s*(?:%|percent)?$", low)
+    if _trail:
+        _down = _trail.group("d").startswith(
+            ("kam", "kum", "ghata"))
+        _v = _num_value(_trail.group("n"))
+        if not 1 <= _v <= 100:
+            return None
+        return plan("down" if _down else "up", str(_v))
+    return None
+
+
+# ------------------------------------------------------------ forms
+def _match_form(raw: str, low: str) -> Optional[DesktopPlan]:
+    """Form/input controls on the current page/app (crazy58).
+
+    Anchored shapes only, each step carrying a ``form:...``
+    expectation the executor verifies by exact read-back of
+    the control's value/state -- never by substring presence.
+    Ambiguous values (03/04/2027, bare 7:30), secret fields
+    (OTP/password: human lane, never typed or guessed) and
+    valueless commands plan nothing here.  Quantity (cart
+    total moves), upload (a file leaves the machine) and
+    submit are confirm-required."""
+    from friday.human.forms import parse_form_date, parse_form_time
+
+    def plan(steps, action, value="", confirm=False):
+        return DesktopPlan(
+            "form_control", "browser", steps,
+            {"action": action, "value": value,
+             **({"confirm_required": True} if confirm else {})})
+
+    # Secret fields are never a deterministic type step, with
+    # or without the secret named in the command.
+    if re.search(r"\b(otp|password|passcode|one[-\s]time|"
+                 r"verification code|authenticator|cvv|pin)\b",
+                 low):
+        return None
+
+    # Opening a picker is a click on its field, never an app
+    # literally named "date picker".
+    if re.match(r"^(?:date\s*picker|calendar\s+picker)\s+"
+                r"(?:kholo|khol\s+do|open\s+karo)$", low) or \
+            re.match(r"^open\s+(?:the\s+)?date\s*picker$", low):
+        return plan([RoutineStep("click", "date")],
+                    "open_date_picker")
+
+    # --- date / time -------------------------------------------------
+    _date_words = (r"(?:\d{4}-\d{1,2}-\d{1,2}|"
+                   r"\d{1,2}[/.\-]\d{1,2}[/.\-]\d{4}|"
+                   r"\d{1,2}(?:st|nd|rd|th)?\s+[a-z]+\s+\d{4}|"
+                   r"[a-z]+\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4})")
+    _date = (
+        re.match(rf"^(?:select|choose|pick|set)\s+"
+                 rf"(?P<d>{_date_words})"
+                 rf"(?:\s+in\s+the\s+date\s*picker|\s+date)?$", low)
+        or re.match(rf"^(?:date|tarikh|tareekh)\s+"
+                    rf"(?:select\s+karo|chuno|nivda|daal\s+do|"
+                    rf"bhar\s+do|set\s+karo)\s+(?P<d>{_date_words})$",
+                    low)
+        or re.match(rf"^(?P<d>{_date_words})\s+"
+                    rf"(?:date\s+)?(?:select\s+karo|chuno|nivda|"
+                    rf"daal\s+do|bhar\s+do)$", low)
+        or re.match(rf"^(?:date|tarikh|tareekh)\s+"
+                    rf"(?P<d>{_date_words})\s+"
+                    rf"(?:select\s+karo|chuno|nivda|daal\s+do|"
+                    rf"bhar\s+do|set\s+karo)$", low))
+    if _date:
+        iso, why = parse_form_date(_date.group("d"))
+        if why != "ok":
+            return None
+        return plan([RoutineStep(
+            "type", "date", text=iso, expect=f"form:date={iso}")],
+            "set_date", iso)
+    _time = re.match(
+        r"^(?:set\s+)?(?:the\s+)?time\s+(?:to\s+|par\s+)?"
+        r"(?P<t>\d{1,2}:\d{2}\s*(?:am|pm)?)"
+        r"(?:\s+(?:karo|kar\s+do|set\s+karo))?$", low) or \
+        re.match(r"^time\s+(?P<t>\d{1,2}:\d{2}\s*(?:am|pm)?)"
+                 r"\s+(?:karo|kar\s+do|set\s+karo)$", low)
+    if _time:
+        value, why = parse_form_time(_time.group("t"))
+        if why != "ok":
+            return None
+        return plan([RoutineStep(
+            "type", "time", text=value,
+            expect=f"form:time={value}")], "set_time", value)
+
+    # --- slider ------------------------------------------------------
+    # Named OS sliders (volume/brightness) belong to their own
+    # lanes; a generic/named page slider is a form control.
+    _slider = (
+        re.match(r"^(?:set\s+)?(?:the\s+)?slider\s+(?:to\s+|par\s+)?"
+                 r"(?P<n>\d{1,3})\s*(?:%|percent)?"
+                 r"(?:\s+(?:karo|kar\s+do))?$", low)
+        or re.match(r"^slider\s+(?P<n>\d{1,3})\s*(?:%|percent)?"
+                    r"\s+(?:par\s+|pe\s+)?(?:karo|kar\s+do|rakho)$",
+                    low)
+        or re.match(r"^slider\s+ko\s+(?P<n>\d{1,3})\s*"
+                    r"(?:%|percent)?\s+(?:karo|kar\s+do)$", low)
+        or re.match(r"^(?P<name>[a-z][a-z ]*?)\s+slider\s+"
+                    r"(?P<n>\d{1,3})\s*(?:%|percent)?\s+"
+                    r"(?:par\s+|pe\s+)?(?:karo|kar\s+do|rakho)$",
+                    low))
+    if _slider:
+        n = int(_slider.group("n"))
+        name = (_slider.groupdict().get("name") or "").strip()
+        if n > 100 or name in ("volume", "brightness",
+                               "sound", "awaaz", "awaz"):
+            return None   # percent-shaped/OS lane; no clamp
+        return plan([RoutineStep(
+            "type", name or "slider", text=str(n),
+            expect=f"form:slider={n}")], "set_slider", str(n))
+    if re.match(r"^slider\s+(?:aadha|aadhi|half)"
+                r"(?:\s+(?:karo|kar\s+do|rakho))?$", low) or \
+            re.match(r"^(?:aadha|aadhi|half)\s+slider"
+                     r"(?:\s+(?:karo|kar\s+do))?$", low):
+        return plan([RoutineStep(
+            "type", "slider", text="50",
+            expect="form:slider_percent=50")],
+            "set_slider", "50%")
+
+    # --- dropdown / autocomplete option ------------------------------
+    _option = (
+        re.match(r"^dropdown\s+(?:se|madhun|madhe)\s+"
+                 r"(?P<o>.+?)\s+(?:chuno|nivda|select\s+karo)$",
+                 raw, re.IGNORECASE)
+        or re.match(r"^(?:select|choose|pick)\s+(?P<o>.+?)\s+"
+                    r"from\s+the\s+dropdown$", raw, re.IGNORECASE)
+        or re.match(r"^(?P<f>[a-z][a-z ]*?)\s+dropdown\s+"
+                    r"(?:me|mein|madhe)\s+(?P<o>.+?)\s+"
+                    r"(?:select\s+karo|chuno|nivda)$",
+                    raw, re.IGNORECASE))
+    if _option:
+        option = " ".join(_option.group("o").split())
+        field = (_option.groupdict().get("f") or "").strip()
+        if not option or len(option) > 80 or \
+                option.lower() in ("chuno", "nivda", "select"):
+            return None
+        steps = []
+        if field:
+            steps.append(RoutineStep("click", field, exact=True))
+        steps.append(RoutineStep(
+            "click", option, expect=f"form:option={option}",
+            exact=True))
+        return plan(steps, "select_option", option)
+
+    # --- checkbox / radio --------------------------------------------
+    _check = (
+        re.match(r"^(?P<f>[a-z][a-z ]*?)\s+wala\s+checkbox\s+"
+                 r"(?P<v>tick|check|uncheck)\s+karo$",
+                 raw, re.IGNORECASE)
+        or re.match(r"^(?P<v>check|uncheck|tick)\s+(?:the\s+)?"
+                    r"(?P<f>[a-z][a-z ]*?)\s+checkbox$",
+                    raw, re.IGNORECASE)
+        or re.match(r"^(?P<f>[a-z][a-z ]*?)\s+checkbox\s+"
+                    r"(?P<v>tick|check|uncheck)\s+karo$",
+                    raw, re.IGNORECASE))
+    if _check:
+        field = " ".join(_check.group("f").split()).lower()
+        on = _check.group("v").lower() != "uncheck"
+        if field in ("the", "a", ""):
+            return None
+        return plan([RoutineStep(
+            "click", field,
+            expect=f"form:checkbox:{field}="
+                   f"{'on' if on else 'off'}")],
+            "set_checkbox", f"{field}={'on' if on else 'off'}")
+    if re.match(r"^checkbox\s+(?P<v>tick|check|uncheck)\s+karo$",
+                low):
+        # The single unnamed checkbox; ambiguity in the
+        # inventory refuses at resolve time, never guesses.
+        on = "uncheck" not in low
+        return plan([RoutineStep(
+            "click", "checkbox",
+            expect=f"form:checkbox:={'on' if on else 'off'}")],
+            "set_checkbox", "on" if on else "off")
+    _radio = (
+        re.match(r"^radio\s+(?:me|mein|madhe)\s+(?P<o>.+?)\s+"
+                 r"(?:select\s+karo|chuno|nivda)$",
+                 raw, re.IGNORECASE)
+        or re.match(r"^(?:select|choose)\s+(?:the\s+)?(?P<o>.+?)"
+                    r"\s+radio(?:\s+button)?$", raw, re.IGNORECASE)
+        or re.match(r"^(?P<o>.+?)\s+radio\s+"
+                    r"(?:select\s+karo|chuno|nivda)$",
+                    raw, re.IGNORECASE))
+    if _radio:
+        option = " ".join(_radio.group("o").split())
+        if not option or len(option) > 80:
+            return None
+        return plan([RoutineStep(
+            "click", option, expect=f"form:radio={option}",
+            exact=True)], "set_radio", option)
+
+    # --- quantity stepper (cart total moves: confirm) ----------------
+    _qty = (
+        re.match(rf"^(?:cart\s+(?:me|mein)\s+)?quantity\s+"
+                 rf"(?:badha\s+ke\s+|set\s+karo\s+)?(?P<n>{_NUM})"
+                 rf"(?:\s+(?:karo|kar\s+do|rakho))?$", low)
+        or re.match(rf"^(?:set|change)\s+(?:the\s+)?quantity\s+"
+                    rf"to\s+(?P<n>{_NUM})$", low)
+        or re.match(rf"^quantity\s+(?:to\s+)?(?P<n>{_NUM})$", low))
+    if _qty:
+        n = _num_value(_qty.group("n"))
+        if not 1 <= n <= 999:
+            return None
+        return plan([RoutineStep(
+            "type", "quantity", text=str(n),
+            expect=f"form:quantity={n}")],
+            "set_quantity", str(n), confirm=True)
+
+    # --- file upload (a file leaves the machine: confirm) ------------
+    _upload = (
+        re.match(r"^(?:file\s+)?upload\s+(?:karo\s+)?"
+                 r"(?P<f>\S+\.[a-z0-9]{1,8})$", raw, re.IGNORECASE)
+        or re.match(r"^file\s+upload\s+karo\s+"
+                    r"(?P<f>\S+\.[a-z0-9]{1,8})$",
+                    raw, re.IGNORECASE)
+        or re.match(r"^(?P<f>\S+\.[a-z0-9]{1,8})\s+upload\s+"
+                    r"(?:karo|kara|kar\s+do)$", raw, re.IGNORECASE)
+        or re.match(r"^upload\s+(?P<f>\S+\.[a-z0-9]{1,8})\s+"
+                    r"(?:karo|kara|kar\s+do)$", raw, re.IGNORECASE))
+    if _upload:
+        name = _upload.group("f")
+        base = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if base.startswith(".") or base in (
+                "id_rsa", "id_ed25519") or any(
+                token in base for token in (
+                    "credential", "secret", ".env", "password")):
+            return None   # secret-shaped file: human lane
+        return plan([RoutineStep(
+            "type", "file", text=name,
+            expect=f"form:upload={base}")],
+            "upload_file", base, confirm=True)
+
+    # --- find in page --------------------------------------------------
+    _find = (
+        re.match(r"^(?:page\s+(?:me|mein|var|madhe)\s+)"
+                 r"(?P<q>.+?)\s+(?:dhundho|dhoondho|shodha|"
+                 r"search\s+karo)$", raw, re.IGNORECASE)
+        or re.match(r"^(?:find|search)\s+(?P<q>.+?)\s+"
+                    r"(?:on\s+this\s+page|in\s+this\s+page|"
+                    r"on\s+the\s+page)$", raw, re.IGNORECASE)
+        or re.match(r"^ctrl\s*\+?\s*f\s+karke\s+(?P<q>.+?)\s+"
+                    r"(?:dhundho|dhoondho|shodha)$",
+                    raw, re.IGNORECASE)
+        or re.match(r"^search\s+this\s+page\s+for\s+(?P<q>.+)$",
+                    raw, re.IGNORECASE))
+    if _find:
+        query = " ".join(_find.group("q").split())
+        if not query or len(query) > 120:
+            return None
+        # Exact-case / whole-word identity cannot be proven
+        # by a plain ctrl+f, and a secret typed into a find
+        # box lands wherever focus is: honest no-plan, same
+        # as the planner lane (crazy62/crazy74).  This lane
+        # is the planner's fallback, so it must not resurrect
+        # a find the planner explicitly refused.
+        if re.search(r"\b(?:exact\s+case|case[-\s]sensitive|"
+                     r"whole\s+word|match\s+case)\b",
+                     raw, re.IGNORECASE):
+            return None
+        from friday.secrets_text import contains_secret
+        if contains_secret(query):
+            return None
+        return plan([
+            RoutineStep("key", "ctrl+f"),
+            RoutineStep("type", "", text=query,
+                        expect=f"form:find={query}")],
+            "find_in_page", query)
+
+    # --- submit (consequential: confirm + exact read-back) -----------
+    if re.match(r"^(?:form\s+submit\s+karo|submit\s+(?:the\s+)?"
+                r"form|form\s+submit\s+kar\s+do|submit\s+karo|"
+                r"submit\s+kar\s+do)$", low):
+        return plan([RoutineStep(
+            "click", "Submit", expect="form:submitted",
+            exact=True)], "submit_form", "", confirm=True)
     return None
 
 
@@ -1273,6 +2600,49 @@ _SETTINGS_PAGES = {
     "apps": "ms-settings:appsfeatures",
     "update": "ms-settings:windowsupdate",
     "windows update": "ms-settings:windowsupdate",
+    "network": "ms-settings:network",
+    "notifications": "ms-settings:notifications",
+    "notification": "ms-settings:notifications",
+    "hotspot": "ms-settings:network-mobilehotspot",
+    "camera": "ms-settings:privacy-webcam",
+    "mic": "ms-settings:privacy-microphone",
+    "microphone": "ms-settings:privacy-microphone",
+    "location": "ms-settings:privacy-location",
+    "default apps": "ms-settings:defaultapps",
+    "startup": "ms-settings:startupapps",
+    "power": "ms-settings:powersleep",
+    "accessibility": "ms-settings:easeofaccess",
+    "language": "ms-settings:regionlanguage",
+    "time": "ms-settings:dateandtime",
+    "date": "ms-settings:dateandtime",
+    # Exact pages that had no landing (crazy113).
+    "accounts": "ms-settings:emailandaccounts",
+    "storage": "ms-settings:storagesense",
+    "battery": "ms-settings:batterysaver",
+    "mouse": "ms-settings:mousetouchpad",
+    "keyboard": "ms-settings:typing",
+    "printer": "ms-settings:printers",
+    "printers": "ms-settings:printers",
+    "fonts": "ms-settings:fonts",
+    "font": "ms-settings:fonts",
+    "region": "ms-settings:regionlanguage",
+    "personalization": "ms-settings:personalization",
+    "gaming": "ms-settings:gaming-gamebar",
+    "about": "ms-settings:about",
+    "clipboard": "ms-settings:clipboard",
+    # Round3 exact pages (crazy136).
+    "installed apps": "ms-settings:appsfeatures",
+    "sign-in options": "ms-settings:signinoptions",
+    "sign in options": "ms-settings:signinoptions",
+    "lock screen": "ms-settings:personalization-lock",
+    "themes": "ms-settings:themes",
+    "taskbar": "ms-settings:taskbar",
+    "start": "ms-settings:personalization-start",
+    "search": "ms-settings:search",
+    "backup": "ms-settings:backup",
+    "recovery": "ms-settings:recovery",
+    "activation": "ms-settings:activation",
+    "troubleshoot": "ms-settings:troubleshoot",
 }
 
 
@@ -1280,20 +2650,52 @@ def _match_settings_page(raw: str, low: str) -> Optional[DesktopPlan]:
     """ "settings kholo bluetooth wali" / "bluetooth settings
     kholo" / "settings me wifi kholo": a known Settings page,
     never an app literally named "settings bluetooth wali"."""
+    if re.fullmatch(
+            r"(?:windows\s+)?settings\s+"
+            r"(?:kholo|khola|khol\s+do|ughda|ughad|"
+            r"open\s+karo)", low) or re.fullmatch(
+            r"(?:open|show)\s+(?:the\s+)?"
+            r"(?:windows\s+)?settings", low):
+        # Settings home is bare ms-settings:, not Display.
+        return DesktopPlan(
+            "open_settings_page", "system_control",
+            [RoutineStep("open", "ms-settings:",
+                         expect="Settings")],
+            {"app": "settings", "page": "home",
+             "url": "ms-settings:"})
     pages = "|".join(sorted(_SETTINGS_PAGES, key=len,
                             reverse=True))
+    _open = (r"(?:kholo|khola|khol\s+do|ughda|ughad|"
+             r"open\s+karo|open)")
     m = re.match(
         rf"^settings\s+(?:kholo|khol\s+do|open\s+karo)\s+"
         rf"(?P<p>{pages})\s+(?:wali|wala|page)$", low) or \
         re.match(
-            rf"^(?P<p>{pages})\s+settings\s+"
-            rf"(?:kholo|khol\s+do|open\s+karo|open)$", low) or \
+            rf"^(?P<p>{pages})\s+(?:chi\s+|wali\s+|wala\s+)?"
+            rf"settings\s+{_open}$", low) or \
         re.match(
-            rf"^settings\s+(?:mein|me|in)\s+(?P<p>{pages})\s+"
-            rf"(?:kholo|khol\s+do|open\s+karo)$", low) or \
+            rf"^settings\s+(?:mein|me|madhe|in)\s+"
+            rf"(?P<p>{pages})\s+{_open}$", low) or \
         re.match(
             rf"^(?:open|show)\s+(?:the\s+)?(?P<p>{pages})\s+"
-            rf"settings(?:\s+page)?$", low)
+            rf"settings(?:\s+page)?$", low) or \
+        re.match(
+            # Bare page noun: "wifi ughda" / "display kholo"
+            # is that Settings page, never a fake app named
+            # wifi/display (crazy76). Only unambiguous nouns:
+            # bare "notifications" is the Win+N panel and
+            # bare "camera" is the Camera app, so those need
+            # the word "settings" to land on a page.
+            r"^(?P<p>wifi|wi-fi|bluetooth|display|sound|"
+            r"privacy|network|installed\s+apps|lock\s+screen|"
+            r"themes|taskbar|backup|recovery|activation|"
+            rf"troubleshoot|accounts|storage|battery)\s+{_open}$",
+            low) or \
+        re.match(
+            r"^(?:open|show)\s+(?:the\s+)?"
+            r"(?P<p>wifi|wi-fi|bluetooth|display|sound|"
+            r"privacy|network|installed\s+apps|lock\s+screen|"
+            r"themes|taskbar|backup|recovery)$", low)
     if not m:
         return None
     page = m.group("p")
@@ -1336,7 +2738,7 @@ def _match_folder(raw: str, low: str,
         (k for k in KNOWN_FOLDERS if k not in ("home",)),
         key=len, reverse=True))
     m = re.match(
-        rf"^(?:file\s+manager|explorer|rustyfiles|"
+        rf"^(?P<mgr>file\s+manager|explorer|rustyfiles|"
         rf"rusty\s+files)\s+(?:mein|me|in)\s+"
         rf"(?P<f>{folders})(?:\s+folder)?\s+"
         rf"(?:kholo|khol\s+do|dikhao|open\s+karo)$", low) or \
@@ -1350,11 +2752,20 @@ def _match_folder(raw: str, low: str,
         return None
     name = m.group("f").strip()
     _pref = _preferred_file_manager(preferred_apps)
+    # An explicitly named manager is the identity (crazy109):
+    # "RustyFiles me Downloads kholo" must not open Explorer
+    # (or the profile preference) instead. The generic
+    # "file manager" keeps the preferred-manager lane.
+    _mgr = (m.groupdict().get("mgr") or "").replace(" ", "")
+    _text = (f"open-with:{_mgr}"
+             if _mgr in ("explorer", "rustyfiles") else "")
     return DesktopPlan(
         "open_folder", "files",
-        [RoutineStep("open", name, expect=display_name(name))],
+        [RoutineStep("open", name, text=_text,
+                     expect=display_name(name))],
         {"folder": name,
-         **({"file_manager": _pref} if _pref else {})})
+         **({"file_manager": _mgr} if _text else
+            {"file_manager": _pref} if _pref else {})})
 
 
 def _match_notepad_write(raw: str, low: str) -> Optional[DesktopPlan]:
@@ -1385,6 +2796,14 @@ _MULTI_OPEN_VERBS = {
     "calculate", "compute", "search", "play", "type", "write",
     "go", "visit", "open", "close", "save", "send", "read",
     "show", "find", "download", "upload", "delete", "create",
+    # Action clauses riding on an open ("open settings and
+    # turn on bluetooth", "open terminal and run ipconfig")
+    # are compound work for the planner, never app names.
+    "turn", "switch", "run", "execute", "enable", "disable",
+    "toggle", "set", "increase", "decrease", "skip", "pause",
+    "resume", "stop", "connect", "disconnect",
+    "rename", "move", "copy", "paste", "click", "press",
+    "scroll", "install", "uninstall", "update", "check",
 }
 
 
@@ -1646,16 +3065,16 @@ def _match_open(raw: str, low: str,
     _fin = re.match(
         r"^(?:open|show)\s+(?:the\s+)?(?P<f>[a-z ]+?)"
         r"(?:\s+folder)?\s+in\s+(?:file\s+)?"
-        r"(?:explorer|rustyfiles|rusty files)$", low)
+        r"(?P<mgr>explorer|rustyfiles|rusty files)$", low)
     if _fin and _fin.group("f").strip() in KNOWN_FOLDERS:
         _name = _fin.group("f").strip()
-        _pref = _preferred_file_manager(preferred_apps)
+        _mgr = _fin.group("mgr").replace(" ", "")
         return DesktopPlan(
             "open_folder", "files",
             [RoutineStep("open", _name,
+                         text=f"open-with:{_mgr}",
                          expect=display_name(_name))],
-            {"folder": _name,
-             **({"file_manager": _pref} if _pref else {})})
+            {"folder": _name, "file_manager": _mgr})
     m = re.match(
         r"^(?:open|launch|start|show)\s+(?:the\s+|my\s+)?"
         r"(?P<target>[a-z0-9][a-z0-9 .+_-]*)$", low)
@@ -1668,6 +3087,11 @@ def _match_open(raw: str, low: str,
     if not m:
         return None
     target = _clean_open_part(m.group("target").strip())
+    if "settings" in target.split():
+        # Known pages were claimed by _match_settings_page;
+        # an unknown/in-app "<x> settings" phrase is operator
+        # navigation, never an app literally named that.
+        return None
     parts = [_clean_open_part(t) for t in re.split(
         r"\s*,\s*(?:and\s+|aur\s+)?|\s+(?:and|aur)\s+", target)
         if t.strip()]
@@ -1757,24 +3181,143 @@ def _match_simple(raw: str, low: str) -> Optional[DesktopPlan]:
             "lock_screen", "system_control",
             [RoutineStep("key", "win+l")], {})
     if re.match(r"^(?:screen|pc|laptop|computer)\s+lock\s+"
-                r"(?:karo|kar\s+do)$", low) or re.match(
-            r"^lock\s+(?:karo|kar\s+do)$", low):
+                r"(?:karo|kara|kar\s+do)$", low) or re.match(
+            r"^lock\s+(?:karo|kara|kar\s+do)$", low):
         return DesktopPlan(
             "lock_screen", "system_control",
             [RoutineStep("key", "win+l")], {})
+    def _window_plan(action, keys):
+        # Every window chord carries its end-state expectation
+        # (crazy59): the executor verifies identity + geometry
+        # read-back, a bare "key sent" never claims a window
+        # moved/minimized/closed.
+        steps = [RoutineStep("key", key) for key in keys[:-1]]
+        steps.append(RoutineStep(
+            "key", keys[-1], expect=f"window:{action}"))
+        return DesktopPlan(
+            "window_control", "system_control", steps,
+            {"action": action})
+
     if re.match(r"^(?:show|go to)\s+(?:the\s+)?desktop$", low) \
             or re.match(r"^desktop\s+(?:dikhao|show\s+karo)$",
                         low):
         return DesktopPlan(
             "show_desktop", "system_control",
-            [RoutineStep("key", "win+d")], {})
+            [RoutineStep("key", "win+d",
+                         expect="window:show_desktop")],
+            {"action": "show_desktop"})
     if re.match(r"^(?:close|minimise|minimize|maximise|maximize)"
                 r"(?:\s+the)?\s+(?:window|app|application)$", low):
         action = low.split()[0]
         key = {"close": "alt+f4", "minimise": "win+down",
                "minimize": "win+down", "maximise": "win+up",
                "maximize": "win+up"}[action]
+        canon = {"minimise": "minimize",
+                 "maximise": "maximize"}.get(action, action)
+        return _window_plan(canon, [key])
+    # Window shapes EN/HI/MR (crazy43/crazy59): snap and
+    # move-to-monitor are fixed OS chords; minimize/maximize
+    # verb-final.  Restore, always-on-top, fullscreen, taskbar
+    # pinning and virtual-desktop moves stay unplanned: they
+    # depend on unobserved window state / non-native features,
+    # and a blind chord flips instead.  A named app's window
+    # ("chrome minimize karo") also stays unplanned: the chord
+    # would hit whatever is foreground, not that app.
+    _tokens = low.split()
+    _side_words = {"left": "left", "davikade": "left",
+                   "davi": "left", "davya": "left",
+                   "right": "right",
+                   "ujavikade": "right", "ujavi": "right",
+                   "ujvya": "right"}
+    _vert_words = {"top": "top", "upar": "top", "var": "top",
+                   "bottom": "bottom", "khali": "bottom",
+                   "niche": "bottom", "neeche": "bottom"}
+    _snap_allowed = (
+        {"snap", "window", "the", "this", "to", "ko", "side",
+         "karo", "kara", "kar", "do", "aadhi", "aadha",
+         "screen", "la", "bajula", "baju"}
+        | set(_side_words) | set(_vert_words))
+    if "snap" in _tokens or "aadhi" in _tokens \
+            or "aadha" in _tokens:
+        sides = {_side_words[t] for t in _tokens
+                 if t in _side_words}
+        verts = {_vert_words[t] for t in _tokens
+                 if t in _vert_words}
+        # Half-screen without a side is ambiguous; unknown
+        # tokens mean this is not a pure snap shape at all.
+        # Bare "snap left karo" names the chord by itself
+        # (crazy136); aadhi/aadha still need window/screen.
+        if len(sides) == 1 and len(verts) <= 1 \
+                and set(_tokens) <= _snap_allowed \
+                and ("window" in _tokens
+                     or "screen" in _tokens
+                     or "snap" in _tokens):
+            side = next(iter(sides))
+            if verts:
+                vert = next(iter(verts))
+                return _window_plan(
+                    f"snap_{vert}_{side}",
+                    [f"win+{side}",
+                     "win+up" if vert == "top" else "win+down"])
+            return _window_plan(f"snap_{side}", [f"win+{side}"])
+    if re.fullmatch(
+            r"(?:move\s+(?:this\s+|the\s+)?window\s+to\s+"
+            r"(?:the\s+)?(?:second|next|other)\s+"
+            r"(?:monitor|screen|display)|"
+            r"window\s+(?:ko\s+)?(?:dusri|dusrya|dusre)\s+"
+            r"(?:screen|monitor)\s+(?:pe|par|var)\s+"
+            r"(?:bhejo|pathav|bhej\s+do|pathva))", low):
+        # Win+Shift+Right cycles to the next display; with one
+        # display it no-ops and read-back verification fails
+        # honestly instead of claiming a move.
+        return _window_plan("move_monitor", ["win+shift+right"])
+    if re.fullmatch(
+            r"(?:move\s+(?:this\s+|the\s+)?window\s+to\s+"
+            r"(?:the\s+)?left\s+(?:monitor|screen|display)|"
+            r"left\s+(?:wali\s+)?(?:screen|monitor)\s+"
+            r"(?:pe|par)\s+window\s+(?:bhejo|bhej\s+do))", low):
+        return _window_plan("move_monitor_left",
+                            ["win+shift+left"])
+    if re.fullmatch(
+            r"(?:show\s+task\s+view|task\s+view\s+"
+            r"(?:kholo|dikhao|open\s+karo))", low):
+        # Task View is Win+Tab, never an app to launch.
+        return _window_plan("task_view", ["win+tab"])
+    if re.fullmatch(
+            r"(?:alt\s*tab\s+(?:karo|kar\s+do)|"
+            r"switch\s+to\s+(?:the\s+)?previous\s+window|"
+            r"dusri\s+window\s+(?:pe|par)\s+jao)", low):
+        return _window_plan("switch_previous", ["alt+tab"])
+    _win = re.fullmatch(
+        r"(?:(minimize|minimise|maximize|maximise)"
+        r"\s+(?:this\s+|the\s+)?window|"
+        r"window\s+(minimize|minimise|maximize|maximise)"
+        r"\s+(?:karo|kara|kar\s+do)|"
+        r"(minimize|minimise|maximize|maximise)"
+        r"\s+(?:karo|kara|kar\s+do))", low)
+    if _win:
+        action = next(g for g in _win.groups() if g)
+        canon = {"minimise": "minimize",
+                 "maximise": "maximize"}.get(action, action)
+        key = "win+down" if canon == "minimize" else "win+up"
+        return _window_plan(canon, [key])
+    # Clipboard history / notification panel are OS chords,
+    # not apps to launch by those names.
+    if re.fullmatch(
+            r"(?:open\s+)?clipboard(?:\s+history)?"
+            r"(?:\s+(?:kholo|khol\s+do|dikhao|dikha\s+do|"
+            r"open\s+karo|open\s+kar|ughda|ughad|show\s+karo))?",
+            low) and ("history" in low or re.search(
+                r"\b(?:kholo|dikhao|ughda|open)\b", low)):
         return DesktopPlan(
-            "window_control", "system_control",
-            [RoutineStep("key", key)], {"action": action})
+            "clipboard_history", "system_control",
+            [RoutineStep("key", "win+v")], {})
+    if re.fullmatch(
+            r"(?:open\s+)?notifications?"
+            r"(?:\s+panel)?(?:\s+(?:kholo|khol\s+do|dikhao))?",
+            low) and ("panel" in low or "kholo" in low
+                      or low.startswith("open")):
+        return DesktopPlan(
+            "notification_panel", "system_control",
+            [RoutineStep("key", "win+n")], {})
     return None

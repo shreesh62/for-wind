@@ -96,17 +96,6 @@ def _canonical_state(state) -> None:
     walk(state)
 
 
-def _safe_logical_time(value: Any, default: int = 0) -> int:
-    if isinstance(value, bool) or value is None:
-        return default
-    try:
-        num = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return default
-    import math
-    return int(num) if math.isfinite(num) else default
-
-
 class EventStore:
     """Append-only durable event log."""
 
@@ -124,12 +113,22 @@ class EventStore:
     def path(self) -> Path:
         return self._path
 
+    def _refuse_non_file(self) -> None:
+        # A directory (or fifo/device) where the log belongs
+        # is corrupt state: typed refusal, never a raw
+        # IsADirectoryError from deep in append/replay.
+        if self._path.exists() and not self._path.is_file():
+            raise ValueError(
+                "event store path is not a regular file; "
+                "refusing to use it as an event log")
+
     @property
     def append_count(self) -> int:
         with self._lock:
             return self._append_count
 
     def append(self, event: Event) -> None:
+        self._refuse_non_file()
         if not isinstance(event, Event):
             raise TypeError(
                 f"event is {type(event).__name__}, not Event")
@@ -224,6 +223,7 @@ class EventStore:
             raise ValueError(
                 "replay from_logical_time is not a valid int")
         threshold = from_logical_time
+        self._refuse_non_file()
         if self._path.is_symlink() or (
                 self._path.exists()
                 and self._path.is_file()
@@ -277,6 +277,7 @@ class EventStore:
 
     def checkpoint(self, state: Dict[str, Any], at_logical_time: int) -> str:
         """Persist a state snapshot; returns the checkpoint file path."""
+        self._refuse_non_file()
         if not isinstance(state, dict):
             raise ValueError("checkpoint state is not an object")
         # Canonical JSON only: int keys silently became

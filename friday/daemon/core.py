@@ -501,7 +501,14 @@ class JarvisDaemon:
                 self._note_error("daemon start", exc)
                 return 1
             try:
-                while not self._stop.wait(0.5):
+                # Backoff, not fixed poll: stop is event-driven
+                # (wait returns at once when set), so the only
+                # thing this interval bounds is all-loops-dead
+                # detection -- 0.5s at first, doubling to a 5s
+                # cap instead of waking twice a second forever.
+                _wait_s = 0.5
+                while not self._stop.wait(_wait_s):
+                    _wait_s = min(5.0, _wait_s * 2)
                     if self._control_requested_stop():
                         break
                     if not self.running:
@@ -532,17 +539,43 @@ class JarvisDaemon:
     def running(self) -> bool:
         try:
             return self.supervisor.running is True
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            # Unknown loop state is recorded, never silently
+            # read as a clean stopped daemon.
+            self._note_error("supervisor running", exc)
             return False
 
     # -- control (voice/chat/CLI/API converge here) -------------------------
+    def _panel_paused(self) -> Optional[bool]:
+        try:
+            return _strict_bool(self.panel.paused)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _pause_diverged(self) -> bool:
+        """Daemon and panel pause flags disagree (or either is
+        corrupt): neither lane's claim is the whole truth."""
+        daemon_paused = _strict_bool(getattr(self, "paused", None))
+        panel_paused = self._panel_paused()
+        return daemon_paused is None or panel_paused is None \
+            or daemon_paused is not panel_paused
+
     def pause(self, *, source: str = "api") -> dict:
         self.paused = True
         try:
             self.panel.paused = True
         except Exception as exc:  # noqa: BLE001
             self._note_error("panel pause flag", exc)
-        self._event("paused", source)
+        # Verify, like kill/reset: a panel flag that refused
+        # the write means foreground work is NOT paused, so
+        # the event/status must not claim a clean pause.
+        diverged = self._panel_paused() is not True
+        if diverged:
+            self._note_error(
+                "panel pause flag",
+                RuntimeError("panel pause flag did not land"))
+        self._event("pause_failed" if diverged else "paused",
+                    source)
         self._heartbeat_tick()
         return self.status()
 
@@ -569,11 +602,34 @@ class JarvisDaemon:
                 self.panel.paused = False
             except Exception as exc:  # noqa: BLE001
                 self._note_error("panel pause flag", exc)
+            diverged = self._panel_paused() is not False
+            if diverged:
+                self._note_error(
+                    "panel pause flag",
+                    RuntimeError(
+                        "panel resume flag did not land"))
             try:
                 self.supervisor.reset_tripped()
             except Exception as exc:  # noqa: BLE001
                 self._note_error("reset tripped loops", exc)
-            self._event("resumed", source)
+            if not diverged:
+                # Tasks submitted while paused queued with no
+                # executor thread left alive; flipping the
+                # flag alone wedged them queued forever.
+                # Re-drive exactly those (the panel marks
+                # them; no-surface/restart-queued tasks are
+                # not silently executed here).
+                try:
+                    hook = getattr(
+                        self.panel, "resume_paused_tasks", None)
+                    if callable(hook):
+                        hook()
+                except Exception as exc:  # noqa: BLE001
+                    self._note_error(
+                        "resume paused tasks", exc)
+            self._event(
+                "resume_failed" if diverged else "resumed",
+                source)
             self._heartbeat_tick()
             return self.status()
 
@@ -611,6 +667,30 @@ class JarvisDaemon:
                 self.panel.task_ledger.record(task.id, "killed")
             except Exception as exc:  # noqa: BLE001
                 self._note_error("kill ledger record", exc)
+            try:
+                # Panel /kill terminalised the progress card;
+                # daemon kill (conversation, /daemon/kill) left
+                # it "running" with its cancel flag clear, so
+                # the card/orb counts lied and a cooperative
+                # executor saw no stop signal.
+                progress = getattr(self.panel, "progress", None)
+                if progress is not None:
+                    progress.task_error(
+                        task.id, error="kill switch tripped",
+                        state="killed")
+            except Exception as exc:  # noqa: BLE001
+                self._note_error("kill progress state", exc)
+        try:
+            # Killed tasks must stay killed across a restart:
+            # without persisting, the inbox reload resurrects
+            # them as queued work.
+            persist = getattr(self.panel, "persist_inbox", None)
+            if callable(persist) and persist() is not True:
+                self._note_error(
+                    "kill inbox persist",
+                    RuntimeError("inbox persist refused"))
+        except Exception as exc:  # noqa: BLE001
+            self._note_error("kill inbox persist", exc)
         try:
             from friday.voice import OrbState
             self.panel.orb_state = OrbState.ERROR
@@ -857,6 +937,7 @@ class JarvisDaemon:
             # Corrupt pause/kill flags fail closed: only an
             # exact False pause and exact False kill govern-on.
             return _strict_bool(self.paused) is False and \
+                self._panel_paused() is False and \
                 _strict_bool(self.panel.kill.tripped) is False
         except Exception as exc:  # noqa: BLE001
             # Unknown kill/pause state fails closed: heavy and
@@ -1363,11 +1444,20 @@ class JarvisDaemon:
         if not incomplete:
             return {"status": "idle", "resumed": 0,
                     "truncated": incomplete_truncated}
+        # Same stranding rules as AgentRuntime.resume_incomplete:
+        # identity mismatch, corrupt/truncated state, or an
+        # execute that may have landed are notified, never run.
         resumable = [t for t in incomplete
                      if t.get("stage") in ("plan", "execute",
                                            "verify", "curate")
+                     and t.get("identity_match") is True
                      and isinstance(t.get("state"), dict)
-                     and "_corrupt_state" not in t["state"]]
+                     and "_corrupt_state" not in t["state"]
+                     and not ("_truncated_state" in t["state"]
+                              and t["state"].get(
+                                  "_truncated_state") is not False)
+                     and not ("_execute_started" in t["state"]
+                              and "result" not in t["state"])]
         resumable_ids = {id(t) for t in resumable}
         stranded = [t for t in incomplete
                     if id(t) not in resumable_ids]
@@ -1375,8 +1465,9 @@ class JarvisDaemon:
             self._notify_once(
                 "Interrupted task needs a decision",
                 f"'{str(task.get('goal', ''))[:120]}' was "
-                "interrupted before a stage checkpoint; JARVIS "
-                "will not blindly re-run it. Re-issue it if "
+                "interrupted and its checkpoint cannot be "
+                "verified for this profile; JARVIS will not "
+                "blindly re-run it. Re-issue it if "
                 "still wanted.")
         if not resumable:
             return {"status": "stranded_only",
@@ -1485,6 +1576,8 @@ class JarvisDaemon:
                 getattr(self, "_ever_started", False) is True
                 and self._stop.is_set() and not self.running):
             return "stopped"
+        if self._pause_diverged():
+            return "unknown"
         if _strict_bool(self.paused) is True:
             return "paused"
         if self.running:
@@ -1602,6 +1695,13 @@ class JarvisDaemon:
             degraded.append(
                 "daemon logging unavailable: "
                 + _safe_text(self._log_error, cap=300))
+        pause_persist_error = _safe_text(
+            getattr(panel, "_pause_persist_error", "") or "",
+            cap=300)
+        if pause_persist_error:
+            degraded.append(
+                "pause state not durable: "
+                + pause_persist_error)
         if getattr(self, "_stop_failed", False) is True \
                 and self.running:
             degraded.append("stop failed: loops still alive")
@@ -1609,15 +1709,69 @@ class JarvisDaemon:
         if killed is None:
             degraded.append("kill switch state unknown")
         paused = _strict_bool(self.paused)
-        if paused is None:
-            degraded.append("pause state unknown")
+        if paused is None or self._pause_diverged():
+            # Daemon/panel flags disagree: reporting either
+            # one as THE pause state fabricates the other
+            # lane. Unknown + degraded is the honest claim.
+            paused = None
+            degraded.append(
+                "pause state unknown: daemon/panel pause "
+                "flags disagree")
+        progress = self._progress_summary()
+        if isinstance(progress, dict) and progress.get("error"):
+            degraded.append("progress status unknown")
+        _orb_states = ("idle", "listening", "thinking",
+                       "acting", "waiting", "error", "offline",
+                       "background_busy", "paused")
         try:
             orb = _safe_text(panel.orb_state.value, cap=80)
-            if not orb:
-                raise ValueError("orb state empty")
+            if orb not in _orb_states:
+                # Corrupt raw state is unknown, never passed
+                # through verbatim as a real orb state.
+                raise ValueError("orb state corrupt")
         except Exception:  # noqa: BLE001
             orb = "unknown"
             degraded.append("orb state unknown")
+        if orb == "listening":
+            # Stale listening with voice off is not a live
+            # mic on the tray surface either.
+            voice = getattr(panel, "voice", None)
+            if voice is not None:
+                try:
+                    enabled = getattr(voice, "enabled", None)
+                except Exception:  # noqa: BLE001
+                    enabled = None
+                if enabled is False:
+                    orb = "idle"
+                elif enabled is not True:
+                    orb = "unknown"
+        progress_orb = progress.get("orb_state") \
+            if isinstance(progress, dict) else None
+        if progress_orb not in _orb_states:
+            progress_orb = "unknown"
+        # One orb truth on tray/heartbeat and panel alike:
+        # kill > waiting (progress or pending approvals) >
+        # progress acting > background > paused > raw state.
+        # Unreadable kill/pause is unknown, never idle.
+        if killed is True:
+            orb = "killed"
+        elif killed is None or paused is None:
+            orb = "unknown"
+        elif progress_orb == "waiting" or orb == "waiting" \
+                or pending_approvals:
+            orb = "waiting"
+        elif progress_orb == "acting":
+            orb = "acting"
+        elif progress_orb == "background_busy":
+            orb = "background_busy" if orb in (
+                "idle", "background_busy", "unknown") else orb
+        elif progress_orb == "paused" or paused is True:
+            orb = "paused"
+        elif progress_orb == "thinking" and orb in (
+                "idle", "unknown"):
+            orb = "thinking"
+        elif progress_orb == "unknown" and orb == "idle":
+            orb = "unknown"
         try:
             lock_held = _strict_bool(self.lock.held)
             if lock_held is None:
@@ -1632,9 +1786,6 @@ class JarvisDaemon:
         uptime = 0.0
         if started_at is not None and self._ever_started is True:
             uptime = round(max(0.0, self._now() - started_at), 1)
-        progress = self._progress_summary()
-        if isinstance(progress, dict) and progress.get("error"):
-            degraded.append("progress status unknown")
         if degraded:
             health = "degraded"
         elif state == "running":

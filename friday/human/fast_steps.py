@@ -40,9 +40,11 @@ APP_ALIASES: Dict[str, Tuple[str, str, str]] = {
     "microsoft edge": ("msedge", "Edge", "browser"),
     "firefox": ("firefox", "Firefox", "browser"),
     "whatsapp": ("whatsapp", "WhatsApp", "messaging"),
-    "settings": ("ms-settings:display", "Settings",
+    # Settings home, not the Display page (crazy76): bare
+    # ms-settings: is allowlisted by the launch layer.
+    "settings": ("ms-settings:", "Settings",
                  "system_control"),
-    "windows settings": ("ms-settings:display", "Settings",
+    "windows settings": ("ms-settings:", "Settings",
                          "system_control"),
     "task manager": ("taskmgr", "Task Manager", "system_control"),
     "terminal": ("wt", "Terminal", "coding"),
@@ -76,6 +78,50 @@ _SETTINGS_PAGES = {
     "privacy": "ms-settings:privacy",
     "update": "ms-settings:windowsupdate",
     "windows update": "ms-settings:windowsupdate",
+    "network": "ms-settings:network",
+    "notifications": "ms-settings:notifications",
+    "notification": "ms-settings:notifications",
+    "hotspot": "ms-settings:network-mobilehotspot",
+    "camera": "ms-settings:privacy-webcam",
+    "mic": "ms-settings:privacy-microphone",
+    "microphone": "ms-settings:privacy-microphone",
+    "location": "ms-settings:privacy-location",
+    "default apps": "ms-settings:defaultapps",
+    "startup": "ms-settings:startupapps",
+    "power": "ms-settings:powersleep",
+    "accessibility": "ms-settings:easeofaccess",
+    "language": "ms-settings:regionlanguage",
+    "time": "ms-settings:dateandtime",
+    "date": "ms-settings:dateandtime",
+    # Round3 pages (crazy136): bare nouns opened fake apps
+    # (themes/backup/recovery/clipboard) and taskbar
+    # near-miss-corrected to Task Manager.
+    "accounts": "ms-settings:emailandaccounts",
+    "storage": "ms-settings:storagesense",
+    "battery": "ms-settings:batterysaver",
+    "mouse": "ms-settings:mousetouchpad",
+    "keyboard": "ms-settings:typing",
+    "printer": "ms-settings:printers",
+    "printers": "ms-settings:printers",
+    "fonts": "ms-settings:fonts",
+    "region": "ms-settings:regionlanguage",
+    "personalization": "ms-settings:personalization",
+    "gaming": "ms-settings:gaming-gamebar",
+    "about": "ms-settings:about",
+    "clipboard": "ms-settings:clipboard",
+    "installed apps": "ms-settings:appsfeatures",
+    "sign-in options": "ms-settings:signinoptions",
+    "sign in options": "ms-settings:signinoptions",
+    "lock screen": "ms-settings:personalization-lock",
+    "themes": "ms-settings:themes",
+    "theme": "ms-settings:themes",
+    "taskbar": "ms-settings:taskbar",
+    "start": "ms-settings:personalization-start",
+    "search": "ms-settings:search",
+    "backup": "ms-settings:backup",
+    "recovery": "ms-settings:recovery",
+    "activation": "ms-settings:activation",
+    "troubleshoot": "ms-settings:troubleshoot",
 }
 
 
@@ -102,6 +148,18 @@ def canonical_app(name: str) -> Optional[Tuple[str, str, str]]:
         return None
     if text in APP_ALIASES:
         return APP_ALIASES[text]
+    # Exact Settings-page identity beats typo correction
+    # (crazy136): "taskbar" near-miss-corrected to Task
+    # Manager, a different surface entirely.
+    _page0 = " ".join(
+        text.replace("settings", "").replace("page", "").split())
+    if _page0 in _SETTINGS_PAGES and (
+            "settings" in text or text == _page0 and _page0
+            not in ("camera", "notifications", "notification",
+                    "search", "start", "apps", "update", "time",
+                    "date", "language", "power", "about")):
+        return (_SETTINGS_PAGES[_page0], "Settings",
+                "system_control")
     # A unique typo of a known app corrects to that app; a typo
     # of a site falls through to the site/planner lane.  The
     # misspelling itself is never a shell target.
@@ -130,7 +188,15 @@ def canonical_app(name: str) -> Optional[Tuple[str, str, str]]:
     # "settings display page" / "display settings" -> known page.
     page = text.replace("settings", "").replace("page", "")
     page = " ".join(page.split())
-    if "settings" in text and page in _SETTINGS_PAGES:
+    if page in _SETTINGS_PAGES and (
+            "settings" in text or text == page and page not in (
+                # Bare ambiguous nouns keep their app/panel
+                # identity (camera app, notifications panel,
+                # search/start verbs); the rest are Settings
+                # pages, never fake apps (crazy136).
+                "camera", "notifications", "notification",
+                "search", "start", "apps", "update", "time",
+                "date", "language", "power", "about")):
         return (_SETTINGS_PAGES[page], "Settings",
                 "system_control")
     if " " not in text and len(text) <= 64 \
@@ -248,6 +314,36 @@ def steps_for(routine: str, args: Dict[str, Any],
                 return None
             return "system_control", [RoutineStep(
                 "media", action, text=secs, expect="position")]
+        if action == "set_speed":
+            _rate = args.get("value", args.get("rate"))
+            if isinstance(_rate, bool) or not isinstance(
+                    _rate, (int, float, str)):
+                return None
+            try:
+                rate = float(str(_rate).strip().rstrip("x"))
+            except ValueError:
+                return None
+            if not 0.25 <= rate <= 4.0:
+                return None
+            text = "%g" % rate
+            return "system_control", [RoutineStep(
+                "media", action, text=text,
+                expect=f"speed {text}x")]
+        if action in ("speed_up", "speed_down", "loop_one",
+                      "loop_all", "loop_off", "shuffle_on",
+                      "shuffle_off", "download",
+                      "chapter_next", "chapter_previous"):
+            expect = {
+                "loop_one": "repeat one",
+                "loop_all": "repeat all",
+                "loop_off": "repeat off",
+                "shuffle_on": "shuffle on",
+                "shuffle_off": "shuffle off",
+                "download": "downloaded",
+            }.get(action, "speed" if "speed" in action
+                  else "chapter")
+            return "system_control", [RoutineStep(
+                "media", action, expect=expect)]
         if action not in ("play", "pause", "next", "previous"):
             return None
         expect = {"pause": "paused", "play": "playing"}.get(

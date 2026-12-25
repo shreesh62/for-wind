@@ -5,14 +5,8 @@ before it is taken.
 
 from __future__ import annotations
 
-import math
 
-def _is_finite(value) -> bool:
-    """math.isfinite without OverflowError on huge ints."""
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import is_finite as _is_finite
 
 import hashlib
 import uuid
@@ -72,23 +66,8 @@ _SECRET_KEY_PARTS = ("password", "passwd", "secret", "token", "api_key",
 
 
 def _is_secret_key(key: Any) -> bool:
-    if not isinstance(key, str):
-        return True
-    # Normalise camelCase / separators so authToken,
-    # my_password_value and clientSecretValue cannot slip a
-    # plain secret past the credential-key redaction.
-    import re as _re
-    spaced = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key.strip())
-    norm = _re.sub(r"[^a-z0-9]+", "_", spaced.lower()).strip("_")
-    compact = norm.replace("_", "")
-    strong = ("password", "passwd", "secret", "token", "apikey",
-              "privatekey", "credential", "authorization", "cookie",
-              "sessionid", "otp", "cvv", "passphrase", "bearer",
-              "signingkey", "encryptionkey", "accesskey", "sshkey")
-    if any(part in compact for part in strong):
-        return True
-    return any(part == norm or norm.endswith("_" + part)
-               or norm.startswith(part + "_") for part in _SECRET_KEY_PARTS)
+    from friday.secrets_text import secret_key_by_parts
+    return secret_key_by_parts(key, _SECRET_KEY_PARTS)
 
 
 def _clean_param(value: Any, depth: int = 0) -> Any:

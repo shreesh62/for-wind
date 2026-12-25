@@ -53,9 +53,18 @@ class AlreadyRunning(RuntimeError):
             # token: holder evidence reaches status surfaces.
             from friday.memory.interfaces import is_secret_key_name
             return is_secret_key_name(k)
+        def _clean(v):
+            if isinstance(v, str):
+                try:
+                    from friday.secrets_text import redact
+                    return redact(v)[:200]
+                except Exception:
+                    return "[withheld]"
+            return v if isinstance(v, (int, float, bool)) \
+                or v is None else "[withheld]"
         self.holder = {
-            k: v for k, v in holder.items()
-            if not _is_token_key(k)
+            k: _clean(v) for k, v in holder.items()
+            if isinstance(k, str) and not _is_token_key(k)
         } if isinstance(holder, dict) else {}
         pid = self.holder.get("pid")
         pid = pid if isinstance(pid, int) and not isinstance(

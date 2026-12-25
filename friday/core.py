@@ -77,6 +77,16 @@ def _code_present(value: Any) -> bool:
         and not isinstance(value, bool) and value != 0
 
 
+def _status_is_failure(status: str) -> bool:
+    # "failed: <reason>", "partial-success", "timed-out" and
+    # "failed_retry" are the same failure words with detail /
+    # separator spellings, for dict and object verdicts alike.
+    word = status.strip().lower().replace("-", "_")
+    head = word.split(":", 1)[0].split(" ", 1)[0]
+    return word in _FAILURE_STATUSES or head in _FAILURE_STATUSES \
+        or any(head.startswith(f + "_") for f in _FAILURE_STATUSES)
+
+
 def _explicit_failure(raw: Any) -> bool:
     """True when the action's own return verdict is failure:
     bare False, a dict/object whose verdict field (ok/success/
@@ -89,6 +99,11 @@ def _explicit_failure(raw: Any) -> bool:
         return raw.is_success is not True
     if isinstance(raw, dict):
         try:
+            # Alias spellings (OK, settleError-style camelCase)
+            # are the same verdict fields; exact-key-only
+            # reading let OK=False ride beside a clean result.
+            from friday.browser_unknown import _canonical_result
+            raw = _canonical_result(raw)
             if any(key in raw and raw[key] is not True
                    for key in _VERDICT_KEYS):
                 return True
@@ -97,12 +112,17 @@ def _explicit_failure(raw: Any) -> bool:
             if any(_code_present(raw.get(key)) for key in (
                     "exit_code", "returncode", "error_code")):
                 return True
+            for key in ("http_status", "status_code"):
+                code = raw.get(key)
+                if key in raw and not (
+                        type(code) is int and 100 <= code < 400):
+                    return True
             status = raw.get("status")
             if status is False or _code_present(status):
                 return True
-            if isinstance(status, str) and \
-                    status.strip().lower() in _FAILURE_STATUSES:
-                return True
+            if isinstance(status, str):
+                if _status_is_failure(status):
+                    return True
             return _error_present(raw.get("error")) or \
                 _error_present(raw.get("errors"))
         except Exception:  # noqa: BLE001 - corrupt verdict
@@ -117,7 +137,13 @@ def _explicit_failure(raw: Any) -> bool:
             except Exception:  # noqa: BLE001 - corrupt verdict
                 return True
             if callable(value):
-                continue
+                # A verdict method is a verdict: ok() returning
+                # False (or raising) is failure, not a field to
+                # skip on the way to success.
+                try:
+                    value = value()
+                except Exception:
+                    return True
             if value is not True:
                 return True
     try:
@@ -130,8 +156,7 @@ def _explicit_failure(raw: Any) -> bool:
         status = getattr(raw, "status", None)
         if status is False or _code_present(status):
             return True
-        if isinstance(status, str) and status.strip().lower() \
-                in _FAILURE_STATUSES:
+        if isinstance(status, str) and _status_is_failure(status):
             return True
         return _error_present(getattr(raw, "error", None)) or \
             _error_present(getattr(raw, "errors", None))

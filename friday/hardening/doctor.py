@@ -36,6 +36,24 @@ from friday.exc_note import exc_note
 
 LOOPBACK = ("127.0.0.1", "localhost", "::1", "tauri.localhost")
 
+
+def _is_loopback(host) -> bool:
+    """True for any loopback spelling: 127.0.0.0/8, ::1,
+    IPv4-mapped loopback, localhost with trailing dot."""
+    if not isinstance(host, str):
+        return False
+    text = host.strip().lower().strip("[]").rstrip(".")
+    if text in LOOPBACK:
+        return True
+    try:
+        import ipaddress
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    return addr.is_loopback or \
+        (mapped is not None and mapped.is_loopback)
+
 _LABELS = {
     "bind": "Network exposure",
     "auth": "Panel sign-in (API key)",
@@ -143,7 +161,8 @@ def _providers_check(providers: list,
                 local_unknown.append(pid)
             else:
                 local.append(pid)
-        elif state == "green" and not nonchat_evidence \
+        elif state == "green" and key.get("saved") is True \
+                and not nonchat_evidence \
                 and not (row_is_local(prov) and not chat):
             # A local "green" with no chat-model evidence
             # (legacy presence-only row) is unknown, not a
@@ -419,7 +438,13 @@ def _voice_models_check(models: list) -> dict:
     if any(isinstance(m, dict) and (
             m.get("error") or m.get("errors")
             or m.get("failed") is True
-            or m.get("checksum_failed") is True)
+            or m.get("checksum_failed") is True
+            or ("hash_verified" in m and not isinstance(
+                m.get("hash_verified"), bool))
+            or ("failed" in m and not isinstance(
+                m.get("failed"), bool))
+            or ("checksum_failed" in m and not isinstance(
+                m.get("checksum_failed"), bool)))
            for m in models):
         # Installed beside an explicit error/checksum
         # failure is not verified-ready voice.
@@ -556,9 +581,14 @@ def _downloads_check(job: dict) -> Optional[dict]:
                 "so it is not verified complete.",
                 "Tap Resume in the Voice section to finish "
                 "and verify the partial files.")
+        if job.get("checksum_verified") is True:
+            return _check("downloads", "ok",
+                          "The last model download finished and "
+                          "passed checksum verification.")
+        # Done is not verified: claim only what was reported.
         return _check("downloads", "ok",
-                      "The last model download finished and "
-                      "passed checksum verification.")
+                      "The last model download finished. "
+                      "Checksum verification was not reported.")
     if status == "idle" and job.get("resumable") is not True:
         return None        # nothing to report, not a warning
     detail = str(job.get("detail") or status)
@@ -607,7 +637,9 @@ def _install_check(install: dict) -> dict:
             "Review the notice at the top of the panel; it "
             "says what was kept, reset or lost.")
     if kind not in ("source", "installer") or (
-            "profile_writable" in install and not isinstance(
+            "profile_writable" in install
+            and install.get("profile_writable") is not None
+            and not isinstance(
                 install.get("profile_writable"), bool)):
         return _check(
             "install", "warn",
@@ -663,7 +695,7 @@ def doctor_report(*, bind_host: str = "127.0.0.1",
     telemetry_corrupt = not isinstance(telemetry_enabled, bool)
     telemetry_enabled = telemetry_enabled is True
 
-    if bind_host in LOOPBACK:
+    if _is_loopback(bind_host):
         checks.append(_check(
             "bind", "ok",
             f"Jarvis only listens on this device ({bind_host}); "
@@ -716,7 +748,7 @@ def doctor_report(*, bind_host: str = "127.0.0.1",
             "Set REMOTE_API_KEY during setup, or explicitly "
             "allow unauthenticated local-only access."))
     elif auth_mode == "unauthenticated_local" or (
-            auth_enabled is False and bind_host in LOOPBACK):
+            auth_enabled is False and _is_loopback(bind_host)):
         checks.append(_check(
             "auth", "warn",
             "No API key: anyone who can reach this device's "
@@ -1043,6 +1075,22 @@ def _profile_facts(profile_dir: Path) -> dict:
     facts: Dict[str, Any] = {}
     profile_file = profile_dir / "profile.toml"
     degraded = []
+    if not profile_dir.exists() and not profile_dir.is_symlink():
+        # Fresh install / not created yet: onboarding creates
+        # it. That is a todo, not an unwritable-profile fail,
+        # and the corrupt-DB scan has nothing to scan.
+        facts["install"] = {
+            "kind": "source",
+            "degraded_notices": [
+                f"profile folder {profile_dir} does not "
+                "exist yet; first-run onboarding creates it"],
+            "profile_writable": None}
+        return facts
+    if not profile_dir.is_dir():
+        facts["install"] = {
+            "kind": "source", "degraded_notices": degraded,
+            "profile_writable": False}
+        return facts
     if profile_file.is_file():
         try:
             import tomllib

@@ -134,7 +134,9 @@ class SettleOutcome:
                 and elapsed >= 0
         except (OverflowError, ValueError):
             elapsed_ok = False
-        corrupt = timed_out not in (True, False) \
+        corrupt = (settled is True and counts_ok
+                   and self.samples < 2) \
+            or timed_out not in (True, False) \
             or clamped not in (True, False) \
             or not counts_ok or not elapsed_ok \
             or (counts_ok and self.samples > self.attempts) \

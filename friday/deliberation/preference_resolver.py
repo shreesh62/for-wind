@@ -28,12 +28,8 @@ from __future__ import annotations
 import logging
 import math
 
-def _is_finite(value) -> bool:
-    """math.isfinite without OverflowError on huge ints."""
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+from friday.verdict import is_finite as _is_finite
+from friday.verdict import strict_number as _strict_number
 
 import hashlib
 import re
@@ -46,16 +42,6 @@ from friday.memory.interfaces import MemoryTier
 from friday.exc_note import exc_note
 
 logger = logging.getLogger(__name__)
-
-
-def _strict_number(value: Any) -> Optional[float]:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        number = float(value)
-    except OverflowError:  # huge int is corrupt, not a crash
-        return None
-    return number if _is_finite(number) else None
 
 
 def _clamp01(value: Any, fallback: float) -> float:
@@ -210,23 +196,9 @@ _SECRET_KEY_PARTS = ("password", "passwd", "secret", "token", "api_key",
 
 
 def _is_secret_key(key: Any) -> bool:
-    if not isinstance(key, str):
-        return False
-    # Normalise camelCase / separators so authToken,
-    # my_password_value and clientSecretValue cannot slip a
-    # plain secret past the credential-key redaction.
-    import re as _re
-    spaced = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key.strip())
-    norm = _re.sub(r"[^a-z0-9]+", "_", spaced.lower()).strip("_")
-    compact = norm.replace("_", "")
-    strong = ("password", "passwd", "secret", "token", "apikey",
-              "privatekey", "credential", "authorization", "cookie",
-              "sessionid", "otp", "cvv", "passphrase", "bearer",
-              "signingkey", "encryptionkey", "accesskey", "sshkey")
-    if any(part in compact for part in strong):
-        return True
-    return any(part == norm or norm.endswith("_" + part)
-               or norm.startswith(part + "_") for part in _SECRET_KEY_PARTS)
+    from friday.secrets_text import secret_key_by_parts
+    return secret_key_by_parts(key, _SECRET_KEY_PARTS,
+                               non_str=False)
 
 
 def _bounded_json_value(value: Any, depth: int = 0) -> bool:
@@ -253,10 +225,6 @@ def _bounded_json_value(value: Any, depth: int = 0) -> bool:
         return len(value) <= 32 and all(
             _bounded_json_value(v, depth + 1) for v in value)
     return False
-
-
-# Keep backward compat alias used internally
-_is_secret_material = contains_secret_material
 
 
 # ---------------------------------------------------------------------------
@@ -412,6 +380,15 @@ class PreferenceResolver:
 
         # 2. Query: retrieve candidate preferences from memory via router.
         candidates = self._query_preferences(dp)
+        # Candidates carried on the decision point are
+        # retrieved preferences too: ignoring them asked the
+        # user even when memory had already answered.
+        supplied = getattr(dp, "candidates", ())
+        if isinstance(supplied, (list, tuple)):
+            from types import SimpleNamespace as _NS
+            candidates = list(candidates) + [
+                _NS(metadata=dict(c)) for c in supplied[:100]
+                if isinstance(c, dict)]
 
         # 3. Evaluate: score candidates by context similarity + confidence + freshness.
         best_candidate, best_confidence = self._evaluate_candidates(dp, candidates)

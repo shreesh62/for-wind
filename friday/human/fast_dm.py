@@ -190,6 +190,54 @@ class DmPlan:
                 f"{self.message!r}? (yes/no)")
 
 
+# Unquoted instruction tails that are NOT message content:
+# negation ("don't send", "bhejo mat"), deferral ("later",
+# "at 9pm"), draft-only and a second send instruction.  The
+# fast lane used to swallow these into the message text and
+# would have sent them; refusing sends the shape to the
+# general lane, which honours the constraint.  Quoted message
+# content is literal and exempt.
+_TAIL_REFUSAL = re.compile(
+    r"(?:^|[,;]\s*|\s+but\s+|\s+par\s+|\s+pan\s+|\s+and\s+also\s+)"
+    r"(?:don'?t|do\s+not|never|mat|nahi|nahin|nako)\b"
+    r"[^.!?]*\b(?:send|bhej\w*|pathav\w*|press|enter)\b"
+    r"|\b(?:bhejo|bhej\w*|send|pathav\w*)\s+"
+    r"(?:mat|nako|nahi|nahin)\b"
+    r"|\b(?:abhi\s+)?mat\s+(?:bhejo|bhej\w*|pathav\w*)\b"
+    r"|(?:^|[,;]\s*|\s+but\s+)(?:wait|ruko|thamba|hold\s+on)\b"
+    r"|\b(?:draft\s+only|just\s+draft|only\s+draft|"
+    r"draft\s+rakho|draft\s+kar\s*(?:do|karo)?\s*$|"
+    r"likh\s*(?:ke|kar)?\s+rakho)\b"
+    r"|\band\s+also\s+(?:message|dm|text|send|email)\b"
+    r"|(?:^|[,;.]\s*|\s+but\s+)(?:cancel\s+that|"
+    r"cancel\s+kar\s+do|cancel\s+karo|never\s+mind|"
+    r"actually\s+don'?t|forget\s+it|rehne\s+do)\s*\.?$"
+    r"|\b(?:ask\s+me\s+first|show\s+me\s+first|"
+    r"preview\s+dikhao)\b"
+    r"|\b(?:unless|when)\s+(?:he|she|they|it)\b",
+    re.IGNORECASE)
+# Deferral/scheduling words trailing an unquoted message or
+# sitting in the recipient slot ("Aarav later", "hi tomorrow"):
+# a scheduled send is not an immediate send.
+_DEFER_TAIL = re.compile(
+    r"\b(?:later|tomorrow|tonight|kal|udya|parso|"
+    r"kal\s+(?:subah|shaam|raat)|"
+    r"in\s+\d+\s+(?:minutes?|hours?|mins?)|"
+    r"after\s+(?:lunch|dinner|class|meeting|breakfast)|"
+    r"at\s+\d{1,2}(?::\d{2}\s*(?:am|pm|baje)?|"
+    r"\s*(?:am|pm|baje))|"
+    r"\d{1,2}\s*(?:am|pm|baje))\s*$", re.IGNORECASE)
+_BROADCAST = frozenset({
+    "everyone", "everybody", "all", "all contacts",
+    "all chats", "sabko", "sab", "saglyanna", "broadcast"})
+# Attachment nouns are file identity, not message text.
+_ATTACHMENT_MSG = re.compile(
+    r"^(?:the|a|an|ye|yeh|woh|wo)?\s*"
+    r"(?:photo|picture|image|file|document|doc|pdf|video|"
+    r"audio|voice\s+note|attachment|screenshot)\b"
+    r"|\.\w{2,5}\s*$", re.IGNORECASE)
+
+
 def parse_dm_command(text: str) -> Optional[DmPlan]:
     """Exact-shape parse only. Anything fuzzier returns None and
     the general planner handles it -- the fast path never guesses."""
@@ -203,15 +251,44 @@ def parse_dm_command(text: str) -> Optional[DmPlan]:
         if not m:
             continue
         app = m.group("app").lower()
-        who = " ".join(m.group("who").split()).strip(" @'\"")
+        raw_who = " ".join(m.group("who").split())
+        # @handle is exact identity only on instagram; on
+        # whatsapp/gmail stripping it invents a display name.
+        if raw_who.startswith("@") and app != "instagram":
+            return None
+        who = raw_who.strip(" @'\"")
         msg = m.group("msg").strip()
         # Strip one matching quote pair only, never characters
         # that are part of the message itself.
-        if len(msg) >= 2 and msg[0] == msg[-1] and msg[0] in "'\"":
+        quoted = "q" in m.groupdict() and bool(m.group("q"))
+        if len(msg) >= 2 and msg[0] == msg[-1] \
+                and msg[0] in "'\"":
+            quoted = True
             msg = msg[1:-1]
         if not who or not msg or len(who) > 60 or len(msg) > 4000 \
                 or "@" in who or "/" in who or "\\" in who \
                 or any(ord(c) < 32 or ord(c) == 127 for c in who):
+            return None
+        # Ambiguous identity: broadcast, a list of people, or a
+        # deferral swallowed into the recipient slot.  A group
+        # name is one exact thread; "X and Y" is two people.
+        if who.lower() in _BROADCAST or "," in who \
+                or re.search(r"\s+(?:and|aur|ani)\s+", who,
+                             re.IGNORECASE) \
+                or _DEFER_TAIL.search(who):
+            return None
+        if not quoted and (_TAIL_REFUSAL.search(msg)
+                           or _DEFER_TAIL.search(msg)
+                           or _ATTACHMENT_MSG.search(msg)):
+            return None
+        # Secret-shaped content never enters a speculative
+        # draft or a confirm prompt in this lane (the send
+        # lane refuses it too); fail closed if unsure.
+        try:
+            from friday.secrets_text import contains_secret
+            if contains_secret(msg):
+                return None
+        except Exception:  # noqa: BLE001
             return None
         return build_dm_plan(app, who, msg)
     return None

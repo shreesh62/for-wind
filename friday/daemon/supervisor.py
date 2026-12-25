@@ -1,20 +1,16 @@
-"""Crash-restart supervisor for daemon loops and child processes.
+"""Crash-restart supervisor for daemon loops.
 
 A loop that throws is restarted with exponential backoff; a
 crash loop trips a circuit breaker instead of spinning the CPU
-or filling logs. A child process that exits unexpectedly is
-restarted the same way. Clean stops never restart. All timing
-is injectable so tests prove behaviour in milliseconds.
+or filling logs. Clean stops never restart. All timing is
+injectable so tests prove behaviour in milliseconds. The
+bounded output tail below is a standalone sink for callers that
+drain a stream; this module does not spawn or supervise
+external programs, and no status here claims otherwise.
 
-Honesty rules (superv24 audit): unknown child state fails
-closed (never spawn a duplicate over a child whose exit could
-not be proven), a tripped loop only revives on an explicit
-start/reset, diagnostics are redacted and bounded, child
-output is drained into a bounded tail instead of flooding the
-parent's terminal/log or deadlocking on a full pipe, and stop
-kills the child's whole process tree/group where the platform
-allows it -- reporting False when it cannot prove the child
-is gone.
+Honesty rules: a tripped loop only revives on an explicit
+start/reset, diagnostics are redacted and bounded, and a hung
+or failed loop is reported in its real state, never as healthy.
 """
 from __future__ import annotations
 
@@ -348,8 +344,15 @@ class LoopSupervisor:
                    for t in list(self._threads.values()))
 
     def _emit(self, loop: SupervisedLoop, event: str) -> None:
+        # Loop names are caller text, possibly secret-shaped:
+        # events/logs carry the redacted name like status().
         try:
-            self.on_event({"loop": loop.name, "event": event,
+            from friday.daemon.logs import redact as _redact_name
+            _safe_name = _redact_name(str(loop.name)[:10000])[:200]
+        except Exception:  # noqa: BLE001
+            _safe_name = "[redacted]"
+        try:
+            self.on_event({"loop": _safe_name, "event": event,
                            "state": loop.state,
                            "restarts": loop.restarts,
                            "error": loop.last_error,
@@ -358,7 +361,7 @@ class LoopSupervisor:
             # Event sink failure is recorded, never silent:
             # loop state still stands, but nobody may claim
             # the event was delivered.
-            self.last_emit_error = f"{event} for {loop.name}: {_note(exc)}"
+            self.last_emit_error = f"{event} for {_safe_name}: {_note(exc)}"
             logger.warning("supervisor emit failed: %s",
                            self.last_emit_error)
 
@@ -418,8 +421,7 @@ class LoopSupervisor:
                     if now - started >= policy.stable_after_s:
                         # Ran healthy for a long stretch before
                         # failing: old failures and the grown
-                        # backoff no longer describe this loop
-                        # (mirrors ProcessSupervisor).
+                        # backoff no longer describe this loop.
                         self._failure_times[loop.name] = []
                         backoff = policy.initial_backoff_s
                     times = [t for t in self._failure_times[loop.name]
@@ -476,7 +478,12 @@ class LoopSupervisor:
             entry = loop.to_dict()
             key = _redact(str(name)[:10000])[:200] or "loop"
             if key in out:
-                key = f"{key}#{len(out)}"
+                # Suffix must itself be unused: "x", "x#2",
+                # then a second "x" used to overwrite "x#2".
+                suffix = len(out)
+                while f"{key}#{suffix}" in out:
+                    suffix += 1
+                key = f"{key}#{suffix}"
             out[key] = entry
         return out
 
@@ -559,6 +566,13 @@ class _OutputTail:
         limit = min(limit, _OUTPUT_TAIL_BYTES)
         with self._lock:
             data = b"".join(self._chunks)
-        return data[-limit:].decode("utf-8", "replace")
+        text = data[-limit:].decode("utf-8", "replace")
+        # Child output is untrusted diagnostic text: a
+        # secret it printed must not ride out in status.
+        try:
+            from friday.daemon.logs import redact as _redact_tail
+            return _redact_tail(text)[:limit]
+        except Exception:  # noqa: BLE001
+            return "[withheld]"
 
 
