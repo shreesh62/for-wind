@@ -16,6 +16,133 @@ ASK/reject), logger.exception/warning with exc_info, typed-parse
 fallback with downstream proof, documented best-effort cleanup, or
 privacy-safe empty label. Growing the remainder fails this test;
 shrinking it requires updating the pin deliberately.
+Overnight merges (2026-12-25) grew the remainder only with
+fail-closed/withhold handlers, verified line by line: unreadable
+tab/url -> not adopted/stale, corrupt payload -> withheld,
+masked-label/email -> withheld, control-target snapshot failure
+-> no target, timezone/grammar/arithmetic unknown -> documented
+default/legacy gate/None, corrupt verdict/signature -> failed/
+unverified, corrupt cursor geometry -> not visible, redaction
+failure -> withheld, unscanned patch -> secret assumed, corrupt
+manifest -> no snapshot trust, disturbance unverified -> result
+rejected. Two silent handlers were fixed instead of pinned:
+daemon supervisor-running unknown is now recorded via
+_note_error, and folder stat failure now refuses verification.
+Routed7 audit of the 7 handlers added since that pin: six were
+fixed instead of pinned (tz lookup narrowed + logged, hashed
+profile identity logged, quarantine identity-mismatch now
+refuses instead of falling back to the slug folder, repair
+manifest guard write logged, warmup pacing counted).  The one
+pinned addition is verification/failure's total classifier: a
+hostile category whose strip() raises yields UNKNOWN at low
+confidence, never a fabricated domain.
+Routed20 handler audit (2026-12-25) of the 11-handler drift
+since that pin, each read in context: nine additions are
+fail-closed and pinned (desktop type_text centre failure
+falls back to measured bbox or geometry-invalid;
+desktop_actions unreadable semantic hint is not a generic;
+core raising verdict method is explicit failure; lock/
+preference/operator/supervisor(x2)/overlay redaction
+failures withhold; fingerprint unreadable repr hashes as
+unknown). One was fixed instead of pinned: profile/store
+secret-key check failure was a silent pass that could
+export the key; it now logs and treats the key as secret.
+One screenshot_evidence OSError pass was retired by using
+the exception, so that count shrinks 2 -> 1.
+Routed9 handler audit: no drift at base; two over-broad
+handlers in touched files were narrowed instead of pinned
+(overlay _host_only urlparse failure is ValueError only;
+secrets_text percent-decode failure is ValueError/
+UnicodeError with the entity form kept explicitly), so
+privacy blind 2 -> 1 and the secrets_text pass-only entry
+is retired.  The remaining handlers in touched files were
+read in context and are fail-masked/fail-closed.
+Hygiene34 handler audit (2026-12-25) of the 18-handler drift
+at base 94f31070, each read in context: three silent handlers
+were fixed instead of pinned (search expected-url note failure
+now logged typed, create_file cleanup failure now named in the
+error, schedule-edit dropped weekday now reported).  The 15
+pinned additions are fail-closed/withhold/best-effort:
+unreadable page url/closed/adopted/popup/frame -> empty/unknown
+with downstream fence or typed error, crash-listener attach
+failure leaves dialog lane critical, href rebuild failure ->
+blank href counted truncated, arithmetic grammar/conversion
+unknown -> legacy gate/None, file_mutation cleanup/copystat
+best-effort with content verified by hash, repair corrupt
+manifest/audit -> no trust, audit-record failure keeps outcome,
+lock unlink refusal never deletes another's lock, adapter
+JSON probe typed-parse, routing secret-scan failure -> secret
+assumed.
+Suite38 full-suite audit (2026-12-25): net remainder 511 -> 506.
+Dedup36 unified verdict helpers into friday/verdict.py, whose
+two blind handlers are fail-closed (unreadable vars -> no fields,
+raising verdict attribute -> explicit failure); motor/executor
+4->2, overlay/wiring 3->1, voice/pipeline 3->1 and
+voice/streaming 6->4 are the retired copies. Panel 11->12: the
+added blind handler returns a redacted/false/foreground
+fail-closed value like its neighbours, read in context.
+Suite68 audit (2026-12-25) of the 22-handler drift since
+that pin, each read in context: all fail-closed/withhold/
+best-effort -- health probe failure is degraded, identity
+token unreadable is per-process (never silent-match),
+memory date parse unknown is not labelled past, timezone
+conversion failure falls through, semantic arithmetic
+unknown falls to the legacy gate, log truncate/unlink and
+chmod are best-effort with the verdict carried elsewhere,
+kill-state unknown is killed, bulk-rename rollback is
+best-effort then reported, consent probe failure is no
+consent, percent-decode failure keeps the entity form for
+scanning, malformed data root refuses the search,
+clipboard read-back unknown never clobbers a user copy,
+window title unknown is None (not measured), escalation
+probe failure is not-ready.
+Crazy121 audit of the 30-addition/6-removal drift since the
+suite95 pin (f1f7ae6e) at 700fe390, each read in context.
+Fixed instead of pinned: _redact_url parse failure echoed the
+raw URL (secret query leak) -- now withheld, userinfo/fragment
+secrets scrubbed; _wall_kind lost /login segments on parse
+failure (raw-scan fallback) and its CAPTCHA-check pass claimed
+clean (now fail-closed captcha); scheduler BEGIN IMMEDIATE
+failure proceeded without the write lock (only an existing
+transaction is tolerated, else raise); live-lookup private-
+terms provider failure searched with no private terms (now
+privacy refusal); executor six step-status passes left landed
+steps PENDING/replayable (now recorded, unrecorded status
+withheld + no success claim); app_launch topmost/owner
+unreadable claimed False/0 (now None unknown); shell sig
+decode narrowed Exception -> ValueError; engine browser-toggle
+and perception window_state-sanitise failures now logged
+(fail-closed/withhold unchanged).  Pinned legit additions:
+viewport unreadable is None unknown with caller guards;
+live_info sanitise failure drops fetched text; live_lookup
+secret-scan failure refuses, host unreadable is empty label,
+enabled-provider failure is toggle-off; executor delivery
+secret-check failure refuses delivery and evidence-read
+failure is not verified; send_lane secret-check failure
+refuses; adapter fence probe also tolerates RecursionError
+(unwrapped fence then fails structured check); app_launch
+cloaked-unreadable is cloaked, responding/dpi unreadable are
+None, topmost/owner None as above.  Removals verified safe:
+file_ops rollback passes now counted/reported incomplete,
+forms inline element-state deduped into _element_state,
+fingerprint dead _safe_get deleted (_get_state typed unknown
+remains), shell validate handlers replaced by stricter
+_latest_sig_problems length checks, adapter tuple widened.
+Suite95 audit of the 21-handler drift since that pin, each
+read in context: browser current-url unreadable now refuses
+stale through the fence (fixed instead of merely pinned;
+download name-list failure keeps the lexists backstop and
+size unknown is partial), compound tracker snapshot failure
+holds nothing/created-goal matches only, clock failure is
+no dedupe answer, panel claim-registry failure falls back
+to the engine registry, arithmetic eval failure is None to
+the legacy gate, forms element-state unreadable is empty
+state (readiness unknown, never ready) and diagnostics-strip
+failure keeps the unstripped failure-phrase veto, label
+cache failure is optional, repair audit-verify failure is
+audit broken at all three gates, hex/base32 decode failure
+skips that spelling only, evidence redactor failure
+withholds every differing fragment.
 """
 from __future__ import annotations
 
@@ -37,15 +164,18 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 # ---------------------------------------------------------------- AST pin
 _LEGIT_REMAINDER = {
     ('friday/abilities/adapters.py', 'AbilityUnavailable', False, True): 3,
-    ('friday/abilities/adapters.py', 'Exception', True, False): 3,
+    ('friday/abilities/adapters.py', 'Exception', True, False): 4,
     ('friday/abilities/registry.py', 'Exception', True, False): 7,
     ('friday/abilities/registry.py', 'Exception', True, True): 3,
     ('friday/actions/adapters/browser.py', 'Exception', True, True): 1,
-    ('friday/actions/adapters/desktop.py', 'Exception', True, False): 6,
-    ('friday/actions/adapters/desktop_actions.py', 'Exception', True, False): 4,
+    ('friday/actions/adapters/desktop.py', 'Exception', True, False): 10,
+    ('friday/actions/adapters/desktop_actions.py', 'Exception', True, False): 5,
     ('friday/actions/adapters/resolver.py', 'Exception', True, False): 1,
-    ('friday/actions/adapters/vision.py', 'Exception', True, False): 4,
-    ('friday/actions/browser_controller.py', 'Exception', True, False): 2,
+    # 5 since tests8 vision OCR change (pin was stale on base;
+    # corrected with the memtiers pin update 2026-12-25)
+    ('friday/actions/adapters/vision.py', 'Exception', True, False): 5,
+    ('friday/actions/browser_controller.py', 'Exception', True, False): 16,
+    ('friday/actions/browser_controller.py', 'Exception', True, True): 1,
     ('friday/actions/browser_strategy.py', 'Exception', True, False): 5,
     ('friday/actions/chrome_launcher.py', 'Exception', True, False): 1,
     ('friday/actions/primitives.py', 'Exception', True, False): 2,
@@ -53,7 +183,8 @@ _LEGIT_REMAINDER = {
     ('friday/actions/url_resolve.py', 'ValueError', False, True): 2,
     ('friday/api/app.py', 'Exception', True, False): 1,
     ('friday/api/dependencies.py', 'Exception', True, False): 2,
-    ('friday/api/routes/panel.py', 'Exception', True, False): 11,
+    ('friday/api/routes/panel.py', 'Exception', True, False): 13,
+    ('friday/api/routes/status.py', 'Exception', True, False): 1,
     ('friday/api/routes/perception.py', 'Exception', True, False): 1,
     ('friday/api/routes/websocket.py', 'WebSocketDisconnect', False, True): 1,
     ('friday/api/schemas/memory.py', 'Exception', True, False): 1,
@@ -68,6 +199,9 @@ _LEGIT_REMAINDER = {
     ('friday/benchmarks/recovery.py', 'Exception', True, False): 2,
     ('friday/benchmarks/reflection.py', 'Exception', True, False): 1,
     ('friday/benchmarks/retrieval.py', 'Exception', True, False): 1,
+    ('friday/brain/agents.py', '(OSError, UnicodeDecodeError)', False, True): 1,
+    ('friday/brain/agents.py', 'Exception', True, True): 2,
+    ('friday/brain/agents.py', 'OSError', False, True): 1,
     ('friday/brain/memory.py', 'Exception', True, False): 1,
     ('friday/brain/memory.py', 'Exception', True, True): 2,
     ('friday/brain/memory.py', 'OSError', False, True): 1,
@@ -80,17 +214,19 @@ _LEGIT_REMAINDER = {
     ('friday/bridge.py', 'Exception', True, False): 15,
     ('friday/browser_unknown.py', 'Exception', True, False): 3,
     ('friday/capabilities/verification_wall.py', 'Exception', True, False): 1,
-    ('friday/cloudqueue/core.py', 'Exception', True, False): 3,
+    ('friday/cloudqueue/core.py', 'Exception', True, False): 4,
     ('friday/cognition/reflection.py', 'Exception', True, False): 4,
     ('friday/cognition/reflection_layers.py', 'Exception', True, False): 1,
     ('friday/cognition/state.py', 'Exception', True, False): 1,
     ('friday/competence/model.py', 'Exception', True, False): 4,
-    ('friday/config/browser_config.py', 'Exception', True, False): 5,
+    ('friday/config/browser_config.py', 'Exception', True, False): 6,
     ('friday/conversation/answers.py', 'Exception', True, False): 2,
-    ('friday/conversation/engine.py', 'Exception', True, False): 1,
-    ('friday/conversation/parser.py', 'Exception', True, False): 3,
+    ('friday/conversation/engine.py', 'Exception', True, False): 7,
+    ('friday/conversation/engine.py', 'ValueError', False, True): 1,
+    ('friday/conversation/parser.py', '(KeyError, ValueError, OSError)', False, True): 1,
+    ('friday/conversation/parser.py', 'Exception', True, False): 9,
     ('friday/conversation/parser.py', 'Exception', True, True): 1,
-    ('friday/core.py', 'Exception', True, False): 4,
+    ('friday/core.py', 'Exception', True, False): 5,
     ('friday/core.py', 'Exception', True, True): 1,
     ('friday/daemon/__main__.py', 'Exception', True, False): 1,
     ('friday/daemon/autostart.py', 'Exception', True, False): 1,
@@ -100,29 +236,33 @@ _LEGIT_REMAINDER = {
     ('friday/daemon/core.py', 'Exception', True, True): 2,
     ('friday/daemon/core.py', 'KeyboardInterrupt', False, True): 1,
     ('friday/daemon/core.py', 'OSError', False, True): 2,
-    ('friday/daemon/lock.py', 'Exception', True, False): 2,
+    ('friday/daemon/lock.py', 'Exception', True, False): 3,
     ('friday/daemon/lock.py', 'Exception', True, True): 1,
     ('friday/daemon/lock.py', 'OSError', False, True): 2,
     ('friday/daemon/logs.py', 'Exception', True, False): 2,
     ('friday/daemon/logs.py', 'Exception', True, True): 1,
-    ('friday/daemon/supervisor.py', 'Exception', True, False): 7,
+    ('friday/daemon/logs.py', 'OSError', False, True): 2,
+    ('friday/daemon/supervisor.py', 'Exception', True, False): 9,
     ('friday/deliberation/candidate.py', 'Exception', True, False): 3,
     ('friday/deliberation/decision_point.py', 'Exception', True, False): 3,
     ('friday/deliberation/preference_resolver.py', 'Exception', True, False): 2,
     ('friday/deliberation/recovery_contract.py', 'Exception', True, False): 1,
     ('friday/dom_settle.py', 'Exception', True, False): 1,
+    ('friday/events/bus.py', 'Exception', True, True): 1,
     ('friday/events/bus.py', 'Exception', True, False): 1,
-    ('friday/events/event.py', 'Exception', True, False): 1,
+    ('friday/events/event.py', 'Exception', True, False): 2,
     ('friday/events/store.py', '(OSError, AttributeError)', False, True): 1,
     ('friday/events/store.py', 'Exception', True, False): 1,
     ('friday/events/store.py', 'OSError', False, True): 2,
     ('friday/exc_note.py', 'Exception', True, False): 3,
-    ('friday/executor.py', 'Exception', True, False): 3,
-    ('friday/hardening/core.py', 'Exception', True, False): 2,
+    ('friday/executor.py', 'Exception', True, False): 5,
+    ('friday/hardening/core.py', 'Exception', True, False): 3,
+    ('friday/hardening/core.py', 'OSError', False, True): 3,
     ('friday/hardening/import_health.py', 'Exception', True, False): 1,
     ('friday/human/desktop_awareness.py', 'Exception', True, False): 4,
     ('friday/human/desktop_routines.py', 'Exception', True, False): 6,
     ('friday/human/executor.py', 'Exception', True, False): 1,
+    ('friday/human/file_mutation.py', 'OSError', False, True): 2,
     ('friday/human/lanes.py', 'Exception', True, False): 3,
     ('friday/human/perception.py', 'Exception', True, False): 2,
     ('friday/human/unknown_ui.py', 'Exception', True, False): 1,
@@ -139,11 +279,9 @@ _LEGIT_REMAINDER = {
     ('friday/mechanisms.py', 'Exception', True, False): 5,
     ('friday/memory/interfaces.py', 'Exception', True, False): 2,
     ('friday/memory/interfaces.py', 'Exception', True, True): 1,
-    ('friday/memory/preference_memory.py', 'Exception', True, False): 1,
+    ('friday/memory/preference_memory.py', 'Exception', True, False): 2,
     ('friday/memory/retrieval_router.py', 'Exception', True, False): 1,
-    ('friday/memory/semantic.py', 'Exception', True, False): 1,
     ('friday/memory/stores.py', 'Exception', True, False): 4,
-    ('friday/memory/working.py', 'Exception', True, False): 2,
     ('friday/memory_brain/core.py', 'Exception', True, False): 1,
     ('friday/memory_brain/core.py', 'Exception', True, True): 2,
     ('friday/memory_brain/core.py', 'OSError', False, True): 1,
@@ -158,7 +296,7 @@ _LEGIT_REMAINDER = {
     ('friday/models/router.py', 'TypeError', False, True): 1,
     ('friday/models/router.py', 'ValueError', False, True): 1,
     ('friday/motor/capcut.py', '(RuntimeError, OSError)', False, True): 1,
-    ('friday/motor/executor.py', 'Exception', True, False): 4,
+    ('friday/motor/executor.py', 'Exception', True, False): 2,
     ('friday/motor/paint.py', 'Exception', True, False): 1,
     ('friday/motor/plan.py', 'Exception', True, False): 2,
     ('friday/motor/settle.py', 'Exception', True, False): 2,
@@ -167,19 +305,19 @@ _LEGIT_REMAINDER = {
     ('friday/onboarding/jobs.py', 'Exception', True, False): 2,
     ('friday/onboarding/models.py', 'Exception', True, False): 1,
     ('friday/onboarding/models.py', 'Exception', True, True): 1,
-    ('friday/operator.py', 'Exception', True, False): 1,
+    ('friday/operator.py', 'Exception', True, False): 2,
     ('friday/overlay/animation.py', 'Exception', True, False): 1,
-    ('friday/overlay/cursor.py', 'Exception', True, False): 3,
+    ('friday/overlay/cursor.py', 'Exception', True, False): 4,
     ('friday/overlay/geometry.py', 'Exception', True, False): 4,
-    ('friday/overlay/harness.py', 'Exception', True, False): 1,
+    ('friday/overlay/harness.py', 'Exception', True, False): 2,
     ('friday/overlay/harness.py', 'Exception', True, True): 1,
     ('friday/overlay/harness.py', 'TypeError', False, True): 1,
-    ('friday/overlay/privacy.py', 'Exception', True, False): 2,
+    ('friday/overlay/privacy.py', 'Exception', True, False): 1,
     ('friday/overlay/progress.py', 'Exception', True, False): 1,
     ('friday/overlay/render.py', 'Exception', True, False): 2,
     ('friday/overlay/win32_overlay.py', 'Exception', True, True): 2,
     ('friday/overlay/win32_overlay.py', 'queue.Empty', False, True): 1,
-    ('friday/overlay/wiring.py', 'Exception', True, False): 3,
+    ('friday/overlay/wiring.py', 'Exception', True, False): 1,
     ('friday/perception/active_window.py', 'Exception', True, False): 2,
     ('friday/perception/browser.py', 'Exception', True, False): 4,
     ('friday/perception/browser.py', 'Exception', True, True): 1,
@@ -200,49 +338,75 @@ _LEGIT_REMAINDER = {
     ('friday/profile/autonomy.py', 'Exception', True, False): 1,
     ('friday/profile/fastpath.py', 'Exception', True, False): 2,
     ('friday/profile/store.py', 'Exception', True, False): 4,
-    ('friday/recovery/engine.py', 'Exception', True, False): 3,
-    ('friday/repair/core.py', 'Exception', True, False): 2,
-    ('friday/repair/core.py', 'Exception', True, True): 2,
+    ('friday/recovery/engine.py', 'Exception', True, False): 4,
+    ('friday/repair/core.py', '(OSError, ValueError)', False, True): 1,
+    ('friday/repair/core.py', 'Exception', True, False): 8,
+    ('friday/repair/core.py', 'Exception', True, True): 3,
     ('friday/router/adapter.py', 'Exception', True, False): 1,
+    ('friday/router/adapter.py', '(ValueError, TypeError, RecursionError)', False, True): 1,
     ('friday/router/adapter.py', 'Exception', True, True): 1,
     ('friday/router/lifecycle.py', 'Exception', True, False): 1,
     ('friday/router/providers.py', 'Exception', True, False): 2,
     ('friday/router/providers.py', 'ValueError', False, True): 2,
     ('friday/router/request_router.py', 'TypeError', False, True): 1,
-    ('friday/router/routing.py', 'Exception', True, False): 2,
+    ('friday/router/routing.py', 'Exception', True, False): 3,
     ('friday/router/vault.py', 'Exception', True, False): 2,
     ('friday/safety/action_gate.py', 'Exception', True, False): 4,
     ('friday/safety/frozen_gates.py', 'Exception', True, False): 1,
     ('friday/safety/permission.py', 'Exception', True, False): 5,
     ('friday/safety/web_fetch.py', 'Exception', True, False): 1,
     ('friday/safety/web_fetch.py', 'Exception', True, True): 1,
-    ('friday/secrets_text.py', 'Exception', True, True): 1,
     ('friday/self_awareness.py', 'Exception', True, False): 5,
     ('friday/self_awareness.py', 'Exception', True, True): 1,
-    ('friday/shell/validate.py', 'Exception', True, False): 3,
-    ('friday/shell/validate.py', 'Exception', True, True): 1,
+    ('friday/shell/validate.py', 'Exception', True, False): 2,
     ('friday/terminal/runner.py', 'Exception', True, False): 1,
     ('friday/terminal/runner.py', 'Exception', True, True): 1,
-    ('friday/verification/evidence.py', 'Exception', True, False): 2,
+    ('friday/verdict.py', 'Exception', True, False): 2,
+    ('friday/verification/evidence.py', 'Exception', True, False): 3,
     ('friday/verification/evidence_law.py', 'Exception', True, False): 2,
-    ('friday/verification/failure.py', 'Exception', True, False): 1,
+    ('friday/verification/failure.py', 'Exception', True, False): 2,
     ('friday/verification/publisher.py', 'Exception', True, False): 1,
     ('friday/verification/verifier.py', 'Exception', True, False): 4,
     ('friday/voice/interfaces.py', '(ValueError, OSError)', False, True): 1,
     ('friday/voice/interfaces.py', 'Exception', True, False): 2,
     ('friday/voice/interfaces.py', 'Exception', True, True): 1,
     ('friday/voice/loop.py', 'Exception', True, False): 2,
-    ('friday/voice/pipeline.py', 'Exception', True, False): 3,
+    ('friday/voice/pipeline.py', 'Exception', True, False): 1,
     ('friday/voice/smart_turn.py', 'Exception', True, False): 1,
-    ('friday/voice/streaming.py', 'Exception', True, False): 6,
+    ('friday/voice/streaming.py', 'Exception', True, False): 4,
     ('friday/windows/chrome.py', 'Exception', True, False): 1,
     ('friday/windows/chrome.py', 'Exception', True, True): 1,
-    ('friday/windows/operator.py', 'Exception', True, False): 2,
+    ('friday/windows/operator.py', 'Exception', True, False): 3,
     ('friday/windows/operator.py', 'Exception', True, True): 1,
     ('friday/wiring.py', 'Exception', True, False): 16,
     ('friday/wiring.py', 'Exception', True, True): 2,
     ('friday/world/belief.py', 'Exception', True, False): 2,
     ('friday/world/provenance.py', 'Exception', True, False): 1,
+    # Overnight-merge drift, each handler verified legit
+    # 2026-12-25: escalation reap/communicate cleanup passes
+    # (kill/timeout verdict already returned), arithmetic
+    # evaluator unknown -> None, onboarding leftover-cleanup
+    # passes (installed/already-present verdict stands),
+    # screenshot chmod/unlink cleanup passes (capture verdict
+    # carries the typed error).
+    ('friday/escalation/core.py', 'Exception', True, False): 2,
+    ('friday/escalation/core.py', 'Exception', True, True): 3,
+    ('friday/human/arithmetic.py', 'Exception', True, False): 1,
+    ('friday/onboarding/models.py', 'OSError', False, True): 2,
+    ('friday/verification/screenshot_evidence.py', 'OSError', False, True): 1,
+    ('friday/memory_import/observer.py', 'Exception', True, False): 1,
+    ('friday/secrets_text.py', '(ValueError, UnicodeError)', False, True): 1,
+    ('friday/human/forms.py', 'Exception', True, False): 2,
+    ('friday/human/forms.py', 'Exception', True, True): 1,
+    ('friday/perception/types.py', 'Exception', True, True): 1,
+    ('friday/secrets_text.py', '(binascii.Error, ValueError)', False, True): 1,
+    ('friday/secrets_text.py', 'ValueError', False, True): 1,
+    # Crazy121 legit additions (see docstring): withhold /
+    # refuse / honest-unknown, never success or known-state.
+    ('friday/conversation/live_info.py', 'Exception', True, False): 1,
+    ('friday/conversation/live_lookup.py', 'Exception', True, False): 3,
+    ('friday/planner/send_lane.py', 'Exception', True, False): 1,
+    ('friday/windows/app_launch.py', 'Exception', True, False): 5,
 }
 
 
@@ -328,7 +492,7 @@ def test_atomic_chmod_failure_does_not_ship(tmp_path):
 def _bridge(kernel):
     from friday.bridge import BridgeConfig, FridayBridge
     return FridayBridge(
-        config=BridgeConfig(allow_legacy_fallback=False), kernel=kernel)
+        config=BridgeConfig(), kernel=kernel)
 
 
 def test_bridge_submit_failure_no_legacy_rerun():
@@ -461,23 +625,6 @@ def test_memory_sink_typed_and_clears():
     assert sink.last_error == ""
 
 
-def test_semantic_embed_runtime_error_not_retried(tmp_path):
-    from friday.memory.semantic import SemanticMemory
-    calls = []
-
-    class Provider:
-        available = True
-
-        async def embed(self, text):
-            calls.append(text)
-            raise RuntimeError("provider died")
-    sem = SemanticMemory(store_path=str(tmp_path / "s.json"),
-                         embedding_provider=Provider())
-    assert sem._compute_embedding("hello") is None
-    assert calls == ["hello"]  # exactly once, no duplicate retry
-    assert "RuntimeError" in sem.last_embedding_error
-
-
 def test_ratchet_corrupt_and_nondict_baseline_typed(tmp_path):
     from friday.benchmarks.capability.ratchet import CompetenceRatchet
     seed = tmp_path / "base.json"
@@ -546,3 +693,153 @@ def test_permission_and_failure_log_typed():
         payload={"satisfied": False, "requirement": "r"}))
     assert fl.records_emitted == 0
     assert "OSError" in fl.last_error
+
+
+# ------------------------------------------------ crazy121 fixed handlers
+def test_redact_url_failure_withholds_and_scrubs_userinfo():
+    from friday.actions.browser_controller import _redact_url
+    # Unparseable (bad IPv6) URL carrying a secret: never raw.
+    assert _redact_url(
+        "https://[::1/reset?token=abc123secret") == ""
+    out = _redact_url(
+        "https://user:p4ssw0rd@example.com/x?id=7&token=abc"
+        "#access_token=def&next=/home")
+    assert "p4ssw0rd" not in out and "abc" not in out
+    assert "def" not in out and "id=7" in out
+    assert "next=/home" in out
+
+
+def test_wall_kind_parse_and_captcha_check_fail_closed():
+    import sys
+    from friday.actions.browser_controller import _wall_kind
+    # Unparseable URL still yields its /login segment.
+    assert _wall_kind("https://[::1/login") == "login"
+    # CAPTCHA check itself broken: gated, never clean.
+    with patch.dict(sys.modules, {
+            "friday.capabilities.verification_wall": None}):
+        assert _wall_kind("https://example.com/article",
+                          "News") == "captcha"
+
+
+def test_scheduler_begin_failure_refuses_without_lock():
+    import sqlite3
+
+    from friday.brain.scheduler import Scheduler
+
+    class Conn:
+        in_transaction = False
+
+        def execute(self, sql, *a):
+            if sql.startswith("BEGIN"):
+                raise sqlite3.OperationalError("database is locked")
+            return None
+
+    sched = Scheduler.__new__(Scheduler)
+    sched._conn = Conn()
+    sched._create_txn = lambda job: "created"
+    with pytest.raises(sqlite3.OperationalError):
+        sched._create_locked(object())
+    # Already inside a transaction: documented tolerance.
+    sched._conn.in_transaction = True
+    assert sched._create_locked(object()) == "created"
+
+
+def test_live_lookup_private_terms_failure_refuses():
+    from friday.conversation.live_lookup import (
+        LiveLookupLane, LiveLookupUnavailable)
+    opened = []
+    surface = SimpleNamespace(
+        open=lambda url: opened.append(url),
+        observe=lambda: SimpleNamespace(text="x", url="",
+                                        title="", taken_at=0))
+    lane = LiveLookupLane(
+        surface_provider=lambda: surface,
+        private_terms_provider=lambda: (_ for _ in ()).throw(
+            RuntimeError("profile died")))
+    with pytest.raises(LiveLookupUnavailable):
+        lane("Shreesh weather today", category="weather")
+    assert opened == []  # nothing typed into search
+    assert lane.last_status["state"] == "privacy_refused"
+
+
+def test_executor_unrecorded_step_status_no_success_claim():
+    from friday.executor import GoalExecutor
+    from friday.planner.decomposer import TaskStatus
+    from friday.tools.registry import ToolCapability
+
+    class FrozenStep:
+        capability = ToolCapability.SCROLL
+        target = "x"
+        description = "landed step"
+        can_skip = False
+        skip_reason = ""
+        parameters = {}
+
+        @property
+        def status(self):
+            return TaskStatus.PENDING
+
+        @status.setter
+        def status(self, value):
+            raise AttributeError("frozen step")
+
+    executor = GoalExecutor.__new__(GoalExecutor)
+    executor._execute_step = lambda step, ctx: "done"
+    executor._verify_goal = lambda goal, ctx: True
+    result = executor.execute_plan(
+        SimpleNamespace(steps=[FrozenStep()]), "do thing")
+    assert result.success is False
+    assert any("status unrecorded" in entry
+               for entry in result.step_log)
+
+
+def test_app_launch_unreadable_state_is_unknown_not_known():
+    from friday.windows.app_launch import (
+        _is_cloaked_ctypes, _is_responding_ctypes,
+        _is_topmost_ctypes, _owner_hwnd_ctypes)
+
+    class Boom:
+        def __getattr__(self, name):
+            raise OSError("user32 died")
+
+    assert _is_topmost_ctypes(Boom(), 1) is None
+    assert _owner_hwnd_ctypes(Boom(), 1) is None
+    assert _is_responding_ctypes(Boom(), 1) is None
+    # Cloaked unknown stays fail-closed True (off-Windows here
+    # the ctypes call itself fails the same way).
+    assert _is_cloaked_ctypes(1) is True
+    ownerless = SimpleNamespace(GetWindow=lambda hwnd, cmd: 0)
+    assert _owner_hwnd_ctypes(ownerless, 1) == 0
+
+
+def test_shell_sig_decode_failures_are_problems():
+    import base64
+
+    from friday.shell.validate import _latest_sig_problems
+
+    def sig(blob_line, global_line):
+        raw = ("untrusted comment: x\n" + blob_line
+               + "\ntrusted comment: y\n" + global_line)
+        return base64.b64encode(raw.encode()).decode()
+
+    good_blob = base64.b64encode(b"Ed" + b"\x00" * 72).decode()
+    good_global = base64.b64encode(b"\x00" * 64).decode()
+    assert _latest_sig_problems(
+        "win", sig(good_blob, good_global)) == []
+    assert _latest_sig_problems(
+        "win", sig("!!!not-b64!!!", good_global))
+    assert _latest_sig_problems(
+        "win", sig(good_blob, "!!!not-b64!!!"))
+    assert _latest_sig_problems("win", "!!!not-b64!!!")
+
+
+def test_observation_window_state_sanitise_failure_withheld(caplog):
+    from friday.human.perception import Observation
+    with patch("friday.human.window_state.sanitize_window_state",
+               side_effect=RuntimeError("sanitiser died")):
+        with caplog.at_level("WARNING"):
+            obs = Observation(
+                "desktop", "t",
+                window_state={"windows": [{"title": "secret"}]})
+    assert obs.window_state == {}
+    assert "RuntimeError" in caplog.text

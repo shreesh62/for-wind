@@ -40,7 +40,11 @@ def test_shell_key_session_only_and_daemon_spawn_wired():
     assert "JARVIS_DAEMON_EXE" in lib
     assert "ExitRequested" in lib
     assert "JARVIS_SHELL_AUTOSTART" in lib
-    assert "JARVIS_SHELL_UPDATE_CHECK" in lib
+    # Silent env-triggered update install was removed on
+    # purpose: updates prompt via check/install commands.
+    assert "JARVIS_SHELL_UPDATE_CHECK" not in lib
+    assert "check_for_update" in lib
+    assert "install_pending_update" in lib
 
 
 def test_unauth_local_requires_loopback_client(monkeypatch):
@@ -98,7 +102,7 @@ def test_screenshot_evidence_unguessable_private(tmp_path,
 
     class Shot:
         def save(self, path):
-            Path(path).write_bytes(b"\x89PNG fake")
+            Path(path).write_bytes(b"\x89PNG\r\n\x1a\nfake")
 
     class Capture:
         def grab(self):

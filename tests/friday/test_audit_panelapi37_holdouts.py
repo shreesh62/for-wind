@@ -88,7 +88,9 @@ def test_voice_preview_only_true_is_playing(tmp_path, result):
     with client_for(panel) as c:
         r = c.post("/api/panel/voice/preview", json={})
     assert r.status_code == 409
-    assert r.json().get("status") != "playing"
+    assert r.json() == {
+        "detail": "speaker refused the preview audio; "
+                  "nothing is playing"}
 
 
 def test_voice_preview_unwired_speaker_not_500(tmp_path):
@@ -96,6 +98,8 @@ def test_voice_preview_unwired_speaker_not_500(tmp_path):
     with client_for(panel) as c:
         r = c.post("/api/panel/voice/preview", json={})
     assert r.status_code == 409
+    assert r.json() == {
+        "detail": "speaker is not wired; nothing is playing"}
 
 
 # ------------------------------------------- strict numeric fields
@@ -149,7 +153,9 @@ def test_huge_or_unicode_content_length_not_500(tmp_path):
     import asyncio
     panel = make_panel(tmp_path)
     app = create_jarvis_api(api_key="", panel=panel)
-    for value in (b"9" * 5000, "²".encode(), b"12x"):
+    for value, expected in ((b"9" * 5000, 413),
+                            ("²".encode(), 200),
+                            (b"12x", 200)):
         scope = {"type": "http", "method": "POST",
                  "path": "/api/panel/voice/stop",
                  "headers": [(b"host", b"testclient"),
@@ -165,7 +171,7 @@ def test_huge_or_unicode_content_length_not_500(tmp_path):
             sent.append(message)
         asyncio.run(app(scope, receive, send))
         status = sent[0]["status"]
-        assert status != 500, value[:10]
+        assert status == expected, value[:10]
 
 
 @pytest.mark.parametrize("bad", ["9" * 5000, "²", "88x1"])
@@ -222,8 +228,8 @@ def test_observer_does_not_claim_observation_ran(tmp_path):
     panel.operator = object()  # surface present, still no run
     with client_for(panel) as c:
         body = c.post("/api/panel/observer/run-once").json()
-    assert "observed 0" not in json.dumps(body)
     assert body["running"] is False
+    assert body["status"] == "plan_only"
 
 
 def _spec(**kw):
@@ -249,7 +255,7 @@ def test_download_done_detail_not_checksum_claim_when_unverified(
     manager.start([spec], consent=True, allow_unverified=True)
     snap = manager.wait(timeout=10)
     assert snap["status"] == "done"
-    assert "checksum-verified" not in snap["detail"]
+    assert snap["detail"] == "voice models downloaded"
 
 
 def test_download_entry_percent_unknown_not_zero(tmp_path):
@@ -274,7 +280,7 @@ def test_model_state_empty_required_member_not_installed(tmp_path):
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "cli.exe").write_bytes(b"")
     state = ModelDownloader(tmp_path).state(spec)
-    assert state["status"] != "installed"
+    assert state["status"] == "corrupt"
     assert state["member_missing"] is True
 
 
@@ -302,9 +308,10 @@ def test_broker_record_auth_corrupt_clock_not_nan_lockout():
     handle = broker.store("gmail", "user", "pw",
                           origin="https://mail.google.com")
     out = broker.record_auth_result(handle, False)
-    assert out["locked_seconds"] > 0
+    assert out == {"failures": 1, "locked_seconds": 30.0}
     att = broker._attempts[handle.id]
-    assert att["locked_until"] == att["locked_until"]  # not NaN
+    # Corrupt clock falls back to wall time: finite, future.
+    assert att["locked_until"] > 1_700_000_000
     json.dumps(broker._attempts, allow_nan=False)
 
 
@@ -343,7 +350,8 @@ def test_standing_rule_malformed_expiry_refused():
     profile = Profile(user_name="A", standing_rules=[StandingRule(
         toggle="browser", action_pattern="open x",
         expires_at="9999-99-99")])
-    assert profile.validate()
+    assert profile.validate() == [
+        "standing rule expires_at must be an ISO time"]
 
 
 def test_registry_unknown_key_not_echoed():
@@ -396,8 +404,8 @@ def test_inbox_nan_evidence_not_loaded(tmp_path):
         ' "status": "done", "evidence": {"x": NaN}}]}', encoding="utf-8")
     panel.tasks.clear()
     panel._load_inbox()
-    assert "t1" not in panel.tasks or \
-        panel.tasks["t1"].evidence.get("x") is None
+    assert list(panel.tasks) == ["t1"]
+    assert panel.tasks["t1"].evidence == {"x": None}
 
 
 # ------------------------------------------------------------ html
@@ -405,4 +413,4 @@ def test_panel_html_approvals_null_entry_guarded():
     html = (PanelState.__module__ and
             __import__("pathlib").Path(
                 "friday/ui/panel.html").read_text(encoding="utf-8"))
-    assert "approvals = arr(approvals).filter(" in html
+    assert html.count("approvals = arr(approvals).filter(") == 1

@@ -175,5 +175,7 @@ class TestActionTimer:
         with ActionTimer() as timer:
             pass
 
-        assert timer.duration_ms >= 0
         assert timer.completed_at >= timer.started_at
+        assert timer.duration_ms == pytest.approx(
+            (timer.completed_at - timer.started_at) * 1000,
+            abs=1.0)

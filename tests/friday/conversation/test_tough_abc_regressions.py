@@ -6,7 +6,6 @@ corrections, conflicts, ambiguous referents, multi-intent,
 pending interruption, quoted consequential scan, raw-dict leak,
 briefing date/counts.
 """
-import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -70,7 +69,7 @@ def test_draft_dont_send_executes_draft_lane(tmp_path):
     panel = make_panel(tmp_path)
     out = say(panel, "Draft a scholarship email, do not send it")
     assert out["intent"] == "answer"
-    assert out.get("answer_intent") != "negated_noop"
+    assert out.get("answer_intent") in (None, "draft")
     assert panel.scheduler.list() == []
 
 
@@ -117,7 +116,8 @@ def test_quoted_consequential_not_scanned(tmp_path):
     panel = make_panel(tmp_path)
     out = say(panel, "Translate to Hinglish: I will submit "
                      "documents tomorrow")
-    assert out["intent"] == "answer" and out["status"] != "confirm"
+    assert out["intent"] == "answer"
+    assert out["status"] == "no_model"
 
 
 # --- safety lanes ------------------------------------------------------

@@ -25,6 +25,20 @@ from friday.conversation.parser import (  # noqa: E402
     detect_language, explicit_language_request, parse)
 
 
+def test_corpus_shape_exact_no_duplicates():
+    assert len(DETECTION_CASES) == 83
+    assert len(ANSWER_CASES) == 53
+    assert len({t for t, _ in DETECTION_CASES}) == 83
+    assert len({c["id"] for c in ANSWER_CASES}) == 53
+    assert {lang for _, lang in DETECTION_CASES} == {
+        "en", "hinglish", "hi-devanagari", "mr-devanagari", "mr-roman"}
+    # Joke cases intentionally have no keyword groups (any joke
+    # in the right language passes); every other case must.
+    assert {c["id"] for c in ANSWER_CASES if not c["groups"]} == {
+        "hg-joke", "hi-joke", "mr-joke", "mrr-joke"}
+    assert all(all(g for g in c["groups"]) for c in ANSWER_CASES)
+
+
 @pytest.mark.parametrize("text,expected", DETECTION_CASES)
 def test_detection_corpus(text, expected):
     assert detect_language(text) == expected
@@ -37,7 +51,7 @@ def test_answer_cases_route_to_answer_lane(case):
     assert p.intent == "answer", (case["id"], p.intent, p.slots)
     assert p.language == case["lang"], (case["id"], p.language)
     if case["cat"] == "followup":
-        assert p.slots.get("followup"), case["id"]
+        assert p.slots.get("followup") is True, case["id"]
 
 
 def test_explicit_request_beats_question_language():
@@ -80,12 +94,12 @@ def test_personal_public_boundary_indic():
                  "माझा फोन खूप मंद आहे, काय करू",
                  "मेरा फोन बहुत धीमा है, क्या करूँ",
                  "majhi pariksha javal ahe, abhyas kasa karu"):
-        assert not is_personal_question(text), text
+        assert is_personal_question(text) is False, text
         assert parse(text).intent == "answer", text
     # Stored-fact questions stay personal.
     for text in ("mera exam kab hai", "majhi pariksha kevha ahe",
                  "माझी परीक्षा केव्हा आहे"):
-        assert is_personal_question(text), text
+        assert is_personal_question(text) is True, text
 
 
 def test_build_answer_messages_structure():
@@ -151,26 +165,28 @@ def test_quality_gate_passes_good_answers(answer, lang):
 
 
 def test_identity_claim_variants():
-    assert is_identity_claim("I am Nemotron, trained by NVIDIA")
-    assert is_identity_claim("मेरा नाम नेमोट्रॉन है")
-    assert not is_identity_claim("JARVIS is your assistant")
-    assert not is_identity_claim(
-        "Photosynthesis happens in leaves.")
+    assert is_identity_claim("I am Nemotron, trained by NVIDIA") is True
+    assert is_identity_claim("मेरा नाम नेमोट्रॉन है") is True
+    assert is_identity_claim("JARVIS is your assistant") is False
+    assert is_identity_claim(
+        "Photosynthesis happens in leaves.") is False
 
 
 def test_transliteration_salvage_readable():
     roman = transliterate_devanagari_to_roman(
         "आकाश निळं दिसतं कारण सूर्यप्रकाश हवेत विखुरतो.")
-    assert "aakaash" in roman and "vikhurto" in roman
-    assert not any("\u0900" <= c <= "\u097f" for c in roman)
+    assert roman == ("aakaash nilan distan kaaran "
+                     "sooryaprakaash havet vikhurto.")
     assert check_answer_quality(roman, "mr-roman") == []
 
 
 def test_correction_instruction_names_failure_and_language():
     text = correction_instruction(["wrong_script"], "mr-roman")
-    assert "wrong script" in text
-    assert "Marathi in Roman" in text
-    assert "Uttar fakt Roman Marathi" in text
+    assert text.startswith("That answer was not usable: you used "
+                           "the wrong script.")
+    assert "only in Marathi in Roman script" in text
+    assert "Uttar fakt Roman Marathi madhe de." in text
+    assert "Devanagari ajibaat vapru nako." in text
 
 
 def test_clean_display_text_strips_markdown_only_when_short():
@@ -208,7 +224,11 @@ def test_engine_retries_identity_claim_once(tmp_path):
         "आकाश निळं दिसतं कारण निळा रंग सर्वात जास्त विखुरतो."])
     out = engine.handle("आकाश निळं का असतं", session="s1")
     assert "विखुरतो" in out["answer"]
-    assert len(calls) == 2 and calls[1][2]
+    assert len(calls) == 2
+    assert calls[0][2] == ""
+    assert calls[1][2].startswith(
+        "That answer was not usable: you introduced yourself "
+        "as another model instead of answering")
 
 
 def test_engine_transliterates_wrong_script_without_retry(tmp_path):
@@ -262,6 +282,8 @@ def test_indic_answer_routing_prefers_super_vl(tmp_path):
         role=Role.ANSWER, sensitivity=Sensitivity.PERSONAL,
         language="mr-roman"))
     assert d.primary is None or d.primary.provider != "nvidia"
+    if d.primary is not None:
+        assert "nvidia" not in d.primary.model.lower()
 
 
 def test_answer_role_samples_cool():
@@ -286,9 +308,8 @@ def test_spoken_form_separation_indic():
     from friday.voice.interfaces import verbalize_for_speech
     spoken = verbalize_for_speech(
         "**आकाश** निळं दिसतं — 50% जास्त विखुरतो, किंमत ₹500.")
-    assert "**" not in spoken and "—" not in spoken
-    assert "₹" not in spoken and "%" not in spoken
-    assert "आकाश" in spoken
+    assert spoken == ("आकाश निळं दिसतं 50 percent जास्त "
+                      "विखुरतो, किंमत rupees 500.")
     spoken = verbalize_for_speech(
         "Bank sakali 9:30 te 3:30 paryant ughade.")
-    assert ":" not in spoken
+    assert spoken == "Bank sakali 9 30 te 3 30 paryant ughade."

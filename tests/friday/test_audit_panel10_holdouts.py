@@ -76,10 +76,16 @@ def test_persist_inbox_failure_is_visible(tmp_path):
     panel = make_panel(tmp_path)
     break_inbox(panel)
     assert panel.persist_inbox() is False
-    assert panel._inbox_persist_error
-    notices = " ".join(panel._degraded_notices_view())
-    assert "could not be saved" in notices
-    assert "would not survive a restart" in notices
+    assert panel._inbox_persist_error.startswith(
+        "IsADirectoryError: [Errno 21] Is a directory:")
+    notices = panel._degraded_notices_view()
+    assert len(notices) == 1
+    assert notices[0].startswith(
+        "approvals/tasks inbox could not be saved "
+        "(IsADirectoryError:")
+    assert notices[0].endswith(
+        "decisions and tasks are held in memory only and "
+        "would not survive a restart")
 
 
 def test_create_approval_reports_unpersisted(tmp_path):
@@ -89,11 +95,24 @@ def test_create_approval_reports_unpersisted(tmp_path):
     with client_for(panel) as c:
         r = c.post("/api/panel/approvals", json={
             "toggle": "browser", "action": "open example"})
+    assert r.status_code == 200
     body = r.json()
-    assert body["approval"] is not None
+    assert body["approval"]["toggle"] == "browser"
+    assert body["approval"]["action"] == "open example"
+    assert body["approval"]["status"] == "pending"
+    assert len(body["approval"]["id"]) == 12
+    assert body["decision"] == {
+        "allowed": False, "needs_approval": True,
+        "notify": False,
+        "reason": "browser is set to ask first",
+        "toggle": "browser", "rule_id": ""}
     assert body["persisted"] is False
     assert body["ok"] is False
-    assert "memory only" in body["detail"]
+    assert body["detail"].startswith(
+        "approval is held in memory only; saving it failed "
+        "(IsADirectoryError:")
+    assert body["detail"].endswith(
+        "and it would be lost on restart")
 
 
 def test_approval_decision_not_executed_when_unpersistable(tmp_path):
@@ -104,14 +123,19 @@ def test_approval_decision_not_executed_when_unpersistable(tmp_path):
     action = "terminal:echo hello"
     approval = Approval(
         "ap1", "coding", action, "echo hello", None,
-        binding=exact_approval_binding(action, None, "echo hello"))
+        binding=exact_approval_binding(action, None, "echo hello",
+                                       toggle="coding"))
     panel._add_approval(approval)
     break_inbox(panel)
     with pytest.raises(HTTPException) as caught:
         _decide_approval(panel, SimpleNamespace(bridge=None),
                          "ap1", "once")
     assert caught.value.status_code == 503
-    assert "not executed" in caught.value.detail
+    assert caught.value.detail.startswith(
+        "approval decision could not be saved (IsADirectoryError: ")
+    assert caught.value.detail.endswith(
+        "approvals-tasks.json'); action not executed, ask again "
+        "once storage is fixed")
     assert ran == []  # fail closed: no execution, no resurrection
     assert approval.status == "approved"  # no re-decide this boot
 
@@ -121,7 +145,8 @@ def test_always_rule_rolled_back_when_save_fails(tmp_path,
     panel = make_panel(tmp_path)
     approval = Approval(
         "ap2", "browser", "open example", "", 5.0,
-        binding=exact_approval_binding("open example", 5.0, ""))
+        binding=exact_approval_binding("open example", 5.0, "",
+                                       toggle="browser"))
     panel._add_approval(approval)
     before = list(panel.profile.standing_rules)
 
@@ -133,7 +158,9 @@ def test_always_rule_rolled_back_when_save_fails(tmp_path,
         _decide_approval(panel, SimpleNamespace(bridge=None),
                          "ap2", "always")
     assert caught.value.status_code == 503
-    assert "OSError" in caught.value.detail
+    assert caught.value.detail == (
+        "standing rule could not be saved (OSError); approval "
+        "left pending, nothing executed")
     assert approval.status == "pending"
     assert panel.profile.standing_rules == before
 
@@ -156,8 +183,15 @@ def test_load_inbox_partial_corruption_commits_nothing(tmp_path):
     panel._load_inbox()
     assert panel.approvals == {}
     assert panel.tasks == {}
-    assert any("empty inbox" in n and "KeyError" in n
-               for n in panel.degraded_notices)
+    # crazy73: the corrupt file is quarantined aside, not
+    # left for the next persist to wipe.
+    assert len(panel.degraded_notices) == 1
+    assert panel.degraded_notices[0].startswith(
+        "approvals/tasks inbox unreadable (KeyError: "
+        "'approval id/toggle/action missing'); "
+        "started with empty inbox; corrupt file "
+        "quarantined to approvals-tasks.json.corrupt-")
+    assert not panel._inbox_path().exists()
 
 
 def test_waiting_approval_task_persisted_with_approval(tmp_path):
@@ -196,7 +230,8 @@ def test_approved_terminal_parse_refusal_never_runs(tmp_path):
     action = f"terminal:{command}"
     approval = Approval(
         "ap3", "coding", action, command, None,
-        binding=exact_approval_binding(action, None, command))
+        binding=exact_approval_binding(action, None, command,
+                                       toggle="coding"))
     panel._add_approval(approval)
     out = _decide_approval(panel, SimpleNamespace(bridge=None),
                            "ap3", "once")
@@ -219,8 +254,10 @@ def test_overlay_settings_save_failure_is_503(tmp_path,
         r = c.put("/api/panel/overlay/settings",
                   json={"reduced_motion": True})
     assert r.status_code == 503
-    assert "OSError" in r.json()["detail"]
-    assert "revert on restart" in r.json()["detail"]
+    assert r.json() == {"detail": (
+        "overlay settings could not be saved (OSError); they "
+        "were left as they were, so nothing would revert on "
+        "restart")}
 
 
 def test_kill_cleanup_isolated_and_honest(tmp_path, monkeypatch):
@@ -238,10 +275,9 @@ def test_kill_cleanup_isolated_and_honest(tmp_path, monkeypatch):
     with client_for(panel) as c:
         r = c.post("/api/panel/kill")
     body = r.json()
-    assert body["killed"] is True
-    assert any("RuntimeError" in e
-               for e in body["cleanup_errors"])
-    assert stopped  # voice stop not skipped (shutdown repeats it)
+    assert body == {"killed": True,
+                    "cleanup_errors": ["RuntimeError"]}
+    assert stopped == [True, True]  # kill + shutdown repeat
     assert task.status == "killed"
     on_disk = json.loads(panel._inbox_path().read_text(
         encoding="utf-8"))
@@ -267,7 +303,10 @@ def test_setup_route_check_failure_not_ready(tmp_path,
     item = {i["id"]: i for i in setup["items"]}["model_key"]
     assert item["done"] is False
     assert item["code"] == "route_check_failed"
-    assert "RuntimeError" in item["next"]
+    assert item["next"] == (
+        "key test is green (prov) but checking whether an answer "
+        "route is usable failed (RuntimeError); setup is not "
+        "confirmed ready")
     assert setup["diagnosis"]["discovery_errors"]["route"] == \
         "RuntimeError"
 
@@ -285,8 +324,11 @@ def test_setup_provider_discovery_failure_not_no_key(tmp_path,
     item = {i["id"]: i for i in setup["items"]}["model_key"]
     assert item["done"] is False
     assert item["code"] == "provider_discovery_failed"
-    assert "unknown, not absent" in item["next"]
-    assert "paste a free" not in item["next"]
+    assert item["next"] == (
+        "could not read model provider states (ValueError); "
+        "whether a key is saved or a local chat model is "
+        "detected is unknown, not absent. Check the Model "
+        "providers section")
 
 
 def test_doctor_provider_failure_named(tmp_path, monkeypatch):
@@ -299,8 +341,19 @@ def test_doctor_provider_failure_named(tmp_path, monkeypatch):
                         boom)
     report = panel.doctor_view()
     blob = json.dumps(report)
-    assert "model provider discovery failed" in blob
-    assert "KeyError" in blob
+    assert blob.count("model provider discovery failed") == 1
+    assert blob.count("KeyError") == 1
+    # No fabricated top-level ok: status/counts carry the verdict.
+    assert sorted(report) == [
+        "checks", "counts", "generated_at", "status", "summary"]
+    assert report["status"] == "warn"
+    assert report["counts"] == {"ok": 9, "warn": 4, "fail": 0}
+    install = {c["name"]: c for c in report["checks"]}["install"]
+    assert install["status"] == "warn"
+    assert install["detail"] == (
+        "Jarvis started in a degraded state: model provider "
+        "discovery failed (KeyError); provider key states are "
+        "unknown, not absent")
 
 
 def test_no_model_keyed_lookup_failure_not_no_key(tmp_path,
@@ -320,9 +373,11 @@ def test_no_model_keyed_lookup_failure_not_no_key(tmp_path,
     monkeypatch.setattr(panel.router_adapter, "keyed_providers",
                         boom)
     out = panel.handle_command_text("explain recursion")
-    assert "Could not check" in out["answer"]
-    assert "RuntimeError" in out["answer"]
-    assert "No model provider is configured" not in out["answer"]
+    assert out["answer"] == (
+        "Could not check which model providers are configured "
+        "(RuntimeError); this does not mean no key is saved or "
+        "no local chat model is detected. Check the Model "
+        "providers section.")
 
 
 # ---------------------------------------------------------- credentials
@@ -373,7 +428,8 @@ def test_command_progress_create_failure_named(tmp_path,
         r = c.post("/api/panel/command",
                    json={"text": "what time is it"})
     body = r.json()
-    assert "RuntimeError" in body.get("progress_error", "")
+    assert body["progress_error"] == "RuntimeError"
+    assert "progress_id" not in body
 
 
 def test_command_progress_note_failure_keeps_card(tmp_path,
@@ -388,5 +444,7 @@ def test_command_progress_note_failure_keeps_card(tmp_path,
         r = c.post("/api/panel/command",
                    json={"text": "what time is it"})
     body = r.json()
-    assert body.get("progress_id")
-    assert "OSError" in body.get("progress_error", "")
+    assert len(body["progress_id"]) == 12
+    assert all(c in "0123456789abcdef"
+               for c in body["progress_id"])
+    assert body["progress_error"] == "OSError"

@@ -39,14 +39,14 @@ def test_dry_run_whitespace_and_real_models_refusal(monkeypatch):
                     or 'get("FRIDAY_DRY_RUN", "0") == "1"' in text
                     or 'get("JARVIS_DRY_RUN", "0") == "1"' in text):
                 guarded.append(path)
-    assert not guarded, guarded
+    assert guarded == [], guarded
     from friday.capabilities import web_search
     monkeypatch.delenv("FRIDAY_DRY_RUN", raising=False)
     monkeypatch.setenv("JARVIS_DRY_RUN", " 1 ")
     called = []
     out = web_search.http_search(
         "q", fetch=lambda *a, **k: called.append(1))
-    assert out.ok is False and not called
+    assert out.ok is False and called == []
     # The synthetic harness forces dry-run internally; a caller
     # dry-run must still refuse its real-model calls.
     hard = _read("scripts/hard_tasks_signin.py")
@@ -187,7 +187,7 @@ def test_adapters_explicit_failure_beside_ok(monkeypatch, tmp_path):
     monkeypatch.setattr(adapters, "_require",
                         lambda *a, **k: fake_rapid)
     out = adapters.OcrAdapter().read(img)
-    assert out["ok"] is False and out["warning"]
+    assert out["ok"] is False and out["warning"] != ""
     # Empty builtin document conversion is not a success.
     txt = tmp_path / "x.txt"
     txt.write_text("   \n", encoding="utf-8")
@@ -269,16 +269,16 @@ def test_build_installer_continuation_and_licence():
     assert "groq" in bi._requirement_names("groq \\\n==1.0\n")
     digest = "a" * 64
     assert bi._lock_hash_errors(
-        f"pkg==1.0 --hash=sha256:{digest}\n evil==2.0\n")
+        f"pkg==1.0 --hash=sha256:{digest}\n evil==2.0\n") != []
     assert bi._lock_hash_errors(
         f"pkg==1.0 --hash=sha256:{digest}\n"
-        f"pkg==1.0 --hash=sha256:{digest}\n")
+        f"pkg==1.0 --hash=sha256:{digest}\n") != []
     apache = "Apache License\nVersion 2.0, January 2004\n"
     assert bi._licence_problems(apache) == []
     assert bi._licence_problems(
-        apache + "place\u200bholder\n")
+        apache + "place\u200bholder\n") != []
     assert bi._licence_problems(
-        apache + "GNU GENERAL PUBLIC LICENSE\n")
+        apache + "GNU GENERAL PUBLIC LICENSE\n") != []
 
 
 def test_kernel_report_probe_mirror_and_duplicates():

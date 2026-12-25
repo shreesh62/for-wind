@@ -59,9 +59,13 @@ def test_addon_affirmation_is_not_exclusion(detail):
 
 def test_addon_real_exclusion_still_allows():
     from friday.safety.frozen_gates import PlannedAction, classify_v13
-    assert classify_v13(PlannedAction(
+    from friday.safety.frozen_gates import Decision
+    result = classify_v13(PlannedAction(
         "select", "insurance",
-        detail="without the extra insurance")).allowed
+        detail="without the extra insurance"))
+    assert result.allowed is True
+    assert result.decision is Decision.ALLOW
+    assert result.detail == "add-on explicitly excluded"
 
 
 # --- vault ------------------------------------------------------------------

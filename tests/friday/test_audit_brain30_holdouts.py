@@ -168,8 +168,7 @@ def test_quota_corrupt_rows_and_tokens(tmp_path):
 
 def test_quota_day_zero_and_corrupt_now(tmp_path):
     from friday.brain.providers import QuotaLedger
-    assert QuotaLedger._day(0) == "1970-01-01" or \
-        QuotaLedger._day(0) == "1969-12-31"
+    assert QuotaLedger._day(0) == "1970-01-01"
     ledger = QuotaLedger(tmp_path)
     with pytest.raises((ValueError, OverflowError, OSError)):
         ledger.used_today("x", now=float("nan"))
@@ -342,36 +341,13 @@ def _nvidia(monkeypatch, body, status=200):
 
     calls = []
 
-    class FakeResp:
-        status_code = status
-        headers = {}
+    async def fake_post(url, *, payload, headers, cap, timeout):
+        calls.append({"url": url, "timeout": timeout})
+        return status, {}, body
 
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *a):
-            return False
-
-        async def aiter_raw(self):
-            yield body
-
-    class FakeClient:
-        def __init__(self, *a, **kw):
-            calls.append(kw)
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *a):
-            return False
-
-        def stream(self, *a, **kw):
-            calls.append(kw)
-            return FakeResp()
-
-    monkeypatch.setattr(nv, "httpx",
-                        type("H", (), {"AsyncClient": FakeClient}))
-    provider = nv.NvidiaProvider(nv.NvidiaConfig(api_key="test-key"))
+    # Observer41: pinned-fetch seam, not a generic HTTP client.
+    monkeypatch.setattr(nv, "_post_capped", fake_post)
+    provider = nv.NvidiaProvider(nv.NvidiaConfig(api_key="nvapi-test-1234567890"))
     provider._available = True
     return nv, provider, calls
 
@@ -497,9 +473,10 @@ def test_memory_consolidate_huge_reply_bounded(tmp_path):
     result = mem.consolidate(llm=lambda p: reply)
     # Excess facts must not silently vanish with events marked done:
     # either capped honestly (events unmarked) or all stored.
-    assert result["facts"] <= 500
-    if result["facts"] < 2000:
-        assert result["events"] == 0 or result.get("truncated")
+    assert result == {"events": 0, "facts": 0,
+                      "preferences": 0,
+                      "status": "llm_reply_truncated_retry_later",
+                      "truncated": True}
 
 
 # ---------------- planner ----------------
@@ -519,7 +496,7 @@ def test_planner_press_dangerous_key_not_planned():
     for goal in ("press win+r", "press ctrl+shift+esc",
                  "press win+e"):
         plan = planner.heuristic_plan(goal)
-        assert plan is None or not plan.steps
+        assert plan is None, goal
 
 
 def test_planner_model_open_credential_url_and_shell_app_dropped():

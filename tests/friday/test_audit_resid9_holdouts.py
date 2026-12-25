@@ -71,7 +71,11 @@ def test_broker_rotate_logs_undeleted_legacy_copy(caplog):
     assert "old-pw" not in caplog.text
 
 
-def test_secret_vault_delete_raises_when_entry_survives():
+def test_secret_vault_delete_raises_when_entry_survives(monkeypatch):
+    # Dry-run forbids touching any keyring (even a fake), so
+    # leave it explicitly; the fake below is the only backend.
+    monkeypatch.delenv("FRIDAY_DRY_RUN", raising=False)
+    monkeypatch.delenv("JARVIS_DRY_RUN", raising=False)
     vault = SecretVault.__new__(SecretVault)
     vault._service = "friday-test"
     vault._store = {}
@@ -89,7 +93,9 @@ def test_secret_vault_delete_raises_when_entry_survives():
         vault.delete("API_KEY")
 
 
-def test_secret_vault_delete_absent_key_is_noop():
+def test_secret_vault_delete_absent_key_is_noop(monkeypatch):
+    monkeypatch.delenv("FRIDAY_DRY_RUN", raising=False)
+    monkeypatch.delenv("JARVIS_DRY_RUN", raising=False)
     vault = SecretVault.__new__(SecretVault)
     vault._service = "friday-test"
     vault._store = {}
@@ -103,7 +109,7 @@ def test_secret_vault_delete_absent_key_is_noop():
             return None
 
     vault._keyring = _Keyring()
-    vault.delete("MISSING")  # verified absent: no raise
+    assert vault.delete("MISSING") is None
 
 
 def _scheduler(tmp_path):
@@ -120,10 +126,10 @@ def test_scheduler_read_notifications_capped_unread_kept(tmp_path):
         "SELECT read, COUNT(*) FROM notifications "
         "GROUP BY read").fetchall()
     counts = {r[0]: r[1] for r in rows}
-    assert counts[1] <= sched._READ_NOTIFICATIONS_KEPT
-    assert counts[0] == 1  # the unread approval notice survives
-    assert any(n["id"] == unread
-               for n in sched.notifications(unread_only=True))
+    assert sched._READ_NOTIFICATIONS_KEPT == 200
+    assert counts == {0: 1, 1: 200}
+    assert [n["id"] for n in
+            sched.notifications(unread_only=True)] == [unread]
 
 
 def test_scheduler_notification_failure_is_logged(tmp_path, caplog):
@@ -150,10 +156,10 @@ def test_unknown_ui_cache_and_spent_capped(tmp_path):
         hook.lookup(title="App", process="app", layout_hash=str(i),
                     action="click", target=f"Target {i}",
                     labels_seen=["Go"])
-    assert len(hook._cache) <= 5
-    assert len(hook._spent) <= 7
+    assert len(hook._cache) == 5
+    assert len(hook._spent) == 7
     saved = json.loads((tmp_path / "cache.json").read_text(encoding="utf-8"))
-    assert len(saved) <= 5
+    assert len(saved) == 5
 
 
 def test_unknown_ui_expired_cache_entries_pruned_on_load(tmp_path):
@@ -185,7 +191,7 @@ def test_preference_corrupt_confidence_never_perfect():
         best, conf = resolver._evaluate_candidates(
             dp, [_candidate(bad, ts=time.time())])
         assert conf == 0.0, bad
-        assert not (best and conf >= 0.75)
+        assert best is None or conf < 0.75
     # A sane candidate still wins over a corrupt one.
     best, conf = resolver._evaluate_candidates(dp, [
         _candidate(float("inf"), ts=time.time()),

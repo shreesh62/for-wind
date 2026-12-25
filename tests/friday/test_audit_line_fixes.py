@@ -59,8 +59,8 @@ def test_caller_capture_path_is_not_deleted(tmp_path):
             '"observed_kind": "track"}'))
     d = vl.verify_before(_expect(), [_cand()], foreground=True,
                          truncated=True)
-    assert d.ok
-    assert frame.exists()
+    assert d.ok is True
+    assert frame.exists() is True
 
 
 def test_redact_unlocatable_sensitive_bounds_fails_closed(tmp_path):
@@ -98,8 +98,8 @@ def test_sensitive_label_crop_never_reaches_vision():
         foreground=True, truncated=True)
     assert calls == []
     assert not d.ok
-    assert is_sensitive_label("Enter OTP")
-    assert not is_sensitive_label("Play track")
+    assert is_sensitive_label("Enter OTP") is True
+    assert is_sensitive_label("Play track") is False
 
 
 def test_vision_budget_is_per_thread():
@@ -143,8 +143,14 @@ def test_embedding_endpoint_host_validation():
 def test_type_hints_resolve():
     import friday.executor as ex
     import friday.memory.controller as mc
-    assert typing.get_type_hints(ex.ExecutionContext)
-    assert typing.get_type_hints(mc.build_retrieval_router)
+    assert list(typing.get_type_hints(ex.ExecutionContext)) == [
+        "goal", "gathered_info", "generated_content",
+        "created_files", "last_result", "step_log", "evidence",
+        "blocked", "navigated_urls", "gate_decisions", "withheld"]
+    assert list(typing.get_type_hints(
+        mc.build_retrieval_router)) == [
+        "memory", "failure_memory", "capability_memory",
+        "preference_memory", "weights", "return"]
 
 
 def test_no_duplicate_cancel_methods():
@@ -244,14 +250,16 @@ def test_file_tool_confined(tmp_path):
     from friday.actions.file_tool import FileTool
     tool = FileTool(output_dir=str(tmp_path / "out"))
     assert tool.create_file("note.txt", "hi").status.value == "success"
-    assert tool.create_file("../escape.txt", "x").status.value != "success"
-    assert tool.read_file("/etc/passwd").status.value != "success"
-    assert tool.create_file(".env", "x").status.value != "success"
+    assert tool.create_file("../escape.txt", "x").status.value == "failed"
+    assert tool.read_file("/etc/passwd").status.value == "failed"
+    assert tool.create_file(".env", "x").status.value == "failed"
     assert tool.delete_file("note.txt").error_category == \
         "needs_approval"
     assert tool.delete_file(
         "note.txt", approved=True).status.value == "success"
-    assert list((tmp_path / "out" / ".recycle").iterdir())
+    recycled = list((tmp_path / "out" / ".recycle").iterdir())
+    assert len(recycled) == 1
+    assert "note" in recycled[0].name
 
 
 def test_desktop_agent_refuses_password_goal():

@@ -418,7 +418,10 @@ def test_controller_dialog_partial_then_clean(controller):
     assert c._attach_dialog_handler(page) is True
 
     class Dialog:
-        type = "confirm"
+        # Alert is the accept path (confirm/prompt are
+        # dismissed by design, never a blind Yes): a failed
+        # accept with a working dismiss is the partial.
+        type = "alert"
         message = "sure?"
 
         def __init__(self, accept_error=None):

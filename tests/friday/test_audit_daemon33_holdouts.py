@@ -63,20 +63,18 @@ def test_status_view_corrupt_row_bounded_and_sanitised(tmp_path):
     q._conn.commit()
     view = q.status_view()
     assert SECRET not in json.dumps(view)
-    assert all(len(t["goal"]) <= 2000 for t in view["tasks"])
-    assert all(k in ("done", "expired", "conflict", "failed",
-                     "queued_local", "queued_cloud", "prepared",
-                     "ready_gui", "executing", "unknown")
-               for k in view["counts"])
+    assert view["counts"] == {"unknown": 1}
+    assert [(len(t["goal"]), t["status"]) for t in view["tasks"]] == [
+        (2000, "failed")]
 
 
 def test_payload_hash_surrogate_and_huge_goal_raise_queue_error():
     from friday.cloudqueue.core import QueueError, payload_hash
-    with pytest.raises(QueueError):
+    with pytest.raises(QueueError, match="surrogate|encod|goal"):
         payload_hash("goal \ud800", "gui", {})
-    with pytest.raises(QueueError):
+    with pytest.raises(QueueError, match="too|large|goal|chars"):
         payload_hash("x" * 1_000_000, "gui", {})
-    with pytest.raises(QueueError):
+    with pytest.raises(QueueError, match="surrogate|encod|payload"):
         payload_hash("g", "gui", {"k": "v \ud800"})
 
 
@@ -110,8 +108,12 @@ def test_sync_repeating_cursor_is_truncated_error(tmp_path):
         calls.append(path)
         return 200, {"tasks": [], "next_cursor": "same"}
     out = CloudQueueClient(q, _signer(), transport).sync()
-    assert out["status"] == "error" and out.get("truncated") is True
-    assert len(calls) <= 3  # cycle detected, not 100 pages
+    assert out == {
+        "status": "error", "pushed": 0, "pulled": 0,
+        "truncated": True,
+        "detail": "cloud pull truncated; local state untouched"}
+    assert calls == ["/v1/tasks?device=dev1",
+                     "/v1/tasks?device=dev1&cursor=same"]
 
 
 def test_sync_equal_version_does_not_regress_or_erase(tmp_path):
@@ -147,11 +149,12 @@ def test_complete_hostile_result_object_does_not_crash(tmp_path):
         def __str__(self):
             raise RuntimeError(SECRET)
     out = q.complete("k1", Hostile())
-    assert out.status == "done" and SECRET not in out.result
+    assert out.status == "done"
+    assert out.result == "[withheld: result could not be rendered]"
     q.enqueue("g2", kind="gui", idempotency_key="k2")
     q._set("k2", status="executing")
     out = q.complete("k2", 10 ** 5000)
-    assert len(out.result) <= 8000
+    assert out.result == "[withheld: result could not be rendered]"
 
 
 def test_queue_bad_key_types(tmp_path):
@@ -173,11 +176,11 @@ def test_heartbeat_unknown_or_huge_ts_never_exit_zero(tmp_path):
     (tmp_path / "heartbeat.json").write_text(json.dumps(
         {"state": "stopped", "heartbeat_at": "banana"}), encoding="utf-8")
     _payload, code, freshness = _heartbeat_assessment(tmp_path)
-    assert code != 0 and freshness == "unknown"
+    assert code == 1 and freshness == "unknown"
     (tmp_path / "heartbeat.json").write_text(json.dumps(
         {"state": "running", "heartbeat_at": 10 ** 400}), encoding="utf-8")
-    _payload, code, _freshness = _heartbeat_assessment(tmp_path)
-    assert code != 0
+    _payload, code, freshness = _heartbeat_assessment(tmp_path)
+    assert code == 1 and freshness == "unknown"
 
 
 def test_resolve_state_dir_future_heartbeat_not_chosen(tmp_path,
@@ -207,9 +210,9 @@ def test_autostart_status_empty_output_is_unknown():
 
 def test_autostart_spec_huge_strings_rejected():
     from friday.daemon.autostart import AutostartSpec, task_xml
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="command|too|long"):
         task_xml(AutostartSpec(command="x" * 100_000))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="argument|too|long"):
         task_xml(AutostartSpec(command="pythonw.exe",
                                arguments="a" * 100_000))
 
@@ -221,19 +224,20 @@ def test_lock_huge_beat_and_huge_pid_do_not_crash():
     assert _holder_beat({"heartbeat": True}) is None
     text = str(AlreadyRunning({"pid": 10 ** 5000,
                                "started": "x" * 100}))
-    assert len(text) < 200
+    assert text == (
+        "JARVIS daemon already running (pid unknown, since "
+        + "x" * 40 + ")")
 
 
 # ------------------------------------------------------------ logs
 def test_redact_huge_int_and_hostile_object():
     from friday.daemon.logs import redact
-    assert isinstance(redact(10 ** 5000), str)
+    assert redact(10 ** 5000) == "<int withheld>"
 
     class Hostile:
         def __str__(self):
             raise RuntimeError(SECRET)
-    out = redact(Hostile())
-    assert SECRET not in out
+    assert redact(Hostile()) == "<Hostile withheld>"
 
 
 def test_setup_logging_does_not_follow_daemon_log_symlink(tmp_path):
@@ -266,7 +270,8 @@ def test_loop_status_mutated_secret_and_nan_sanitised():
     loop.name = "n" * 5000
     status = sup.status()["x"]
     assert SECRET not in json.dumps(status, allow_nan=False)
-    assert len(status["name"]) <= 200
+    assert status["name"] == "n" * 200
+    assert status["interval_s"] is None
 
 
 # ------------------------------------------------------------ daemon core
@@ -321,8 +326,10 @@ def test_status_orb_and_log_error_sanitised(tmp_path):
     status = d.status()
     dumped = json.dumps(status)
     assert SECRET not in dumped
-    assert len(status["orb"]) <= 200
-    assert len(status["log_error"]) <= 600
+    # Corrupt raw orb state is unknown, never passed through
+    # (sanitised) as if it were a real state (crazy128).
+    assert status["orb"] == "unknown"
+    assert len(status["log_error"]) == 512
 
 
 def test_safe_value_hostile_key_and_huge_containers():
@@ -335,9 +342,9 @@ def test_safe_value_hostile_key_and_huge_containers():
     out = _safe_value({HostileKey(): 1, "ok": 2})
     assert SECRET not in json.dumps(out)
     out = _safe_value(list(range(100000)))
-    assert len(out) <= 20
+    assert out == list(range(19)) + ["[truncated]"]
     out = _safe_value({f"k{i}": i for i in range(100000)})
-    assert len(out) <= 30
+    assert len(out) == 30
 
 
 def test_control_baseline_future_ts_does_not_poison(tmp_path):
@@ -359,9 +366,9 @@ def test_note_error_future_ts_not_deduped_forever(tmp_path):
     d.errors = [{"error": "x failed: RuntimeError: boom",
                  "ts": time.time() + 10 ** 7, "count": "banana"}]
     note = d._note_error("x", RuntimeError("boom"))
-    assert note
+    assert note == "x failed: RuntimeError: boom"
     # Corrupt/future entry must not crash or swallow the new error
     # into an immortal dedupe bucket.
-    assert len(d.errors) >= 1
-    assert all(isinstance(e.get("count", 1), int)
-               for e in d.errors if isinstance(e, dict))
+    assert len(d.errors) == 2
+    assert d.errors[0]["count"] == 1
+    assert "count" not in d.errors[1]

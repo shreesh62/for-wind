@@ -331,6 +331,10 @@ def test_open_file_dangerous_targets_refused(monkeypatch, name):
 
 def test_open_file_plain_document_still_opens(monkeypatch):
     import friday.actions.system as mod
+    # Real-open lane: dry-run now covers plain documents too,
+    # so this test must opt out explicitly (was a false pass
+    # that encoded the dry-run bypass).
+    monkeypatch.setenv("FRIDAY_DRY_RUN", "0")
     opened = []
     monkeypatch.setattr(mod.os.path, "exists", lambda p: True)
     monkeypatch.setattr(

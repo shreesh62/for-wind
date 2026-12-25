@@ -145,6 +145,6 @@ def test_screenshot_send_gated(client):
 
 
 def test_numeric_followup_se_guna(client):
-    assert "150" in cmd(client, "100 plus 50 kitna")
-    assert "450" in cmd(client, "usko 3 se guna karo")
-    assert "225" in cmd(client, "isko 2 se bhaag karo")
+    assert "= 150" in cmd(client, "100 plus 50 kitna")
+    assert "= 450" in cmd(client, "usko 3 se guna karo")
+    assert "= 225" in cmd(client, "isko 2 se bhaag karo")

@@ -18,18 +18,17 @@ legacy device config.
 
 import os
 import sys
+from pathlib import Path
 
-from friday.actions.chrome_profiles import discover_profiles, resolve_profile
-from friday.config.browser_config import (
-    get_configured_profile,
-    set_configured_profile,
-)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
 def _persist(directory) -> bool:
     """Persist + read back: the setter returns None and raises
     on failure, so success is a verified read-back, not a
     truthiness check on its return value."""
+    from friday.config.browser_config import (
+        get_configured_profile, set_configured_profile)
     try:
         set_configured_profile(directory)
     except Exception:
@@ -49,6 +48,8 @@ def main(argv) -> int:
         print("[abort] FRIDAY_DRY_RUN=1: live script will not "
               "override the safety setting")
         return 2
+    from friday.actions.chrome_profiles import discover_profiles, resolve_profile
+    from friday.config.browser_config import get_configured_profile
     profiles = discover_profiles()
     if not profiles:
         print("No Chrome profiles found on this device.")

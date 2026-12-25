@@ -380,43 +380,22 @@ def test_weird_id_sent_as_json_not_url():
 
 def test_real_show_fetch_posts_json_no_redirect_proxy(
         monkeypatch):
+    # observer41: pinned_fetch lane (loopback pinned, no
+    # redirects followed, no proxy env consulted); the
+    # model id travels in the JSON body, never the URL.
+    import friday.safety.web_fetch as wf
     import friday.wiring as wiring
 
     captured = {}
 
-    class FakeResponse:
-        status = 200
+    def fake_fetch(method, url, **kw):
+        captured.update(method=method, url=url, kw=kw)
+        return types.SimpleNamespace(
+            status=200,
+            body=json.dumps(
+                {"capabilities": ["completion"]}).encode())
 
-        def __init__(self):
-            self._body = json.dumps(
-                {"capabilities": ["completion"]}).encode()
-            self._offset = 0
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def read(self, n=-1):
-            if n is None or n < 0:
-                n = len(self._body) - self._offset
-            chunk = self._body[self._offset:self._offset + n]
-            self._offset += len(chunk)
-            return chunk
-
-    class FakeOpener:
-        def open(self, req, timeout=None):
-            captured["url"] = req.full_url
-            captured["method"] = req.get_method()
-            captured["data"] = req.data
-            captured["timeout"] = timeout
-            captured["content_type"] = req.get_header(
-                "Content-type")
-            return FakeResponse()
-
-    monkeypatch.setattr(wiring, "_local_catalogue_opener",
-                        lambda: FakeOpener())
+    monkeypatch.setattr(wf, "pinned_fetch", fake_fetch)
     status, body = wiring._fetch_ollama_show(
         "http://127.0.0.1:11434/api/show",
         {"model": "my model:v1"}, 1.25)
@@ -424,10 +403,14 @@ def test_real_show_fetch_posts_json_no_redirect_proxy(
     assert json.loads(body)["capabilities"] == ["completion"]
     assert captured["method"] == "POST"
     assert captured["url"].endswith("/api/show")
-    assert json.loads(captured["data"]) == {
+    assert json.loads(captured["kw"]["body"]) == {
         "model": "my model:v1"}
-    assert captured["content_type"] == "application/json"
-    assert captured["timeout"] == 1.25
+    assert captured["kw"]["headers"] == {
+        "Content-Type": "application/json"}
+    assert captured["kw"]["timeout"] == 1.25
+    assert captured["kw"]["allow_loopback"] is True
+    assert captured["kw"]["max_redirects"] == 0
+    assert "proxy" not in captured["kw"]
 
 
 # ------------------------------------------------ kind invariants

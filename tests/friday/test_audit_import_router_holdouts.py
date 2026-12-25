@@ -1,7 +1,7 @@
 """Audit holdouts: imported profiles never self-grant router
 authority; custom providers cannot smuggle Groq / plain-http."""
 import pytest
-from friday.profile import Profile, ProfileStore
+from friday.profile import ProfileStore
 from friday.router.providers import ProviderRegistry
 
 
@@ -49,4 +49,9 @@ def test_stored_invalid_custom_never_blocks_boot():
             {"id": "fast", "base_url":
              "https://api.groq.com/openai/v1",
              "models": [{"id": "m"}]}]})
-    assert all(p.id != "fast" for p in reg.all())
+    provider_ids = [p.id for p in reg.all()]
+    assert "fast" not in provider_ids
+    # The invalid custom entry is dropped, the built-ins are not:
+    # an empty registry would satisfy the line above vacuously.
+    assert "openrouter" in provider_ids
+    assert "nvidia" in provider_ids

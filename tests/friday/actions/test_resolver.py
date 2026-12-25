@@ -129,7 +129,6 @@ class TestResolve:
         low = FakeAdapter("vision", 30)
         resolver = AdapterResolver([mid, low, high])
         result = resolver.resolve(Target(text="Submit"), make_world())
-        assert result is not None
         adapter, element = result
         assert adapter.name == "browser"
         assert element.text == "browser"
@@ -139,7 +138,6 @@ class TestResolve:
         mid = FakeAdapter("desktop", 80, can=True)
         resolver = AdapterResolver([high, mid])
         result = resolver.resolve(Target(text="Submit"), make_world())
-        assert result is not None
         adapter, _ = result
         assert adapter.name == "desktop"
         # higher-priority adapter was consulted but did not resolve
@@ -151,7 +149,6 @@ class TestResolve:
         mid = FakeAdapter("desktop", 80, can=True, resolves=True)
         resolver = AdapterResolver([high, mid])
         result = resolver.resolve(Target(text="Submit"), make_world())
-        assert result is not None
         adapter, _ = result
         assert adapter.name == "desktop"
         # the higher-priority adapter did attempt resolution
@@ -189,7 +186,6 @@ class TestExclusion:
         result = resolver.resolve(
             Target(text="Submit"), make_world(), exclude=["browser"]
         )
-        assert result is not None
         adapter, _ = result
         assert adapter.name == "desktop"
         # excluded adapter is never consulted
@@ -210,7 +206,6 @@ class TestExclusion:
         mid = FakeAdapter("desktop", 80)
         resolver = AdapterResolver([high, mid])
         result = resolver.resolve(Target(text="Submit"), make_world(), exclude=[])
-        assert result is not None
         adapter, _ = result
         assert adapter.name == "browser"
 
@@ -222,7 +217,6 @@ class TestExclusion:
         result = resolver.resolve(
             Target(text="Submit"), make_world(), exclude=["browser", "desktop"]
         )
-        assert result is not None
         adapter, _ = result
         assert adapter.name == "vision"
 
@@ -242,4 +236,4 @@ class TestCandidateRetention:
         ]
         resolver = AdapterResolver(adapters)
         retained = [a.name for a in resolver._adapters]
-        assert sorted(retained) == sorted(names)
+        assert retained == names

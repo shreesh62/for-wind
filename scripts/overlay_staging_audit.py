@@ -32,7 +32,9 @@ def _duplicate_kwargs(source, filename):
     """
     try:
         tree = ast.parse(source, filename=filename)
-    except SyntaxError:
+    except (SyntaxError, ValueError):
+        # ValueError: null bytes in source. compile() in
+        # audit_source reports it; never escape from here.
         return []
     bad = []
     for node in ast.walk(tree):
@@ -75,7 +77,7 @@ def audit_source(name, source, templates=True):
         return _cap_errors(errors)
     try:
         tree = ast.parse(source, filename=name)
-    except SyntaxError:
+    except (SyntaxError, ValueError):
         return _cap_errors(errors)
     for node in ast.walk(tree):
         if isinstance(node, ast.JoinedStr):
@@ -95,11 +97,11 @@ def audit_source(name, source, templates=True):
         label = f"{name}:template@{node.lineno}"
         try:
             compile(text, label, "exec")
-        except SyntaxError as exc:
+        except (SyntaxError, ValueError) as exc:
             # Only duplicate-kwarg errors are unambiguous template
             # defects; other syntax errors may mean the string was
             # prose that happens to contain a marker.
-            if "keyword argument repeated" in exc.msg:
+            if "keyword argument repeated" in getattr(exc, "msg", ""):
                 errors.append(
                     f"{label}:{exc.lineno} SyntaxError: {exc.msg}")
         errors.extend(_duplicate_kwargs(text, label))
@@ -152,7 +154,7 @@ def audit_files(paths, templates=True):
                 errors.append(f"{path}: too large to audit")
                 continue
             source = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
             errors.append(f"{path}: unreadable: {exc}")
             continue
         errors.extend(audit_source(

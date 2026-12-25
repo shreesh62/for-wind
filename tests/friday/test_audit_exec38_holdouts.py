@@ -43,7 +43,8 @@ def test_requirement_parse_dropped_items_mark_truncated():
     from friday.planner.requirements import RequirementsDiscovery
     d = RequirementsDiscovery()
     reqs = d._parse('["a is done", 123, null, "b is done"]')
-    assert len(reqs) == 2
+    assert [(r.description, r.satisfied) for r in reqs] == [
+        ("a is done", False), ("b is done", False)]
     assert d._parse_truncated is True
 
 
@@ -54,6 +55,9 @@ def test_llm_parse_dropped_items_mark_truncated():
         '[{"capability":"generate_text","target":"x","description":"y"},'
         '{"capability":"bogus_cap","target":"x","description":"y"},42]')
     assert len(steps) == 1
+    assert steps[0].capability == "generate_text"
+    assert steps[0].target == "x"
+    assert steps[0].description == "y"
     assert llm._parse_truncated is True
 
 
@@ -193,6 +197,14 @@ def test_executor_world_state_huge_coord_no_overflow():
     ex._browser = Browser()
     ws = ex._build_world_state()  # must not raise OverflowError
     assert ws is not None
+    assert ws.browser_url == "https://example.com"
+    assert ws.browser_title == "t"
+    assert ws.browser_connected is True
+    # Huge-coordinate element kept with unknown bbox, never
+    # overflowed or clamped to a fabricated position.
+    assert len(ws.browser_elements) == 1
+    assert ws.browser_elements[0].text == "hi"
+    assert ws.browser_elements[0].bbox is None
 
 
 def test_executor_delivery_long_body_not_truncated_send(monkeypatch):
@@ -229,7 +241,8 @@ def test_executor_delivery_long_body_not_truncated_send(monkeypatch):
     result = ex._execute_delivery(ToolCapability.SEND_MESSAGE, "Om", ctx)
     # Either refused before sending, or the full body reached the sender;
     # a silently truncated 500-char body claimed delivered is the defect.
-    assert captured == [] and "Not delivered" in result
+    assert captured == []
+    assert result.startswith("Not delivered")
 
 
 def test_executor_withheld_note_redacts_secret():
@@ -246,7 +259,12 @@ def test_executor_withheld_note_redacts_secret():
     step = OperatorStep(ToolCapability.GENERATE_TEXT, "t", SECRET, "gen")
     result = ex._execute_step(step, ctx)
     assert SECRET not in result
-    assert all(SECRET not in note for note in ctx.withheld)
+    assert result == (
+        "WITHHELD by permission gate (deny): "
+        "generate_text -> [redacted] — no [redacted]")
+    assert len(ctx.withheld) == 1
+    assert SECRET not in ctx.withheld[0]
+    assert ctx.withheld == [result]
 
 
 # --- kernel execution --------------------------------------------------------
@@ -289,7 +307,10 @@ def test_kernel_restore_corrupt_seen_degrades():
     from friday.kernel.execution import GoalExecutionRuntime
     rt = GoalExecutionRuntime(lambda g: NS())
     rt.restore({"executed_count": 0, "seen_goal_ids": "g00001"})
-    assert rt.health()["status"] == "degraded"
+    assert rt.health() == {
+        "name": "goal_execution", "status": "degraded",
+        "executed_count": 0,
+        "degraded_reasons": ["restore_seen_goal_ids_malformed"]}
 
 
 def test_kernel_restore_corrupt_sections_preserve_and_degrade(tmp_path):
@@ -318,8 +339,8 @@ def test_kernel_shutdown_corrupt_runtime_result_degrades(tmp_path):
                                 health=lambda: {"status": "ok"})}
     kernel.shutdown()
     assert kernel.health()["status"] == "degraded"
-    assert any("runtime_shutdown" in r
-               for r in kernel.health()["degraded_reasons"])
+    assert kernel.health()["degraded_reasons"] == [
+        "runtime_shutdown_failed"]
 
 
 # --- bridge ------------------------------------------------------------------
@@ -335,7 +356,8 @@ def test_bridge_multi_step_summary_and_files_redacted(monkeypatch):
 
         def run(self, text):
             return NS(completed=True, summary=f"done {SECRET}",
-                      created_files=[f"/tmp/{SECRET}.txt"])
+                      created_files=[f"/tmp/{SECRET}.txt"],
+                      requirements_total=1, requirements_met=1)
 
     monkeypatch.setattr(opmod, "Operator", FakeOp)
     monkeypatch.setattr(
@@ -350,26 +372,29 @@ def test_bridge_multi_step_summary_and_files_redacted(monkeypatch):
     bridge._settings_snapshot = {}
     msg = bridge._execute_multi_step("goal", None)
     assert SECRET not in msg
+    assert msg == (
+        "Completed: done [redacted]\n\n"
+        "Files: /tmp/[redacted].txt")
 
 
-def test_bridge_legacy_execute_bounded_and_redacted():
+def test_bridge_legacy_execute_retired():
+    # Retired lane removed outright: no dormant method a
+    # future caller could resurrect into an LLM-as-execution
+    # claim.
     from friday.bridge import FridayBridge
-    bridge = FridayBridge.__new__(FridayBridge)
-    bridge._llm_callable = lambda text: f"{SECRET} " + "x" * 5000
-    out = bridge._legacy_execute("goal", None)
-    assert SECRET not in out
-    assert len(out) < 2000
+    assert not hasattr(FridayBridge, "_legacy_execute")
 
 
 # --- conversation engine (minimal) -------------------------------------------
 
 def test_engine_plain_surface_not_ready_is_not_attached():
     from friday.conversation.engine import ConversationEngine
-    out = ConversationEngine._plain_surface("surface not ready")
-    assert "attached (real Chrome" not in out
-    out2 = ConversationEngine._plain_surface(
-        "{'ok': false, 'attached': false}")
-    assert "attached (real Chrome" not in out2
+    expected = ("your laptop surface is not attached here yet; "
+                "the task is queued honestly for the PC")
+    assert ConversationEngine._plain_surface(
+        "surface not ready") == expected
+    assert ConversationEngine._plain_surface(
+        "{'ok': false, 'attached': false}") == expected
 
 
 def test_engine_remember_non_dict_result_no_crash():
@@ -382,8 +407,8 @@ def test_engine_remember_non_dict_result_no_crash():
                       memory=NS(add_event=lambda *a, **k: None))
     engine.clock = lambda: 1000.0
     result = engine._remember("chat", "hello", "not-a-dict")
-    assert isinstance(result, dict)
     assert result["status"] == "unknown"
+    assert result.get("task") is None
 
 
 def test_engine_dispatch_non_dict_handler_result_unknown():
@@ -392,5 +417,5 @@ def test_engine_dispatch_non_dict_handler_result_unknown():
     engine._do_status = lambda parsed, session, original: "done!"
     out = engine._dispatch(NS(intent="status"), session="chat",
                            source="chat", original="status")
-    assert isinstance(out, dict)
     assert out["status"] == "unknown"
+    assert out.get("task") is None

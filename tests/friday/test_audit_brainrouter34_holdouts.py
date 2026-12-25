@@ -42,8 +42,12 @@ def test_huge_int_finite_helpers_do_not_crash():
     assert math.isfinite(health.latency_ewma_s)
     breaker = Breaker(state="open", opened_at=H, cooldown_s=H,
                       disabled_until=H)
-    allowed, _ = breaker.allows(1000.0)
-    assert allowed in (True, False)  # sanitized, no crash
+    # Huge opened_at/cooldown sanitize to epoch/60s, so at
+    # t=1000 the cooldown has elapsed: one probe is earned.
+    assert breaker.allows(1000.0) == (True, "half_open_probe")
+    assert breaker.opened_at == 0.0
+    assert breaker.cooldown_s == 60.0
+    assert breaker.disabled_until == 0.0
 
 
 def test_huge_int_brain_helpers_do_not_crash(tmp_path):

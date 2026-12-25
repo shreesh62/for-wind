@@ -143,11 +143,11 @@ def test_routine_long_goal_lookup_never_collides(tmp_path):
     store = RoutineStore(tmp_path)
     goal = "x" * 500
     store.record(goal, "browser", [RoutineStep("read")])
-    assert store.get(goal) is not None
+    assert store.get(goal).goal_key == goal
     assert store.get(goal + " different tail") is None
     store.mark(goal + " different tail", success=False)
     store.mark(goal + " different tail", success=False)
-    assert store.get(goal) is not None
+    assert store.get(goal).goal_key == goal
 
 
 def test_routine_corrupt_governance_and_step_fields_refused():
@@ -164,7 +164,7 @@ def test_desktop_state_ready_requires_guid():
     from friday.human.lanes import DesktopState
     state = DesktopState(ritual_done=True, workspace_open=True)
     assert state.ready is False
-    assert state.status()["state"] != "ready"
+    assert state.status()["state"] == "ritual_needed"
     long_guid = DesktopState(
         jarvis_desktop_guid="g" * 200, ritual_done=True,
         workspace_open=True)
@@ -208,7 +208,8 @@ def test_fast_steps_private_ip_encodings_and_corrupt_args():
     assert steps_for("open_app", {"app": "2130706433"}) is None
     assert steps_for("open_youtube", {"query": 123}) is None
     assert lock_screen_now(platform=123)["ok"] is False
-    assert "invalid" in lock_screen_now(platform=123)["detail"]
+    assert lock_screen_now(platform=123) == {
+        "ok": False, "detail": "invalid platform"}
 
 
 # ---------------------------------------------------------- dialogs
@@ -237,6 +238,7 @@ def test_dialog_ocr_ambiguous_rect_never_readded_and_long_label():
         El("OK", (50, 0, 10, 10)),
         El("OK", (0, 0, 10, 10))])
     assert snap is not None
+    assert snap.buttons == ["OK"]
     assert "ok" not in snap.button_rects
     long_snap = dialog_from_ocr_elements([
         El("Error " + "x" * 600, (0, 0, 10, 10)),
@@ -332,8 +334,7 @@ def test_desktop_plan_args_and_empty_plan_refused():
         "open_app", "browser", [RoutineStep("read")],
         {"amount": HUGE, "nested": {"x": HUGE}, "ok": "yes"})
     assert "amount" not in plan.args
-    assert "nested" not in plan.args or \
-        plan.args["nested"] == {}
+    assert plan.args == {"ok": "yes"}
     assert plan.args["ok"] == "yes"
 
 
@@ -361,7 +362,7 @@ def test_parsed_truncated_slots_marked_corrupt_and_redacted():
         slots={f"k{i}": i for i in range(101)},
         ambiguous="note " + SECRET)
     assert parsed.confidence == 0.0
-    assert parsed.needs
+    assert parsed.needs == ["corrupt_parsed"]
     assert SECRET not in str(parsed.to_dict())
 
 
@@ -376,6 +377,6 @@ def test_answers_corrupt_provenance_personal_and_quality_bounded():
     assert is_identity_claim(123) is False
     problems = check_answer_quality(
         "word " * 10000 + "end.", "en", detail=True)
-    assert "too_long" in problems
+    assert problems == ["too_long", "repeat_loop"]
 
 

@@ -1,8 +1,5 @@
 """Anti-nerf wiring: production surface/router, governance,
 fastpath, voice, memory upgrades, mechanisms, no-Groq, installer."""
-import asyncio
-import os
-import sys
 
 import pytest
 from fastapi.testclient import TestClient
@@ -195,7 +192,6 @@ def test_fastpath_no_surface_queued_not_fake(tmp_path):
 # ---------------------------------------------------------- voice
 def test_voice_dict_api_and_components():
     from friday.voice import LiveKitWakeDetector, WhisperCppSTT
-    from friday.voice.loop import VoiceLoop
     wake = LiveKitWakeDetector(model=type("M", (), {
         "predict": lambda s, f: {"hey_jarvis": 0.9}})())
     assert wake.detect(b"x")

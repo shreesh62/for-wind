@@ -3,7 +3,7 @@ consequential confirmation, speak-vs-act, router fakes + live
 opt-in, practical e2e day scenario through the API."""
 import os
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import pytest
 from fastapi.testclient import TestClient
@@ -179,7 +179,7 @@ def test_settings_by_chat(tmp_path):
     assert say(panel, "language hinglish kar do")["value"] == \
         "hinglish"
     assert say(panel, "your name is Jarvis")["status"] == "done"
-    out = say(panel, "autonomy cautious kar do")
+    say(panel, "autonomy cautious kar do")
     assert panel.profile.autonomy_preset == "cautious"
 
 
@@ -195,8 +195,12 @@ def test_limitless_preset_confirms(tmp_path):
 # --------------------------------------------------------------- approvals
 def _add_approval(panel, action="pay invoice", amount=500,
                   toggle="shopping_payments"):
-    approval = Approval("a" * 12 if not panel.approvals else
-                        "b" * 12, toggle, action, amount=amount)
+    from friday.mechanisms import exact_approval_binding
+    approval = Approval(
+        "a" * 12 if not panel.approvals else "b" * 12,
+        toggle, action, amount=amount,
+        binding=exact_approval_binding(action, amount, "",
+                                       toggle=toggle))
     panel.approvals[approval.id] = approval
     return approval
 
@@ -418,7 +422,7 @@ def test_classifier_cannot_trigger_dangerous(tmp_path):
     panel = make_panel(tmp_path)
     panel.conversation.classifier = lambda text: {
         "intent": "kill"}
-    out = say(panel, "kuch ajeeb sa command xyz?")
+    say(panel, "kuch ajeeb sa command xyz?")
     assert not panel.kill.tripped
 
 

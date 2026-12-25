@@ -8,14 +8,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from friday.motor.coords import map_stroke_to_canvas
 from friday.motor.drawing import star_stroke
 from friday.motor.executor import MotorExecutor, RecordingBackend
 from friday.motor.paint import PaintElement, discover_paint
-from friday.motor.paths import dedupe, polyline_length, telemetry
+from friday.motor.paths import dedupe, polyline_length
 from friday.motor.plan import (
     MotorPlan, MotorRefusal, MotorStep, Stroke, StrokeStyle)
-from friday.motor.primitives import drag_drop_plan
 from friday.motor.settle import element_signature
 from friday.motor.video_verify import (
     ExportExpectation, probe_media, verify_export)
@@ -70,7 +68,7 @@ def test_loop_play_and_enqueue_require_optin():
     loop = VoiceLoop(pipe, play_factory=lambda a: played.append(a))
     assert loop.play(b"\x01\x00" * 10) is False
     assert loop._enqueue_audio(b"\x01\x00" * 10) is False
-    assert played == [] and not loop.speaker.speaking
+    assert played == [] and loop.speaker.speaking is False
 
 
 def test_loop_chunked_play_kill_midstream_and_falsey_factory():
@@ -80,14 +78,14 @@ def test_loop_chunked_play_kill_midstream_and_falsey_factory():
     loop = VoiceLoop(pipe, kill=kill,
                      play_factory=lambda a: played.append(a))
     kill.tripped = True  # tripped after enqueue, before chunk plays
-    with pytest.raises(Exception):
+    with pytest.raises(ValueError, match="voice killed/off"):
         loop._play_chunked(b"\x01\x00" * 10, None)
     assert played == []
     kill.tripped = False
     loop2 = VoiceLoop(VoicePipeline(prof(), tts=Tts()),
                       play_factory=lambda a: "false")
     assert loop2.play(b"\x01\x00" * 10) is False
-    with pytest.raises(Exception):
+    with pytest.raises(ValueError, match="playback refused audio"):
         loop2._play_chunked(b"\x01\x00" * 10, None)
 
 
@@ -98,7 +96,7 @@ def test_loop_start_corrupt_components_not_ready():
         "tts": "false"}}
     loop = VoiceLoop(pipe)
     out = loop.start()
-    assert out.get("running") is not True
+    assert out.get("running") is None
     assert out["status"] == "models_missing"
 
 
@@ -106,8 +104,8 @@ def test_loop_start_corrupt_components_not_ready():
 def test_speaker_falsey_play_not_heard(ret):
     sp = InterruptibleSpeaker(lambda t: b"\x01\x00" * 10,
                               lambda a, s: ret)
-    assert sp.say("hello world")
-    assert sp.wait_idle(3)
+    assert sp.say("hello world") is True
+    assert sp.wait_idle(3) is True
     assert sp.heard_text == ""
     sp.shutdown()
 
@@ -122,8 +120,9 @@ def test_speaker_say_stream_string_not_iterated_as_chars():
 
 def test_voice_huge_int_and_redact_limit_do_not_crash():
     assert SmartTurnDetector("x", threshold=HUGE).threshold == 0.5
-    assert redact_bounded("hello world", limit=float("nan"))
-    assert len(redact_bounded("x" * 5000, limit=HUGE)) <= 10000
+    assert redact_bounded("hello world", limit=float("nan")) == \
+        "hello world"
+    assert len(redact_bounded("x" * 5000, limit=HUGE)) == 5000
     assert KokoroTTS(volume=float("nan")).volume == 0.0
     assert normalize_pcm([0.5, -0.5], volume=float("nan")) == \
         b"\x00\x00\x00\x00"
@@ -133,8 +132,7 @@ def test_verbalize_grouped_card_and_phone_not_spoken():
     out = verbalize_for_speech(
         "card 4111 1111 1111 1111 or 4111.1111.1111.1111 "
         "call 98765 43210")
-    assert "4111" not in out and "98765" not in out
-    assert "43210" not in out
+    assert out == "card redacted or the number call the number"
 
 
 # ------------------------------------------------------------ motor
@@ -193,17 +191,26 @@ def test_pointer_return_requires_readback():
 
 
 def test_motor_huge_int_refusals_not_overflow():
-    with pytest.raises((MotorRefusal, ValueError)):
+    with pytest.raises(MotorRefusal, match="finite number"):
         Stroke(points=[(HUGE, 0), (1, 1)])
-    with pytest.raises((MotorRefusal, ValueError)):
+    with pytest.raises(MotorRefusal, match="size_px must be a finite"):
         StrokeStyle(size_px=HUGE)
-    with pytest.raises((MotorRefusal, ValueError)):
+    with pytest.raises(MotorRefusal, match="non-finite point"):
         MotorStep("click", point=(HUGE, 0))
-    with pytest.raises((MotorRefusal, ValueError)):
+    with pytest.raises(MotorRefusal, match="star center"):
         star_stroke((True, 0.5), 0.2, 0.1)
-    with pytest.raises((MotorRefusal, ValueError)):
+    with pytest.raises(MotorRefusal, match="star radii"):
+        star_stroke((0.5, 0.5), HUGE, 0.1)
+    # Bool/NaN/inverted radii are the same refusal, never
+    # a silently drawn degenerate star.
+    for outer, inner in ((True, 0.1), (0.2, True),
+                         (float("nan"), 0.1), (0.1, 0.5),
+                         (0.2, 0), (-0.2, 0.1)):
+        with pytest.raises(MotorRefusal, match="star radii"):
+            star_stroke((0.5, 0.5), outer, inner)
+    with pytest.raises(ValueError, match="sequence of points"):
         dedupe("ab")
-    with pytest.raises((MotorRefusal, ValueError)):
+    with pytest.raises(ValueError, match="path exceeds 20000"):
         polyline_length(iter([(i, i) for i in range(30000)]))
 
 
@@ -258,7 +265,7 @@ def test_expectation_from_dict_strict_and_bounded():
         "colour_probes": "ab", "text_min_white_fraction": -1,
         "require_audio": "false"})
     assert exp.colour_probes == []
-    assert 0 <= exp.text_min_white_fraction <= 1
+    assert exp.text_min_white_fraction == 0.0
     assert exp.require_audio is False
 
 
@@ -269,19 +276,19 @@ def test_geometry_unknown_freshness_fails_closed():
     geo = TargetGeometry(
         space="screen", bounds=Rect(0, 0, 10, 10),
         taken_at=1000.0, layout_hash="", window_rect_screen=None)
-    with pytest.raises(GeometryRefusal):
+    with pytest.raises(GeometryRefusal, match="layout changed"):
         geo.validate_fresh(now=1000.0, current_layout_hash="abc")
-    with pytest.raises(GeometryRefusal):
+    with pytest.raises(GeometryRefusal, match="window rect unknown"):
         geo.validate_fresh(now=1000.0,
                            current_window_rect=Rect(0, 0, 100, 100))
     geo2 = TargetGeometry(
         space="dom_viewport_css", bounds=Rect(0, 0, 10, 10),
         taken_at=1000.0, scroll_css=(float("nan"), float("nan")))
-    with pytest.raises(GeometryRefusal):
+    with pytest.raises(GeometryRefusal, match="page scroll unknown"):
         geo2.validate_fresh(now=1000.0, current_scroll_css=(0, 0))
     assert Rect(float("nan"), 0, 10, 10).intersects(
         Rect(0, 0, 10, 10)) is False
-    with pytest.raises(GeometryRefusal):
+    with pytest.raises(GeometryRefusal, match="not finite/positive"):
         virtual_screen([Monitor(Rect(0, 0, 1e308, 10))])
 
 
@@ -304,7 +311,8 @@ def test_geometry_from_obs_unknown_visible_minimized():
                            surface="browser", snap_id="s",
                            taken_at="bad")
     geo2 = geometry_from_observation((10, 10, 50, 20), obs2)
-    assert geo2 is not None and geo2.page_visible is False
+    assert geo2.page_visible is False
+    assert geo2.window_minimized is False
 
 
 def test_cursor_mutated_enabled_and_bool_rect():
@@ -317,8 +325,10 @@ def test_cursor_mutated_enabled_and_bool_rect():
     assert intent.visible is False
     summary = CursorIntent("t", "click", label=SECRET,
                            visible="false").summary()
-    assert summary["visible"] is False
-    assert SECRET not in str(summary)
+    assert summary == {
+        "visible": False, "phase": "click", "label": "[redacted]",
+        "reason": "", "delivery": "background", "color": "#2ee6a8",
+        "glyph": "arrow", "target": None, "highlight": None}
 
 
 def test_progress_invalid_step_events_and_action_redaction():
@@ -329,12 +339,20 @@ def test_progress_invalid_step_events_and_action_redaction():
     tr.step_done(tid, 99, evidence="done")
     tr.step_failed(tid, "x", evidence="no")
     assert len(tr.events_since(0)["events"]) == before
-    assert tr.get(tid)["steps"][0]["status"] != "done"
+    assert tr.get(tid)["steps"][0]["status"] == "pending"
     tr.step_started(tid, 0, action=SECRET * 20)
-    assert SECRET not in str(tr.snapshot())
+    snap = tr.snapshot()
+    assert SECRET not in str(snap)
+    assert snap["tasks"][0]["steps"][0]["label"] == "[redacted]"
+    assert snap["tasks"][0]["steps"][0]["action"] == "[redacted]"
+    assert snap["tasks"][0]["steps"][0]["status"] == "current"
     tr.waiting_approval(tid, approval_id=SECRET * 20)
-    assert SECRET not in str(tr.snapshot())
-    assert tr.snapshot(include_finished=float("nan"))["tasks"]
+    snap = tr.snapshot()
+    assert SECRET not in str(snap)
+    assert snap["tasks"][0]["state"] == "waiting_approval"
+    assert snap["tasks"][0]["approval_id"] == ""
+    assert [t["id"] for t in tr.snapshot(
+        include_finished=float("nan"))["tasks"]] == [tid]
 
 
 def test_progress_restore_corrupt_times():
@@ -346,7 +364,11 @@ def test_progress_restore_corrupt_times():
         "steps_total": 1}]})
     assert restored == 1
     task = tr.get("a")
-    assert task["finished_at"] != 1.0
+    # Corrupt times are replaced with the restore instant, and
+    # created never lands after finished.
+    assert task["created_at"] <= task["finished_at"]
+    assert task["finished_at"] - task["created_at"] < 1.0
+    assert 1_000_000_000 < task["created_at"] < 4_000_000_000
 
 
 def test_wiring_terminal_argv_string_and_approved_strict():
@@ -358,7 +380,7 @@ def test_wiring_terminal_argv_string_and_approved_strict():
             seen["approved"] = approved
             return SimpleNamespace(ok=True)
     tr = ProgressTracker()
-    with pytest.raises((ValueError, TypeError)):
+    with pytest.raises(ValueError, match="argv must be a non-empty"):
         run_terminal_tracked(tr, None, Runner(), "ls -la",
                              approved="false")
     run_terminal_tracked(tr, None, Runner(), ["ls"],
@@ -375,8 +397,15 @@ def test_render_corrupt_frame_badge_glyph():
         "trail": iter([{"x": 1, "y": 1}] * 5),
         "label": "hi"})
     assert SECRET not in str(cmds)
+    assert [c["op"] for c in cmds] == [
+        "circle", "circle", "circle", "cursor", "circle", "text",
+        "round_rect", "text", "glyph"]
+    assert cmds[3]["glyph"] == "arrow"
+    assert cmds[3]["angle_deg"] == -35.0
+    assert cmds[5]["text"] == "?"
+    assert cmds[7]["text"] == "hi"
 
 
 def test_safe_text_grouped_card():
     out = safe_text("card 4111 1111 1111 1111 end")
-    assert "4111" not in out
+    assert out == "card [number] end"

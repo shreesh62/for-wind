@@ -70,7 +70,8 @@ def test_settle_fields_corrupt_flags_not_settled():
     )["settled"] is False
     assert SettleOutcome(settled=True, error=[]).fields(
     )["settled"] is False
-    assert SettleOutcome(settled=True).fields()["settled"] is True
+    assert SettleOutcome(settled=True, attempts=3,
+                         samples=3).fields()["settled"] is True
 
 
 def test_settle_signature_surrogate_distinct():

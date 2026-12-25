@@ -5,7 +5,6 @@ backup/restore and approval-binding residuals."""
 import hashlib
 import json
 import os
-import zipfile
 
 import pytest
 

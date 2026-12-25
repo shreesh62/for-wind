@@ -88,23 +88,26 @@ def test_unseen_deterministic(client, text, expected):
     assert expected in cmd(client, text), text
 
 
-@pytest.mark.parametrize("text", [
-    "mera sar dard kar raha hai",
-    "kamar dard kar rahi hai",
-    "gala kharab hai mera",
-    "bahut thak gaya hu main",
-    "bhook lagi hai bahut",
-    "mood kharab hai aaj",
-    "bahut khushi ho rahi hai",
-    "gussa aa raha hai bahut",
-    "ro raha hu main",
-    "bore ho raha hu",
-    "internet slow chal raha hai",
-    "sorry yaar galti ho gayi",
-    "bye jarvis kal milte hai",
+@pytest.mark.parametrize("text,fragment", [
+    ("mera sar dard kar raha hai", "doctor nahi hun"),
+    ("kamar dard kar rahi hai", "doctor nahi hun"),
+    ("gala kharab hai mera", "doctor nahi hun"),
+    ("bahut thak gaya hu main", "Samajh sakta hu"),
+    ("bhook lagi hai bahut", "Samajh sakta hu"),
+    ("mood kharab hai aaj", "Samajh sakta hu"),
+    ("bahut khushi ho rahi hai", "Samajh sakta hu"),
+    ("gussa aa raha hai bahut", "Samajh sakta hu"),
+    ("ro raha hu main", "Samajh sakta hu"),
+    ("bore ho raha hu", "Samajh sakta hu"),
+    ("internet slow chal raha hai", "Samajh sakta hu"),
+    ("sorry yaar galti ho gayi", "Koi baat nahi"),
+    ("bye jarvis kal milte hai", "Bye!"),
 ])
-def test_health_feeling_ack_not_queued(client, text):
+def test_health_feeling_ack_not_queued(client, text, fragment):
     out = cmd(client, text)
+    # Positive ack lane per phrasing, not only negatives:
+    # any unrelated reply used to pass this test.
+    assert fragment in out, text
     assert "On it" not in out, text
     assert "Samjha nahi" not in out, text
     assert "yaad nahi hai" not in out, text
@@ -112,4 +115,6 @@ def test_health_feeling_ack_not_queued(client, text):
 
 def test_font_size_benign_operator(client):
     out = cmd(client, "font size badha do")
+    # Benign operator task queues honestly off-surface.
+    assert "Queued" in out
     assert "Samjha nahi" not in out

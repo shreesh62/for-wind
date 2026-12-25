@@ -1,7 +1,6 @@
 """Excessive scenarios: timing, resize/minimise mid-task, theft
 checks, frame budget, soak, panel queue."""
 import statistics
-import threading
 import time
 
 from friday.human import HumanOperator, RoutineStep, RoutineStore
@@ -42,13 +41,14 @@ def test_cursor_arrives_before_click_lands(tmp_path):
     site.click = click
     result = op.run("mail", "email", list(STEPS), lane="background",
                     preapproved=True)  # Send click: exact approval
-    assert result.ok
+    assert result.ok is True
     click_at = next(i for i, e in enumerate(events)
                     if e == ("click", "Compose"))
     waits_before = [e for e in events[:click_at]
                     if e[0] == "sleep" and e[1] > 0.05]
     assert waits_before, events  # cursor travelled first
-    assert all(e[1] <= 0.65 for e in events if e[0] == "sleep")
+    sleeps = [e[1] for e in events if e[0] == "sleep"]
+    assert sleeps and max(sleeps) <= 0.65
 
 
 def test_fast_routine_arrival_cap(tmp_path):
@@ -172,4 +172,4 @@ def test_blocked_needs_choice(tmp_path):
                     preapproved=True)  # ambiguity is under test
     assert not result.ok
     task = tracker.snapshot()["tasks"][0]
-    assert task["state"] in ("blocked", "error")
+    assert task["state"] == "blocked"

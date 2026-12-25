@@ -197,9 +197,9 @@ def test_fetch_result_fields_bounded_and_typed():
         200, headers={"x": "y" * 100000, 5: "z"},
         body=b"z" * 1000, final_url="u" * 20000,
         pinned_ip="not-an-ip")
-    assert len(result.headers["x"]) <= 8192
-    assert all(isinstance(k, str) for k in result.headers)
-    assert len(result.final_url) <= 8192
+    assert len(result.headers["x"]) == 8192
+    assert sorted(result.headers) == ["x"]
+    assert result.final_url == ""
     assert result.pinned_ip == ""
 
 
@@ -261,4 +261,4 @@ def test_terminal_to_dict_large_output_secret_window_redacted():
     stdout = "x" * 50000 + " token=abc123secret " + "y" * 50000
     out = CommandResult(["echo"], True, 0, stdout=stdout).to_dict()
     assert "abc123secret" not in out["stdout"]
-    assert len(out["stdout"]) > 90000
+    assert len(out["stdout"]) == 94938

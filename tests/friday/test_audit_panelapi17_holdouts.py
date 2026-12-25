@@ -342,7 +342,10 @@ def test_orb_status_uses_aggregate_not_job_rows(tmp_path):
     # Pause the daemon so its scheduler tick (which
     # legitimately lists due job rows) cannot race the
     # trace; the orb endpoint itself must use the aggregate.
-    panel.daemon.paused = True
+    # Real pause path: daemon+panel flags move together.
+    # Setting daemon.paused alone is a diverged state the
+    # orb honestly reports as unknown.
+    panel.daemon.pause()
     stmts = []
     panel.scheduler._conn.set_trace_callback(stmts.append)
     try:
@@ -350,7 +353,7 @@ def test_orb_status_uses_aggregate_not_job_rows(tmp_path):
             body = c.get("/api/panel/orb").json()
     finally:
         panel.scheduler._conn.set_trace_callback(None)
-    assert body["daemon"]["state"] in ("running", "stopped", "paused")
+    assert body["daemon"]["state"] == "paused"
     assert not any(s.startswith("SELECT goal") for s in stmts), stmts
     status = panel.daemon.status()
     assert status["jobs"] == 30 and status["next_job_at"]

@@ -76,14 +76,15 @@ def test_focus_guard_theft_detection():
     guard = FocusGuard()
     before = FocusSnapshot(1, (10, 10), "abc", "desktop-1", 100.0)
     same = FocusSnapshot(1, (10, 10), "abc", "desktop-1", 100.0)
-    assert guard.check(before, same, app="Chrome")["ok"]
+    assert guard.check(before, same, app="Chrome")["ok"] is True
     stolen = FocusSnapshot(2, (50, 50), "abc", "desktop-1", 100.0)
     out = guard.check(before, stolen, app="Chrome")
-    assert not out["ok"] and "foreground" in out["detail"]
+    assert out["ok"] is False
+    assert "foreground" in out["detail"]
     assert guard.capability["Chrome"] == "foreground_only"
     # User's own input explains the change.
     user_moved = FocusSnapshot(2, (50, 50), "abc", "desktop-1", 200.0)
-    assert guard.check(before, user_moved, app="Other")["ok"]
+    assert guard.check(before, user_moved, app="Other")["ok"] is True
     # Demoted app routes foreground afterwards.
     router = LaneRouter(guard=guard)
     assert router.route("cdp_dom", app="Chrome").lane == "foreground"
@@ -91,23 +92,23 @@ def test_focus_guard_theft_detection():
 
 def test_hardening_budgets_offline_audit(tmp_path):
     budgets = LatencyBudgets()
-    assert budgets.check("routing", 3)["ok"]
-    assert not budgets.check("routing", 500)["ok"]
-    assert budgets.check_idle(2, 200)["ok"]
-    assert not budgets.check_idle(50, 900)["ok"]
+    assert budgets.check("routing", 3)["ok"] is True
+    assert budgets.check("routing", 500)["ok"] is False
+    assert budgets.check_idle(2, 200)["ok"] is True
+    assert budgets.check_idle(50, 900)["ok"] is False
     drill = offline_drill(local_model=True, queue_available=True,
                           escalation_needed=True)
     works = {c["capability"]: c["works"] for c in drill["checks"]}
-    assert works["profile memory recall"]
-    assert not works["big-AI escalation"]
+    assert works["profile memory recall"] is True
+    assert works["big-AI escalation"] is False
     trail = AuditTrail(tmp_path / "audit.jsonl")
     trail.record("start", detail="one")
     trail.record("done", detail="two")
-    assert verify_audit_chain(tmp_path / "audit.jsonl")["ok"]
+    assert verify_audit_chain(tmp_path / "audit.jsonl")["ok"] is True
     text = (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
     (tmp_path / "audit.jsonl").write_text(
         text.replace('"one"', '"tampered"'), encoding="utf-8")
-    assert not verify_audit_chain(tmp_path / "audit.jsonl")["ok"]
+    assert verify_audit_chain(tmp_path / "audit.jsonl")["ok"] is False
 
 
 def test_panel_slice8_apis(tmp_path, monkeypatch):
@@ -124,7 +125,7 @@ def test_panel_slice8_apis(tmp_path, monkeypatch):
     client = TestClient(create_friday_api(panel=panel))
     esc = client.get("/api/panel/escalation")
     assert esc.status_code == 200
-    assert len(esc.json()["escalation"]["services"]) == 4
+    assert len(esc.json()["escalation"]["services"]) == 3
     assess = client.post("/api/panel/escalation/assess", json={
         "goal": "make an image", "kind": "image_gen"})
     assert assess.json()["assessment"]["escalate"] is True

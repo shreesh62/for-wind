@@ -42,9 +42,11 @@ def test_poll_huge_timeout_clamped_not_unbounded(timeout):
     out = poll_until(lambda: (False, "never"), timeout_s=timeout,
                      interval_s=1000.0, clock=clock,
                      sleep=clock.sleep)
-    assert out.timed_out and not out.met and out.clamped
+    assert out.timed_out is True and out.met is False
+    assert out.clamped is True and out.cancelled is False
     assert clock.now == pytest.approx(MAX_TIMEOUT_S)
     assert sum(clock.slept) == pytest.approx(MAX_TIMEOUT_S)
+    assert out.attempts == len(clock.slept) + 1
 
 
 @pytest.mark.parametrize("timeout", [math.nan, -5.0, -math.inf])
@@ -52,13 +54,15 @@ def test_poll_nan_negative_timeout_checks_once_typed(timeout):
     clock = FakeClock()
     out = poll_until(lambda: (False, "seen"), timeout_s=timeout,
                      clock=clock, sleep=clock.sleep)
-    assert out.timed_out and not out.met and out.clamped
+    assert out.timed_out is True and out.met is False
+    assert out.clamped is True
     assert out.attempts == 1 and out.value == "seen"
     assert clock.slept == []
     # Already-met still reports met with a corrupt timeout.
     out2 = poll_until(lambda: (True, 1), timeout_s=timeout,
                       clock=clock, sleep=clock.sleep)
-    assert out2.met and out2.attempts == 1
+    assert out2.met is True and out2.timed_out is False
+    assert out2.attempts == 1 and out2.value == 1
 
 
 @pytest.mark.parametrize("interval", [math.nan, 0.0, -1.0])
@@ -67,9 +71,10 @@ def test_poll_bad_interval_falls_back_no_busy_spin(interval):
     out = poll_until(lambda: (False, None), timeout_s=0.12,
                      interval_s=interval, clock=clock,
                      sleep=clock.sleep)
-    assert out.timed_out and out.clamped
+    assert out.timed_out is True and out.clamped is True
+    assert out.attempts == 4
     assert clock.now == pytest.approx(0.12)
-    assert all(s <= 0.05 + 1e-9 for s in clock.slept)
+    assert clock.slept == [0.05, 0.05, pytest.approx(0.02)]
 
 
 def test_poll_inf_and_oversize_interval_sleeps_at_most_timeout():
@@ -78,7 +83,8 @@ def test_poll_inf_and_oversize_interval_sleeps_at_most_timeout():
         out = poll_until(lambda: (False, None), timeout_s=0.3,
                          interval_s=interval, clock=clock,
                          sleep=clock.sleep)
-        assert out.timed_out and out.attempts == 2
+        assert out.timed_out is True and out.attempts == 2
+        assert out.met is False
         assert clock.slept == [pytest.approx(0.3)]
 
 
@@ -87,8 +93,9 @@ def test_poll_tiny_interval_clamped_attempts_bounded():
     out = poll_until(lambda: (False, None), timeout_s=0.01,
                      interval_s=1e-9, clock=clock,
                      sleep=clock.sleep)
-    assert out.timed_out and out.clamped
-    assert out.attempts <= 12
+    assert out.timed_out is True and out.clamped is True
+    assert out.attempts == 11
+    assert len(clock.slept) == 10
     assert clock.now == pytest.approx(0.01)
 
 
@@ -99,10 +106,11 @@ def test_poll_backwards_clock_cannot_extend_wait():
     out = poll_until(lambda: (False, None), timeout_s=1.0,
                      interval_s=0.25, clock=lambda: next(readings),
                      sleep=slept.append)
-    assert out.timed_out and not out.met
+    assert out.timed_out is True and out.met is False
     assert out.elapsed_s == 0.0  # never negative
-    assert all(s <= 0.25 for s in slept)
-    assert sum(slept) <= 1.25  # cap-bounded, not deadline+drift
+    assert out.attempts == 5
+    assert slept == [0.25, 0.25, 0.25, 0.25]
+    assert sum(slept) == 1.0  # cap-bounded, not deadline+drift
 
 
 @pytest.mark.parametrize("bad_clock", [lambda: math.nan,
@@ -110,7 +118,7 @@ def test_poll_backwards_clock_cannot_extend_wait():
                                        lambda: True,
                                        lambda: "now"])
 def test_poll_broken_clock_typed_error(bad_clock):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="clock"):
         poll_until(lambda: (True, None), timeout_s=1.0,
                    clock=bad_clock, sleep=lambda s: None)
 
@@ -120,12 +128,13 @@ def test_poll_cancelled_and_check_raising_propagate():
     out = poll_until(lambda: (True, None), timeout_s=1.0,
                      clock=clock, sleep=clock.sleep,
                      cancelled=lambda: True)
-    assert out.cancelled and out.attempts == 0 and not out.met
+    assert out.cancelled is True and out.attempts == 0
+    assert out.met is False and out.timed_out is False
 
     def bad_cancel():
         raise RuntimeError("cancel state unknown")
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="cancel state unknown"):
         poll_until(lambda: (True, None), timeout_s=1.0,
                    clock=clock, sleep=clock.sleep,
                    cancelled=bad_cancel)
@@ -133,7 +142,7 @@ def test_poll_cancelled_and_check_raising_propagate():
     def bad_sleep(seconds):
         raise OSError("sleeper died")
 
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="sleeper died"):
         poll_until(lambda: (False, None), timeout_s=1.0,
                    clock=clock, sleep=bad_sleep)
 
@@ -144,7 +153,9 @@ def test_poll_default_sleeper_is_sync_not_asyncio():
     # would return an un-awaited coroutine and never wait).
     out = poll_until(lambda: (False, None), timeout_s=0.02,
                      interval_s=0.01)
-    assert out.timed_out and out.elapsed_s >= 0.015
+    assert out.timed_out is True and out.met is False
+    assert 0.015 <= out.elapsed_s < 5.0
+    assert out.attempts >= 2
 
 
 def test_async_poll_parity_bounds_and_raising():
@@ -158,7 +169,8 @@ def test_async_poll_parity_bounds_and_raising():
 
     out = asyncio.run(async_poll_until(
         never, timeout_s=math.nan, clock=clock, sleep=fake_sleep))
-    assert out.timed_out and out.clamped and out.attempts == 1
+    assert out.timed_out is True and out.clamped is True
+    assert out.attempts == 1 and out.value == "no"
 
     clock2 = FakeClock()
 
@@ -168,13 +180,14 @@ def test_async_poll_parity_bounds_and_raising():
     out2 = asyncio.run(async_poll_until(
         never, timeout_s=math.inf, interval_s=1000.0,
         clock=clock2, sleep=fake_sleep2))
-    assert out2.timed_out and out2.clamped
+    assert out2.timed_out is True and out2.clamped is True
+    assert out2.met is False
     assert clock2.now == pytest.approx(MAX_TIMEOUT_S)
 
     async def boom():
         raise RuntimeError("unreadable")
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="unreadable"):
         asyncio.run(async_poll_until(
             boom, timeout_s=1.0, clock=FakeClock(),
             sleep=fake_sleep))
@@ -182,7 +195,8 @@ def test_async_poll_parity_bounds_and_raising():
     out3 = asyncio.run(async_poll_until(
         never, timeout_s=1.0, clock=FakeClock(), sleep=fake_sleep,
         cancelled=lambda: True))
-    assert out3.cancelled and out3.attempts == 0
+    assert out3.cancelled is True and out3.attempts == 0
+    assert out3.met is False
 
 
 @pytest.mark.parametrize("value,expected", [
@@ -250,9 +264,10 @@ def test_atomic_replace_no_overshoot_inf_timeout(tmp_path,
         raise err
 
     monkeypatch.setattr(atomic_io, "_os_replace", transient)
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="sharing violation"):
         atomic_io.replace_atomic(src, dst, timeout_s=0.03)
-    assert sum(slept) <= 0.03 + 0.01  # deadline respected
+    assert slept and sum(slept) <= 0.04  # deadline respected
+    assert all(s > 0 for s in slept)
 
     # Infinite timeout still succeeds once the hold clears.
     attempts = {"n": 0}
@@ -278,16 +293,16 @@ def test_motor_wait_and_checked_sleep_refuse_nonfinite():
 
     for adapter in (PaintSurfaceAdapter(), CapCutSurfaceAdapter()):
         for bad in (math.inf, math.nan, -1.0, True):
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError, match="wait|seconds|finite|duration"):
                 adapter.wait(bad)
         adapter.wait(0)
 
     backend = types.SimpleNamespace(
         key=lambda k: None, type_text=lambda t: None)
     executor = MotorExecutor(backend, sleeper=lambda s: None)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="sleep|finite|seconds"):
         executor._sleep_checked(math.inf)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="wait|finite|deadline|seconds"):
         executor._wait_until(math.nan)
 
 
@@ -308,7 +323,7 @@ def test_system_launch_poll_outcome_in_evidence(monkeypatch):
     actions = system_mod.SystemActions()
     monkeypatch.setattr(actions, "_spawn", lambda command: Running())
     result = actions.launch_app("notepad")
-    assert result.is_success
+    assert result.is_success is True
     raw = result.evidence.raw
     assert raw["still_running_at_deadline"] is True
     assert raw["exit_observed"] is False
@@ -358,8 +373,15 @@ def test_desktop_fill_settle_timeout_and_empty_unverified(
     result2 = controller.fill_index(0, "", els)
     # Page text cannot prove the field cleared: not verified.
     assert result2["verified"] is False
-    assert "cleared state not observable" in \
-        result2.get("perception_error", "")
+    assert result2["perception_error"] == (
+        "foreground unverified: no window captured; "
+        "fill unverified: cleared state not observable "
+        "in page text")
+    # ok = action performed; verified is the honest verdict and
+    # consumers (browser adapter) require verified is True.
+    assert result2["ok"] is True
+    assert result2["verified"] is False
+    assert result2["partial"] is True
 
 
 def test_core_settle_timeout_rides_metadata():

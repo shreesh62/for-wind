@@ -6,9 +6,9 @@ Unseen variations: spaced/ampersand paths, placeholder keys,
 stale exported env, symlinked .env, GPL distribution mode.
 """
 import importlib.util
+
+import pytest
 import json
-import re
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -67,7 +67,7 @@ def test_static_autostart_ps1_escapes_xml_and_checks_exit_codes():
     for raw in ("<Command>$command</Command>",
                 "<WorkingDirectory>$root</WorkingDirectory>"):
         assert raw not in ps1
-    assert ps1.count("$LASTEXITCODE") >= 2
+    assert ps1.count("$LASTEXITCODE") == 4
     assert "throw" in ps1
     # Success message comes after the checks.
     assert ps1.index("$LASTEXITCODE") < ps1.index(
@@ -86,7 +86,11 @@ def test_env_example_only_keys_code_reads_no_secret_solicitation():
     keys = [ln.split("=", 1)[0] for ln in
             _read(".env.example").splitlines()
             if ln and not ln.startswith("#") and "=" in ln]
-    assert keys, "env example must list the real keys"
+    assert keys == [
+        "REMOTE_API_KEY", "FRIDAY_REQUIRE_REAL_CHROME",
+        "FRIDAY_CHROME_PROFILE", "FRIDAY_CHROME_USER_DATA_DIR",
+        "FRIDAY_SEARCH_ENGINE", "CHROME_REMOTE_DEBUG_PORT",
+        "FRIDAY_DRY_RUN"]
     prod = ""
     for base in ("friday", "packaging", "scripts"):
         for path in (ROOT / base).rglob("*.py"):
@@ -120,10 +124,15 @@ def test_first_run_file_wins_over_stale_exported_env(
     value = first_run._env_value(
         (tmp_path / ".env").read_text(encoding="utf-8"),
         "REMOTE_API_KEY")
-    assert value and value != "stale-exported-value"
+    # Placeholder in file is replaced by a generated key,
+    # never the stale exported value.
+    assert value != "stale-exported-value"
+    assert len(value) == 43
+    assert all(c.isalnum() or c in "-_" for c in value)
     # Placeholder provider key never counts as configured.
     assert first_run.test_connectivity() == {
-        "nvidia_configured": False, "any_provider": False}
+        "nvidia_configured": False,
+        "openrouter_configured": False, "any_provider": False}
 
 
 def test_first_run_quoted_and_export_prefixed_values(tmp_path):
@@ -145,11 +154,8 @@ def test_first_run_refuses_symlinked_env(tmp_path, monkeypatch):
     (tmp_path / ".env").symlink_to(target)
     assert first_run.ensure_env() == tmp_path / ".env"
     assert target.read_text(encoding="utf-8") == "keep me"
-    try:
+    with pytest.raises(OSError):
         first_run._write_env(tmp_path / ".env", "x=1\n")
-        raise AssertionError("symlink write allowed")
-    except OSError:
-        pass
     assert target.read_text(encoding="utf-8") == "keep me"
 
 
@@ -180,8 +186,10 @@ def test_locks_carry_hashes_for_every_pin():
         pins = [ln for ln in text.splitlines()
                 if ln and not ln[0].isspace()
                 and not ln.startswith("#") and "==" in ln]
-        assert pins
-        assert text.count("--hash=sha256:") >= len(pins), rel
+        assert len(pins) == (
+            72 if "windows" in rel else 77), rel
+        assert text.count("--hash=sha256:") == (
+            303 if "windows" in rel else 833), rel
         assert "--require-hashes" in text, rel
 
 
@@ -226,10 +234,9 @@ def test_sidecar_entry_handles_shell_and_autostart_argv():
     assert '"playwright"' not in spec.split("excludes=")[1] \
         .split("]")[0]
     # No-arg (shell spawn) defaults to run; explicit run too.
-    import argparse
     src = _read("friday/daemon/__main__.py")
-    assert 'nargs="?"' in src and 'default="run"' in src
-    assert isinstance(argparse.ArgumentParser(), argparse.ArgumentParser)
+    assert 'nargs="?"' in src
+    assert 'default="run"' in src
 
 
 def test_dead_chrome_script_and_stale_packaging_docs_gone():

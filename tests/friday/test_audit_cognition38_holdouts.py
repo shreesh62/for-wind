@@ -165,7 +165,7 @@ def test_reflection_lossy_expected_and_event_path():
     record = engine.reflect(
         goal_id="g", scale=ReflectionScale.TASK, prediction=prediction,
         observed_beliefs=[f"b{i}" for i in range(512)], verified=True)
-    assert record.prediction_error >= 0.5
+    assert record.prediction_error == 0.5
     # Event path must not pre-clean observed beliefs past the lossy check.
     kernel = FakeKernel()
     engine.attach(kernel)
@@ -320,8 +320,12 @@ def test_screenshot_blocked_tail_and_is_real():
     from friday.verification.screenshot_evidence import (
         ScreenshotResult, blocked_reason)
     text = "x " * 15000 + "please complete the captcha verification"
-    assert blocked_reason(text) != ""
-    assert blocked_reason("", url="https://example.com/%2563aptcha") != ""
+    assert blocked_reason(text) == (
+        "verification/captcha wall detected "
+        "('complete the captcha')")
+    assert blocked_reason(
+        "", url="https://example.com/%2563aptcha") == (
+        "verification/captcha wall detected ('/captcha')")
     fake = ScreenshotResult(path="", size=100, captured=True,
                             sha256="a" * 64, captured_at=0.0,
                             error="hash unreadable")

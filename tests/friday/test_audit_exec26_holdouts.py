@@ -198,10 +198,11 @@ def test_app_resolve_word_boundary_only(monkeypatch):
 # ----------------------------------------------------------------- bridge
 def test_bridge_config_string_bools_are_safe():
     from friday.bridge import BridgeConfig
-    cfg = BridgeConfig(allow_legacy_fallback="false",
-                       verify_actions="false", allow_unverified="false",
+    cfg = BridgeConfig(verify_actions="false",
+                       allow_unverified="false",
                        use_kernel_execution="false")
-    assert cfg.allow_legacy_fallback is False
+    # The retired legacy-fallback toggle is gone, not dormant.
+    assert not hasattr(cfg, "allow_legacy_fallback")
     assert cfg.verify_actions is True
     assert cfg.allow_unverified is False
     assert cfg.use_kernel_execution is False
@@ -435,7 +436,7 @@ def test_windows_operator_kill_after_ok_not_success(monkeypatch):
     from friday.windows.probes import Rung
     kill = SimpleNamespace(tripped=False)
 
-    def fake_walk(attempts, should_stop=None):
+    def fake_walk(attempts, should_stop=None, **_kw):
         kill.tripped = True
         return SimpleNamespace(ok=True, rung=Rung.UI_TREE,
                                evidence="done", attempts=["bg"],
@@ -447,7 +448,8 @@ def test_windows_operator_kill_after_ok_not_success(monkeypatch):
             route="gui", reason="", human_lane=None)),
         kill_switch=kill)
     result = op.run("goal", {Rung.UI_TREE: lambda: "ok"},
-                    foreground_before=1, foreground_after=lambda: 1)
+                    foreground_before=1, foreground_after=lambda: 1,
+                    cursor_before=(0, 0), cursor_after=lambda: (0, 0))
     assert result.ok is False
     assert "kill" in result.evidence.lower()
 
@@ -548,10 +550,20 @@ def test_desktop_notepad_type_preserves_draft():
 
 
 def test_desktop_volume_relative_clamped():
+    # Stale pin refreshed (crazy125): crazy113 deliberately
+    # made out-of-range volume refuse instead of silently
+    # clamping ("volume up by 150" refused, not clamped to
+    # 100), so 999 now plans nothing; a bounded relative
+    # amount still plans exactly.  Refusal is the stricter
+    # gate, not a weakened one.
     from friday.human.desktop_routines import match_desktop_command
-    plan = match_desktop_command("turn the volume up by 999")
+    assert match_desktop_command(
+        "turn the volume up by 999") is None
+    assert match_desktop_command(
+        "turn the volume up by 101") is None
+    plan = match_desktop_command("turn the volume up by 25")
     assert plan is not None
-    assert int(plan.steps[0].text) <= 100
+    assert int(plan.steps[0].text) == 25
 
 
 def test_desktop_input_length_capped():

@@ -33,7 +33,25 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 import os
 
-from friday.actions.chrome_launcher import ensure_chrome_debug, cdp_reachable, _debug_profile_dir
+
+
+def _cdp_port() -> int:
+    """CHROME_REMOTE_DEBUG_PORT, strictly parsed (default 9222).
+
+    Only plain ASCII digits in 1024-65535: int() alone would
+    accept " 9222 ", "+9222" and "9_222", silently honouring a
+    port the operator did not plainly write.
+    """
+    raw = os.environ.get("CHROME_REMOTE_DEBUG_PORT")
+    if raw is None:
+        return 9222
+    if not raw or len(raw) > 5 or not all(
+            c in "0123456789" for c in raw) \
+            or not 1024 <= int(raw) <= 65535:
+        raise ValueError(
+            "CHROME_REMOTE_DEBUG_PORT must be a plain port "
+            f"number 1024-65535, got {raw!r}")
+    return int(raw)
 
 
 def main() -> int:
@@ -41,6 +59,7 @@ def main() -> int:
         print("[abort] FRIDAY_DRY_RUN=1: live script will not "
               "override the safety setting")
         return 2
+    from friday.actions.chrome_launcher import ensure_chrome_debug, _debug_profile_dir
     try:
         from dotenv import load_dotenv
 
@@ -48,12 +67,9 @@ def main() -> int:
     except Exception:  # noqa: BLE001
         pass
     try:
-        port = int(os.environ.get("CHROME_REMOTE_DEBUG_PORT", "9222"))
-    except ValueError:
-        print("[FAIL] CHROME_REMOTE_DEBUG_PORT is not a port")
-        return 2
-    if not 1 <= port <= 65535:
-        print("[FAIL] CHROME_REMOTE_DEBUG_PORT out of range")
+        port = _cdp_port()
+    except ValueError as exc:
+        print(f"[FAIL] {exc}")
         return 2
     profile_dir = _debug_profile_dir()
 
@@ -63,11 +79,10 @@ def main() -> int:
     print(f"Dedicated profile dir : {profile_dir}")
     print(f"Debug port            : {port}")
 
-    if cdp_reachable(port) is True:
-        print(f"\n[OK] A FRIDAY Chrome is already running on port {port}.")
-        print("     Use that window to sign into your sites, then leave it open.")
-        return 0
-
+    # Never invite sign-in into whatever happens to listen on
+    # the port: ensure_chrome_debug verifies identity + profile
+    # provenance first, and only a verified dedicated profile
+    # below earns the sign-in invitation.
     print("\nExplicit fallback: opening the dedicated JARVIS Chrome profile (not your real profile) ...")
     result = ensure_chrome_debug(port=port, force_dedicated=True,
         explicit_dedicated_fallback=True)
@@ -77,6 +92,11 @@ def main() -> int:
 
     if result.ok is not True:
         print(f"\n[FAIL] {result.error}")
+        return 1
+    if result.used_dedicated_profile is not True:
+        print("\n[FAIL] endpoint is Chrome but not verified as "
+              "the dedicated JARVIS profile; do not sign in "
+              "there on JARVIS's behalf.")
         return 1
 
     print("\n[OK] FRIDAY's Chrome is open with the debug port.")

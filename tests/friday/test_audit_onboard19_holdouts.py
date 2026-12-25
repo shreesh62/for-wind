@@ -48,6 +48,7 @@ def test_six_screens_plain_language_in_order():
                  else w.index('id="wPresetH">How freely may it act?</h2>')
                  for h in heads]
     assert positions == sorted(positions)
+    assert len(set(positions)) == 6
     assert 'id="wdots" aria-hidden="true">● ○ ○ ○ ○ ○<' in HTML
     # Every screen heading uses the large wizard title style,
     # not the small uppercase section style.
@@ -323,8 +324,7 @@ assert.ok(steps[1]().includes("Friend &lt;b&gt;"),
   "draft name restored and escaped");
 assert.ok(steps[1]().includes('value="hinglish" selected'));
 assert.ok(steps[2]().includes(
-  'value="cautious"\n         checked') ||
-  steps[2]().includes("checked"), "preset restored");
+  'value="cautious"\n         checked'), "preset restored");
 assert.ok(steps[3]().includes('value="openrouter" selected'));
 assert.ok(!steps[3]().includes("SECRET"), "key never rendered");
 // Saving the draft strips any key that reached it.
@@ -377,4 +377,4 @@ def test_wizard_draft_and_labels_behaviour(tmp_path):
     out = subprocess.run(["node", str(path)], capture_output=True,
                          text=True, timeout=30, encoding="utf-8")
     assert out.returncode == 0, out.stdout + out.stderr
-    assert "onboard19 node harness ok" in out.stdout
+    assert out.stdout == "onboard19 node harness ok\n"

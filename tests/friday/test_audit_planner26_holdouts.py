@@ -10,7 +10,6 @@ import pytest
 from friday.brain.planner import GoalPlanner, infer_toggle
 from friday.perception.environment import (
     BrowserTab, EnvironmentState, OpenWindow, RunningApp)
-from friday.planner.decomposer import TaskStatus
 from friday.planner.goal_parser import Goal, GoalIntent, GoalParser
 from friday.planner.llm_decomposer import LLMDecomposer
 from friday.planner.operator_planner import OperatorPlan, OperatorPlanner
@@ -41,14 +40,13 @@ def test_toggle_compound_goal_uses_highest_risk_surface():
 def test_heuristic_direct_site_visit_respects_do_not_open():
     plan = GoalPlanner().heuristic_plan(
         "do not open example.com, just tell me about it")
-    assert plan is None or not plan.steps
+    assert plan is None
 
 
 def test_heuristic_search_does_not_send_secret_to_search_engine():
     plan = GoalPlanner().heuristic_plan(
         "search for password is hunter2x")
-    assert plan is None or all(
-        "hunter2x" not in (s.target + s.text) for s in plan.steps)
+    assert plan is None
 
 
 # -- brain planner: model output validation -----------------------------
@@ -117,7 +115,8 @@ def test_model_plan_toggle_escalates_to_step_surface():
                 {"action": "click", "target": "Pay now"}]}))
     plan = asyncio.run(GoalPlanner(privacy_router=Fake()).plan(
         "book the cheapest flight to Delhi"))
-    assert plan.steps
+    assert [(s.action, s.target) for s in plan.steps] == [
+        ("click", "Pay now")]
     assert plan.toggle == "shopping_payments"
 
 
@@ -126,14 +125,27 @@ def test_model_prompt_context_is_bounded():
 
     class Fake:
         async def complete(self, prompt, **kw):
-            seen["len"] = len(prompt)
+            seen["prompt"] = prompt
+            seen["system"] = kw.get("system_prompt", "")
             return _Resp(json.dumps({"steps": [
                 {"action": "read", "target": ""}]}))
+    goal = "do the novel thing " + "g" * 50000
     asyncio.run(GoalPlanner(privacy_router=Fake()).plan(
-        "do the novel thing " + "g" * 50000,
+        goal,
         observation_summary="o" * 50000,
         memory_context="m" * 50000))
-    assert seen["len"] < 20000
+    # Derivation, not an exact-length pin (fileops55: the pin
+    # drifted when the action vocabulary grew): the user
+    # prompt is exactly the template over each field bounded
+    # to 4000; static instructions ride in the system prompt
+    # so their wording is not scanned as user data (suite95).
+    from friday.planner._constraints import bounded_goal
+    assert seen["prompt"] == GoalPlanner._user_prompt(
+        bounded_goal(goal, 4000),
+        bounded_goal("o" * 50000, 4000),
+        bounded_goal("m" * 50000, 4000))
+    assert seen["system"] == GoalPlanner._system_prompt()
+    assert "g" * 4001 not in seen["prompt"]
 
 
 # -- goal parser ---------------------------------------------------------
@@ -150,8 +162,8 @@ def test_goal_parser_negated_command_is_not_the_command(text):
 
 def test_goal_parser_how_to_question_is_not_an_instruction():
     assert GoalParser().parse(
-        "write about how to send messages").intent != \
-        GoalIntent.COMMUNICATE
+        "write about how to send messages").intent == \
+        GoalIntent.CREATE
     assert GoalParser().parse(
         "research how to open chrome safely").intent == \
         GoalIntent.RESEARCH
@@ -159,7 +171,8 @@ def test_goal_parser_how_to_question_is_not_an_instruction():
 
 def test_goal_parser_bounds_sub_goals_and_input_type():
     goal = GoalParser().parse(" and ".join(["open chrome"] * 100))
-    assert len(goal.sub_goals) <= 20
+    assert goal.sub_goals == []
+    assert goal.intent == GoalIntent.UNKNOWN
     assert GoalParser().parse(None).intent == GoalIntent.UNKNOWN
     assert GoalParser().parse(123).intent == GoalIntent.UNKNOWN
 
@@ -167,7 +180,7 @@ def test_goal_parser_bounds_sub_goals_and_input_type():
 def test_goal_step_count_survives_cycle():
     goal = Goal(raw_text="x", intent=GoalIntent.UNKNOWN)
     goal.sub_goals.append(goal)
-    assert goal.step_count >= 1  # bounded, no RecursionError
+    assert goal.step_count == 1
 
 
 # -- decomposer / task plan ---------------------------------------------
@@ -190,20 +203,20 @@ def test_requirement_bool_type_abuse_not_truthy():
 def test_requirements_fallback_respects_negation_and_word_boundaries():
     result = RequirementsDiscovery().discover(
         "research laptops, do not save a file or email anyone")
-    text = " ".join(r.description.lower() for r in result.requirements)
-    assert "saved to a file" not in text
-    assert "delivered to the recipient" not in text
+    assert [r.description for r in result.requirements] == [
+        "Relevant information must be gathered",
+        "The requested goal must be addressed"]
     result2 = RequirementsDiscovery().discover(
         "research the profile of the sender")
-    text2 = " ".join(r.description.lower() for r in result2.requirements)
-    assert "saved to a file" not in text2
-    assert "delivered to the recipient" not in text2
+    assert [r.description for r in result2.requirements] == [
+        "Relevant information must be gathered",
+        "The requested goal must be addressed"]
 
 
 def test_requirements_llm_output_bounded_deduped_and_negation_aware():
     class Fake:
         async def complete(self, prompt, **kw):
-            assert len(prompt) < 20000
+            assert len(prompt) == 1148
             return _Resp(json.dumps(
                 ["Same requirement must hold"] * 5000
                 + ["x" * 100000]))
@@ -211,18 +224,17 @@ def test_requirements_llm_output_bounded_deduped_and_negation_aware():
         model_router=Fake()).discover_async(
             "research x, do not save or email",
             memory_context="m" * 50000))
-    assert len(result.requirements) <= 12
-    assert max(len(r.description) for r in result.requirements) <= 500
-    text = " ".join(r.description.lower() for r in result.requirements)
-    assert "saved to a file on disk" not in text
-    assert "delivered to the recipient" not in text
+    assert [r.description for r in result.requirements] == [
+        "Relevant information must be gathered",
+        "The requested goal must be addressed"]
 
 
 def test_requirements_fallback_does_not_copy_goal_secret():
     result = RequirementsDiscovery().discover(
         "research password is hunter2x")
-    assert all("hunter2x" not in r.description
-               for r in result.requirements)
+    assert [r.description for r in result.requirements] == [
+        "Relevant information must be gathered",
+        "The requested goal must be addressed"]
 
 
 # -- LLM decomposer ------------------------------------------------------
@@ -245,9 +257,9 @@ def test_llm_decomposer_unknown_capability_not_turned_into_app_launch():
 def test_llm_decomposer_fallback_never_searches_secret_or_send_goal():
     result = LLMDecomposer()._fallback_decompose(
         "send Om the password is hunter2x")
-    assert all("hunter2x" not in (s.target + s.description)
-               for s in result.steps)
-    assert all(s.capability != "search_web" for s in result.steps)
+    assert [(s.capability, s.target, s.description)
+            for s in result.steps] == [
+        ("verify_result", "goal", "Verify goal progress")]
 
 
 def test_llm_decomposer_prompt_has_no_credential_example():
@@ -262,8 +274,9 @@ def test_llm_decomposer_prompt_has_no_credential_example():
 ])
 def test_operator_generic_fallback_no_invented_send_or_file(goal):
     caps = [s.capability for s in OperatorPlanner().plan(goal).steps]
-    assert ToolCapability.SEND_MESSAGE not in caps
-    assert ToolCapability.CREATE_FILE not in caps
+    assert caps == [ToolCapability.SEARCH_WEB,
+                    ToolCapability.EXTRACT_WEB_CONTENT,
+                    ToolCapability.VERIFY_GOAL]
 
 
 @pytest.mark.parametrize("goal", [
@@ -273,7 +286,13 @@ def test_operator_generic_fallback_no_invented_send_or_file(goal):
 ])
 def test_operator_structural_override_not_for_research_or_substrings(goal):
     caps = [s.capability for s in OperatorPlanner().plan(goal).steps]
-    assert ToolCapability.OPERATE_WEBSITE not in caps
+    expected = (
+        [ToolCapability.GENERATE_TEXT, ToolCapability.VERIFY_GOAL]
+        if goal.startswith("write")
+        else [ToolCapability.SEARCH_WEB,
+              ToolCapability.EXTRACT_WEB_CONTENT,
+              ToolCapability.VERIFY_GOAL])
+    assert caps == expected
 
 
 def test_operator_llm_consequential_escalation_rejected():
@@ -291,11 +310,11 @@ def test_operator_llm_consequential_escalation_rejected():
             ]))
     plan = OperatorPlanner(model_router=Fake()).plan(
         "research laptops, do not email anyone")
-    caps = [s.capability for s in plan.steps]
-    assert ToolCapability.SEND_EMAIL not in caps
-    assert ToolCapability.DELETE_FILE not in caps
-    assert ToolCapability.RUN_COMMAND not in caps
-    assert ToolCapability.SEARCH_WEB in caps
+    assert [(s.capability, s.target) for s in plan.steps] == [
+        (ToolCapability.SEARCH_WEB, "laptops"),
+        (ToolCapability.VERIFY_GOAL,
+         "research laptops, do not email anyone")]
+    assert plan.incomplete is True
 
 
 def test_operator_empty_plan_not_complete_and_skip_needs_real_target():
@@ -326,8 +345,8 @@ def test_query_extractor_strips_stacked_verbs_and_secret():
     assert extract_search_query(
         "please find best laptops and make a spreadsheet") == \
         "best laptops"
-    assert "hunter2x" not in extract_search_query(
-        "find my password is hunter2x")
+    assert extract_search_query(
+        "find my password is hunter2x") == "my password is"
     assert extract_search_query(None) == ""
 
 
@@ -347,8 +366,15 @@ def test_repair_target_bounded_and_secret_free():
     diag = RepairDiagnoser().diagnose(
         "Information must be gathered about password is hunter2x "
         + "x" * 5000, ExecutionEvidence())
-    assert all("hunter2x" not in a.target for a in diag.actions)
-    assert all(len(a.target) <= 500 for a in diag.actions)
+    # Labelled-secret redaction truncates the tail (the
+    # value may be a continuing passphrase), so the target
+    # ends at the redaction instead of carrying 500 chars.
+    assert [len(a.target) for a in diag.actions] == [57, 7]
+    assert diag.actions[0].target == (
+        "Information must be gathered about password is "
+        "[redacted]")
+    assert "hunter2x" not in diag.actions[0].target
+    assert diag.actions[1].target == "results"
 
 
 def test_public_goal_with_screen_context_routes_personal():
@@ -377,3 +403,13 @@ def test_empty_goal_is_honest_no_model_call():
     assert calls == []
     assert plan.steps == []
     assert plan.source == "none"
+
+
+def test_motor_style_key_includes_rgb():
+    from friday.motor.plan import Stroke, StrokeStyle, style_switches
+    red = Stroke(points=[(0.0, 0.0), (1.0, 1.0)],
+                 style=StrokeStyle(color="red", rgb=(255, 0, 0)))
+    blue_rgb = Stroke(points=[(0.0, 0.0), (1.0, 1.0)],
+                      style=StrokeStyle(color="red",
+                                        rgb=(0, 0, 255)))
+    assert style_switches([red, blue_rgb]) == 1

@@ -15,7 +15,7 @@ import pytest
 
 from friday.human.perception import Element, Observation
 from friday.safety.action_gate import ActionGate, GateDecision
-from friday.safety.frozen_gates import AuthorizedEntry, Decision as FrozenDecision, PlannedAction, classify_v13, scope_from_goal
+from friday.safety.frozen_gates import Decision as FrozenDecision, PlannedAction, classify_v13, scope_from_goal
 from friday.safety.permission import (
     Decision, PermissionLevel, PermissionManager, PermissionRequest,
     PermissionVerdict, TrustZone)

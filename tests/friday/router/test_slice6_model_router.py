@@ -18,7 +18,7 @@ import time
 import pytest
 
 from friday.profile import CredentialBroker, InMemoryBackend, Profile
-from friday.router import BuddyBudgets, ChainEntry, Lifecycle, Presence, ProviderRegistry, QuotaLedger, Role, RouteRequest, RouterService, Sensitivity, TransportResponse, WindowsQoS, background_decision, classify_error, diff_catalogue, local_model_caps, parse_deprecation_headers, redact, run_canary
+from friday.router import BuddyBudgets, ChainEntry, Lifecycle, Presence, ProviderRegistry, QuotaLedger, Role, RouteRequest, RouterService, Sensitivity, TransportResponse, WindowsQoS, background_decision, classify_error, diff_catalogue, parse_deprecation_headers, redact, run_canary
 from friday.router.lifecycle import GOLDEN_TASKS
 from friday.router.quota import HealthStore, day_key, next_reset
 
@@ -406,8 +406,12 @@ def test_privacy_routing_personal_secret_public(tmp_path):
         role=Role.PLANNER, sensitivity=Sensitivity.PERSONAL))
     assert personal.primary.provider in (
         "cloudflare", "local-llamacpp", "local-ollama")
-    assert all(r["provider"] not in ("nvidia", "gemini")
-               or "privacy" in r["reason"]
+    # Every public provider is rejected by name for privacy
+    # (the old all(... or privacy) passed if they were simply
+    # absent from the rejected list).
+    assert {r["provider"] for r in personal.rejected} == {
+        "nvidia", "gemini", "openrouter", "sambanova"}
+    assert all("privacy" in r["reason"]
                for r in personal.rejected)
     secret = svc.router.route(RouteRequest(
         role=Role.EXECUTOR, sensitivity=Sensitivity.SECRET))

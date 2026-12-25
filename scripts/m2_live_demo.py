@@ -3,7 +3,8 @@
 Requires CDP up (run scripts/launch_chrome_debug.py first).
 
 Proves:
-- BrowserController connects via CDP (connection_mode == 'cdp', not 'fresh')
+- BrowserController connects via CDP (connection_mode ==
+  'cdp_dedicated_fallback', never a fresh Chromium)
 - a real navigation happens and is confirmed
 - a real page read returns actual content
 - a screenshot evidence artifact is captured
@@ -12,10 +13,28 @@ Proves:
 
 import os
 import sys
+from pathlib import Path
 
-from friday.actions.browser_controller import BrowserController
-from friday.actions.chrome_launcher import cdp_reachable
-from friday.verification.screenshot_evidence import capture_screenshot, is_blocked_page
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+def _cdp_port() -> int:
+    """CHROME_REMOTE_DEBUG_PORT, strictly parsed (default 9222).
+
+    Only plain ASCII digits in 1024-65535: int() alone would
+    accept " 9222 ", "+9222" and "9_222", silently honouring a
+    port the operator did not plainly write.
+    """
+    raw = os.environ.get("CHROME_REMOTE_DEBUG_PORT")
+    if raw is None:
+        return 9222
+    if not raw or len(raw) > 5 or not all(
+            c in "0123456789" for c in raw) \
+            or not 1024 <= int(raw) <= 65535:
+        raise ValueError(
+            "CHROME_REMOTE_DEBUG_PORT must be a plain port "
+            f"number 1024-65535, got {raw!r}")
+    return int(raw)
 
 
 def main() -> int:
@@ -23,13 +42,42 @@ def main() -> int:
         print("[abort] FRIDAY_DRY_RUN=1: live script will not "
               "override the safety setting")
         return 2
-    if cdp_reachable(9222) is not True:
+    from friday.actions.browser_controller import BrowserController
+    from friday.actions.chrome_launcher import cdp_reachable
+    from friday.actions.chrome_profiles import verify_cdp_is_real_chrome
+    from friday.verification.screenshot_evidence import capture_screenshot, is_blocked_page
+    try:
+        port = _cdp_port()
+    except ValueError as exc:
+        print(f"[FAIL] {exc}")
+        return 2
+    if cdp_reachable(port) is not True:
         print("[SKIP] CDP not reachable. Run scripts/launch_chrome_debug.py first.")
         return 1
+    # Reachable is not identity: verify the endpoint is real
+    # Google Chrome before attaching to it at all.
+    try:
+        identity = verify_cdp_is_real_chrome(
+            f"http://127.0.0.1:{port}")
+    except Exception as exc:
+        print(f"[FAIL] endpoint on {port} is not verified real "
+              f"Chrome: {exc}")
+        return 1
+    if not isinstance(identity, dict) \
+            or identity.get("is_real_chrome") is not True:
+        print(f"[FAIL] endpoint on {port} did not verify as "
+              "real Chrome; refusing to attach")
+        return 1
 
-    c = BrowserController(remote_debug_port=9222, require_real_chrome=True)
+    c = BrowserController(remote_debug_port=port, require_real_chrome=True)
     if c.start() is not True:
         print(f"[FAIL] could not start controller: {c.last_error}")
+        return 1
+    if c.is_dedicated_fallback is not True:
+        print(f"[FAIL] connected mode={c.connection_mode} is not "
+              "the dedicated fallback this demo claims; refusing "
+              "to operate an unverified profile")
+        c.stop()
         return 1
 
     print(f"connection_mode : {c.connection_mode}")
@@ -56,7 +104,7 @@ def main() -> int:
     print(f"search ok       : {res.get('ok')}  chars={len(res.get('text',''))}  blocked={blocked}")
     print(f"search links    : {len(res.get('links', []))}")
 
-    ok = (c.connection_mode == "cdp"
+    ok = (c.connection_mode == "cdp_dedicated_fallback"
           and c.is_real_chrome is True
           and nav.get("ok") is True and bool(text.strip())
           and not is_blocked_page(text, c.current_url())

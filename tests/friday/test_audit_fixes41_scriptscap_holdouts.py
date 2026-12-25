@@ -43,10 +43,10 @@ def test_evidence_truncation_after_bounding_and_probe_verdict():
         error=SECRET + "e" * 5000)
     out = verdict.to_dict()
     assert SECRET not in json.dumps(out)
-    assert len(out["probe_id"]) <= 220
-    assert len(out["assertions"]) <= 100
-    assert all(len(a) <= 1100 for a in out["assertions"])
-    assert len(out["error"]) <= 1100
+    assert len(out["probe_id"]) == 200
+    assert len(out["assertions"]) == 100
+    assert [len(a) for a in out["assertions"]] == [10] * 100
+    assert len(out["error"]) == 10
 
 
 def test_registry_multipin_case_duplicate_and_rejected_copy():
@@ -72,7 +72,9 @@ def test_registry_multipin_case_duplicate_and_rejected_copy():
             binary="ctlbin", version_args=("--version\n--evil",)))
     view = reg.status_view()
     view["rejected"]["groq"] = "mutated"
-    assert reg.status_view()["rejected"]["groq"] != "mutated"
+    rejected = reg.status_view()["rejected"]["groq"]
+    assert rejected != "mutated"
+    assert isinstance(rejected, str) and rejected
 
 
 def test_build_installer_strict_bundle_validator_and_tmp_symlink(

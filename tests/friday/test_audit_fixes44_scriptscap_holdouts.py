@@ -127,10 +127,13 @@ def test_research_zero_budget_and_empty_query_no_work(monkeypatch):
         def __getattr__(self, name):
             return lambda *a, **k: calls.append((name, a))
 
+    # Page-scoped capture only: research must never grab the
+    # full desktop as page evidence.
     monkeypatch.setattr(
-        research_mod, "capture_screenshot",
-        lambda label="": types.SimpleNamespace(
+        research_mod, "capture_browser_screenshot",
+        lambda browser, label="": types.SimpleNamespace(
             is_real=False, path="", size=0))
+    assert not hasattr(research_mod, "capture_screenshot")
     for kwargs in ({"max_sources": 0}, {"max_chars_per_source": 0}):
         calls.clear()
         result = research_mod.research(
@@ -227,7 +230,7 @@ def test_web_agent_empty_goal_index_key_and_parse():
     # observed page, not free-form.
     src = _read("friday/capabilities/web_agent.py")
     assert "_ALLOWED_KEYS" in src
-    assert "decision index not in observed elements" in src
+    assert "decision index not uniquely in observed elements" in src
 
 
 def test_desktop_and_wall_contradictions():
@@ -503,8 +506,9 @@ def test_first_run_weak_and_roundtrip(tmp_path, monkeypatch):
     monkeypatch.setattr(fr, "ROOT", tmp_path)
     with pytest.raises(OSError):
         fr.ensure_env()
-    assert not (tmp_path / ".env").exists() or \
-        SECRET not in (tmp_path / ".env").read_text(encoding="utf-8")
+    assert (tmp_path / ".env").exists()
+    assert SECRET not in (tmp_path / ".env").read_text(
+        encoding="utf-8")
 
 
 def test_scripts_verdict_static_residuals():

@@ -91,7 +91,11 @@ def test_secret_asks_never_task_or_memory(client):
 
 
 def test_vague_commands_clarify_not_queue(client):
-    for text in ("sab kuch band kar do", "a"):
+    # Pause-all scope (crazy6) with nothing running is a
+    # clarify, never a queued task or a faked pause; the
+    # same holds for every everything-quantifier spelling.
+    for text in ("sab kuch band kar do", "sab kuch close karo",
+                 "close everything", "a"):
         out = cmd(client, text)
         assert not out.get("task"), out
         assert "Exactly" in out["answer"], out

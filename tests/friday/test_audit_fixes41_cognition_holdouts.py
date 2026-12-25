@@ -5,7 +5,7 @@ fabricate validation, perfect scores, freshness or clean state; secret
 material must not ride in repr/to_dict; corrupt containers are unknown,
 never empty-and-perfect.
 """
-import time
+import pytest
 from types import SimpleNamespace
 
 SECRET = "sk-1234567890abcdefghij"
@@ -270,12 +270,8 @@ def test_cognitive_state_overlong_focus_id_not_aliased():
 
 def test_benchmark_cli_unknown_name_type_rejected_cleanly():
     from friday.benchmarks.__main__ import run
-    try:
+    with pytest.raises(ValueError, match="name|benchmark|unknown"):
         run(name=["capability"])
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("expected ValueError")
 
 
 def test_reflection_corrupt_beliefs_not_perfect():
@@ -286,7 +282,7 @@ def test_reflection_corrupt_beliefs_not_perfect():
         prediction=PredictedOutcome((), 0.9, True),
         observed_beliefs={"not": "a-list"}, verified=True,
         capability="cap", environment="env")
-    assert record.prediction_error > 0.0
+    assert record.prediction_error == 0.5
     assert record.questions.reality_changed_as_expected is False
 
 

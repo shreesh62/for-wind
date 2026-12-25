@@ -1,9 +1,6 @@
 """audit-fixes41 repaircore holdouts: strict verdicts, canonical
 events, secret-key variants, doctor/backup/repair honesty."""
-import hashlib
 import json
-import os
-import zipfile
 
 import pytest
 
@@ -189,9 +186,22 @@ def test_doctor_provider_corrupt_row_warning_beside_ok():
     check = _providers_check(
         [{"id": "x" * 500, "state": "green"}, "corrupt-row",
          {"id": "saved1", "state": "saved"}])
-    assert check["status"] == "ok"  # pinned: warning beside ok
+    # A corrupt row beside a saved provider is a warning,
+    # never ok: the saved key is unverified and one row
+    # could not be read at all.
+    assert check["status"] == "warn"
     assert "corrupt" in check["detail"]
     assert "saved1" in check["detail"]
+    # Beside a genuinely working (green + saved) route the
+    # same corrupt row is a named non-blocking warning and
+    # the check stays ok: chat really does work.
+    working = _providers_check(
+        [{"id": "good1", "state": "green",
+          "key": {"state": "green", "saved": True}},
+         "corrupt-row"])
+    assert working["status"] == "ok"
+    assert "corrupt" in working["detail"]
+    assert "good1" in working["detail"]
 
 
 def test_doctor_toggles_corrupt_value_warns():
@@ -276,12 +286,13 @@ def test_repair_golden_unsafe_target_not_dropped(tmp_path):
 
 def test_patch_proposal_author_and_dependency_manifests():
     from friday.repair.core import PatchProposal
-    assert PatchProposal({"a.py": "x"}, author=123).validate()
+    errors = PatchProposal({"a.py": "x"}, author=123).validate()
+    assert errors and any("author" in e.lower() for e in errors), errors
     for name in ("go.mod", "Gemfile", "composer.json",
                  "build.gradle", "CMakeLists.txt",
                  ".pre-commit-config.yaml",
                  ".circleci/config.yml", "app.csproj"):
-        assert PatchProposal({name: "x"}).is_consequential(), name
+        assert PatchProposal({name: "x"}).is_consequential() is True, name
 
 
 def test_audit_scan_unhashable_repair_id_no_crash(tmp_path):
@@ -305,7 +316,8 @@ def test_sqlite_init_explicit_failure_not_success(tmp_path):
     try:
         # Degraded honestly (recovered/memory + marker), never
         # the original path reported clean.
-        assert quarantined
+        assert quarantined == "unmovable"
         assert effective != path
+        assert str(effective) != str(path)
     finally:
         conn.close()

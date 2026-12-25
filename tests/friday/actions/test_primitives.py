@@ -172,7 +172,7 @@ class TestClick:
         a = FakeAdapter("browser", 100)
         P._resolver = AdapterResolver([a])
         res = asyncio.run(P.click(Target(text="Submit"), make_world()))
-        assert res.is_success
+        assert res.is_success is True
         assert a.calls == ["click"]
 
     def test_click_records_source_and_adapter_metadata(self):
@@ -187,33 +187,36 @@ class TestClick:
         working = FakeAdapter("desktop", 80, succeed=True)
         P._resolver = AdapterResolver([failing, working])
         res = asyncio.run(P.click(Target(text="Submit"), make_world()))
-        assert res.is_success
+        assert res.is_success is True
         assert res.metadata.get("adapter") == "desktop"
         # the higher-priority adapter was attempted first
-        assert "click" in failing.calls
+        assert failing.calls == ["click"]
 
     def test_click_all_adapters_fail_returns_failed_with_attempts(self):
         a = FakeAdapter("browser", 100, succeed=False)
         b = FakeAdapter("desktop", 80, succeed=False)
         P._resolver = AdapterResolver([a, b])
         res = asyncio.run(P.click(Target(text="Submit"), make_world()))
-        assert not res.is_success
-        attempted = res.metadata.get("adapters_attempted")
-        assert attempted is not None
-        assert "browser" in attempted and "desktop" in attempted
+        assert res.is_success is False
+        assert res.metadata == {
+            "adapters_attempted": ["browser", "desktop"]}
+        assert res.error_category == "target_not_found"
+        assert a.calls == ["click"] and b.calls == ["click"]
 
     def test_click_no_adapter_handles_returns_target_not_found(self):
         a = FakeAdapter("browser", 100, can=False)
         P._resolver = AdapterResolver([a])
         res = asyncio.run(P.click(Target(text="Nope"), make_world()))
-        assert not res.is_success
+        assert res.is_success is False
         assert res.error_category == "target_not_found"
-        assert res.repair_hints  # non-empty
+        assert res.repair_hints == [
+            "re_observe", "scroll_to_element",
+            "wait_for_element", "switch_window"]
 
     def test_click_uninitialized_resolver_returns_failure(self):
         P._resolver = None
         res = asyncio.run(P.click(Target(text="Submit"), make_world()))
-        assert not res.is_success
+        assert res.is_success is False
         assert res.error_category == "not_initialized"
 
     def test_double_and_right_click_dispatch_correct_methods(self):
@@ -221,8 +224,7 @@ class TestClick:
         P._resolver = AdapterResolver([a])
         asyncio.run(P.double_click(Target(text="Submit"), make_world()))
         asyncio.run(P.right_click(Target(text="Submit"), make_world()))
-        assert "double_click" in a.calls
-        assert "right_click" in a.calls
+        assert a.calls == ["double_click", "right_click"]
 
 
 # ---------------------------------------------------------------------------
@@ -234,15 +236,16 @@ class TestKeyboard:
         a = FakeAdapter("desktop", 80)
         P._resolver = AdapterResolver([a])
         res = asyncio.run(P.type_text("hello", make_world(browser=False)))
-        assert not res.is_success
+        assert res.is_success is False
         assert res.error_category == "no_focus"
-        assert res.repair_hints
+        assert res.repair_hints == [
+            "click_target_first", "focus_input", "tab_to_element"]
 
     def test_type_text_with_browser_connected_dispatches_text(self):
         a = FakeAdapter("browser", 100)
         P._resolver = AdapterResolver([a])
         res = asyncio.run(P.type_text("hello world", make_world(browser=True)))
-        assert res.is_success
+        assert res.is_success is True
         assert a.typed_text == ["hello world"]
 
     def test_type_text_with_explicit_target_dispatches(self):
@@ -251,7 +254,7 @@ class TestKeyboard:
         res = asyncio.run(
             P.type_text("abc", make_world(), target=Target(text="Field"))
         )
-        assert res.is_success
+        assert res.is_success is True
         assert a.typed_text == ["abc"]
 
 
@@ -266,8 +269,8 @@ class TestPointerMisc:
         a = FakeAdapter("desktop_actions", 60)
         P._resolver = AdapterResolver([a])
         res = asyncio.run(P.scroll("down", 3, make_world()))
-        assert res.is_success
-        assert "scroll" in a.calls
+        assert res.is_success is True
+        assert a.calls == ["scroll"]
 
 
 # ---------------------------------------------------------------------------
@@ -281,9 +284,9 @@ class TestSwitchWindow:
         res = asyncio.run(
             P.switch_window(Target(window_title="Notepad"), make_world())
         )
-        assert res.is_success
+        assert res.is_success is True
         assert res.evidence.window_changed is True
-        assert "focus_window" in a.calls
+        assert a.calls == ["focus_window"]
 
 
 # ---------------------------------------------------------------------------
@@ -294,14 +297,14 @@ class TestObserve:
     def test_observe_no_sources_fails(self):
         ws = WorldStateBuilder().build()  # no perception sources
         res = asyncio.run(P.observe(ws))
-        assert not res.is_success
+        assert res.is_success is False
         assert res.error_category == "perception_unavailable"
 
     def test_observe_sources_but_no_data_fails(self):
         # screenshot source registered but no semantic/OCR data
         ws = WorldStateBuilder().set_screenshot_hash("abc123").build()
         res = asyncio.run(P.observe(ws))
-        assert not res.is_success
+        assert res.is_success is False
         assert res.error_category == "perception_insufficient"
 
 
@@ -321,15 +324,17 @@ class TestVerify:
             .build()
         )
         res = asyncio.run(P.verify("Login successful", ws))
-        assert res.is_success
+        assert res.is_success is True
         assert res.evidence.text_appeared == "Login successful"
 
     def test_verify_unmet_condition_fails(self):
         ws = make_world(browser=True)
         res = asyncio.run(P.verify("nonexistent phrase", ws))
-        assert not res.is_success
+        assert res.is_success is False
         assert res.error_category == "verification_failed"
-        assert res.repair_hints
+        assert res.repair_hints == [
+            "wait_for_condition", "re_observe",
+            "scroll_to_element"]
 
 
 # ---------------------------------------------------------------------------
@@ -355,8 +360,9 @@ class TestResultContract:
         a = FakeAdapter("browser", 100)
         P._resolver = AdapterResolver([a])
         res = asyncio.run(P.click(Target(text="Submit"), make_world()))
-        assert res.is_success
+        assert res.is_success is True
         assert res.started_at > 0
+        assert res.completed_at >= res.started_at
         assert res.duration_ms >= 0
 
     def test_success_result_is_actionresult_with_valid_status(self):

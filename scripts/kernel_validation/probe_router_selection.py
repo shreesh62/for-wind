@@ -13,15 +13,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-try:
-    from dotenv import load_dotenv
 
-    load_dotenv(Path(__file__).resolve().parents[2] / '.env')
-except Exception:  # noqa: BLE001
-    pass
-
-from friday.models.router import ModelCapability, ModelRouter
-from friday.models.providers.nvidia_provider import NvidiaProvider
 
 
 async def main() -> int:
@@ -29,6 +21,13 @@ async def main() -> int:
         print("[abort] FRIDAY_DRY_RUN=1: live script will not "
               "override the safety setting")
         return 2
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(Path(__file__).resolve().parents[2] / '.env')
+    except Exception:
+        pass
+    from friday.models.router import ModelCapability, ModelRouter
+    from friday.models.providers.nvidia_provider import NvidiaProvider
     router = ModelRouter()
     nvidia = NvidiaProvider()
     if getattr(nvidia, "available", False) is not True:

@@ -34,19 +34,27 @@ def _load(name, rel):
 
 def test_build_installer_strict_bool_and_distribution_gate():
     bi = _load("bi31", "scripts/build_installer.py")
-    with pytest.raises((TypeError, ValueError)):
+    with pytest.raises(TypeError, match="for_distribution must be a bool"):
         bi.dry_run(for_distribution="false")
-    with pytest.raises((TypeError, ValueError)):
+    with pytest.raises(TypeError, match="strict_release must be a bool"):
         bi.dry_run(strict_release=1)
     local = bi.dry_run()
-    assert local["ok"] is True and local["warnings"]  # honest warnings
+    assert local["ok"] is True
+    assert len(local["warnings"]) == 4
+    assert local["warnings"][0].startswith("GPL-3.0-or-later")
+    assert local["warnings"][3].startswith("Cargo.lock missing")
+    assert all(c["ok"] is True for c in local["checks"])
+    assert len(local["checks"]) == 81  # +installer VI version
     dist = bi.dry_run(for_distribution=True)
     # Unsigned + placeholder updater + GPL must fail distribution,
     # not merely warn, and distribution_ok must say so.
     assert dist["ok"] is False
     assert dist["distribution_ok"] is False
     checks = {c["check"]: c["ok"] for c in dist["checks"]}
-    assert checks.get("distribution-ready") is False
+    assert checks["distribution-ready"] is False
+    assert checks["gpl-distribution-gate"] is False
+    assert [c for c, ok in checks.items() if ok is not True] == [
+        "gpl-distribution-gate", "distribution-ready"]
 
 
 def test_build_installer_lock_hashes_are_per_pin():
@@ -57,11 +65,22 @@ def test_build_installer_lock_hashes_are_per_pin():
     # Second pin unhashed, masked by first pin's two hashes.
     masked = (f"one==1.0 \\\n    --hash=sha256:{h} \\\n"
               f"    --hash=sha256:{h}\ntwo==2.0\n")
-    assert bi._lock_hash_errors(masked)
-    assert bi._lock_hash_errors("one==1.0 \\\n    --hash=sha256:xyz\n")
-    assert bi._lock_hash_errors("one @ https://example.invalid/x.whl\n")
-    assert bi._lock_hash_errors("-e git+https://example.invalid/r\n")
-    assert bi._lock_hash_errors("# only a comment\n")
+    assert bi._lock_hash_errors(masked) == [
+        "two: no --hash=sha256 pin"]
+    assert bi._lock_hash_errors(
+        "one==1.0 \\\n    --hash=sha256:xyz\n") == [
+        "one: invalid hash 'sha256:xyz'",
+        "one: no --hash=sha256 pin"]
+    assert bi._lock_hash_errors(
+        "one @ https://example.invalid/x.whl\n") == [
+        "unhashable lock line: "
+        "'one @ https://example.invalid/x.whl'"]
+    assert bi._lock_hash_errors(
+        "-e git+https://example.invalid/r\n") == [
+        "unhashable lock line: "
+        "'-e git+https://example.invalid/r'"]
+    assert bi._lock_hash_errors("# only a comment\n") == [
+        "lockfile contains no pinned requirements"]
 
 
 def test_build_installer_pins_and_forbidden_ignore_comments():
@@ -102,20 +121,21 @@ def test_nsis_install_dir_confinement_and_spec_traceback():
 
 def test_first_run_weak_bom_and_quoted_comment_keys(tmp_path):
     fr = _load("fr31", "packaging/first_run.py")
-    assert fr._is_placeholder("a")
-    assert fr._is_placeholder("smoke-test-key")
-    assert fr._is_placeholder("password123456")
-    assert not fr._is_placeholder("xK9mQ2vLp7Rz4Nb8Ws3Td6Yh")
+    assert fr._is_placeholder("a") is True
+    assert fr._is_placeholder("smoke-test-key") is True
+    assert fr._is_placeholder("password123456") is True
+    assert fr._is_placeholder("xK9mQ2vLp7Rz4Nb8Ws3Td6Yh") is False
     text = '\ufeffREMOTE_API_KEY=' + '"real-key-value-123456" # panel\n'
     assert fr._env_value(text, "REMOTE_API_KEY") == "real-key-value-123456"
     env = tmp_path / ".env"
     env.write_text(text, encoding="utf-8")
     assert fr.prompt_keys(env, interactive=False) is True
     # Existing real key preserved, not overwritten due to BOM/quotes.
-    assert "real-key-value-123456" in env.read_text(encoding="utf-8")
-    with pytest.raises((TypeError, ValueError)):
+    assert env.read_text(encoding="utf-8").count(
+        "real-key-value-123456") == 1
+    with pytest.raises(TypeError, match="interactive must be a bool"):
         fr.prompt_keys(env, interactive="false")
-    with pytest.raises((TypeError, ValueError)):
+    with pytest.raises(TypeError, match="interactive must be a bool"):
         fr.run_wizard(interactive=1)
 
 
@@ -123,14 +143,15 @@ def test_first_run_set_env_value_injection_and_port_parse(tmp_path):
     fr = _load("fr31b", "packaging/first_run.py")
     env = tmp_path / ".env"
     env.write_text("A=1\n", encoding="utf-8")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="single-line"):
         fr._set_env_value(env, "REMOTE_API_KEY", "x\nEVIL=1")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="invalid env key"):
         fr._set_env_value(env, "BAD KEY", "value-1234567890")
+    assert env.read_text(encoding="utf-8") == "A=1\n"
     assert fr._parse_port("") == 8801
     assert fr._parse_port("8802") == 8802
     for bad in ("0", "65536", "+8801", "88_01", " 8801x", "0x10"):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="port"):
             fr._parse_port(bad)
 
 
@@ -139,12 +160,14 @@ def test_first_run_set_env_value_injection_and_port_parse(tmp_path):
 def test_powershell_setup_and_mock_propagate_failures():
     setup = _read("scripts/setup_dev_env.ps1")
     assert "$PSScriptRoot" in setup
-    assert "$LASTEXITCODE" in setup and setup.count("Invoke-Checked") >= 4
+    assert "$LASTEXITCODE" in setup
+    assert setup.count("Invoke-Checked") == 5
     assert "throw" in setup
     mock = _read("scripts/run_mock_and_tests.ps1")
     assert "$PSScriptRoot" in mock
     assert "finally" in mock and "Stop-Process" in mock
-    assert "exit $LASTEXITCODE" in mock or "exit $pytestExit" in mock
+    assert "exit $pytestExit" in mock
+    assert "exit $LASTEXITCODE" not in mock
 
 
 def test_powershell_autostart_quoting_venv_and_verify():
@@ -156,8 +179,9 @@ def test_powershell_autostart_quoting_venv_and_verify():
     un = _read("scripts/uninstall_autostart.ps1")
     # Delete is verified by a second query; ambiguous query failure
     # is not reported as "not present" success.
-    assert un.count("schtasks /Query") >= 2
-    assert "cannot find" in un.lower() or "does not exist" in un.lower()
+    assert un.count("schtasks /Query") == 4
+    assert "cannot find" in un.lower()
+    assert "does not exist" in un.lower()
 
 
 # --- Cloudflare worker ------------------------------------------------
@@ -196,17 +220,18 @@ def test_evidence_and_verdict_strict_validation():
                    {"assertions": "one"}, {"output": 3}):
         base = dict(scenario_id="s", path="kernel", result="pass")
         base.update(kwargs)
-        with pytest.raises((TypeError, ValueError)):
+        with pytest.raises((TypeError, ValueError),
+                           match="invalid|must be"):
             ValidationEvidence(**base)
-    with pytest.raises((TypeError, ValueError)):
+    with pytest.raises((TypeError, ValueError), match="assertions"):
         ProbeVerdict("p", "pass", assertions="observed")
-    with pytest.raises((TypeError, ValueError)):
+    with pytest.raises((TypeError, ValueError), match="assertions"):
         ProbeVerdict("p", "pass", assertions=("",))
-    with pytest.raises((TypeError, ValueError)):
+    with pytest.raises((TypeError, ValueError), match="requires_live|bool"):
         ValidationScenario("i", "c", "goal", requires_live="false")
     class Bad:
         probe_id = 123
-    with pytest.raises((TypeError, ValueError)):
+    with pytest.raises((TypeError, ValueError), match="probe"):
         register_probe(Bad())
 
 
@@ -218,10 +243,11 @@ def test_report_skipped_either_path_mismatch_and_markdown_escape():
     s = summarize(pairs)
     assert s["skipped"] == 1 and s["ran"] == 0 and s["parity_measured"] == 0
     md = render_markdown(pairs)
-    assert "a|b\nc" not in md and "a\\|b" in md
-    with pytest.raises(ValueError):
+    assert "a|b\nc" not in md
+    assert md.count("a\\|b") == 1
+    with pytest.raises(ValueError, match="mismatch|scenario|pair"):
         summarize([(VE("x", "legacy", "pass"), VE("y", "kernel", "pass"))])
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="mismatch|path|pair|order"):
         summarize([(VE("x", "kernel", "pass"), VE("x", "legacy", "pass"))])
 
 
@@ -234,11 +260,10 @@ def test_runner_and_benchmark_exit_and_destructive_cleanup():
     # pre-existing Notepad/Calculator with unsaved work.
     assert '"taskkill"' not in bench.lower()
     assert "verdict.passed is True" in bench
-    assert "--record" in bench and "all five" in bench.lower() or \
-        "every domain" in bench.lower()
+    assert "--record" in bench
+    assert "every domain" in bench.lower()
+    assert "all five" not in bench.lower()
     # Timeout parsing rejects NaN/inf/absurd instead of defaulting.
-    mod = _load("bench31", "scripts/kernel_validation/run_capability_benchmarks.py") \
-        if False else None
     assert "isfinite" in bench
 
 
@@ -257,17 +282,20 @@ def test_probes_stale_store_and_tautology_guards():
     crash = _read("scripts/kernel_validation/probes/crash_restore.py")
     assert "already exists" in crash  # stale log must not count
     assert "goal_text" in crash and "restored" in crash
-    assert "exit_code == 0" in crash or "exit_code != 0" in crash
+    assert "exit_code == 0" in crash
+    assert "exit_code != 0" not in crash
     replay = _read("scripts/kernel_validation/probes/replay_checkpoint.py")
     assert "goal.completed" in replay
     assert "class _QuickOperator" in replay
     interrupt = _read("scripts/kernel_validation/probes/interrupt_resume.py")
     # No TypeError-retry double invocation; failed terminal is not pass.
     assert "inspect.signature" in interrupt
-    assert '"goal.failed"' not in interrupt.split("terminal =")[1].split("\n")[0] \
-        if "terminal =" in interrupt else True
+    assert "terminal =" in interrupt
+    assert '"goal.failed"' not in \
+        interrupt.split("terminal =")[1].split("\n")[0]
     confirm = _read("scripts/kernel_validation/probes/confirmation_gate.py")
-    assert '"confirm"' in confirm or "'confirm'" in confirm
+    assert '"confirm"' in confirm
+    assert "'confirm'" not in confirm
 
 
 # --- diagnostic / live scripts -----------------------------------------
@@ -275,23 +303,37 @@ def test_probes_stale_store_and_tautology_guards():
 def test_overlay_audit_missing_and_template_variants(tmp_path):
     oa = _load("oa31", "scripts/overlay_staging_audit.py")
     errors = oa.audit_files([tmp_path / "missing.py", tmp_path])
-    assert len(errors) == 2
+    assert errors == [
+        f"{tmp_path / 'missing.py'}: not a regular file",
+        f"{tmp_path}: not a regular file"]
     bad = tmp_path / "bad.py"
     bad.write_bytes(b"x = '\xff'\n")
-    assert oa.audit_files([bad])
-    assert oa.audit_source("x.py", "f(a=1, a=2)\n")
+    bad_errors = oa.audit_files([bad])
+    assert len(bad_errors) == 1
+    assert bad_errors[0].startswith(f"{bad}: unreadable:")
+    assert oa.audit_source("x.py", "f(a=1, a=2)\n") == [
+        "x.py:1 SyntaxError: keyword argument repeated: a",
+        "x.py:1 duplicate keyword argument: a"]
     # Single-line and f-string embedded templates with dup kwargs.
-    assert oa.audit_source("x.py", 'T = "import os\\nf(a=1, a=2)"\n')
-    assert oa.audit_source("x.py", 'T = f"import os\\nf(a=1, a=2)"\n')
-    with pytest.raises((TypeError, ValueError)):
+    assert oa.audit_source("x.py", 'T = "import os\\nf(a=1, a=2)"\n') == [
+        "x.py:template@1:2 SyntaxError: keyword argument repeated: a",
+        "x.py:template@1:2 duplicate keyword argument: a"]
+    assert oa.audit_source("x.py", 'T = f"import os\\nf(a=1, a=2)"\n') == [
+        "x.py:template@1:2 SyntaxError: keyword argument repeated: a",
+        "x.py:template@1:2 duplicate keyword argument: a",
+        "x.py:template@1:2 SyntaxError: keyword argument repeated: a",
+        "x.py:template@1:2 duplicate keyword argument: a"]
+    with pytest.raises(TypeError, match="templates must be a bool"):
         oa.audit_source("x.py", "x=1\n", templates="false")
-    assert oa.audit_source("x.py", "x = '\x00'\n")
+    assert oa.audit_source("x.py", "x = '\x00'\n") == [
+        "x.py:None SyntaxError: source code string cannot "
+        "contain null bytes"]
 
 
 def test_select_profile_bounds_and_unknown_args():
     src = _read("scripts/select_chrome_profile.py")
-    assert "1 <= int(choice) <= len(profiles)" in src or \
-        "idx < 0" in src
+    assert "1 <= int(choice) <= len(profiles)" in src
+    assert "idx < 0" not in src
     assert "unknown" in src.lower()
 
 
@@ -328,12 +370,14 @@ def test_diagnostic_scripts_exit_codes():
         assert not re.search(r"\n    return 0\n", src), rel
     nvidia = _read("scripts/live_nvidia_test.py")
     assert 'if __name__ == "__main__":' in nvidia
-    assert "read(65536" in nvidia or "read(64" in nvidia
+    assert "read(65536" in nvidia
     lang = _read("scripts/language_eval.py")
-    assert "data_collection" in lang.split("body =")[1].split("}")[0] or \
-        '"provider"' in lang
-    assert "return 0\n" not in lang.split("def live")[1].split("if __name__")[0] \
-        or "keyword_ok" in lang.split("return")[ -1]
+    assert "data_collection" in \
+        lang.split("body =")[1].split("}")[0]
+    assert '"provider"' in lang
+    assert "return 0\n" not in \
+        lang.split("def live")[1].split("if __name__")[0]
+    assert "keyword_ok" in lang.split("return")[-1]
 
 
 def test_crazy_and_hard_task_honesty():
@@ -341,6 +385,13 @@ def test_crazy_and_hard_task_honesty():
     assert "smoke-test-key" not in crazy
     assert "passed >= total - 1" not in crazy
     assert "mode_correct" in crazy.split("passed =")[1]
+    # Withheld row: HTTP 200 + not-ok payload + WITHHELD, and
+    # the Chrome row needs every step + screenshot proof.
+    assert 'd.get("ok") is not True' in crazy
+    assert 'press_result.get("ok") is True' in crazy
+    assert 'scroll_result.get("ok") is True' in crazy
+    assert '"final_status", "ok": True' in crazy
+    assert "else False" in crazy.split('"mode_correct"')[1][:120]
     hard = _read("scripts/hard_tasks_signin.py")
     assert 'os.environ["FRIDAY_DRY_RUN"] = "1"' in hard
     assert '"429" in json.dumps(call)' not in hard
@@ -354,8 +405,7 @@ def test_bench_and_icon_validation():
     assert "status_code" in perf.split("def panel_benches")[1]
     assert "raise" in perf.split("def bench")[1].split("def ")[0]
     resource = _read("scripts/resource_benchmark.py")
-    assert "stopped" in resource.split("return")[ -1] or \
-        "is True and timeouts" in resource
+    assert "is True and timeouts" in resource
     icon = _load("icon31", "shell/tools/make_icon.py")
     with pytest.raises((TypeError, ValueError)):
         icon.render(0)

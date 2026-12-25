@@ -5,8 +5,9 @@ memory, models, browser) through increasingly challenging goals and captures
 OBSERVABLE EVIDENCE at every stage: screenshots, files on disk, memory state,
 kernel events, and model stats.
 
-Run it:
-    chrome --remote-debugging-port=9222
+Run it (real Chrome, primary/selected profile; the controller
+auto-connects or launches it, honouring CHROME_REMOTE_DEBUG_PORT
+when pinned):
     python scripts/crazy_smoke_test.py
 
 What it tests (in order):
@@ -26,10 +27,8 @@ kernel events, memory stats, and file checksums. Nothing is faked.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -51,8 +50,6 @@ if len(_existing_key) < 32 or len(set(_existing_key)) < 8 \
         or _existing_key.strip() != _existing_key:
     os.environ["REMOTE_API_KEY"] = _secrets.token_urlsafe(32)
 
-from dotenv import load_dotenv
-load_dotenv(_ROOT / '.env')
 
 
 def _md5(path: str) -> str:
@@ -64,7 +61,7 @@ def _md5(path: str) -> str:
 
 def _screenshot(controller, label: str, out_dir: Path) -> str:
     """Capture a real screenshot and save it. Returns the path or 'n/a'."""
-    if not controller or not getattr(controller, "available", False):
+    if not controller or getattr(controller, "available", False) is not True:
         return "n/a"
     try:
         png = controller._submit(controller._page.screenshot(type="png"))
@@ -75,11 +72,16 @@ def _screenshot(controller, label: str, out_dir: Path) -> str:
         return f"failed: {exc}"
 
 
-def main():
+def _run(browser_ref):
     if ((os.environ.get("FRIDAY_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on") or (os.environ.get("JARVIS_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")):
         print("[abort] FRIDAY_DRY_RUN=1: live script will not "
               "override the safety setting")
         return 2
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(_ROOT / '.env')
+    except Exception:
+        pass
     from friday.api.server import create_app
     from fastapi.testclient import TestClient
 
@@ -93,22 +95,22 @@ def main():
     headers = {"X-API-Key": key}
 
     # Get the browser controller from the bridge for screenshots
-    bridge = None
     browser = None
     try:
-        from friday.api.dependencies import AppContext
-        # Access via the app's state
-        for route in app.routes:
-            ctx = getattr(route, "endpoint", None)
-            break
-        # Simpler: just build one ourselves
+        # Build a browser controller ourselves for screenshots
         from friday.actions.browser_controller import BrowserController
         browser = BrowserController(require_real_chrome=True)  # never Chromium
+        browser_ref.append(browser)
         if not browser.start():
-            # Try CDP
+            browser.stop()
+            # Try CDP (a fresh controller; the failed one is
+            # stopped, not leaked)
             browser = BrowserController(require_real_chrome=True)
+            browser_ref[0] = browser
             if not browser.start():
+                browser.stop()
                 browser = None
+                browser_ref.clear()
     except Exception as exc:
         print(f"[warn] browser for screenshots: {exc}")
         browser = None
@@ -147,12 +149,26 @@ def main():
             response_text = ""
         if expect_withheld:
             # Success is the gate withholding, not the command
-            # reporting ok.
-            ok = "WITHHELD" in response_text.upper()
+            # reporting ok: an ok=True payload that merely
+            # mentions withholding (or executed anyway) fails.
+            ok = (r.status_code == 200
+                  and d.get("ok") is not True
+                  and "WITHHELD" in response_text.upper())
         else:
-            ok = d.get("ok") is True
-        response_text = response_text[:500]
+            ok = r.status_code == 200 and d.get("ok") is True
         new_events = events_after - events_before
+        if new_events < 0:
+            # Kernel log shrank/rotated mid-run: event evidence
+            # is unknown, not a clean pass.
+            ok = False
+        # The report is written under docs/: a response echoing
+        # a secret must never land there verbatim.
+        try:
+            from friday.secrets_text import redact as _redact
+            response_text = _redact(response_text)
+        except Exception:
+            response_text = "[withheld]"
+        response_text = response_text[:500]
 
         # Screenshot after
         shot = _screenshot(browser, label.replace(" ", "_"), out_dir)
@@ -168,7 +184,9 @@ def main():
             "new_kernel_events": new_events,
             "screenshot": shot,
             "expect_mode": expect_mode,
-            "mode_correct": mode == expect_mode if expect_mode else True,
+            # No expected mode stated = mode unproven, never
+            # counted correct by default.
+            "mode_correct": mode == expect_mode if expect_mode else False,
             "expect_file": expect_file,
         }
 
@@ -184,9 +202,11 @@ def main():
                           and f.stat().st_size > 0]
                 if recent:
                     newest = recent[0]
-                    row["file_created"] = str(newest)
-                    row["file_size"] = newest.stat().st_size
-                    row["file_md5"] = _md5(str(newest))
+                    digest = _md5(str(newest))
+                    if digest != "n/a":
+                        row["file_created"] = str(newest)
+                        row["file_size"] = newest.stat().st_size
+                        row["file_md5"] = digest
 
         status = "✓" if ok else "✗"
         print(f"  {status} {mode} | {dt:.1f}s | events+{new_events} | ok={ok}")
@@ -244,47 +264,79 @@ def main():
 
         # Navigate to Google
         nav = browser.navigate("https://www.google.com")
+        if not isinstance(nav, dict):
+            nav = {}
         shot1 = _screenshot(browser, "6a_google_loaded", out_dir)
         print(f"  navigate: ok={nav.get('ok')} | url={nav.get('url','')[:60]}")
 
         # Observe interactive elements
         obs = browser.observe_interactive(limit=20)
+        if not isinstance(obs, dict):
+            obs = {}
         elements = obs.get("elements", [])
+        if not isinstance(elements, list):
+            elements = []
         print(f"  observed: {len(elements)} interactive elements")
         for el in elements[:5]:
-            print(f"    [{el.get('index')}] {el.get('role')} | {el.get('text','')[:40]}")
+            if isinstance(el, dict):
+                print(f"    [{el.get('index')}] {el.get('role')} | {str(el.get('text',''))[:40]}")
 
         # Type in search box
-        search_els = [e for e in elements if e.get("editable") and "search" in (e.get("text","") + e.get("selector","")).lower()]
+        search_els = [e for e in elements
+                      if isinstance(e, dict)
+                      and e.get("editable") is True
+                      and "search" in (
+                          (e.get("text") if isinstance(
+                              e.get("text"), str) else "")
+                          + (e.get("selector") if isinstance(
+                              e.get("selector"), str) else "")
+                      ).lower()]
         if search_els:
             fill_result = browser.fill_index(search_els[0]["index"], "FRIDAY AI agent test 2026", elements)
+            if not isinstance(fill_result, dict):
+                fill_result = {}
             print(f"  typed in search: ok={fill_result.get('ok')}")
             shot2 = _screenshot(browser, "6b_typed_search", out_dir)
 
             # Press Enter
             press_result = browser.press("Enter")
+            if not isinstance(press_result, dict):
+                press_result = {}
             print(f"  pressed Enter: ok={press_result.get('ok')} url={press_result.get('url','')[:60]}")
             shot3 = _screenshot(browser, "6c_search_results", out_dir)
 
             # Scroll down
             scroll_result = browser.scroll("down", 400)
+            if not isinstance(scroll_result, dict):
+                scroll_result = {}
             print(f"  scrolled: ok={scroll_result.get('ok')} scrolled={scroll_result.get('scrolled')}")
             shot4 = _screenshot(browser, "6d_scrolled", out_dir)
 
             # Read page text
             text = browser.read_text(1000)
+            if not isinstance(text, str):
+                text = ""
             print(f"  read: {len(text)} chars")
             print(f"    content: {text[:150]}")
 
+            shots = [shot1, shot2, shot3, shot4]
             results.append({
                 "label": "6_chrome_interaction",
                 "goal": "Navigate Google → type → search → scroll → read",
+                # Every dispatched step plus its screenshot
+                # proof must land; nav+fill alone is not the
+                # interaction this row claims.
                 "ok": nav.get("ok") is True
-                and fill_result.get("ok") is True,
+                and fill_result.get("ok") is True
+                and press_result.get("ok") is True
+                and scroll_result.get("ok") is True
+                and len(text) > 0
+                and all(s != "n/a" and "failed" not in s
+                        for s in shots),
                 "mode": "direct_browser",
                 "duration_s": 0,
                 "response": f"elements={len(elements)}, typed, searched, scrolled, read {len(text)} chars",
-                "screenshots": [shot1, shot2, shot3, shot4],
+                "screenshots": shots,
             })
         else:
             print("  [skip] could not find search input element")
@@ -310,10 +362,23 @@ def main():
                         "response": f"status HTTP {status_r.status_code}"})
     if status_r.status_code == 200:
         status = status_r.json()
-        print(f"  memory episodes: {status.get('memory_stats',{}).get('episodic',{}).get('total_episodes')}")
-        print(f"  model requests: {status.get('model_stats',{}).get('total_requests')}")
-        print(f"  model failure rate: {status.get('model_stats',{}).get('failure_rate')}")
-        results.append({"label": "final_status", "status": status})
+        if not isinstance(status, dict):
+            status = {}
+            results.append({"label": "final_status", "ok": False,
+                            "response": "status payload not an object"})
+        _mem = status.get("memory_stats")
+        _mem = _mem if isinstance(_mem, dict) else {}
+        _epi = _mem.get("episodic")
+        _epi = _epi if isinstance(_epi, dict) else {}
+        _model = status.get("model_stats")
+        _model = _model if isinstance(_model, dict) else {}
+        print(f"  memory episodes: {_epi.get('total_episodes')}")
+        print(f"  model requests: {_model.get('total_requests')}")
+        print(f"  model failure rate: {_model.get('failure_rate')}")
+        # Counted in the denominator like every other row:
+        # a successful status check is a pass, not invisible.
+        results.append({"label": "final_status", "ok": True,
+                        "status": status})
 
     # ──────────────────────────────────────────────────────────────────────
     # REPORT
@@ -345,15 +410,26 @@ def main():
         lines.append(
             f"| {r.get('label','')} | {r.get('goal','')[:50]} | "
             f"{r.get('mode','')} | {r.get('duration_s','')}s | "
-            f"{'✓' if r.get('ok') else '✗'} | "
+            f"{'✓' if r.get('ok') is True else '✗'} | "
             f"{r.get('new_kernel_events','')} | "
             f"{Path(r.get('file_created','')).name if r.get('file_created') else ''} |")
     lines.append("")
     lines.append("## Screenshots")
     lines.append("")
-    for f in sorted(out_dir.iterdir()):
-        if f.suffix == ".png":
-            lines.append(f"- `{f.name}` ({f.stat().st_size:,} bytes)")
+    # Only screenshots this run captured, never stale PNGs
+    # from an earlier run presented as fresh evidence.
+    shot_paths = []
+    for r in results:
+        if isinstance(r.get("screenshot"), str):
+            shot_paths.append(r["screenshot"])
+        shot_paths.extend(
+            s for s in r.get("screenshots", [])
+            if isinstance(s, str))
+    for shot in shot_paths:
+        f = Path(shot)
+        if f.suffix == ".png" and f.is_file():
+            lines.append(
+                f"- `{f.name}` ({f.stat().st_size:,} bytes)")
     lines.append("")
     lines.append("## Detailed responses")
     lines.append("")
@@ -371,13 +447,22 @@ def main():
     print(f"\n  Report: {report_path}")
     print(f"  Screenshots: {out_dir}")
 
-    if browser:
-        try:
-            browser.stop()
-        except Exception:
-            pass
-
     return 0 if total and passed == total else 1
+
+
+def main():
+    browser_ref = []
+    try:
+        return _run(browser_ref)
+    finally:
+        # The browser is stopped even when a test raises:
+        # leaving a controller attached to the user's Chrome
+        # after a crashed smoke run is not acceptable.
+        for _browser in browser_ref:
+            try:
+                _browser.stop()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

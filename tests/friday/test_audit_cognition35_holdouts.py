@@ -32,7 +32,8 @@ def test_huge_int_cognition_competence_learning():
     cm.record_outcome(("c", "e"), success=True, tick=1)
     assert cm.effective_confidence(("c", "e"), H) == 0.5
     cm.RISK_CONFIDENCE_GATE = {"irreversible": H}
-    assert cm.is_permitted(("c", "e"), "irreversible") in (True, False)
+    # Huge gate: confidence can never reach it, never permitted.
+    assert cm.is_permitted(("c", "e"), "irreversible") is False
     assert Principle("p", "s", (), (), 3, H).confidence == 0.0
     vr = ValidationResult(ValidationStatus.VALIDATED, "p", H, "r")
     assert vr.status is ValidationStatus.REJECTED
@@ -172,18 +173,18 @@ def test_retrieval_metrics_to_dict_bounded_consistent():
         total_scenarios=2, covered=99, correct_tier=99, dedup_clean=99,
         ranks=[1] * 20000, by_tier={f"tier{i}": 1 for i in range(500)})
     out = metrics.to_dict()
-    assert out["covered"] <= 2 and out["correct_tier"] <= 2
-    assert len(out["ranks"]) <= 10000
-    assert len(out["by_tier"]) <= 64
-    assert metrics.coverage <= 1.0
+    assert out["covered"] == 2 and out["correct_tier"] == 2
+    assert len(out["ranks"]) == 10000
+    assert len(out["by_tier"]) == 64
+    assert metrics.coverage == 0.0  # inconsistent counts fabricate none
 
 
 def test_recovery_metrics_inconsistent_counts():
     from friday.benchmarks.recovery import RecoveryMetrics
     metrics = RecoveryMetrics(total_failures=2, proposals=99, actionable=99)
     out = metrics.to_payload()
-    assert out["proposals"] <= 2 and out["actionable"] <= 2
-    assert metrics.recovery_rate <= 1.0
+    assert out["proposals"] == 2 and out["actionable"] == 2
+    assert metrics.recovery_rate == 1.0
 
 
 # --- fabricated validation / candidate signals --------------------------------
@@ -220,8 +221,8 @@ def test_competence_huge_counters_capped():
     node.record.attempts = H
     node.record.successes = H
     out = cm.record_outcome(("c", "e"), success=True, tick=2)
-    assert out.record.attempts <= 10 ** 9
-    assert out.record.successes <= out.record.attempts
+    assert out.record.attempts == 10 ** 9
+    assert out.record.successes == out.record.attempts
 
 
 def test_belief_provenance_corrupt_string_not_chars():
@@ -275,7 +276,7 @@ def test_escalation_redact_url_userinfo():
     from friday.escalation.core import leak_scan, redact
     text = f"https://user:{SECRET}@localhost/x"
     assert SECRET not in redact(text)
-    assert leak_scan(text)
+    assert leak_scan(text) != []
 
 
 def test_escalation_outcome_to_dict_redacts():
@@ -298,7 +299,7 @@ def test_screenshot_stale_duplicate_bounded():
             consumed.append(i)
             yield "a" * 64
     assert is_stale_duplicate("b" * 64, gen()) is False
-    assert len(consumed) <= 1000
+    assert len(consumed) == 1000
     assert is_stale_duplicate("a", "abc") is False
 
 

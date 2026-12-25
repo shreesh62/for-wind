@@ -193,8 +193,9 @@ def test_quota_unknown_timezone_recorded():
     import friday.router.quota as quota
 
     quota._tz("Quux/Nowhere_Zone")
-    assert "ZoneInfoNotFoundError" in quota._last_tz_error or \
-        quota._last_tz_error
+    assert quota._last_tz_error == (
+        "unknown reset timezone 'Quux/Nowhere_Zone': "
+        "ZoneInfoNotFoundError; using UTC")
 
 
 def test_health_store_corrupt_state_recorded(tmp_path):
@@ -301,7 +302,8 @@ def test_executor_generate_no_model_honest():
     ctx = ExecutionContext(goal="quux goal")
     out = executor._generate("quux target", ctx)
     assert "Content about" not in out
-    assert "unavailable" in out.lower() or "no model" in out.lower()
+    assert out == ("[Generation unavailable: no model router; "
+                   "nothing was generated about quux target]")
 
 
 def test_executor_file_size_unknown_negative(tmp_path):

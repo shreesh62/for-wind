@@ -76,7 +76,8 @@ def test_orb_kill_tripped_not_idle(tmp_path):
     panel = make_panel(tmp_path)
     panel.kill.trip()
     with client_for(panel) as c:
-        assert c.get("/api/panel/orb").json()["state"] == "error"
+        # Kill is its own state, not generic error/idle.
+        assert c.get("/api/panel/orb").json()["state"] == "killed"
 
 
 def test_orb_paused_not_idle(tmp_path):
@@ -145,7 +146,7 @@ def test_finite_float_huge_int_is_none():
 
 def test_json_safe_bounded_huge_int_and_key():
     out = json_safe_bounded({"n": 10 ** 5000, 10 ** 5000: 1})
-    assert len(str(out)) < 500
+    assert out == {"n": "<int truncated>", "<int key>": 1}
 
 
 def test_uptime_huge_start_is_zero():
@@ -229,4 +230,4 @@ def test_panel_html_orb_colours_cover_aggregate_states():
     from friday.api.routes.panel import UI_FILE
     html = UI_FILE.read_text(encoding="utf-8")
     for state in ("background_busy", "paused", "unknown"):
-        assert state + ":" in html or state + " :" in html
+        assert state + ":" in html, state

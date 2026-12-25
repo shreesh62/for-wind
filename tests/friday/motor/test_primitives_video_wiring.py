@@ -6,7 +6,7 @@ import pytest
 from friday.motor.executor import MotorExecutor, RecordingBackend
 from friday.motor.paint import PaintElement
 from friday.motor.plan import MotorRefusal
-from friday.motor.primitives import drag_drop_plan, resize_plan, rotate_plan, slider_plan
+from friday.motor.primitives import drag_drop_plan, slider_plan
 from friday.overlay.geometry import Rect
 
 

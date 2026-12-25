@@ -8,7 +8,6 @@ never read as stable; only a hash of the signature is kept.
 """
 from __future__ import annotations
 
-import asyncio
 import math
 import sys
 import types

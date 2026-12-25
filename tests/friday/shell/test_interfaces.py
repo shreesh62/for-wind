@@ -49,10 +49,11 @@ def test_memory_import_chatgpt_shape_dedupe_source_consent(tmp_path):
         consent=False)["status"] == "needs_consent"
     out = store.import_bytes(export, "conversations.json",
                              consent=True)
-    assert out["status"] == "ok" and out["imported"] >= 1
+    # Two messages in the export, both imported once.
+    assert out["status"] == "ok" and out["imported"] == 2
     again = store.import_bytes(export, "conversations.json",
                                consent=True)
-    assert again["imported"] == 0 and again["duplicates"] >= 1
+    assert again["imported"] == 0 and again["duplicates"] == 2
     assert store.search("electrical engineering")
     garbage = parse_bytes(b"garbage {{{", "conversations.json")
     assert garbage.message_count == 0

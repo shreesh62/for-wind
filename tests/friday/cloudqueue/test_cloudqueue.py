@@ -82,12 +82,14 @@ def test_duplicate_enqueue_and_completion_idempotent(tmp_path):
     q = make(tmp_path)
     a = q.enqueue("task", idempotency_key="dup")
     b = q.enqueue("task", idempotency_key="dup")
-    assert b.duplicate and a.idempotency_key == b.idempotency_key
+    assert b.duplicate is True
+    assert a.idempotency_key == b.idempotency_key == "dup"
     assert len(q.list()) == 1
     q.claim_ready_gui()
     done = q.complete("dup", "ok")
     again = q.complete("dup", "ok again")
-    assert done.status == "done" and again.duplicate
+    assert done.status == "done"
+    assert again.duplicate is True
     assert again.result == "ok"
 
 
@@ -149,7 +151,7 @@ def test_claim_exactly_once_concurrent(tmp_path):
     for t in threads:
         t.join()
     claimed = [task for batch in results for task in batch]
-    assert len(claimed) == 1
+    assert [t.idempotency_key for t in claimed] == ["g1"]
 
 
 def test_cloud_conflict_and_gui_done_downgraded(tmp_path):
@@ -213,10 +215,12 @@ def test_disabled_queue_sync_noop_and_corrupt_db(tmp_path):
     db = tmp_path / "profile" / "cloud-queue.db"
     db.write_bytes(b"not a database at all" * 50)
     q2 = LocalQueue(tmp_path / "profile", clock=clock)
-    assert q2.quarantined
+    assert q2.quarantined is not None
+    assert ".corrupt-" in q2.quarantined
+    assert q2.quarantined.endswith(".db")
     q2.enqueue("fresh start", idempotency_key="f1")
     assert q2.get("f1").status == "queued_local"
-    assert q2.status_view()["quarantined_db"]
+    assert q2.status_view()["quarantined_db"] == q2.quarantined
 
 
 def test_finished_work_never_resurrected(tmp_path):

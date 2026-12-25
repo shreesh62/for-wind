@@ -4,16 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import time
-from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from friday.api.app import create_friday_api
 from friday.api.routes.panel import PanelState
-from friday.brain import AgentRuntime, GoalPlanner, Job, PrivacyClass, PrivacyRouter, ProfileMemory, QuotaExceeded, QuotaLedger, Scheduler, classify_privacy
+from friday.brain import AgentRuntime, GoalPlanner, Job, PrivacyClass, ProfileMemory, Scheduler, classify_privacy
 from friday.human import RoutineStep, RoutineStore
-from friday.models.router import ModelRouter
 from friday.profile import (
     CredentialBroker, InMemoryBackend, Profile, ProfileGate,
     ProfileStore,
@@ -128,15 +126,17 @@ def test_scheduler_once_recurring_daily(tmp_path):
                      interval_seconds=3600, run_at=now[0] + 60))
     daily = sched.create(Job(goal="morning brief", kind="daily",
                              daily_time="08:30"))
-    assert daily.next_run > now[0]
+    assert daily.next_run == now[0] + 37000
     assert sched.run_due(now[0]) == []            # nothing due yet
     results = sched.run_due(now[0] + 61)
     assert {r["status"] for r in results} == {"done"}
     assert sorted(ran) == ["check news", "open gmail"]
     jobs = {j.goal: j for j in sched.list(include_done=True)}
     assert jobs["open gmail"].status == "done"
-    assert jobs["check news"].next_run > now[0] + 61
-    assert sched.notifications()
+    assert jobs["check news"].next_run == now[0] + 3661
+    assert [n["title"] for n in sched.notifications()] == [
+        "Scheduled task done: check news",
+        "Scheduled task done: open gmail"]
 
 
 def test_scheduler_missed_skip_and_catchup(tmp_path):

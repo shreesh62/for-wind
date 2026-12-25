@@ -8,7 +8,6 @@ Requires: Chrome completely closed first.
 """
 import os
 import sys
-import time
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -17,10 +16,27 @@ except Exception:
 
 # Live run: FRIDAY_DRY_RUN=1 aborts in main(); never
 # silently override the operator safety setting.
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from dotenv import load_dotenv
 from pathlib import Path as _Path
-load_dotenv(_Path(__file__).resolve().parents[1] / '.env')
+sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
+
+
+def _cdp_port() -> int:
+    """CHROME_REMOTE_DEBUG_PORT, strictly parsed (default 9222).
+
+    Only plain ASCII digits in 1024-65535: int() alone would
+    accept " 9222 ", "+9222" and "9_222", silently honouring a
+    port the operator did not plainly write.
+    """
+    raw = os.environ.get("CHROME_REMOTE_DEBUG_PORT")
+    if raw is None:
+        return 9222
+    if not raw or len(raw) > 5 or not all(
+            c in "0123456789" for c in raw) \
+            or not 1024 <= int(raw) <= 65535:
+        raise ValueError(
+            "CHROME_REMOTE_DEBUG_PORT must be a plain port "
+            f"number 1024-65535, got {raw!r}")
+    return int(raw)
 
 
 def main():
@@ -28,7 +44,13 @@ def main():
         print("[abort] FRIDAY_DRY_RUN=1: live script will not "
               "override the safety setting")
         return 2
-    from friday.actions.chrome_launcher import ensure_chrome_debug, cdp_reachable
+    from pathlib import Path
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(Path(__file__).resolve().parent.parent / '.env')
+    except Exception:
+        pass
+    from friday.actions.chrome_launcher import ensure_chrome_debug
     from friday.actions.browser_controller import BrowserController
 
     print("=" * 60)
@@ -54,8 +76,13 @@ def main():
               + profile_directory)
         return 2
 
+    try:
+        port = _cdp_port()
+    except ValueError as exc:
+        print(f"[FAIL] {exc}")
+        return 2
     result = ensure_chrome_debug(
-        port=9222,
+        port=port,
         user_data_dir=udd,
         profile_directory=profile_directory,
         force_dedicated=False,
@@ -64,13 +91,20 @@ def main():
     print(f"launch ok={result.ok} launched={result.launched} "
           f"dedicated={result.used_dedicated_profile}")
     print(f"user_data_dir={result.user_data_dir}")
-    if result.ok is not True:
-        print(f"ERROR: {result.error}")
+    if result.ok is not True or result.used_dedicated_profile:
+        print(f"ERROR: {result.error or 'dedicated fallback is not your real profile'}")
         return 1
 
-    ctrl = BrowserController(remote_debug_port=9222, require_real_chrome=True)
+    ctrl = BrowserController(remote_debug_port=result.port or port,
+                             require_real_chrome=True)
     if ctrl.start() is not True:
         print(f"controller FAIL: {ctrl.last_error}")
+        return 1
+    if ctrl.is_real_chrome_profile is not True:
+        print(f"FAIL: connected mode={ctrl.connection_mode} is "
+              "not your verified real Chrome profile; refusing "
+              "to operate it as if it were")
+        ctrl.stop()
         return 1
     print(f"connected mode={ctrl.connection_mode}")
     print(f"current url: {ctrl.current_url()}")

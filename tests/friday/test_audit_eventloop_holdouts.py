@@ -162,7 +162,8 @@ def test_task_execution_threads_bounded(panel):
     lock = threading.Lock()
     state = {"current": 0, "peak": 0, "done": 0}
 
-    async def fake_run_goal(goal, task_id=""):
+    async def fake_run_goal(goal, task_id="", on_waiting=None):
+        assert callable(on_waiting)
         with lock:
             state["current"] += 1
             state["peak"] = max(state["peak"], state["current"])
@@ -187,4 +188,4 @@ def test_task_execution_threads_bounded(panel):
         time.sleep(0.05)
     assert state["done"] == 10
     assert state["peak"] <= 4
-    assert all(t.status == "done" for t in tasks)
+    assert [t.status for t in tasks] == ["done"] * 10

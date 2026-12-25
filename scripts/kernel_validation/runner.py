@@ -116,6 +116,8 @@ class ValidationRunner:
             _contradiction = bool(
                 getattr(outcome, "errors", None)) \
                 or getattr(outcome, "success", None) is False \
+                or getattr(outcome, "verified", None) is False \
+                or getattr(outcome, "ok", None) is False \
                 or getattr(outcome, "error", None) not in (
                     None, "") \
                 or any(
@@ -216,8 +218,14 @@ class ValidationRunner:
             latency_ms=latency, error=verdict.error,
             probe_id=probe_id, assertions=tuple(verdict.assertions),
         )
+        # Mirror the verdict exactly (pass/fail/skipped):
+        # a failed probe reported as legacy "skipped" hid
+        # the failure from parity arithmetic, which already
+        # requires mirrored rows to agree. The assertions
+        # below state no legacy measurement was taken.
         legacy_ev = ValidationEvidence(
-            scenario_id=scenario.id, path="legacy", result=verdict.result,
+            scenario_id=scenario.id, path="legacy",
+            result=verdict.result,
             latency_ms=latency, error=verdict.error, probe_id=probe_id,
             assertions=(
                 f"no legacy-path measurement was taken: probe {probe_id!r} actuates a "
@@ -266,6 +274,41 @@ class ValidationRunner:
 # --------------------------------------------------------------------------- #
 
 
+def _write_text_atomic(out, text: str) -> Path:
+    """Redacted, atomic, never-through-a-symlink report write.
+
+    Reports can echo model/page text, so the shared
+    friday.secrets_text policy runs before anything lands on
+    disk; the write goes to a unique temp in the same directory
+    and is renamed over the target (a pre-planted symlink at
+    the target is refused, never followed).
+    """
+    import tempfile
+    from friday.secrets_text import redact
+    path = Path(out)
+    if path.is_symlink():
+        raise OSError(f"{path} is a symlink; refusing to write "
+                      "through it")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=".report.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(redact(text))
+        if path.is_symlink():
+            raise OSError(f"{path} became a symlink; refusing "
+                          "to write through it")
+        tmp.replace(path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return path
+
+
 def _parse_flag_value(name: str, default: Optional[str] = None) -> Optional[str]:
     """Read ``--name value`` or ``--name=value`` from argv."""
     for i, arg in enumerate(sys.argv):
@@ -302,24 +345,22 @@ def _build_model_router():
 def _maybe_start_browser():
     """Start a browser controller when ``--browser`` or ``--cdp`` is passed.
 
-    ``--cdp`` connects to the user's **real Chrome** (logins, history, extensions)
-    via CDP on port 9222, which is the primary use case for FRIDAY: operating the
-    user's signed-in sessions. The user must have Chrome running with
-    ``--remote-debugging-port=9222``.
-
-    ``--browser`` launches a **fresh Chromium** instance (no profile, no logins) —
-    useful for deterministic testing but not representative of real operation.
+    Both ``--browser`` and its alias ``--cdp`` mean the user's
+    **real Google Chrome** (primary/selected profile, logins,
+    history, extensions), attached/launched via
+    ``BrowserController(require_real_chrome=True)``. There is no
+    fresh-Chromium path: JARVIS never drives Chromium, and a
+    validation run on a throwaway profile would not represent
+    real operation anyway.
     """
-    use_cdp = "--cdp" in sys.argv
-    use_browser = "--browser" in sys.argv
-    if not use_cdp and not use_browser:
+    if "--browser" not in sys.argv and "--cdp" not in sys.argv:
         return None
     try:
         from friday.actions.browser_controller import BrowserController
     except Exception as exc:  # noqa: BLE001
         print(f"[warn] browser requested but import failed: {exc}")
         return None
-    controller = BrowserController(require_real_chrome=use_cdp)
+    controller = BrowserController(require_real_chrome=True)
     if controller.start():
         print(f"[ok] Browser controller started (mode={controller.connection_mode}).")
         return controller
@@ -429,7 +470,11 @@ def main() -> int:
                   flush=True)
         except _cf.TimeoutError:
             dt = time.perf_counter() - started
-            print(f"TIMEOUT (>{timeout_s:.0f}s) — recorded as fail", flush=True)
+            print(f"TIMEOUT (>{timeout_s:.0f}s) — recorded as fail; "
+                  "stopping the run (the timed-out worker may "
+                  "still be acting on the desktop/browser, so no "
+                  "further scenario may start beside it)",
+                  flush=True)
             legacy_ev = ValidationEvidence(
                 scenario.id, "legacy", "fail", latency_ms=dt * 1000,
                 error=f"timeout>{timeout_s:.0f}s")
@@ -439,6 +484,8 @@ def main() -> int:
             if pool is not None:
                 pool.shutdown(wait=False)
                 pool = None
+            pairs.append((legacy_ev, kernel_ev))
+            break
         except Exception as exc:  # noqa: BLE001 — a failure is recorded, not raised
             dt = time.perf_counter() - started
             print(f"error: {exc_note(exc)} — recorded as fail", flush=True)
@@ -454,14 +501,19 @@ def main() -> int:
     from scripts.kernel_validation.report import render_markdown
 
     report = render_markdown(pairs)
+    # Redact once, before console and disk alike.
+    try:
+        from friday.secrets_text import redact as _redact
+        report = _redact(report)
+    except Exception:
+        report = "[report withheld: redaction unavailable]"
     print("\n" + report)
 
     # Persist the report so a long live run's result survives the console session.
     out_path = _parse_flag_value("out")
     if out_path:
         try:
-            Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-            Path(out_path).write_text(report, encoding="utf-8")
+            _write_text_atomic(out_path, report)
             print(f"[ok] Parity report written to {out_path}")
         except OSError as exc:
             print(f"[warn] could not write report to {out_path}: {exc}")

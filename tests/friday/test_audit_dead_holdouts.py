@@ -20,6 +20,7 @@ FRIDAY = ROOT / "friday"
 NEW_KEYS = {
     "browser.cdp_endpoint": ("str", ""),
     "browser.extension_lane": ("bool", False),
+    "browser.adopt_existing_tab": ("bool", False),
     "cloud.device_id": ("str", ""),
     "perception.unknown_ui_research": ("bool", True),
     "terminal.root": ("str", ""),
@@ -116,6 +117,8 @@ RETIRED_MODULE_FILES = [
     "friday/windows/input.py", "friday/windows/notify.py",
     "friday/windows/office.py", "friday/windows/packages.py",
     "friday/windows/sta.py", "friday/windows/system.py",
+    "friday/memory/episodic.py", "friday/memory/procedural.py",
+    "friday/memory/semantic.py", "friday/memory/working.py",
     "friday/world/objects.py", "friday/world/world_model.py",
     "friday/world/worlds.py",
 ]
@@ -252,6 +255,13 @@ def test_signin_sink_binds_password_field_per_iteration():
 # the inventory is resolved, so these scan-based guards keep
 # the dead sets empty: a new dead module/def fails here.
 
+# Memory tiers resolved 2026-12-25 (overnight memtiers): the
+# JSON tier stores duplicated ProfileMemory kinds +
+# MemoryBrain's own tiers, so they were retired and the tier
+# views on SingularMemory completed over the singular store
+# (store/recall/scoped forget/secret screen/persistence;
+# tests/friday/test_overnight_memtiers_holdouts.py). The dead
+# inventory is empty again.
 DEAD_MODULES = set()
 
 # Live entrypoints / build-only: no production importer by
@@ -265,6 +275,13 @@ ENTRYPOINT_ONLY = {
 
 # Public defs (span >= 20 lines) in live modules with no
 # production caller and no same-file use.
+# suite68 inventoried the crazy59 window_state judges here
+# pending surface enumeration; crazy99 wired them (surface
+# enumerates windows+monitors into Observation.window_state,
+# executor/occlusion/title-resolution/layout-restore judge
+# through them), so the inventory is empty again.  Any new
+# dead def still fails.  capped_read was retired instead
+# (every fetch lane is pinned_fetch/pinned_stream now).
 DEAD_DEFS = set()
 
 # Deliberate retired fail-closed stub; RETIRED_REASON is live.

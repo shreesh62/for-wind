@@ -108,7 +108,8 @@ def test_key_status_green_beside_unsaved_not_green():
     view = KeyStatus("cloud", saved="false", state="green",
                      detail=SECRET).to_dict()
     assert view["saved"] is False
-    assert view["state"] != "green"
+    assert view["state"] == "unknown"
+    assert view["detail"] == "sk-[redacted]"
     assert SECRET not in str(view)
     assert SECRET not in repr(KeyStatus("cloud", detail=SECRET))
 
@@ -144,21 +145,24 @@ def test_request_router_missing_ok_and_unfinished_status_fail():
             friday_handler=lambda t, c, lvl, p=payload: p)
         result = router.route("open chrome and send hello")
         assert result.metadata.get("error") == "action_failed", payload
-        assert result.response != "done"
+        assert result.response == "Action failed."
 
 
 def test_request_router_no_handler_and_handler_error_typed():
     from friday.router.request_router import RequestRouter
     result = RequestRouter().route("what is python?")
-    assert result.metadata.get("error")
+    assert result.metadata.get("error") == "handler_failed"
+    assert result.response == "No assistant handler is configured."
     def boom(text, ctx):
         raise RuntimeError(SECRET)
     result = RequestRouter(jarvis_handler=boom).route(
         "what is python?")
-    assert result.metadata.get("error")
+    assert result.metadata.get("error") == "handler_failed"
+    assert result.response == "I encountered an error (RuntimeError)"
     assert SECRET not in result.response
     result = RequestRouter().route("open chrome and send hello")
-    assert result.metadata.get("error")
+    assert result.metadata.get("error") == "action_failed"
+    assert result.response == "No action handler is configured."
 
 
 # --- buddy strict/truncation ---
@@ -167,6 +171,7 @@ def test_defer_decision_reasons_past_cap_and_redacted():
     from friday.router.buddy import DeferDecision
     decision = DeferDecision(False, [""] * 16 + ["battery low"])
     assert decision.defer is True
+    assert decision.reasons == ["battery low"]
     assert SECRET not in str(
         DeferDecision(True, [SECRET]).to_dict())
     assert SECRET not in repr(DeferDecision(True, [SECRET]))
@@ -174,14 +179,13 @@ def test_defer_decision_reasons_past_cap_and_redacted():
 
 def test_buddy_qos_error_beside_ok_not_success():
     from friday.router.buddy import WindowsQoS
-    ok, _detail = WindowsQoS(
+    assert WindowsQoS(
         backend=lambda name, *a: (True, "error: failed")
-    ).set_background_ecoqos()
-    assert ok is False
-    ok, _detail = WindowsQoS(
+    ).set_background_ecoqos() == (False, "error: failed")
+    assert WindowsQoS(
         backend=lambda name, *a: (True, None)
-    ).set_background_ecoqos()
-    assert ok is False
+    ).set_background_ecoqos() == (
+        False, "thread_ecoqos backend returned malformed result")
 
 
 # --- lifecycle canary / duplicate identity ---
@@ -198,6 +202,7 @@ def test_canary_empty_expectation_and_zero_runs_not_pass():
         tasks=[GoldenTask(Role.ANSWER, "t", "prompt",
                           expect_contains=("",))])
     assert result.ok is False
+    assert (result.passed, result.total, result.score) == (0, 1, 0.0)
     calls.clear()
     result = run_canary(
         "p", "m", Role.ANSWER, runner, runs=0,
@@ -217,6 +222,8 @@ def test_canary_over_cap_suite_not_complete_score():
         "p", "m", Role.ANSWER,
         lambda task: ("yes", "", True, 0.1), tasks=tasks)
     assert result.ok is False
+    assert (result.passed, result.total) == (64, 64)
+    assert result.incomplete is True
 
 
 def test_lifecycle_duplicate_identity_retired_evidence_wins():
@@ -242,15 +249,16 @@ def test_health_ok_beside_error_kind_does_not_clear_breaker():
     store.observe("p", "m", ok=True, latency_s=0.1,
                   error_kind="key_invalid")
     assert store.breaker("p", "m").disabled_reason == "key_invalid"
-    assert store.health("p", "m").success_ewma < 1.0
+    assert 0 < store.health("p", "m").success_ewma < 0.001
+    assert store.health("p", "m").samples == 2
 
 
 def test_breaker_retired_not_resurrected_by_corrupt_until():
     from friday.router.quota import Breaker
     breaker = Breaker(state="open", disabled_reason="retired",
                       disabled_until=time.time() - 10)
-    allowed, _reason = breaker.allows()
-    assert allowed is False
+    assert breaker.allows() == (False, "retired")
+    assert breaker.state == "open"
     assert breaker.disabled_reason == "retired"
 
 
@@ -318,7 +326,7 @@ def test_agent_verified_beside_failed_result_not_done(tmp_path):
         "plan": {}, "result": {"ok": False, "status": "failed"},
         "verified": True, "curated": True})
     out = asyncio.run(runtime.run_goal("goal", task_id="t1"))
-    assert out["status"] != "done"
+    assert out["status"] == "failed"
     assert out["verified"] is False
 
 
@@ -353,7 +361,7 @@ def test_scheduler_corrupt_needs_approval_is_not_consent(tmp_path):
     sched.create(Job(goal="send x", run_at=time.time() - 10))
     result = sched.run_due()
     assert calls == []
-    assert result[0]["status"] != "done"
+    assert result[0]["status"] == "needs_approval"
 
 
 def test_scheduler_mutated_lease_and_grace_resanitised(tmp_path):
@@ -375,7 +383,8 @@ def test_scheduler_mutated_lease_and_grace_resanitised(tmp_path):
     row = sched._conn.execute(
         "SELECT claim_until FROM jobs WHERE id=?",
         (job.id,)).fetchone()
-    assert row is None or row[0] is None or row[0] < time.time() + 90000
+    # Completed job's lease is cleared, never left at inf.
+    assert row is not None and row[0] is None
 
 
 # --- service ambiguous local pin ---

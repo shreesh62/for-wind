@@ -58,19 +58,63 @@ def _read_events(path: Path) -> list:
         if not raw:
             continue
         try:
-            events.append(json.loads(raw))
+            event = json.loads(raw)
         except json.JSONDecodeError:
             continue
+        # A non-object line is not an event row; counting it
+        # (or crashing on .get) would corrupt the routing proof.
+        if isinstance(event, dict):
+            events.append(event)
     return events
 
 
 def _parse_flag(name: str, default=None):
     for i, arg in enumerate(sys.argv):
         if arg == f"--{name}" and i + 1 < len(sys.argv):
-            return sys.argv[i + 1]
+            value = sys.argv[i + 1]
+            # The next flag is not a value: --out --goal must
+            # not write a report literally named "--goal".
+            return value if not value.startswith("--") else None
         if arg.startswith(f"--{name}="):
-            return arg.split("=", 1)[1]
+            value = arg.split("=", 1)[1]
+            return value if value and not value.startswith("--") \
+                else None
     return default
+
+def _write_text_atomic(out, text: str) -> Path:
+    """Redacted, atomic, never-through-a-symlink report write.
+
+    Reports can echo model/page text, so the shared
+    friday.secrets_text policy runs before anything lands on
+    disk; the write goes to a unique temp in the same directory
+    and is renamed over the target (a pre-planted symlink at
+    the target is refused, never followed).
+    """
+    import tempfile
+    from friday.secrets_text import redact
+    path = Path(out)
+    if path.is_symlink():
+        raise OSError(f"{path} is a symlink; refusing to write "
+                      "through it")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=".report.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(redact(text))
+        if path.is_symlink():
+            raise OSError(f"{path} became a symlink; refusing "
+                          "to write through it")
+        tmp.replace(path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return path
+
 
 
 def main() -> int:
@@ -126,6 +170,8 @@ def main() -> int:
         elapsed = time.perf_counter() - started
 
         payload = response.json() if response.status_code == 200 else {}
+        if not isinstance(payload, dict):
+            payload = {}
         after = _read_events(store)
         new_lifecycle = [
             str(e.get("event_type"))
@@ -156,15 +202,23 @@ def main() -> int:
 
     status = client.get("/api/status", headers={"X-API-Key": api_key})
     status_payload = status.json() if status.status_code == 200 else {}
+    if not isinstance(status_payload, dict):
+        status_payload = {}
 
     report = _render(rows, status_payload, store)
+    # Redact once, before console and disk alike: goal responses
+    # can echo secret-looking text and neither copy may keep it.
+    try:
+        from friday.secrets_text import redact as _redact
+        report = _redact(report)
+    except Exception:
+        report = "[report withheld: redaction unavailable]"
     print("\n" + report)
 
     out = _parse_flag("out")
     if out:
         try:
-            Path(out).parent.mkdir(parents=True, exist_ok=True)
-            Path(out).write_text(report, encoding="utf-8")
+            _write_text_atomic(out, report)
             print(f"[ok] session report written to {out}")
         except OSError as exc:
             print(f"[warn] could not write report to {out}: {exc}")
@@ -179,8 +233,12 @@ def main() -> int:
 
 
 def _render(rows, status_payload, store: Path) -> str:
-    routed = sum(1 for r in rows if r["via_kernel"])
-    succeeded = sum(1 for r in rows if r["ok"])
+    rows = [r for r in rows if isinstance(r, dict)] \
+        if isinstance(rows, (list, tuple)) else []
+    if not isinstance(status_payload, dict):
+        status_payload = {}
+    routed = sum(1 for r in rows if r.get("via_kernel") is True)
+    succeeded = sum(1 for r in rows if r.get("ok") is True)
     lines = [
         "# Live Product-Path Session — Kernel Execution",
         "",
@@ -199,19 +257,19 @@ def _render(rows, status_payload, store: Path) -> str:
     ]
     for r in rows:
         lines.append(
-            f"| {r['goal'][:52]} | {r['http']} | {r['ok']} | {r['mode']} "
-            f"| {r['complexity']} | {r['via_kernel']} | {', '.join(r['kernel_events'])} "
-            f"| {r['seconds']} |"
+            f"| {str(r.get('goal', ''))[:52]} | {r.get('http')} | {r.get('ok')} | {r.get('mode')} "
+            f"| {r.get('complexity')} | {r.get('via_kernel')} | {', '.join(str(e) for e in r.get('kernel_events') or [])} "
+            f"| {r.get('seconds')} |"
         )
     lines.append("")
     for r in rows:
-        lines.append(f"### {r['goal'][:70]}")
+        lines.append(f"### {str(r.get('goal', ''))[:70]}")
         lines.append("")
-        lines.append(f"- via kernel: {r['via_kernel']} (events: {r['kernel_events']})")
-        if r["response"]:
-            lines.append(f"- response: {r['response']}")
-        if r["error"]:
-            lines.append(f"- error: {r['error']}")
+        lines.append(f"- via kernel: {r.get('via_kernel')} (events: {r.get('kernel_events')})")
+        if r.get("response"):
+            lines.append(f"- response: {r.get('response')}")
+        if r.get("error"):
+            lines.append(f"- error: {r.get('error')}")
         lines.append("")
     if status_payload:
         lines.append("## Application status after the session")

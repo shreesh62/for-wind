@@ -159,8 +159,14 @@ def test_prospective_unhashable_id_no_crash(tmp_path):
 
 def test_voice_stop_timeout_bounded(tmp_path):
     d = _daemon(tmp_path)
-    d.panel.voice_loop = SimpleNamespace(stop=lambda: None)
-    d._stop_voice_bounded(timeout_s=float("nan"))  # must not raise
+    stopped = []
+    d.panel.voice_loop = SimpleNamespace(
+        stop=lambda: stopped.append(True))
+    d._stop_voice_bounded(timeout_s=float("nan"))
+    # NaN timeout falls back to the bounded default and the
+    # stop still actually runs, with no error recorded.
+    assert stopped == [True]
+    assert not any("voice" in e for e in d.errors)
 
 
 def test_request_source_returned_redacted(tmp_path):
@@ -197,7 +203,8 @@ def test_output_tail_limit_zero_and_negative():
     tail.join(timeout=1)
     assert tail.tail_text(limit=0) == ""
     assert tail.tail_text(limit=-5) == ""
-    assert tail.tail_text(limit="x") != "0123456789" or True
+    # Corrupt limit type is unknown, not a default tail.
+    assert tail.tail_text(limit="x") == ""
     assert len(tail.tail_text(limit=10 ** 9)) <= 65536
 
 
@@ -566,8 +573,9 @@ def test_model_path_traversal_refused(tmp_path):
     for spec in (_spec(filename="../evil.bin"),
                  _spec(extract_to="../evil", required_member="x"),
                  _spec(required_member="../evil")):
-        assert dl.state(spec)["status"] in ("missing", "corrupt",
-                                            "unknown")
+        # Traversal spec is unknown, never missing/corrupt
+        # (which would invite a download into the escape).
+        assert dl.state(spec)["status"] == "unknown"
         assert dl.installed(spec) is False
         assert dl.download(spec, consent=True).status == "error"
 
@@ -591,8 +599,9 @@ def test_download_free_space_corrupt(tmp_path):
     for free in (lambda p: "lots", lambda p: float("nan"),
                  lambda p: -1):
         dl = ModelDownloader(tmp_path, free_space=free)
-        assert dl.download(_spec(), consent=True).status in (
-            "error", "disk_full")
+        out = dl.download(_spec(), consent=True)
+        assert out.status == "error"
+        assert "malformed free space" in out.detail
 
 
 def test_download_cancel_corrupt_fails_closed(tmp_path):
@@ -641,7 +650,8 @@ def test_jobs_corrupt_downloader_result(tmp_path):
     mgr.start([_spec()], consent=True)
     snap = mgr.wait(timeout=5)
     assert snap["status"] == "error"
-    assert snap["bytes_downloaded"] >= 0
+    assert snap["bytes_downloaded"] == 0
+    assert snap["total_bytes"] == 4
     assert SECRET not in json.dumps(snap)
 
 
@@ -658,8 +668,11 @@ def test_jobs_progress_corrupt_no_crash(tmp_path):
     mgr._progress("m", float("nan"), -10)
     mgr._progress("m", "lots", "many")
     snap = mgr.snapshot()
-    assert 0 <= snap["percent"] <= 100
-    assert snap["total_bytes"] >= 0
+    # Corrupt progress updates are ignored, not clamped
+    # into invented progress.
+    assert snap["percent"] == 0.0
+    assert snap["bytes_downloaded"] == 0
+    assert snap["total_bytes"] == 4
 
 
 # ---------------------------------------------------------------- shell
@@ -707,8 +720,8 @@ def test_shell_orb_bool_strict(field):
     from friday.shell.validate import validate_tauri_config
     conf = _conf()
     conf["app"]["windows"][0][field] = "false"
-    assert any(field in p or "orb" in p
-               for p in validate_tauri_config(conf))
+    assert f"orb must be {field} (true)" in \
+        validate_tauri_config(conf)
 
 
 def test_shell_csp_duplicate_directive_and_bad_port():
@@ -739,8 +752,10 @@ def test_shell_capability_case_and_type():
                "permissions": ["FS:default", {"identifier": 3},
                                " updater:default"]}},
         {"panel", "orb"})
-    assert any("forbidden" in p or "broad" in p for p in problems)
-    assert any("permission" in p for p in problems)
+    assert any("forbidden broad permission" in p
+               for p in problems)
+    assert any("malformed permission entry" in p
+               for p in problems)
 
 
 def test_shell_targets_string_not_substring_pass():

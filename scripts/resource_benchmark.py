@@ -22,6 +22,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from friday.overlay.progress import ProgressTracker
+
 
 def _pct(xs, p):
     if isinstance(p, bool) or not isinstance(p, (int, float)):

@@ -2,7 +2,6 @@
 import threading
 from pathlib import Path
 
-import pytest
 
 from friday.human import KillSwitch
 from friday.repair import (PatchProposal, RepairPipeline, TestResult,
@@ -25,7 +24,7 @@ def make_tree(tmp_path):
 
 def passing(cwd, targets):
     # proof the patch is live in the copy, not the original
-    assert "return a + b" in (Path(cwd) / "friday/calc.py").read_text(encoding="utf-8")
+    assert (Path(cwd) / "friday/calc.py").read_text(encoding="utf-8") == "def add(a, b):\n    return a + b\n"
     return TestResult(passed=5, failed=0, output="5 passed")
 
 
@@ -48,7 +47,7 @@ def test_diagnose_traceback_testfailure_log_garbage_huge():
     assert d2.failing_tests == ["tests/friday/test_calc.py::test_add"]
     assert diagnose("2026 ERROR disk gone").kind == "log"
     assert diagnose("").kind == "unknown"
-    assert diagnose("\x00\xff" * 100000).summary  # never raises
+    assert diagnose("\x00\xff" * 100000).summary != ""  # never raises
     # fingerprint stable across volatile numbers
     assert diagnose(TB).fingerprint == diagnose(
         TB.replace("42", "99")).fingerprint
@@ -59,10 +58,10 @@ def test_best_case_promotes_and_snapshot_rolls_back(tmp_path):
     pipe = pipeline(tmp_path, src)
     out = pipe.repair(TB, FIX)
     assert out.status == "promoted", out.detail
-    assert "return a + b" in (src / "friday/calc.py").read_text(encoding="utf-8")
-    assert pipe.audit.verify()
-    assert pipe.rollback(out.snapshot_id)
-    assert "return a - b" in (src / "friday/calc.py").read_text(encoding="utf-8")
+    assert (src / "friday/calc.py").read_text(encoding="utf-8") == "def add(a, b):\n    return a + b\n"
+    assert pipe.audit.verify() is True
+    assert pipe.rollback(out.snapshot_id) is True
+    assert (src / "friday/calc.py").read_text(encoding="utf-8") == "def add(a, b):\n    return a - b\n"
 
 
 def test_patch_breaks_tests_no_promote_original_kept(tmp_path):
@@ -71,7 +70,7 @@ def test_patch_breaks_tests_no_promote_original_kept(tmp_path):
         passed=4, failed=1, output="1 failed"))
     out = pipe.repair(TB, FIX)
     assert out.status == "rejected_tests"
-    assert "return a - b" in (src / "friday/calc.py").read_text(encoding="utf-8")
+    assert (src / "friday/calc.py").read_text(encoding="utf-8") == "def add(a, b):\n    return a - b\n"
 
 
 def test_no_golden_tests_refuses(tmp_path):
@@ -87,12 +86,10 @@ def test_consequential_needs_approval_then_approved(tmp_path):
     pipe = pipeline(tmp_path, src,
                     test_runner=lambda c, t: TestResult(3, 0))
     out = pipe.repair(TB, patch)
-    assert out.status == "needs_approval" and out.consequential
+    assert out.status == "needs_approval"
+    assert out.consequential is True
     assert (src / "friday/safety_gate.py").read_text(encoding="utf-8") == "X = 1\n"
-    pipe2 = pipeline(tmp_path, src,
-                     test_runner=lambda c, t: TestResult(3, 0),
-                     approve=lambda info: True)
-    # different work dir would lose audit; same pipe, new approver
+    # Same pipe (a new work dir would lose the audit), new approver.
     pipe.approve = lambda info: True
     out2 = pipe.repair(TB + "again", patch)
     assert out2.status == "promoted"
@@ -103,14 +100,14 @@ def test_deletion_only_after_proof_and_approval(tmp_path):
     src = make_tree(tmp_path)
     (src / "friday" / "old.py").write_text("OLD = 1\n", encoding="utf-8")
     patch = PatchProposal({"friday/old.py": None})
-    assert patch.is_consequential()
+    assert patch.is_consequential() is True
     pipe = pipeline(tmp_path, src,
                     test_runner=lambda c, t: TestResult(2, 0),
                     approve=lambda info: True)
     out = pipe.repair(TB, patch)
     assert out.status == "promoted"
     assert not (src / "friday/old.py").exists()
-    assert pipe.rollback(out.snapshot_id)
+    assert pipe.rollback(out.snapshot_id) is True
     assert (src / "friday/old.py").exists()
 
 
@@ -156,7 +153,7 @@ def test_kill_switch_before_and_mid_repair(tmp_path):
                      test_runner=trip_runner)
     out = pipe2.repair(TB, FIX)
     assert out.status == "killed"
-    assert "return a - b" in (src / "friday/calc.py").read_text(encoding="utf-8")
+    assert (src / "friday/calc.py").read_text(encoding="utf-8") == "def add(a, b):\n    return a - b\n"
 
 
 def test_corrupt_worktree_aborts(tmp_path):
@@ -167,7 +164,7 @@ def test_corrupt_worktree_aborts(tmp_path):
     pipe = pipeline(tmp_path, src, hooks={"after_copy": corrupt})
     out = pipe.repair(TB, FIX)
     assert out.status == "corrupt_worktree"
-    assert "return a - b" in (src / "friday/calc.py").read_text(encoding="utf-8")
+    assert (src / "friday/calc.py").read_text(encoding="utf-8") == "def add(a, b):\n    return a - b\n"
 
 
 def test_concurrent_repairs_one_busy(tmp_path):
@@ -184,7 +181,7 @@ def test_concurrent_repairs_one_busy(tmp_path):
     t = threading.Thread(
         target=lambda: results.append(pipe.repair(TB, FIX)))
     t.start()
-    assert started.wait(5)
+    assert started.wait(5) is True
     other = PatchProposal({"friday/calc.py": "def add(a,b):\n    return b+a\n"})
     assert pipe.repair(TB + "x", other).status == "busy"
     release.set()
@@ -208,19 +205,19 @@ def test_promote_failure_permission_diskfull_rolls_back(tmp_path):
     out = pipe.repair(TB, patch)
     assert out.status == "failed_rolled_back"
     # first file was promoted then rolled back: original restored
-    assert "return a - b" in (src / "friday/calc.py").read_text(encoding="utf-8")
+    assert (src / "friday/calc.py").read_text(encoding="utf-8") == "def add(a, b):\n    return a - b\n"
     assert (src / "friday/other.py").read_text(encoding="utf-8") == "Y = 1\n"
-    assert pipe.audit.verify()
+    assert pipe.audit.verify() is True
 
 
 def test_audit_tamper_detected(tmp_path):
     src = make_tree(tmp_path)
     pipe = pipeline(tmp_path, src)
     pipe.repair(TB, FIX)
-    assert pipe.audit.verify()
+    assert pipe.audit.verify() is True
     path = pipe.audit.path
     path.write_text(path.read_text(encoding="utf-8").replace("promoted", "promot3d"), encoding="utf-8")
-    assert not pipe.audit.verify()
+    assert pipe.audit.verify() is False
 
 
 def test_devanagari_error_and_patch(tmp_path):
@@ -275,7 +272,7 @@ def test_windows_newline_translation_promotes_byte_exact(
     assert out.status == "promoted", out.detail
     assert (src / "friday/calc.py").read_bytes() == \
         content.encode("utf-8")
-    assert pipe.rollback(out.snapshot_id)
+    assert pipe.rollback(out.snapshot_id) is True
     assert (src / "friday/calc.py").read_bytes() == original
 
 
@@ -298,4 +295,4 @@ def test_promote_replace_permission_retry(tmp_path, monkeypatch):
     pipe = pipeline(tmp_path, src)
     out = pipe.repair(TB, FIX)
     assert out.status == "promoted", out.detail
-    assert "return a + b" in (src / "friday/calc.py").read_text(encoding="utf-8")
+    assert (src / "friday/calc.py").read_text(encoding="utf-8") == "def add(a, b):\n    return a + b\n"

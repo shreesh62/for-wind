@@ -4,7 +4,6 @@ unbounded reads, CDP local exposure. Unseen variations, general
 fixes only."""
 import json
 import math
-import re
 import threading
 from pathlib import Path
 
@@ -184,12 +183,12 @@ def test_win32_overlay_wake_coalesces():
     svc = Win32OverlayService(Cursor())
     for _ in range(100):
         svc.wake()
-    assert svc._queue.qsize() <= 8
+    assert svc._queue.qsize() == 8
     svc.stop()  # stop still gets through a full queue
     kinds = []
     while not svc._queue.empty():
         kinds.append(svc._queue.get_nowait()[0])
-    assert "stop" in kinds
+    assert kinds == ["stop"]
 
 
 def test_cloud_queue_ttl_and_caps(tmp_path):
@@ -203,13 +202,13 @@ def test_cloud_queue_ttl_and_caps(tmp_path):
     q.fail(task.idempotency_key, "done")
     view = q.status_view()
     assert view["counts"] == {"failed": 1}
-    assert len(q.list(limit=10 ** 9)) <= 1500
+    assert len(q.list(limit=10 ** 9)) == 1
     # Terminal history prunes to the cap on status/enqueue.
     for i in range(MAX_TERMINAL_KEPT + 10):
         t = q.enqueue(f"g{i}")
         q.fail(t.idempotency_key, "x")
     q.status_view()
-    assert len(q.list("failed")) <= MAX_TERMINAL_KEPT
+    assert len(q.list("failed")) == MAX_TERMINAL_KEPT
 
 
 # ---------------------------------------------------------- reads

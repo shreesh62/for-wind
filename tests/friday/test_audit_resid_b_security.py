@@ -533,8 +533,10 @@ class _FakeContext:
 
 
 def test_adopt_focused_visible_user_tab():
+    # Explicit adoption only: default opens JARVIS's own tab
+    # and never overwrites the user's focused tab.
     from friday.actions.browser_controller import BrowserController
-    controller = BrowserController()
+    controller = BrowserController(adopt_existing_tab=True)
     pages = [_FakePage("https://a.example/", focus=False),
              _FakePage("chrome://settings", focus=True),
              _FakePage("https://b.example/", focus=True),
@@ -548,12 +550,12 @@ def test_adopt_focused_visible_user_tab():
 
 def test_adopt_blank_or_new_tab_same_context_only():
     from friday.actions.browser_controller import BrowserController
-    controller = BrowserController()
+    controller = BrowserController(adopt_existing_tab=True)
     context = _FakeContext([_FakePage("about:blank")])
     chosen = asyncio.run(controller._adopt_user_tab(context))
     assert chosen.url == "about:blank" and context.new_pages == 0
 
-    controller2 = BrowserController()
+    controller2 = BrowserController(adopt_existing_tab=True)
     empty = _FakeContext([])
     asyncio.run(controller2._adopt_user_tab(empty))
     assert empty.new_pages == 1

@@ -3,7 +3,7 @@ import math
 
 import pytest
 
-from friday.motor.coords import canvas_to_screen, fit_rect, inset_rect, logical_to_physical, normalized1000_to_screen, physical_to_logical, require_on_monitor, screen_to_canvas, screen_to_normalized1000
+from friday.motor.coords import canvas_to_screen, fit_rect, inset_rect, logical_to_physical, physical_to_logical, screen_to_canvas
 from friday.motor.drawing import drawing_plan
 from friday.motor.executor import MotorExecutor, RecordingBackend, Win32PointerBackend
 from friday.motor.plan import (
@@ -65,10 +65,10 @@ def test_plan_validation_honesty():
         MotorStep("teleport")
     plan = drawing_plan("house and smiley", text="JARVIS")
     assert plan.space == "canvas_norm"
-    assert len(plan.strokes) >= 30
-    assert style_switches(plan.strokes) <= 10
+    assert len(plan.strokes) == 36
+    assert style_switches(plan.strokes) == 8
     grouped = group_by_style(plan.strokes)
-    assert style_switches(grouped) <= style_switches(plan.strokes)
+    assert style_switches(grouped) == 8
 
 
 def _run(plan, backend=None, **kw):
@@ -146,7 +146,7 @@ def test_executor_correction_hook_remaps_canvas():
     result, backend = _run(drawing_plan("house"),
                            reobserve=reobserve)
     assert result.ok, result.error
-    assert result.corrections
+    assert len(result.corrections) == 1
     moves = [(e[1], e[2]) for e in backend.events
              if e[0] == "move"]
     assert max(x for x, y in moves) > 1200  # remapped +100

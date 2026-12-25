@@ -37,7 +37,7 @@ def test_dry_run_truthy_and_padded_variants_block(monkeypatch):
             if '.strip() == "1"' in Path(path).read_text(
                     encoding="utf-8"):
                 stale.append(path)
-    assert not stale, stale
+    assert stale == [], stale
     for rel in ("scripts/install_autostart.ps1",
                 "scripts/run_mock_and_tests.ps1",
                 "scripts/setup_dev_env.ps1",
@@ -236,7 +236,7 @@ def test_installer_lock_pin_and_requirement_honesty(
             f"--hash=sha256:{digest}\n",
             f"pkg==1.0 \\\n    -ievil\n"
             f"    --hash=sha256:{digest}\n"):
-        assert bi._lock_hash_errors(text), text
+        assert bi._lock_hash_errors(text) != [], text
     assert bi._lock_hash_errors(
         f"pkg==1.0 \\\n    --hash=sha256:{digest}\n") == []
     # PEP 503 spellings and inline index options are scanned.
@@ -261,11 +261,11 @@ def test_installer_lock_pin_and_requirement_honesty(
         "dxcam==0.0.5") is True
     apache = "Apache License\nVersion 2.0, January 2004\n"
     assert bi._licence_problems(apache) == []
-    assert bi._licence_problems(apache + "place-holder\n")
+    assert bi._licence_problems(apache + "place-holder\n") != []
     assert bi._licence_problems(
-        apache + "All rights reserved. Do not redistribute.\n")
+        apache + "All rights reserved. Do not redistribute.\n") != []
     assert bi._licence_problems(
-        apache + "GNU LESSER GENERAL PUBLIC LICENSE\n")
+        apache + "GNU LESSER GENERAL PUBLIC LICENSE\n") != []
     # An owner-action marker buried in a hard problem does not
     # downgrade the whole problem to a warning.
     for rel in ("main.py", "packaging/jarvis-daemon.spec",

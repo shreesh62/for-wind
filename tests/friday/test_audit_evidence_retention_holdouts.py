@@ -67,15 +67,16 @@ class _Page:
 
 def test_browser_screenshot_success_private(tempdir):
     out = BrowserSurface(page=_Page("ok")).screenshot()
-    assert Path(out).is_file() and Path(out).stat().st_size > 0
-    assert "jarvis-browser-" in out
+    assert Path(out).parent == tempdir
+    assert Path(out).name.startswith("jarvis-browser-")
+    assert Path(out).stat().st_size == 54
     if os.name == "posix":
         assert stat.S_IMODE(os.stat(out).st_mode) == 0o600
 
 
 @pytest.mark.parametrize("mode", ["raise", "empty"])
 def test_browser_screenshot_failure_leaves_nothing(tempdir, mode):
-    with pytest.raises(Exception):
+    with pytest.raises(Exception, match="boom|empty|screenshot"):
         BrowserSurface(page=_Page(mode)).screenshot()
     assert list(tempdir.glob("jarvis-browser-*.png")) == []
 
@@ -157,7 +158,8 @@ def test_crop_capture_owned_private(tempdir, monkeypatch):
 
     monkeypatch.setattr(backends, "bitblt_capture", fake)
     frame = _desktop()._capture_region_crop((0, 0, 100, 100))
-    assert frame._owned and Path(frame.path).is_file()
+    assert frame._owned is True
+    assert Path(frame.path).stat().st_size == 54
     if os.name == "posix":
         assert stat.S_IMODE(
             os.stat(frame.path).st_mode) == 0o600
@@ -177,6 +179,7 @@ def test_vision_grab_deletes_owned_original(tempdir, tmp_path):
         path=str(original), region=region, _owned=True))
     frame = loop._grab((0, 0, 100, 100))
     assert frame is not None and Path(frame.path).is_file()
+    assert frame._owned is True
     assert not original.exists()      # the leak: copy kept both
     frame.cleanup()
     assert list(tempdir.glob("jarvis-vision-*.png")) == []
@@ -216,8 +219,11 @@ def test_sweep_age_and_count_caps(tmp_path):
         for i in range(4)]
     report = sweep_evidence(d, max_age_days=30, max_files=2,
                             now=NOW)
-    assert report["owned"] and report["matched"] == 5
-    assert report["deleted"] == 3 and report["kept"] == 2
+    assert report == {
+        "dir": str(d), "owned": True, "dry_run": False,
+        "scanned": 6, "matched": 5, "deleted": 3,
+        "would_delete": 3, "kept": 2, "remaining": 0,
+        "errors": 0, "skipped_reason": ""}
     assert not old.exists()
     assert keep[0].exists() and keep[1].exists()
     assert not keep[2].exists() and not keep[3].exists()
@@ -287,7 +293,11 @@ def test_temp_sweep_name_and_age_scoped(tmp_path):
     user = _evidence_file(tmp_path, "jarvis-notes.png", 48 * 3600)
     other = _evidence_file(tmp_path, "screenshot.png", 48 * 3600)
     report = sweep_stale_temp_captures(tmp_path, now=NOW)
-    assert report["deleted"] == 1
+    assert report == {
+        "dir": str(tmp_path), "owned": True, "dry_run": False,
+        "scanned": 4, "matched": 2, "deleted": 1,
+        "would_delete": 1, "kept": 1, "remaining": 0,
+        "errors": 0, "skipped_reason": ""}
     assert not stale.exists()
     assert fresh.exists() and user.exists() and other.exists()
 
@@ -312,12 +322,14 @@ def test_capture_wires_retention_and_claims_dir(
 
     class _Shot:
         def save(self, path):
-            Path(path).write_bytes(b"\x89PNG" + b"0" * 100)
+            Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 96)
 
     result = capture_screenshot(
         label="holdout",
         screen_capture=SimpleNamespace(grab=lambda: _Shot()))
-    assert result.is_real and Path(result.path).exists()
+    assert result.is_real is True
+    assert Path(result.path).parent == tmp_path
+    assert Path(result.path).stat().st_size == 104
     assert (tmp_path / ".jarvis-evidence").is_file()
     assert not old.exists()          # retention ran on capture
 
@@ -333,12 +345,12 @@ def test_capture_retention_disabled_keeps_old(
 
     class _Shot:
         def save(self, path):
-            Path(path).write_bytes(b"\x89PNG" + b"0" * 100)
+            Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 96)
 
     result = capture_screenshot(
         label="holdout",
         screen_capture=SimpleNamespace(grab=lambda: _Shot()))
-    assert result.is_real and old.exists()
+    assert result.is_real is True and old.exists()
 
 
 def test_capture_empty_or_raising_save_leaves_no_file(
@@ -359,5 +371,6 @@ def test_capture_empty_or_raising_save_leaves_no_file(
         result = capture_screenshot(
             label="x",
             screen_capture=SimpleNamespace(grab=lambda: shot))
-        assert not result.captured
+        assert result.captured is False
+        assert result.is_real is False
     assert list(tmp_path.glob("*.png")) == []

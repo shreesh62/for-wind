@@ -21,20 +21,24 @@ def test_classifier_bool_confidence_not_perfect():
 def test_buddy_plugged_in_false_defers_and_huge_ram():
     from friday.router.buddy import (
         Presence, background_decision, local_model_caps)
-    assert background_decision(
-        Presence(plugged_in=False, battery_percent=10)).defer
+    decision = background_decision(
+        Presence(plugged_in=False, battery_percent=10))
+    assert decision.defer is True
+    assert decision.reasons == ["battery 10% below 30%"]
     caps = local_model_caps(ram_gb=1e308, budgets=object())
-    assert caps.max_ram_mb <= 10_000_000
+    assert caps.max_ram_mb == 10_000_000
 
 
 def test_request_router_no_handler_and_oversized_not_executed():
     from friday.router.request_router import RequestRouter
-    assert RequestRouter().route("what is this?").response
+    routed = RequestRouter().route("what is this?")
+    assert routed.response == "No assistant handler is configured."
+    assert routed.action_result is None
     called = []
     router = RequestRouter(
         friday_handler=lambda *a: called.append(a) or "done")
     result = router.route("open chrome " + "x" * 20001)
-    assert not called
+    assert called == []
     assert result.metadata.get("error") == "request_too_long"
 
 
@@ -56,7 +60,9 @@ def test_answer_quote_negative_tax_and_finance_pct():
     assert solve("quote subtotal 1000 tax -100 total 900") is None
     sol = solve("income 50000, rent 10000, food 5000, "
                 "save 150 percent")
-    assert sol is None or "savings" not in sol.facts
+    assert sol is not None
+    assert "savings" not in sol.facts
+    assert str(sol.facts["left"]) == "35000"
 
 
 def test_models_router_credential_alias_and_metadata_resanitize():
@@ -230,23 +236,26 @@ def test_quota_health_and_breaker_sanitize():
     from friday.router.quota import Breaker, Health
     h = Health(success_ewma=5.0, updated_at="bogus")
     h.observe(ok=True, latency_s=1.0, error_kind={"k": SECRET})
-    assert h.success_ewma <= 1.0
-    assert SECRET not in h.last_error_kind
+    assert h.success_ewma == 1.0
+    assert h.last_error_kind == ""
     b = Breaker(disabled_reason=SECRET, consecutive_failures=10 ** 20)
     b._sanitize()
     assert b.disabled_reason == ""
-    assert b.consecutive_failures <= 10 ** 9
+    assert b.consecutive_failures == 10 ** 9
 
 
 def test_lifecycle_diff_and_canary_to_dict_sanitize():
     from friday.router.lifecycle import CanaryResult, CatalogueDiff
     d = CatalogueDiff(SECRET, added="notalist", removed=[SECRET])
-    assert d.changed is False or SECRET not in str(d.to_dict())
+    assert d.changed is True  # sanitised rows still count as a change
+    assert SECRET not in str(d.to_dict())
     c = CanaryResult(SECRET, "m", "bogus", "1", True, "false",
                      math.inf, 5.0)
     view = c.to_dict()
     assert view["tool_valid"] is False
-    assert view["score"] <= 1.0
+    assert view["score"] == 1.0
+    assert view["ok"] is False
+    assert SECRET not in str(view)
     assert view["role"] == ""
 
 

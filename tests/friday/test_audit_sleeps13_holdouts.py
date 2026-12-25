@@ -230,8 +230,10 @@ def test_desktop_navigate_settles_early_when_host_visible(monkeypatch):
     assert result["ok"] is True and result["settled"] is True
     assert result["verified"] is False  # text != landing proof
     assert "settle_error" not in result
-    # 0.2 focus pacing + one 0.25 poll interval, not 2.2s fixed.
-    assert clock.now == pytest.approx(0.45)
+    # 0.4 own-tab pacing + 0.2 focus pacing + one 0.25 poll
+    # interval, not a fixed multi-second load sleep.
+    assert clock.now == pytest.approx(0.85)
+    assert reads["n"] == 2
 
 
 def test_desktop_navigate_timeout_typed_unknown(monkeypatch):
@@ -239,9 +241,11 @@ def test_desktop_navigate_timeout_typed_unknown(monkeypatch):
     result = controller.navigate("https://example.com/x")
     assert result["ok"] is True  # dispatched, as before
     assert result["settled"] is False
-    assert "not observed" in result["settle_error"]
+    assert result["settle_error"] == \
+        "load not observed within 2.0s: unknown"
     assert result["verified"] is False
-    assert clock.now == pytest.approx(2.2)  # no worse than before
+    # 0.4 own-tab + 0.2 focus + 2.0 poll timeout exactly.
+    assert clock.now == pytest.approx(2.6)
 
 
 def test_desktop_foreground_known_not_active_refuses(monkeypatch):

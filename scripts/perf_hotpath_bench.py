@@ -20,10 +20,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-os.environ.setdefault("FRIDAY_DRY_RUN", "1")
-os.environ.setdefault("JARVIS_DRY_RUN", "1")
-os.environ.setdefault("JARVIS_DISABLE_VOICE_AUTOSTART", "1")
-os.environ.setdefault("JARVIS_ENV_FILE", "/nonexistent/jarvis-bench.env")
+# Forced, not setdefault: this bench is synthetic-only, so a
+# caller-exported FRIDAY_DRY_RUN=0 (or a real JARVIS_ENV_FILE)
+# must not turn it into a live run against real state/keys.
+os.environ["FRIDAY_DRY_RUN"] = "1"
+os.environ["JARVIS_DRY_RUN"] = "1"
+os.environ["JARVIS_DISABLE_VOICE_AUTOSTART"] = "1"
+os.environ["JARVIS_ENV_FILE"] = "/nonexistent/jarvis-bench.env"
 
 RESULTS = []
 

@@ -161,7 +161,10 @@ def test_download_buttons_hand_off_focus_and_confirm_defers():
     # Native confirm/prompt stay (keyboard/SR handled, Escape
     # cancels, focus returns to the invoker); the poller-triggered
     # one additionally defers while typing or behind the wizard.
-    assert HTML.count("confirm(") == 3
+    # Five user-invoked gates: dedicated Chrome profile,
+    # sign out, import/export, unpinned-checksum models,
+    # download voice models.
+    assert HTML.count("confirm(") == 5
     assert HTML.count("prompt(") == 1
     assert "if (typing || wizardOpen()) {" in download
     assert "downloadConsentPending = true;" in download
@@ -220,7 +223,10 @@ def test_wizard_escape_enter_and_validation():
 
 def test_shell_orb_and_panel_keyboard():
     assert 'role="button" tabindex="0"' in ORB
-    assert 'aria-label="Jarvis status: idle. Open panel"' in ORB
+    # Initial state is honestly unknown until the first poll
+    # lands; claiming idle before any status is a false state.
+    assert 'data-state="unknown"' in ORB
+    assert 'aria-label="Jarvis status: unknown. Open panel"' in ORB
     assert "#orb:focus-visible{outline:3px solid" in ORB
     assert 'orb.addEventListener("keydown"' in ORB
     assert "e.repeat || e.isComposing" in ORB

@@ -14,7 +14,6 @@ from friday.human.unknown_ui import UnknownUiHook
 from friday.perception.browser import BrowserPerception
 from friday.perception.desktop import DesktopPerception
 from friday.perception.environment import EnvironmentObserver, EnvironmentState, RunningApp
-from friday.perception.fingerprint import compute_ui_fingerprint
 from friday.perception.fingerprint_monitor import FingerprintMonitor
 from friday.perception.ocr import OCREngine
 from friday.perception.priority import PerceptionResolver
@@ -219,7 +218,8 @@ def test_human_perception_strict_and_bounds():
     uia = observation_from_uia("t", [{"ref": "e1", "name": "Go",
                                       "enabled": "false"}],
                                truncated="false", total_seen=-5)
-    assert uia.truncated is False and uia.total_seen >= 0
+    assert uia.truncated is False
+    assert uia.total_seen == len(uia.elements)
     stale = Observation(surface="fake", taken_at=float("nan"))
     assert stale.is_fresh(now=1000.0) is False
 
@@ -239,7 +239,8 @@ def test_dialogs_allow_retry_strict():
     snap = DialogSnapshot(title="Error", texts=["something went wrong"],
                           buttons=["Retry", "OK"])
     decision = classify_dialog(snap, allow_retry="false")
-    assert decision.button != "retry"
+    assert decision.button == "ok"
+    assert decision.kind == "error"
 
 
 # --- vision loop --------------------------------------------------------
@@ -281,7 +282,7 @@ def test_vision_loop_confidence_bool_and_label_redaction():
     d = loop.verify_before(
         exp, [vl.Candidate(label="Go"), vl.Candidate(label="Go")],
         foreground=True)
-    assert d.verdict != "proceed"
+    assert d.verdict == "replan"
     assert "supersecretvalue" not in d.observed_label
     assert len(d.observed_label) <= 200
 

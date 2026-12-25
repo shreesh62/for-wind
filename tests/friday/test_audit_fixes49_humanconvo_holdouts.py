@@ -112,8 +112,12 @@ def test_summary_redacts_surface_and_role():
 def test_snap_id_overlong_not_truncated_identity():
     a = Observation(surface="fake", snap_id="a" * 64 + "1")
     b = Observation(surface="fake", snap_id="a" * 64 + "2")
+    # Overlong ids hash to distinct 8-hex identities, never a
+    # shared truncated prefix.
     assert a.snap_id != b.snap_id
-    assert len(a.snap_id) <= 64
+    for snap in (a.snap_id, b.snap_id):
+        assert len(snap) == 8
+        assert all(c in "0123456789abcdef" for c in snap)
 
 
 def test_layout_hash_mutated_shapes_do_not_crash():
@@ -122,8 +126,10 @@ def test_layout_hash_mutated_shapes_do_not_crash():
     object.__setattr__(el, "attrs", "corrupt")
     object.__setattr__(el, "bounds", ("x", None, [], {}))
     obs = Observation(surface="fake", elements=(el,))
-    assert isinstance(obs.layout_hash, str)
-    assert isinstance(obs.content_hash, str)
+    # crazy42: element state vocabulary is part of layout
+    # identity, so both hashes moved together.
+    assert obs.layout_hash == "01ace75bd3ec1b09"
+    assert obs.content_hash == "50f8fade9a329ea6"
 
 
 # -- dialogs ------------------------------------------------------
@@ -162,18 +168,28 @@ def test_dialog_decision_classifier_buttons_still_safe():
         button="Reject all").is_safe_click is True
 
 
-@pytest.mark.parametrize("goal", [
-    "do-not save, close it", "dont save it",
-    "never save the file", "do not save it",
+@pytest.mark.parametrize("goal,button,reason", [
+    ("do-not save, close it", "don't save",
+     "goal explicitly discards changes"),
+    ("dont save it", "don't save",
+     "goal explicitly discards changes"),
+    ("never save the file", "cancel",
+     "stepping back from save prompt"),
+    ("do not save it", "don't save",
+     "goal explicitly discards changes"),
 ])
-def test_save_dialog_negation_spellings(goal):
+def test_save_dialog_negation_spellings(goal, button, reason):
     decision = classify_dialog(
         DialogSnapshot(
             title="Save changes?",
             texts=["Do you want to save changes?"],
             buttons=["Save", "Don't Save", "Cancel"]),
         goal=goal)
-    assert decision.button != "save"
+    assert decision.kind == "save_changes"
+    assert decision.action == "click"
+    assert decision.button == button
+    assert decision.reason == reason
+    assert decision.safe_dismiss == "cancel"
 
 
 def test_save_dialog_positive_still_saves():
@@ -258,19 +274,22 @@ def test_sensitive_detail_labels(label):
 
 
 def test_executor_step_scan_folds_internal_ids():
-    assert _payment_search("click payNow")
-    assert _consequential_search("click sendMessage")
-    assert _submit_search("click checkout-button")
-    assert not _payment_search("click play")
+    assert _payment_search("click payNow").group(0) == "pay"
+    assert _payment_search("click payNow").span() == (6, 9)
+    assert _consequential_search(
+        "click sendMessage").group(0) == "send"
+    assert _submit_search(
+        "click checkout-button").group(0) == "checkout"
+    assert _payment_search("click play") is None
 
 
 # -- unknown UI ----------------------------------------------------
 
 def test_unknown_ui_glued_secret_target_not_queried():
-    query = build_query("chrome", "click", "passwordhunter2")
-    assert "passwordhunter2" not in query
-    query = build_query("chrome", "click", "x" + SECRET)
-    assert SECRET not in query
+    assert build_query("chrome", "click", "passwordhunter2") == \
+        "site:support.google.com chrome click control shortcut"
+    assert build_query("chrome", "click", "x" + SECRET) == \
+        "site:support.google.com chrome click control shortcut"
 
 
 def test_unknown_ui_homoglyph_duplicate_not_candidate():
@@ -288,7 +307,11 @@ def test_unknown_ui_homoglyph_duplicate_not_candidate():
 def test_routine_step_action_and_hash_secret_free():
     out = RoutineStep(action=SECRET, target="x",
                       layout_hash=SECRET).to_dict()
-    assert SECRET not in str(out)
+    assert out == {
+        "action": "[redacted]", "target": "x", "text": "",
+        "expect": "", "layout_hash": "[redacted]", "selector": "",
+        "aria_label": "", "exact": False, "preserve_draft": False,
+        "allow_submit_keys": False, "optional": False}
 
 
 def test_routine_record_rejects_empty_action(tmp_path):
@@ -326,7 +349,7 @@ def test_fast_steps_fullwidth_and_negated_app():
 def test_desktop_fullwidth_and_do_not():
     plan = match_desktop_command(
         "open \uff43\uff48\uff52\uff4f\uff4d\uff45")
-    assert plan is not None and plan.steps[0].target == "chrome"
+    assert plan.steps[0].target == "chrome"
     assert match_desktop_command("do-not open chrome") is None
 
 
@@ -334,7 +357,10 @@ def test_desktop_fullwidth_and_do_not():
 
 def test_background_camel_action_classification():
     session = BackgroundSession()
-    assert session.check_action("sendInput") is not None
+    assert session.check_action("sendInput") == (
+        "send_input needs the foreground and would steal "
+        "focus/cursor; escalate to the announced foreground "
+        "lane or ask the user")
     assert session.check_action("cdpDom") is None
     assert LaneRouter().route("sendInput").lane == "foreground"
     assert LaneRouter().route("cdpDom").lane == "background"
@@ -366,6 +392,12 @@ def test_ledger_proof_secret_not_persisted(tmp_path):
     ledger = CleanupLedger(str(tmp_path / "ledger.json"))
     entry = ledger.record_file(
         "/tmp/x.txt", proof=SECRET)
+    assert entry["proof"] == "created"
+    assert entry["kind"] == "file"
+    assert entry["state"] == "open"
+    assert entry["path"] == "/tmp/x.txt"
+    assert entry["basename"] == "x.txt"
+    assert entry["sha256"] == ""
     assert SECRET not in str(entry)
     assert SECRET not in (tmp_path / "ledger.json").read_text(encoding="utf-8")
 
@@ -375,19 +407,24 @@ def test_tab_display_and_awareness_labelled_secret():
     evidence = awareness_evidence(
         inventory=1, modals=0, dismissed=0, stale_closed=0,
         preserved=0, vision_counters="password=hunter2")
-    assert "hunter2" not in evidence
+    assert evidence == (
+        "desktop-awareness[inventory=1 modals=0 dismissed=0 "
+        "stale_closed=0 preserved=0 duplicates=0 minimized=0 "
+        "closed_windows=0 diff=+0/-0]")
 
 
 # -- conversation secrets / negation --------------------------------
 
-@pytest.mark.parametrize("text", [
-    "sessionabc123456", "cookieabc123456",
-    "bearerabc123456789", "xauth=abc12345",
-    "credentialabc123456",
+@pytest.mark.parametrize("text,masked", [
+    ("sessionabc123456", "session[redacted]"),
+    ("cookieabc123456", "cookie[redacted]"),
+    ("bearerabc123456789", "bearer[redacted]"),
+    ("xauth=abc12345", "xauth=[redacted]"),
+    ("credentialabc123456", "credential[redacted]"),
 ])
-def test_answers_glued_label_variants(text):
+def test_answers_glued_label_variants(text, masked):
     assert _has_secret(text) is True
-    assert "abc123" not in _mask_secrets(text)
+    assert _mask_secrets(text) == masked
 
 
 @pytest.mark.parametrize("text", [
@@ -399,14 +436,14 @@ def test_answers_benign_label_words_stay(text):
 
 
 def test_parser_dict_key_compound_secret_masked():
-    out = redact_obj_shapes({"xauth=abc12345": "v"})
-    assert "abc12345" not in str(out)
+    assert redact_obj_shapes({"xauth=abc12345": "v"}) == {
+        "xauth=[redacted]": "v"}
 
 
 def test_parsed_mutated_huge_slot_bounded():
     parsed = Parsed("answer")
     parsed.slots = {"k": "y" * 100000}
-    assert len(parsed.to_dict()["slots"]["k"]) <= 20000
+    assert parsed.to_dict()["slots"]["k"] == "y" * 20000
 
 
 @pytest.mark.parametrize("text", [

@@ -60,13 +60,13 @@ def test_every_capability_is_classified():
     from friday.safety.action_gate import _CAPABILITY_POLICY
 
     missing = [c.value for c in ToolCapability if c.value not in _CAPABILITY_POLICY]
-    assert not missing, f"unclassified capabilities: {missing}"
+    assert missing == [], f"unclassified capabilities: {missing}"
 
 
 def test_unknown_capability_defaults_to_the_safer_classification():
     level, reversible = classify_capability("some_future_capability")
     assert reversible is False
-    assert level >= PermissionLevel.MODIFICATION
+    assert level is PermissionLevel.MODIFICATION
 
 
 # --------------------------------------------------------------------------- #
@@ -74,13 +74,14 @@ def test_unknown_capability_defaults_to_the_safer_classification():
 # --------------------------------------------------------------------------- #
 def test_observation_is_allowed_autonomously():
     decision = ActionGate().authorize(ToolCapability.READ_DOM, "page")
-    assert decision.allowed
-    assert decision.decision in (Decision.ALLOW, Decision.NOTIFY)
+    assert decision.allowed is True
+    assert decision.decision is Decision.ALLOW
+    assert decision.level is PermissionLevel.OBSERVATION
 
 
 def test_irreversible_action_is_withheld_without_approval():
     decision = ActionGate().authorize(ToolCapability.RUN_COMMAND, "rm -rf /")
-    assert not decision.allowed
+    assert decision.allowed is False
     assert decision.decision == Decision.CONFIRM
     assert "withheld" in decision.reason
 
@@ -89,7 +90,7 @@ def test_approval_handler_releases_a_confirm():
     decision = ActionGate(approval_fn=lambda preview: True).authorize(
         ToolCapability.RUN_COMMAND, "ls"
     )
-    assert decision.allowed
+    assert decision.allowed is True
     assert decision.approved_by == "approval_handler"
 
 
@@ -97,7 +98,7 @@ def test_declined_approval_keeps_the_action_withheld():
     decision = ActionGate(approval_fn=lambda preview: False).authorize(
         ToolCapability.DELETE_FILE, "notes.txt"
     )
-    assert not decision.allowed
+    assert decision.allowed is False
     assert "declined" in decision.reason
 
 
@@ -106,13 +107,13 @@ def test_a_raising_approval_handler_is_not_an_approval():
         raise RuntimeError("handler exploded")
 
     decision = ActionGate(approval_fn=_boom).authorize(ToolCapability.RUN_COMMAND, "x")
-    assert not decision.allowed
+    assert decision.allowed is False
 
 
 def test_autoconfirm_grants_approval(monkeypatch):
     monkeypatch.setenv("FRIDAY_AUTOCONFIRM", "1")
     decision = ActionGate().authorize(ToolCapability.RUN_COMMAND, "ls")
-    assert decision.allowed
+    assert decision.allowed is True
     assert decision.approved_by == "autoconfirm"
 
 
@@ -123,7 +124,7 @@ def test_forbidden_level_is_never_approvable():
         ToolCapability.CLICK_ELEMENT, "x", trust_zone=TrustZone.HOSTILE
     )
     if decision.decision == Decision.DENY:
-        assert not decision.allowed
+        assert decision.allowed is False
 
 
 @pytest.mark.parametrize(
@@ -137,12 +138,12 @@ def test_delivery_sits_on_the_hard_floor(capability):
     no approval recorded. Only an approval handler releases it.
     """
     decision = ActionGate().authorize(capability, "someone@example.com")
-    assert not decision.allowed
+    assert decision.allowed is False
     assert decision.decision == Decision.CONFIRM
     approved = ActionGate(
         approval_fn=lambda preview: True).authorize(
             capability, "someone@example.com")
-    assert approved.allowed
+    assert approved.allowed is True
     assert approved.approved_by == "approval_handler"
 
 
@@ -154,15 +155,18 @@ def test_delivery_is_still_blocked_downstream_without_confirmation():
         DeliveryRequest(channel=DeliveryChannel.EMAIL, recipient="x@example.com",
                         body="hello")
     )
-    assert not result.sent
-    assert not result.confirmed
+    assert result.sent is False
+    assert result.confirmed is False
 
 
 def test_decision_is_json_safe():
     import json
 
     decision = ActionGate().authorize(ToolCapability.READ_DOM, "page")
-    json.dumps(decision.to_dict())
+    assert json.loads(json.dumps(decision.to_dict())) == {
+        "allowed": True, "decision": "allow", "level": 0,
+        "reason": "base decision for OBSERVATION",
+        "approved_by": "", "capability": "read_dom"}
 
 
 def test_gate_fails_safe_when_evaluation_raises():
@@ -171,7 +175,7 @@ def test_gate_fails_safe_when_evaluation_raises():
             raise RuntimeError("policy exploded")
 
     decision = ActionGate(manager=_BrokenManager()).authorize(ToolCapability.READ_DOM)
-    assert not decision.allowed, "an internal error must fail safe, never fail open"
+    assert decision.allowed is False, "an internal error must fail safe, never fail open"
 
 
 # --------------------------------------------------------------------------- #
@@ -181,8 +185,9 @@ def test_executor_withholds_an_irreversible_step_by_default():
     ctx = ExecutionContext(goal="g")
     out = GoalExecutor()._execute_step(_step(ToolCapability.RUN_COMMAND, "ls"), ctx)
     assert "WITHHELD" in out
-    assert ctx.withheld
-    assert ctx.gate_decisions and not ctx.gate_decisions[-1].allowed
+    assert len(ctx.withheld) == 1
+    assert len(ctx.gate_decisions) == 1
+    assert ctx.gate_decisions[-1].allowed is False
 
 
 def test_executor_proceeds_once_approval_is_granted():
@@ -190,7 +195,7 @@ def test_executor_proceeds_once_approval_is_granted():
     ctx = ExecutionContext(goal="g")
     out = executor._execute_step(_step(ToolCapability.RUN_COMMAND, "ls"), ctx)
     assert "WITHHELD" not in out
-    assert not ctx.withheld
+    assert ctx.withheld == []
 
 
 def test_a_withheld_step_records_no_action_evidence():
@@ -198,13 +203,14 @@ def test_a_withheld_step_records_no_action_evidence():
 
     ctx = ExecutionContext(goal="g")
     GoalExecutor()._execute_step(_step(ToolCapability.DELETE_FILE, "x.txt"), ctx)
-    assert ctx.withheld
+    assert len(ctx.withheld) == 1
     for kind in (
         EvidenceKind.DELIVERY_CONFIRMATION,
         EvidenceKind.FILE_ARTIFACT,
         EvidenceKind.NAVIGATION,
     ):
-        assert not ctx.evidence.has(kind), f"withheld step produced {kind} evidence"
+        assert ctx.evidence.has(kind) is False, \
+            f"withheld step produced {kind} evidence"
 
 
 def test_the_gate_is_consulted_for_every_dispatched_step():
@@ -227,7 +233,7 @@ def test_reversible_local_work_is_not_gated_away():
     ctx = ExecutionContext(goal="g")
     out = GoalExecutor()._execute_step(_step(ToolCapability.GENERATE_TEXT, "text"), ctx)
     assert "WITHHELD" not in out
-    assert not ctx.withheld
+    assert ctx.withheld == []
 
 
 def test_step_supplied_confidence_is_honored():

@@ -62,31 +62,37 @@ def test_export_strips_secrets_and_imports(tmp_path):
 def test_gate_levels_and_standing_rule():
     p = Profile(autonomy_preset="balanced")
     gate = ProfileGate(p)
-    assert gate.check("browser", "navigate").allowed
+    assert gate.check("browser", "navigate").allowed is True
     # Balanced email is NOTIFY, but a send sits on the hard floor:
     # notify-only is not approval. Reading mail stays notify-free.
     d = gate.check("email", "send_email")
-    assert not d.allowed and d.needs_approval and not d.notify
+    assert d.allowed is False
+    assert d.needs_approval is True
+    assert d.notify is False
     d = gate.check("email", "read_email")
-    assert d.allowed and d.notify
+    assert d.allowed is True and d.notify is True
     d = gate.check("system_control", "change_setting")
-    assert not d.allowed and d.needs_approval
+    assert d.allowed is False and d.needs_approval is True
     # One-time approval -> standing rule -> never asked again.
     gate.approve_once("system_control", "change_setting", always=True)
-    assert gate.check("system_control", "change_setting").allowed
+    assert gate.check("system_control", "change_setting").allowed is True
     # Toggle off beats everything.
     p.set_enabled("browser", False)
-    assert not gate.check("browser", "navigate").allowed
+    assert gate.check("browser", "navigate").allowed is False
 
 
 def test_payments_need_capped_standing_rule():
     p = Profile(autonomy_preset="limitless")
     gate = ProfileGate(p)
-    assert gate.check("shopping_payments", "pay", amount=100).needs_approval
+    assert gate.check("shopping_payments", "pay",
+                      amount=100).needs_approval is True
     gate.approve_once("shopping_payments", "pay", always=True, cap=500)
-    assert gate.check("shopping_payments", "pay", amount=100).allowed
-    assert gate.check("shopping_payments", "pay", amount=900).needs_approval
-    assert gate.check("shopping_payments", "pay").needs_approval  # no amount
+    assert gate.check("shopping_payments", "pay",
+                      amount=100).allowed is True
+    assert gate.check("shopping_payments", "pay",
+                      amount=900).needs_approval is True
+    assert gate.check("shopping_payments",
+                      "pay").needs_approval is True  # no amount
 
 
 def test_expired_standing_rule_ignored():
@@ -104,7 +110,7 @@ def test_gate_integrates_existing_action_gate():
     gate = ProfileGate(p, action_gate=ActionGate())
     # Profile says free; safety gate still judges the capability.
     d = gate.check("browser", "navigate", capability="navigate_url")
-    assert d.allowed
+    assert d.allowed is True
 
 
 # -- credential broker ------------------------------------------------------
@@ -139,8 +145,9 @@ def test_broker_handle_isolation_and_inject():
 def test_broker_delete_and_missing():
     broker = CredentialBroker(Profile(), backend=InMemoryBackend())
     handle = broker.store("example.com", "u", "pw")
-    assert broker.delete(handle)
-    assert not broker.inject(handle, toggle="browser", sink=lambda s: None)
+    assert broker.delete(handle) is True
+    assert broker.inject(handle, toggle="browser",
+                         sink=lambda s: None) is False
 
 
 # -- settings registry --------------------------------------------------------
@@ -150,7 +157,9 @@ def test_registry_resolve_and_schema():
     assert resolved["voice.speed"] == 1.5
     assert resolved["ui.orb_always_visible"] is True
     schema = reg.json_schema()
-    assert any(s["key"] == "voice.speed" for s in schema["settings"])
+    voice = [s for s in schema["settings"]
+             if s["key"] == "voice.speed"]
+    assert len(voice) == 1
     with pytest.raises(ValueError):
         reg.resolve({"voice.speed": 99})
     with pytest.raises(ValueError):

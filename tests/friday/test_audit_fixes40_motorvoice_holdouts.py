@@ -14,9 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from friday.motor.capcut import discover_capcut
 from friday.motor.executor import MotorResult
-from friday.motor.paint import PaintElement, discover_paint, unique_path
+from friday.motor.paint import PaintElement, unique_path
 from friday.motor.paths import PathSample, telemetry
 from friday.motor.video_verify import ExportExpectation
 from friday.overlay.geometry import Rect
@@ -173,9 +172,8 @@ def test_kokoro_mutated_speed_clamped_before_engine(speed):
 
     tts = KokoroTTS(engine=Engine())
     tts.speed = speed
-    assert tts.synthesize("hello there")
-    assert isinstance(seen["speed"], float)
-    assert 0.5 <= seen["speed"] <= 2.0
+    assert len(tts.synthesize("hello there")) == 3200
+    assert seen["speed"] == (2.0 if speed == 10 ** 9 else 0.95)
 
 
 # -------------------------------------------------------------- overlay
@@ -266,19 +264,21 @@ def test_restore_overlong_or_nonstring_id_skipped_not_collided():
 
 
 def test_card_text_masks_email_url_and_path():
-    assert "shreesh@example.com" not in _display_text(
-        "mail shreesh@example.com please")
-    out = _display_text("see https://example.com/private?x=1")
-    assert "example.com" not in out and "private" not in out
-    out = _display_text(r"open C:\Users\shreesh\notes.txt")
-    assert "shreesh" not in out and "notes" not in out
+    assert _display_text(
+        "mail shreesh@example.com please") == "mail [email] please"
+    assert _display_text(
+        "see https://example.com/private?x=1") == "see [link]"
+    assert _display_text(
+        r"open C:\Users\shreesh\notes.txt") == "open [path]"
     assert _display_text("Opening Calculator") == \
         "Opening Calculator"
 
 
 def test_commands_bbox_corrupt_commands_refused_not_crash():
     good = {"op": "glyph", "x": 10, "y": 10}
-    assert commands_bbox([good]) is not None
+    bbox = commands_bbox([good])
+    assert (bbox.x, bbox.y, bbox.w, bbox.h) == \
+        (-48.0, -48.0, 116.0, 116.0)
     assert commands_bbox([good, "junk"]) is None
     assert commands_bbox([good], pad=10 ** 400) is None
     assert commands_bbox([{"op": "glyph", "y": 10}]) is None
@@ -306,10 +306,13 @@ def test_motor_result_to_dict_strict_bounded_redacted():
     assert data["ok"] is False and data["aborted"] is False
     assert "hunter2secretvalue" not in str(data)
     assert "abc123secretvalue" not in str(data)
-    assert len(data["corrections"]) <= 20
-    assert all(len(c) <= 300 for c in data["corrections"])
-    assert len(data["error"]) <= 500
-    assert data["steps_done"] <= 10_000_000
+    assert data["delivery"] == "foreground"
+    assert len(data["corrections"]) == 20
+    assert [len(c) for c in data["corrections"]] == [300] * 20
+    assert len(data["error"]) == 500
+    assert data["steps_done"] == 10_000_000
+    assert data["plan"] == "draw password=[redacted]"
+    assert data["evidence"] == "token=[redacted]"
     assert data["elapsed_ms"] == 0.0
 
 
@@ -325,38 +328,52 @@ def test_unique_path_exhaustion_never_returns_existing(tmp_path):
         (tmp_path / f"draw-{stamp}.png").write_bytes(b"x")
         for n in range(2, 1001):
             (tmp_path / f"draw-{stamp}-{n}.png").write_bytes(b"x")
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError, match="no unused save path"):
         unique_path(base)
 
 
 def test_export_expectation_excess_checks_not_silently_dropped():
     exp = ExportExpectation(
         colour_probes=[(float(i), "red") for i in range(101)])
-    assert [-1.0, "red"] in exp.to_dict()["colour_probes"]
+    probes = exp.to_dict()["colour_probes"]
+    # Excess is marked with the impossible-probe sentinel at
+    # the tail, never silently dropped: 100 kept + sentinel.
+    assert len(probes) == 101
+    assert probes[0] == [0.0, "red"]
+    assert probes[99] == [99.0, "red"]
+    assert probes[100] == [-1.0, "red"]
     exp = ExportExpectation(
         tone_windows=[((0.0, 1.0), 100.0, 200.0)] * 101)
-    assert [-1.0, "red"] in exp.to_dict()["colour_probes"]
+    assert exp.to_dict()["colour_probes"] == [[-1.0, "red"]]
+    assert len(exp.to_dict()["tone_windows"]) == 100
     exp = ExportExpectation(forbidden_colours=["bogus"])
-    assert [-1.0, "red"] in exp.to_dict()["colour_probes"]
+    assert exp.to_dict()["colour_probes"] == [[-1.0, "red"]]
+    assert exp.to_dict()["forbidden_colours"] == []
     restored = ExportExpectation.from_dict(
         {"colour_probes": [[0.0, "red"]] * 101})
-    assert (-1.0, "red") in restored.colour_probes
+    assert len(restored.colour_probes) == 101
+    assert restored.colour_probes[-1] == (-1.0, "red")
+    assert restored.colour_probes[0] == (0.0, "red")
     restored = ExportExpectation.from_dict(
         {"forbidden_colours": ["bogus"]})
-    assert (-1.0, "red") in restored.colour_probes
+    assert restored.colour_probes == [(-1.0, "red")]
 
 
 def test_telemetry_truncated_or_invalid_is_unknown_not_partial():
     samples = [PathSample(float(i), float(i), 0.0, 1.0)
                for i in range(20002)]
-    assert telemetry(samples).samples == 0
+    over = telemetry(samples)
+    assert (over.samples, over.length_px, over.duration_ms) == \
+        (0, 0, 0)
     mixed = [PathSample(0, 0, 0, 1),
              PathSample(10, float("nan"), 0, 1),
              PathSample(20, 2, 0, 1)]
-    assert telemetry(mixed).samples == 0
+    mixed_out = telemetry(mixed)
+    assert (mixed_out.samples, mixed_out.length_px) == (0, 0)
     good = telemetry([PathSample(0, 0, 0, 1),
                       PathSample(10, 3, 4, 5)], "linear")
     assert good.samples == 2 and good.length_px == 5.0
+    assert good.duration_ms == 10.0
 
 
 class CountingList(list):

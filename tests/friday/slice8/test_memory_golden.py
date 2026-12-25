@@ -106,14 +106,16 @@ def test_ttl_classes_and_modality(tmp_path):
 def test_core_blocks_and_prospective(tmp_path):
     b = brain(tmp_path)
     proposal = b.propose_core_block("identity", "Name: Alex Example")
-    assert proposal["needs_approval"]
+    assert proposal["needs_approval"] is True
     assert b.core_context()["blocks"] == []
     assert b.apply_core_block("identity", "Name: Alex Example",
                               approved=False)["status"] == \
         "needs_approval"
     assert b.apply_core_block("identity", "Name: Alex Example",
                               approved=True)["status"] == "applied"
-    assert b.core_context(token_budget=100)["blocks"]
+    blocks = b.core_context(token_budget=100)["blocks"]
+    assert len(blocks) == 1
+    assert "Alex Example" in str(blocks[0])
     now = time.time()
     b.remember("remind about passport renewal", tier="prospective",
                trigger_at=now - 10)
@@ -150,6 +152,7 @@ def test_budgets_p95_and_idle(tmp_path):
     assert bench["p95_ms"] < 2000  # CI-safe; budget flag is honest
     assert bench["ok"] == (bench["p95_ms"] < 80)
     idle = b.idle_footprint_mb()
-    assert idle["ok"] and idle["estimate_mb"] <= 60
+    assert idle["ok"] is True
+    assert idle["estimate_mb"] <= 60
     pack = b.pack_context("zebra quantum", token_budget=300)
     assert pack["within_latency"] == (pack["elapsed_ms"] <= 80)

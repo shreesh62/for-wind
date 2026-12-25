@@ -248,7 +248,7 @@ def test_unknown_or_failed_outcome_never_advances_as_done(
     s = make(tmp_path, runner=lambda j: outcome)
     job = s.create(Job(goal="x", kind="once", run_at=NOW - 1))
     result = s.run_due(NOW)[0]
-    assert result["status"] in ("error", "failed")
+    assert result["status"] == "error"
     stored = s.get(job.id)
     assert stored.status == "active"  # retry/backoff, not done
     assert stored.retry_after and stored.retry_after > NOW

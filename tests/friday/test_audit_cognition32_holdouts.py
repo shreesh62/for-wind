@@ -178,7 +178,8 @@ def test_contains_secret_unscanned_remainder_fails_closed():
     from friday.deliberation.preference_resolver import (
         contains_secret_material)
     assert contains_secret_material(["ok"] * 200) is True
-    assert contains_secret_material({f"k{i}": "ok" for i in range(200)})
+    assert contains_secret_material(
+        {f"k{i}": "ok" for i in range(200)}) is True
     assert contains_secret_material("x" * 9000) is True
     assert contains_secret_material(SECRET.encode()) is True
     assert contains_secret_material("plain preference") is False

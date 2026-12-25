@@ -91,7 +91,7 @@ def test_document_landmarks_headings_and_meta():
     heading_ids = {a["id"] for t, a, _ in p.tags
                    if t == "h2" and a.get("id")}
     sections = by_tag["section"]
-    assert len(sections) >= 15
+    assert len(sections) == 21
     for attrs in sections:
         assert attrs.get("aria-labelledby") in heading_ids, attrs
     # Degraded notices are alerts, not unnamed nested sections.
@@ -229,7 +229,7 @@ def test_list_semantics_and_decorative_hidden():
     # Orb (visual18 merge): role=img with a live-updated status
     # label plus fallback text; adjacent visible state text too.
     assert 'role="img"' in STATIC
-    assert '"Jarvis status: " + s' in HTML
+    assert '"Jarvis status: " + label' in HTML
     # Wizard dots and step symbols are decorative; words carry state.
     assert 'id="wdots" aria-hidden="true"' in STATIC
     assert 'id="wstepText" role="status"' in STATIC
@@ -254,7 +254,8 @@ def test_dialog_semantics_and_focus_trap():
 def test_progressbar_values_clamped_and_unknown_honest():
     # Download: percent clamped before display/aria, unknown stays
     # unknown (no fake valuenow), valuetext spells it out.
-    assert "Math.max(0, Math.min(100, pctRaw))" in HTML
+    # panelui39: 100 only when status is done, else capped at 99.
+    assert 'job.status === "done" ? 100 : 99' in HTML
     assert 'aria-valuetext="In progress, amount unknown"' in HTML
     assert 'aria-label="Voice model download progress"' in HTML
     # Task bar: steps_done clamped to [0, steps_total], labelled
@@ -352,7 +353,7 @@ console.log("after-empty:" + notes[notes.length - 1]);
 renderProgress({tasks: [t(4, "running",
   {fraction: 2, steps_total: 4, steps_done: 99})]});
 console.log("clamp:" + /aria-valuenow="4"/.test(html)
-  + ":" + html.includes('aria-valuetext="4 of 4 steps done"'));
+  + ":" + html.includes('aria-valuetext="4 of 4 steps complete"'));
 renderProgress({tasks: [t(5, "running",
   {fraction: null, steps_total: null, steps_done: null})]});
 console.log("indet:" + html.includes('role="progressbar"')
@@ -393,7 +394,7 @@ renderDownload({status: "done", percent: 100, models: []});
 console.log("seed:" + notes.length);
 renderDownload({status: "running", percent: 140, models: []});
 console.log("run:" + notes.length
-  + ":" + html.includes('aria-valuenow="100"'));
+  + ":" + html.includes('aria-valuenow="99"'));
 renderDownload({status: "running", percent: null, models: []});
 console.log("unknown:" + !html.includes("aria-valuenow")
   + ":" + html.includes("amount unknown"));

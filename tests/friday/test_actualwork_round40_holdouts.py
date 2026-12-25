@@ -108,7 +108,7 @@ def test_unseen_deterministic(client, text, expected):
 ])
 def test_gated(client, text):
     out = cmd(client, text)
-    assert "Confirm karo" in out or "approval" in out, text
+    assert out.startswith("Confirm karo:"), (text, out)
     cmd(client, "nahi")
 
 

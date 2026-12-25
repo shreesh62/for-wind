@@ -15,6 +15,9 @@
     border-radius:8px;padding:11px 16px;cursor:pointer;font:inherit;
     font-weight:600;min-height:44px}
   #kill{background:#c0392b}
+  button.ghost{background:transparent;color:var(--text);
+    border:1px solid var(--line)}
+  button:disabled{opacity:.6;cursor:not-allowed}
   input{background:var(--field);color:var(--text);
     border:1px solid var(--line);border-radius:8px;padding:11px 13px;
     font:inherit;min-height:44px;max-width:100%}
@@ -47,7 +50,15 @@
 <h1>Jarvis</h1>
 <p>
   <button id="kill">Kill switch</button>
+  <button id="hidepanel" class="ghost">Hide panel</button>
+  <button id="quitshell" class="ghost">Quit shell</button>
   <span id="queue" role="status"></span>
+  <span id="shellstate" role="status"></span>
+</p>
+<p id="update" hidden>
+  <span id="updatetext" role="status"></span>
+  <button id="installupdate">Install update and restart</button>
+  <button id="dismissupdate">Not now</button>
 </p>
 <p id="keyrow">
   <label>Panel key
@@ -65,21 +76,39 @@
 <iframe id="panelFrame" src="http://127.0.0.1:8801/panel" title="Jarvis panel"></iframe>
 </main>
 <script type="module">
-import { killSwitch, queueStatus, setPanelKey, hasPanelKey }
+import { killSwitch, queueStatus, setPanelKey, hasPanelKey,
+         orbState }
   from "./bridge.js";
+const setShellState = (text) => {
+  const el = document.getElementById("shellstate");
+  if (el.textContent !== text) el.textContent = text;
+};
 const keyState = () => {
   document.getElementById("keystate").textContent = hasPanelKey()
     ? "Key set for this session." : "No key set.";
 };
 const saveKey = () => {
   const value = document.getElementById("key").value.trim();
-  setPanelKey(value);
+  const stored = setPanelKey(value);
   document.getElementById("key").value = "";
+  if (value && !stored) {
+    // A pasted-but-malformed key (spaces inside, overlong) or
+    // blocked storage must not read as "set" or as a silent
+    // clear: say so and keep focus in the field.
+    document.getElementById("keystate").textContent =
+      "That key was refused (invalid characters or storage " +
+      "blocked); no key is set.";
+    document.getElementById("key").focus();
+    syncShellSettings(); refreshQueue();
+    return;
+  }
   keyState();
   // Hand keyboard focus to the panel itself once a key is set;
   // an empty save keeps focus in the field to type the key.
-  if (value) document.getElementById("panelFrame").focus();
+  if (stored) document.getElementById("panelFrame").focus();
   else document.getElementById("key").focus();
+  // A new key can unlock settings/queue that failed before it.
+  syncShellSettings(); refreshQueue();
 };
 document.getElementById("savekey").addEventListener("click", saveKey);
 document.getElementById("key").addEventListener("keydown", (e) => {
@@ -90,22 +119,227 @@ document.getElementById("key").addEventListener("keydown", (e) => {
 });
 keyState();
 document.getElementById("kill").addEventListener("click", async () => {
+  const btn = document.getElementById("kill");
+  if (btn.disabled) return;
+  btn.disabled = true;
   try {
-    await killSwitch();
+    const r = await killSwitch();
+    // Durable/cleanup truth: tripped-in-memory-only or a
+    // cleanup still pending/errors is not a clean trip.
+    let msg = "Kill switch tripped.";
+    if (r && r.durable === false)
+      msg += " Not saved: a restart would clear it" +
+        (r.detail ? " (" + String(r.detail).slice(0, 160) + ")" : "");
+    if (r && r.cleanup_pending === true)
+      msg += " Cleanup still pending.";
+    if (r && Array.isArray(r.cleanup_errors) &&
+        r.cleanup_errors.length)
+      msg += " Cleanup errors: " +
+        r.cleanup_errors.length + ".";
+    setShellState(msg);
+  } catch (e) {
+    setShellState("Kill switch FAILED to reach the daemon.");
+  } finally { btn.disabled = false; }
+});
+const shellInvoke = async (command, doneText) => {
+  if (!window.__TAURI__) {
+    setShellState("That button works only in the desktop shell.");
+    return;
+  }
+  try {
+    await window.__TAURI__.core.invoke(command);
+    if (doneText) setShellState(doneText);
+  } catch (e) {
+    setShellState(command + " failed: " +
+      String(e).slice(0, 160));
+  }
+};
+document.getElementById("hidepanel").addEventListener(
+  "click", () => shellInvoke("hide_panel"));
+document.getElementById("quitshell").addEventListener(
+  "click", () => {
+    // Closing the panel only hides it (orb stays); quitting is
+    // this explicit button, confirmed because it also stops a
+    // daemon the shell itself spawned.
+    if (window.confirm(
+        "Quit the Jarvis shell? A daemon started by the " +
+        "shell stops too.")) shellInvoke("quit_shell");
+  });
+// Settings sync: shell.autostart / shell.update_check come
+// from the daemon orb endpoint (Settings UI owns them).
+// Autostart is synced to the OS registration; update check
+// only CHECKS and prompts -- install is the explicit button
+// click below, never automatic. Placeholder updater pubkey
+// makes the check fail and that failure is shown, not hidden.
+let lastAutostart = null, autostartError = "";
+let updateChecked = false, updateRetryAt = 0, updateFailures = 0;
+let syncInFlight = false, syncPending = false;
+const syncShellSettings = async () => {
+  if (!window.__TAURI__) return;
+  if (syncInFlight) { syncPending = true; return; }
+  syncInFlight = true;
+  try {
+    // A settings flip during an in-flight sync queues one
+    // resync instead of waiting for the 15s poll.
+    do {
+      syncPending = false;
+      await syncShellSettingsOnce();
+    } while (syncPending);
+  } finally { syncInFlight = false; }
+};
+const syncShellSettingsOnce = async () => {
+    let shell;
+    try {
+      shell = (await orbState()).shell || {};
+    } catch (e) {
+      // Daemon offline: say sync is pending instead of silently
+      // leaving a stale autostart registration in place. An
+      // autostart failure stays visible across the blip.
+      setShellState(autostartError ||
+        "Shell settings not synced: daemon unreachable.");
+      return;
+    }
+    const wantAutostart = shell.autostart === true;
+    if (wantAutostart !== lastAutostart) {
+      try {
+        await window.__TAURI__.core.invoke("set_autostart",
+          { enabled: wantAutostart });
+        lastAutostart = wantAutostart;
+        if (autostartError) {
+          autostartError = "";
+          setShellState("");
+        }
+      } catch (e) {
+        autostartError = "Autostart sync failed: " +
+          String(e).slice(0, 160);
+        setShellState(autostartError);
+      }
+    }
+    if (shell.update_check !== true) {
+      updateChecked = false;  // re-enabling checks again
+      updateRetryAt = 0;
+      updateFailures = 0;
+      document.getElementById("update").hidden = true;
+      return;
+    }
+    if (updateChecked && Date.now() < updateRetryAt) return;
+    if (updateChecked && updateRetryAt === 0) return;
+    updateChecked = true;
+    updateRetryAt = Infinity;  // no parallel check
+    let info;
+    try {
+      info = await window.__TAURI__.core.invoke(
+        "check_for_update");
+    } catch (e) {
+      // Offline/transient failure retries on a later sync
+      // with backoff, instead of once-per-enable forever.
+      updateFailures += 1;
+      updateRetryAt = Date.now() + Math.min(
+        30 * 60 * 1000, 60 * 1000 * 2 ** updateFailures);
+      document.getElementById("updatetext").textContent =
+        "Update check failed: " + String(e).slice(0, 200);
+      document.getElementById("update").hidden = false;
+      document.getElementById("installupdate").hidden = true;
+      return;
+    }
+    // Consent may have been withdrawn while checking: only
+    // prompt if update_check is still on right now.
+    try {
+      const fresh = (await orbState()).shell || {};
+      if (fresh.update_check !== true) {
+        updateChecked = false;
+        updateRetryAt = 0;
+        document.getElementById("update").hidden = true;
+        return;
+      }
+    } catch (e) {
+      updateRetryAt = Date.now() + 60 * 1000;
+      return;  // unknown consent: do not prompt
+    }
+    if (info === null || info === undefined) {
+      // Up to date: clear any stale prompt from an earlier
+      // check (the shell also drops the pending update).
+      updateFailures = 0;
+      updateRetryAt = 0;
+      document.getElementById("update").hidden = true;
+      return;
+    }
+    if (typeof info !== "object" ||
+        typeof info.version !== "string" ||
+        !info.version.trim()) {
+      updateFailures += 1;
+      updateRetryAt = Date.now() + Math.min(
+        30 * 60 * 1000, 60 * 1000 * 2 ** updateFailures);
+      document.getElementById("updatetext").textContent =
+        "Update check failed: malformed update info";
+      document.getElementById("update").hidden = false;
+      document.getElementById("installupdate").hidden = true;
+      return;
+    }
+    updateFailures = 0;
+    updateRetryAt = 0;
+    document.getElementById("updatetext").textContent =
+      "Update available: JARVIS " +
+      info.version.slice(0, 64) +
+      (info.notes ? " \u2014 " + String(info.notes).slice(0, 200)
+                  : "");
+    document.getElementById("installupdate").hidden = false;
+    document.getElementById("update").hidden = false;
+};
+document.getElementById("dismissupdate")
+  .addEventListener("click", () => {
+    document.getElementById("update").hidden = true;
+  });
+document.getElementById("installupdate")
+  .addEventListener("click", async () => {
+    const btn = document.getElementById("installupdate");
+    if (!window.__TAURI__) {
+      document.getElementById("updatetext").textContent =
+        "Updates install only in the desktop shell.";
+      return;
+    }
+    btn.disabled = true;
+    document.getElementById("updatetext").textContent =
+      "Installing update; JARVIS will restart…";
+    try {
+      await window.__TAURI__.core.invoke(
+        "install_pending_update");
+    } catch (e) {
+      btn.disabled = false;
+      document.getElementById("updatetext").textContent =
+        "Update install failed: " + String(e).slice(0, 200);
+    }
+  });
+let queueInFlight = false;
+const refreshQueue = async () => {
+  if (queueInFlight) return;
+  queueInFlight = true;
+  try {
+    const q = await queueStatus();
+    const counts = q.queue && q.queue.counts ? q.queue.counts : {};
     document.getElementById("queue").textContent =
-      "Kill switch tripped.";
+      "Cloud queue: " + JSON.stringify(counts).slice(0, 200);
   } catch (e) {
     document.getElementById("queue").textContent =
-      "Kill switch FAILED to reach the daemon.";
-  }
+      "Daemon offline — start JARVIS to see the panel.";
+  } finally { queueInFlight = false; }
+};
+syncShellSettings();
+refreshQueue();
+// Settings toggles live in the daemon panel (iframe); poll so
+// flipping shell.autostart/update_check there takes effect
+// without restarting the shell. Hidden panel: timers still run
+// in Tauri, but skip work until shown again.
+const shellSyncTick = () => {
+  if (!document.hidden) { syncShellSettings(); refreshQueue(); }
+  setTimeout(shellSyncTick, 15000);
+};
+setTimeout(shellSyncTick, 15000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) { syncShellSettings(); refreshQueue(); }
 });
-queueStatus().then((q) => {
-  const counts = q.queue && q.queue.counts ? q.queue.counts : {};
-  document.getElementById("queue").textContent =
-    "Cloud queue: " + JSON.stringify(counts);
-}).catch(() => {
-  document.getElementById("queue").textContent =
-    "Daemon offline — start JARVIS to see the panel.";
+window.addEventListener("focus", () => {
+  syncShellSettings(); refreshQueue();
 });
 </script>
 </body></html>

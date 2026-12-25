@@ -1,7 +1,7 @@
 """Slice 8 escalation: golden + adversarial scenario matrix."""
 import pytest
 
-from friday.escalation import AdapterResult, ContextItem, EscalationRequest, Escalator, MemoryBridge, OwnCapabilities, assess, build_packet, leak_scan, service_order, verify_result
+from friday.escalation import ContextItem, EscalationRequest, MemoryBridge, OwnCapabilities, assess, build_packet, leak_scan, service_order
 
 GOOD = ("Detailed answer covering alpha and beta with reasoning. "
         * 8)

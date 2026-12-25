@@ -329,7 +329,10 @@ def _fake_keyring(monkeypatch, *, priority=1, fail_set=False):
     fake.get_password = lambda s, k: store.get((s, k))
     fake.delete_password = lambda s, k: store.pop((s, k), None)
     monkeypatch.setitem(sys.modules, "keyring", fake)
+    # Both spellings: friday/__init__ mirrors FRIDAY_* to
+    # JARVIS_* at import, and the vault honours either.
     monkeypatch.delenv("FRIDAY_DRY_RUN", raising=False)
+    monkeypatch.delenv("JARVIS_DRY_RUN", raising=False)
     return store
 
 

@@ -8,7 +8,15 @@ Optional --real-models adds one spaced NVIDIA + one OpenRouter :free
 call through the Secure Vault helpers (synthetic prompts, cost 0).
 
 Usage:
-  python scripts/hard_tasks_signin.py --evidence-dir DIR [--real-models]
+  python scripts/hard_tasks_signin.py --evidence-dir DIR \
+      --fixture-chromium [--real-models]
+
+--fixture-chromium is required and explicit: the sign-in matrix
+drives a TEST-ONLY headless Chromium against local fixture
+sites. It is never a production path (production attaches to
+the user's real Chrome); the flag exists so nobody runs a
+Chromium harness by accident or mistakes it for real-Chrome
+evidence.
 
 Writes DIR/hard-tasks-evidence.json + screenshots. Exit 1 if any
 subtask fails. No secret values are printed or written: fixture
@@ -48,7 +56,9 @@ from friday.profile.store import ProfileStore
 from friday.signin import SignInExecutor
 from tests.friday.signin.fixtures import FixtureSite
 
-EVIDENCE = Path(tempfile.mkdtemp(prefix="jarvis-hard-"))
+# Set by main() from --evidence-dir. No temp dir is created at
+# import time (that leaked a directory on every import).
+EVIDENCE = None
 REAL_MODELS = False
 SECRETS_TO_SCAN: list = []
 
@@ -217,6 +227,13 @@ def task2_mail_triage(ctx) -> dict:
 def task3_code_fix(ctx) -> dict:
     t = Task(3, "code fix + test + report")
     work = Path(tempfile.mkdtemp(prefix="jarvis-code-"))
+    try:
+        return _task3_code_fix(t, work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _task3_code_fix(t, work) -> dict:
     (work / "calc.py").write_text(
         "def average(values):\n"
         "    return sum(values) / (len(values) - 1)  # bug\n", encoding="utf-8")
@@ -249,7 +266,7 @@ def task3_code_fix(ctx) -> dict:
     report = EVIDENCE / "task3-code-report.md"
     report.write_text("# Code fix\n\nBug: off-by-one denominator.\n"
                       "Fix: divide by len(values), empty guard.\n"
-                      f"Before: fail, after: pass.\n", encoding="utf-8")
+                      "Before: fail, after: pass.\n", encoding="utf-8")
     t.check("report written", "off-by-one" in report.read_text(encoding="utf-8"))
     return t.done()
 
@@ -257,6 +274,13 @@ def task3_code_fix(ctx) -> dict:
 def task4_files_undo(ctx) -> dict:
     t = Task(4, "file organise + undo + summary")
     root = Path(tempfile.mkdtemp(prefix="jarvis-files-"))
+    try:
+        return _task4_files_undo(t, root)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def _task4_files_undo(t, root) -> dict:
     files = {"notes.txt": "hello", "photo.png": "PNGDATA",
              "report.pdf": "PDFDATA", "song.mp3": "MP3DATA",
              "data.csv": "a,b\n1,2\n", "script.py": "print(1)\n"}
@@ -585,6 +609,31 @@ def signin_matrix(ctx) -> list:
     return rows
 
 
+def _prepare_evidence_dir(raw: str) -> Path:
+    """Evidence dir, refusing symlink tricks.
+
+    A symlinked evidence dir (or a pre-planted symlink inside
+    it, e.g. hard-tasks-evidence.json -> somewhere else) would
+    make screenshots/reports land outside the dir the operator
+    named. Refuse both before anything runs.
+    """
+    path = Path(raw)
+    if path.is_symlink():
+        raise ValueError(
+            f"--evidence-dir {raw} is a symlink; refusing to "
+            "write evidence through it")
+    path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or not path.is_dir():
+        raise ValueError(
+            f"--evidence-dir {raw} is not a real directory")
+    for entry in path.rglob("*"):
+        if entry.is_symlink():
+            raise ValueError(
+                f"evidence dir contains a symlink ({entry}); "
+                "refusing to write evidence through it")
+    return path
+
+
 def main() -> int:
     global EVIDENCE, REAL_MODELS
     parser = argparse.ArgumentParser()
@@ -605,27 +654,38 @@ def main() -> int:
         parser.error(
             "--real-models refused under dry-run "
             "(FRIDAY_DRY_RUN/JARVIS_DRY_RUN=1)")
-    EVIDENCE = Path(args.evidence_dir)
-    EVIDENCE.mkdir(parents=True, exist_ok=True)
+    try:
+        EVIDENCE = _prepare_evidence_dir(args.evidence_dir)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
     REAL_MODELS = args.real_models
 
-    root = Path(tempfile.mkdtemp(prefix="jarvis-hard-profile-"))
-    panel = make_panel(root)
-    site = FixtureSite().start()
-    from playwright.sync_api import sync_playwright
-    from friday.human.surfaces import BrowserSurface
-    pw = sync_playwright().start()
-    browser = pw.chromium.launch(headless=True)
-    page = browser.new_page()
-    surface = BrowserSurface(page, allow_localhost=True)
-    ctx = {"panel": panel, "root": root, "site": site,
-           "surface": surface, "page": page}
-    tasks = [task1_research_doc_schedule_memory, task2_mail_triage,
-             task3_code_fix, task4_files_undo, task5_people,
-             task6_data, task7_web_routine, task8_escalation,
-             task9_offline_daemon, task10_terminal_security]
+    # Every resource starts as None and setup lives inside the
+    # try: a failure part-way (fixture site up, Playwright not)
+    # cleans up what exists, and cleanup failures never mask
+    # the original error or skip the remaining cleanup.
+    root = None
+    site = None
+    pw = None
+    browser = None
     results = []
+    matrix = []
     try:
+        root = Path(tempfile.mkdtemp(prefix="jarvis-hard-profile-"))
+        panel = make_panel(root)
+        site = FixtureSite().start()
+        from playwright.sync_api import sync_playwright
+        from friday.human.surfaces import BrowserSurface
+        pw = sync_playwright().start()
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page()
+        surface = BrowserSurface(page, allow_localhost=True)
+        ctx = {"panel": panel, "root": root, "site": site,
+               "surface": surface, "page": page}
+        tasks = [task1_research_doc_schedule_memory, task2_mail_triage,
+                 task3_code_fix, task4_files_undo, task5_people,
+                 task6_data, task7_web_routine, task8_escalation,
+                 task9_offline_daemon, task10_terminal_security]
         for fn in tasks:
             try:
                 results.append(fn(ctx))
@@ -641,14 +701,30 @@ def main() -> int:
                   f"{'PASS' if results[-1]['ok'] else 'FAIL'} "
                   f"{results[-1]['title']} "
                   f"({results[-1]['elapsed_s']}s)")
-        matrix = signin_matrix(ctx)
+        try:
+            matrix = signin_matrix(ctx)
+        except Exception as exc:
+            matrix = [{"case": "signin matrix crashed",
+                       "status": "crashed", "expected": "matrix",
+                       "ok": False, "whatsapp_flag": False,
+                       "detail": f"{type(exc).__name__}: {exc}"[:200]}]
         for row in matrix:
             print(f"signin {row['case']}: {row['status']} "
                   f"({'ok' if row['ok'] else 'MISMATCH'})")
     finally:
-        browser.close()
-        pw.stop()
-        site.stop()
+        for _close in (
+                (lambda: browser.close()) if browser is not None
+                else None,
+                (lambda: pw.stop()) if pw is not None else None,
+                (lambda: site.stop()) if site is not None else None):
+            if _close is None:
+                continue
+            try:
+                _close()
+            except Exception:
+                pass
+        if root is not None:
+            shutil.rmtree(root, ignore_errors=True)
 
     evidence = {"tasks": results, "signin_matrix": matrix,
                 "real_models": REAL_MODELS,
@@ -659,14 +735,17 @@ def main() -> int:
     # Scan every text evidence file, not only the JSON summary:
     # task docs/screenshots metadata are evidence too.
     for path in EVIDENCE.rglob("*"):
-        if path.is_file() and path.suffix in (
-                ".md", ".txt", ".json", ".csv"):
+        if path.is_symlink():
+            blob += "\n[secret-scan: symlinked evidence file]"
+            continue
+        if path.is_file() and path.suffix.lower() in (
+                ".md", ".txt", ".json", ".csv", ".log", ".html"):
             try:
                 blob += path.read_text(
                     encoding="utf-8", errors="ignore")
             except OSError:
                 blob += "\n[secret-scan: unreadable evidence file]"
-    scan_unknown = "[secret-scan: unreadable" in blob
+    scan_unknown = "[secret-scan:" in blob
     leaked = [s for s in SECRETS_TO_SCAN if s and s in blob]
     evidence["secret_scan"] = {"fixture_secrets_checked":
                                len(SECRETS_TO_SCAN),
@@ -675,8 +754,22 @@ def main() -> int:
     for _secret in leaked:
         _evidence_text = _evidence_text.replace(
             _secret, "[redacted-secret]")
-    (EVIDENCE / "hard-tasks-evidence.json").write_text(
-        _evidence_text, encoding="utf-8")
+    _out = EVIDENCE / "hard-tasks-evidence.json"
+    if _out.is_symlink():
+        print("FAILURES (evidence json is a symlink; not written)")
+        return 1
+    _fd, _tmp_name = tempfile.mkstemp(
+        dir=str(EVIDENCE), prefix=".evidence.", suffix=".tmp")
+    try:
+        with os.fdopen(_fd, "w", encoding="utf-8") as _fh:
+            _fh.write(_evidence_text)
+        Path(_tmp_name).replace(_out)
+    except BaseException:
+        try:
+            Path(_tmp_name).unlink()
+        except OSError:
+            pass
+        raise
     print(json.dumps(evidence["secret_scan"]))
     _ok = evidence["all_ok"] and not leaked and not scan_unknown
     print("ALL OK" if _ok else "FAILURES")

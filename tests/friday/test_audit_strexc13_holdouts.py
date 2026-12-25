@@ -45,17 +45,17 @@ def test_secret_looking_message_redacted():
 def test_url_query_and_home_path_masked():
     note = exc_note(RuntimeError(
         "GET https://example.test/cb?token=abc123secret&u=1 failed"))
-    assert "abc123secret" not in note
-    assert "https://example.test/cb" in note
+    assert note == ("RuntimeError: GET "
+                    "https://example.test/cb?[redacted] failed")
     note = exc_note(RuntimeError(
         r"cannot read C:\Users\someone\private\file.txt"))
-    assert "someone" not in note
+    assert note == r"RuntimeError: cannot read ~\private\file.txt"
 
 
 def test_long_message_truncated_type_survives():
     note = exc_note(RuntimeError("x" * 5000))
-    assert len(note) <= 300
-    assert note.startswith("RuntimeError: ")
+    assert len(note) == 300
+    assert note == "RuntimeError: " + "x" * 285 + "…"
 
 
 def test_unstringifiable_exception_still_named():

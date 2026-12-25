@@ -3,14 +3,14 @@ import json
 import threading
 import time
 
-import pytest
-
 from friday.human import HumanOperator, RoutineStep, RoutineStore
 from friday.human.perception import Element, Observation
 from friday.overlay import (
     OverlaySettings, ProgressTracker, VirtualCursor)
 from friday.overlay.geometry import Monitor, Rect
-from friday.overlay.wiring import dm_dry_run_tracked, run_terminal_tracked, scheduler_job_tracked, signin_tracked
+from friday.overlay.wiring import (
+    dm_dry_run_tracked, run_terminal_tracked,
+    scheduler_job_tracked, signin_tracked)
 from friday.profile import Profile, ProfileGate
 
 DOM_GEO = {"viewport_css": [1280, 800], "device_pixel_ratio": 1.0,
@@ -118,22 +118,24 @@ def test_operator_background_full_sequence(tmp_path):
     op = make_op(site, tracker, cursor, tmp_path)
     result = op.run("email team", "email", list(STEPS),
                     lane="background", preapproved=True)
-    assert result.ok, result.detail
+    assert result.ok is True, result.detail
     task = tracker.snapshot()["tasks"][0]
     assert task["state"] == "done" and task["fraction"] == 1.0
     assert [s["label"] for s in task["steps"]] == [
         "Opening mail.example", "Clicking Compose",
         "Typing in Recipients (13 characters)", "Clicking Send"]
     kinds = [e["kind"] for e in tracker.events_since(0)["events"]]
-    for expected in ("task_queued", "task_started", "plan_ready",
-                     "step_started", "cursor_intent",
-                     "step_verifying", "step_done", "task_done"):
-        assert expected in kinds, kinds
+    from collections import Counter
+    assert Counter(kinds) == Counter({
+        "task_queued": 1, "note": 1, "task_started": 1,
+        "plan_ready": 1, "step_started": 4, "cursor_intent": 5,
+        "step_verifying": 4, "step_done": 4, "task_done": 1}), kinds
     intents = [e["data"] for e in tracker.events_since(0)["events"]
                if e["kind"] == "cursor_intent"]
     visible = [i for i in intents if i["visible"]]
-    assert {i["phase"] for i in visible} >= {"click", "type"}
-    assert all(i["delivery"] == "background" for i in visible)
+    assert [i["phase"] for i in visible] == [
+        "click", "type", "click", "success"]
+    assert [i["delivery"] for i in visible] == ["background"] * 4
     # Compose bounds (40,180,140,44) css + origin (0,100) = centre
     # (110, 302) physical.
     click = next(i for i in visible if i["label"]
@@ -148,11 +150,10 @@ def test_operator_foreground_delivery_labelled(tmp_path):
     op = make_op(Site(), tracker, cursor, tmp_path)
     result = op.run("email team", "email", list(STEPS),
                     lane="foreground", preapproved=True)
-    assert result.ok
+    assert result.ok is True
     intents = [e["data"] for e in tracker.events_since(0)["events"]
                if e["kind"] == "cursor_intent" and e["data"]["visible"]]
-    assert intents and all(i["delivery"] == "foreground"
-                           for i in intents)
+    assert [i["delivery"] for i in intents] == ["foreground"] * 6
 
 
 def test_hidden_tab_progress_only_action_still_works(tmp_path):
@@ -162,11 +163,20 @@ def test_hidden_tab_progress_only_action_still_works(tmp_path):
     op = make_op(Site(geometry=geo), tracker, cursor, tmp_path)
     result = op.run("email team", "email", list(STEPS),
                     lane="background", preapproved=True)
-    assert result.ok  # UI honesty never blocks the action
+    assert result.ok is True  # UI honesty never blocks
     intents = [e["data"] for e in tracker.events_since(0)["events"]
                if e["kind"] == "cursor_intent"]
-    assert intents and not any(i["visible"] for i in intents)
-    assert any("background" in i["reason"] for i in intents)
+    assert len(intents) == 5
+    assert [i["visible"] for i in intents] == [False] * 5
+    assert [i["reason"] for i in intents] == [
+        "no visible target for this step; progress only",
+        "page is in a background/hidden tab; no cursor "
+        "theatre for a target nobody can see",
+        "page is in a background/hidden tab; no cursor "
+        "theatre for a target nobody can see",
+        "page is in a background/hidden tab; no cursor "
+        "theatre for a target nobody can see",
+        "no visible target for this step; progress only"]
 
 
 def test_no_geometry_progress_only(tmp_path):
@@ -174,10 +184,11 @@ def test_no_geometry_progress_only(tmp_path):
     op = make_op(Site(geometry={}), tracker, cursor, tmp_path)
     result = op.run("email team", "email", list(STEPS),
                     preapproved=True)
-    assert result.ok
+    assert result.ok is True
     intents = [e["data"] for e in tracker.events_since(0)["events"]
                if e["kind"] == "cursor_intent"]
-    assert not any(i["visible"] for i in intents)
+    assert [i["visible"] for i in intents] == [False] * len(intents)
+    assert len(intents) > 0
 
 
 def test_approval_and_denied_states(tmp_path):
@@ -197,7 +208,7 @@ def test_unverified_click_error_state(tmp_path):
     result = op.run("compose", "email", [
         RoutineStep("open", "https://mail.example", expect="Inbox"),
         RoutineStep("click", "Compose", expect="New Message")])
-    assert not result.ok
+    assert result.ok is False
     task = tracker.snapshot()["tasks"][0]
     assert task["state"] == "error"
     assert task["steps"][1]["status"] == "failed"
@@ -229,7 +240,19 @@ def test_retry_on_missing_element(tmp_path):
         RoutineStep("open", "https://mail.example", expect="Inbox"),
         RoutineStep("click", "Compose", expect="New Message")])
     kinds = [e["kind"] for e in tracker.events_since(0)["events"]]
-    assert "retry" in kinds or result.ok, kinds
+    assert result.ok is True, kinds
+    assert kinds.count("retry") >= 1, kinds
+
+
+def _wait_for_active_task(tracker, timeout=10.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        active = [t for t in tracker.snapshot()["tasks"]
+                  if t["state"] not in ("done", "error")]
+        if active:
+            return active[0]["id"]
+        time.sleep(0.01)
+    raise AssertionError("no active task appeared")
 
 
 def test_pause_resume_cancel_real_operator(tmp_path):
@@ -241,17 +264,20 @@ def test_pause_resume_cancel_real_operator(tmp_path):
     thread = threading.Thread(target=lambda: holder.update(
         result=op.run("slow", "email", list(STEPS), preapproved=True)))
     thread.start()
-    time.sleep(0.08)
-    task_id = tracker.snapshot()["tasks"][0]["id"]
+    # Poll for the task card instead of a fixed sleep:
+    # under load the worker may not have created it in
+    # 80ms (IndexError flake), and on a fast machine the
+    # pause must land while steps are still running.
+    task_id = _wait_for_active_task(tracker)
     tracker.request_pause(task_id)
-    deadline = time.time() + 3
+    deadline = time.time() + 10
     while time.time() < deadline and \
             tracker.get(task_id)["state"] != "paused":
         time.sleep(0.02)
     assert tracker.get(task_id)["state"] == "paused"
     tracker.request_resume(task_id)
     thread.join(timeout=10)
-    assert holder["result"].ok
+    assert holder["result"].ok is True
     assert tracker.get(task_id)["state"] == "done"
 
     site2 = Site(slow_s=0.2)
@@ -261,12 +287,10 @@ def test_pause_resume_cancel_real_operator(tmp_path):
         result=op2.run("cancel me", "email", list(STEPS),
                 preapproved=True)))
     thread2.start()
-    time.sleep(0.08)
-    active = [t for t in tracker.snapshot()["tasks"]
-              if t["state"] not in ("done", "error")]
-    tracker.request_cancel(active[0]["id"])
+    tracker.request_cancel(_wait_for_active_task(tracker))
     thread2.join(timeout=10)
     assert holder2["result"].status == "killed"
+    assert holder2["result"].ok is False
     assert ("click", "Send") not in site2.actions
 
 
@@ -288,11 +312,11 @@ def test_scroll_and_wait_and_key_intents(tmp_path):
         RoutineStep("wait"),
         RoutineStep("read"),
     ])
-    assert result.ok, result.detail
+    assert result.ok is True, result.detail
     intents = [e["data"] for e in tracker.events_since(0)["events"]
                if e["kind"] == "cursor_intent"]
-    phases = {i["phase"] for i in intents}
-    assert "scroll" in phases
+    assert [i["phase"] for i in intents] == [
+        "moving", "hover", "scroll", "wait", "hover", "success"]
 
 
 def test_concurrent_operator_and_terminal(tmp_path):
@@ -320,11 +344,11 @@ def test_concurrent_operator_and_terminal(tmp_path):
     run_terminal_tracked(tracker, cursor, Runner(),
                          ["python", "-m", "pytest", "-q"])
     thread.join(timeout=10)
-    assert holder["result"].ok
+    assert holder["result"].ok is True
     snap = tracker.snapshot()
     kinds = {t["kind"] for t in snap["tasks"]}
-    assert {"operator", "terminal"} <= kinds
-    assert all(t["state"] == "done" for t in snap["tasks"])
+    assert kinds == {"operator", "terminal"}
+    assert [t["state"] for t in snap["tasks"]] == ["done", "done"]
 
 
 # ------------------------------------------------------------------ adapters
@@ -363,3 +387,27 @@ def test_dm_dry_run_adapter():
     task = tracker.snapshot()["tasks"][0]
     assert task["state"] == "done"
     assert "nothing sent" in task["detail"]
+
+
+
+def test_scheduler_and_signin_adapters():
+    tracker, cursor = ProgressTracker(), VirtualCursor()
+
+    class Job:
+        goal = "water the plants reminder"
+
+    out = scheduler_job_tracked(
+        tracker, cursor, Job(),
+        lambda job: {"status": "done", "detail": "sent"})
+    assert out == {"status": "done", "detail": "sent"}
+
+    class Result:
+        status = "human_lane"
+
+    result = signin_tracked(
+        tracker, cursor, "examplemail", lambda: Result())
+    assert result.status == "human_lane"
+    tasks = tracker.snapshot()["tasks"]
+    assert [(t["kind"], t["state"]) for t in tasks] == [
+        ("signin", "waiting_approval"), ("scheduler", "done")]
+    assert tasks[0]["goal"] == "Signing in to examplemail"

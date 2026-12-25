@@ -37,7 +37,7 @@ def test_as_finite_float_huge_int_is_none_not_overflow():
 def test_as_text_and_bounded_goal_reject_bad_limits():
     from friday.planner._constraints import as_text, bounded_goal
     assert as_text("abcdef", -1) == ""
-    assert as_text("abcdef", True) == "a"[:0] or as_text("abcdef", True) == ""
+    assert as_text("abcdef", True) == ""
     assert bounded_goal("abcdef", -2) == ""
     assert bounded_goal("abcdef", "x") == ""
 
@@ -277,7 +277,6 @@ def test_decomposed_and_requirement_set_strict():
 
 def test_repair_evidence_has_false_string_not_proven():
     from friday.planner.repair import RepairDiagnoser
-    from friday.tools.registry import ToolCapability
 
     class FakeEvidence:
         def has(self, kind):

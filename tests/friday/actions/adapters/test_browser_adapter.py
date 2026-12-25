@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import asyncio
 
-import pytest
 
 from friday.actions.adapters.browser import BrowserAdapter
 from friday.actions.result import ActionResult, ActionStatus
@@ -165,25 +164,25 @@ class TestIdentity:
 class TestCanHandle:
     def test_true_when_connected_and_text(self):
         adapter = BrowserAdapter(FakeController())
-        assert adapter.can_handle(Target(text="Submit"), make_world(connected=True))
+        assert adapter.can_handle(Target(text="Submit"), make_world(connected=True)) is True
 
     def test_true_when_connected_and_selector(self):
         adapter = BrowserAdapter(FakeController())
-        assert adapter.can_handle(Target(selector="#x"), make_world(connected=True))
+        assert adapter.can_handle(Target(selector="#x"), make_world(connected=True)) is True
 
     def test_true_when_connected_and_role(self):
         adapter = BrowserAdapter(FakeController())
-        assert adapter.can_handle(Target(role="button"), make_world(connected=True))
+        assert adapter.can_handle(Target(role="button"), make_world(connected=True)) is True
 
     def test_false_when_not_connected(self):
         adapter = BrowserAdapter(FakeController())
-        assert not adapter.can_handle(Target(text="Submit"), make_world(connected=False))
+        assert adapter.can_handle(Target(text="Submit"), make_world(connected=False)) is False
 
     def test_false_when_no_hint(self):
         adapter = BrowserAdapter(FakeController())
         # coordinates-only target has no text/selector/role
         ws = make_world(connected=True)
-        assert not adapter.can_handle(Target(coordinates=(5, 5)), ws)
+        assert adapter.can_handle(Target(coordinates=(5, 5)), ws) is False
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +196,9 @@ class TestResolveElement:
         ws = make_world(elements=[elem])
         res = adapter.resolve_element(Target(selector="#submit"), ws)
         assert res is not None
+        assert res.text == "Go"
+        assert res.bbox == (10, 20, 30, 40)
+        assert res.clickable is True
         assert res.source == PerceptionSource.BROWSER
         assert res.priority == 100
         assert res.confidence == 0.95
@@ -209,6 +211,8 @@ class TestResolveElement:
         res = adapter.resolve_element(Target(text="submit form"), ws)
         assert res is not None
         assert res.text == "Submit Form"
+        assert res.raw_element is elem
+        assert res.confidence == 0.95
 
     def test_finds_by_role(self):
         adapter = BrowserAdapter(FakeController())
@@ -216,6 +220,7 @@ class TestResolveElement:
         ws = make_world(elements=[elem])
         res = adapter.resolve_element(Target(role="link"), ws)
         assert res is not None
+        assert res.text == "Anything"
         assert res.raw_element is elem
 
     def test_returns_bbox_tuple(self):
@@ -242,7 +247,8 @@ class TestClick:
         adapter = BrowserAdapter(ctrl)
         res = asyncio.run(adapter.click(resolved(text="Submit")))
         assert isinstance(res, ActionResult)
-        assert res.is_success
+        assert res.is_success is True
+        assert res.status == ActionStatus.SUCCESS
         assert res.action_type == "click"
         assert ctrl.click_calls == ["Submit"]
 
@@ -250,25 +256,27 @@ class TestClick:
         ctrl = FakeController(click_result={"ok": False, "error": "no element"})
         adapter = BrowserAdapter(ctrl)
         res = asyncio.run(adapter.click(resolved()))
-        assert not res.is_success
+        assert res.is_success is False
         assert res.status == ActionStatus.FAILED
         assert res.error_category == "adapter_failed"
         assert res.error == "no element"
-        assert res.repair_hints
+        assert res.repair_hints == ["re_observe", "re_resolve_target"]
 
     def test_click_exception_returns_browser_unavailable(self):
         ctrl = FakeController(raise_on_click=True)
         adapter = BrowserAdapter(ctrl)
         res = asyncio.run(adapter.click(resolved()))
-        assert not res.is_success
+        assert res.is_success is False
         assert res.error_category == "browser_unavailable"
-        assert "browser crashed" in res.error
+        assert res.error == "outcome unknown: RuntimeError: browser crashed"
+        assert res.repair_hints == [
+            "re_observe", "check_browser_connection"]
 
     def test_click_evidence_captures_url_change(self):
         ctrl = FakeController(urls=["https://a.com", "https://b.com"])
         adapter = BrowserAdapter(ctrl)
         res = asyncio.run(adapter.click(resolved()))
-        assert res.is_success
+        assert res.is_success is True
         assert res.evidence.before_hash == "https://a.com"
         assert res.evidence.after_hash == "https://b.com"
         assert res.evidence.url_changed is True
@@ -291,7 +299,8 @@ class TestTypeText:
         ctrl = FakeController(type_result={"ok": True})
         adapter = BrowserAdapter(ctrl)
         res = asyncio.run(adapter.type_text("hello"))
-        assert res.is_success
+        assert res.is_success is True
+        assert res.action_type == "type_text"
         assert ctrl.type_calls == [("hello", None)]
 
     def test_type_text_uses_selector_from_element(self):
@@ -299,16 +308,18 @@ class TestTypeText:
         adapter = BrowserAdapter(ctrl)
         raw = make_browser_element(text="Field", selector="#email")
         res = asyncio.run(adapter.type_text("a@b.com", resolved(text="Field", raw=raw)))
-        assert res.is_success
+        assert res.is_success is True
+        assert res.target == "Field"
         assert ctrl.type_calls == [("a@b.com", "#email")]
 
     def test_type_text_failure_dict_returns_failed(self):
         ctrl = FakeController(type_result={"ok": False, "error": "no field"})
         adapter = BrowserAdapter(ctrl)
         res = asyncio.run(adapter.type_text("hello"))
-        assert not res.is_success
+        assert res.is_success is False
         assert res.error_category == "adapter_failed"
         assert res.error == "no field"
+        assert res.repair_hints == ["re_observe", "click_target_first"]
 
 
 # ---------------------------------------------------------------------------
@@ -320,23 +331,43 @@ class TestSubmitBackedMethods:
         ctrl = FakeController()
         adapter = BrowserAdapter(ctrl)
         res = asyncio.run(adapter.double_click(resolved()))
-        assert res.is_success
+        assert res.is_success is True
         assert res.action_type == "double_click"
+        # Fake _submit returns None: settle unknown must be
+        # named, never clean success.
+        assert res.message == (
+            "Double-clicked 'Submit' in browser "
+            "(settle_error: settle result unknown: NoneType, "
+            "not dict; settled: not measured (post-action "
+            "state unknown); landed, do not retry)")
+        assert res.metadata == {
+            "landed": True, "do_not_retry": True,
+            "unknown_notes": [
+                "settle_error: settle result unknown: "
+                "NoneType, not dict",
+                "settled: not measured (post-action state "
+                "unknown)"]}
         assert ctrl.submit_count == 1
 
     def test_right_click_dispatches_submit(self):
         ctrl = FakeController()
         adapter = BrowserAdapter(ctrl)
         res = asyncio.run(adapter.right_click(resolved()))
-        assert res.is_success
+        assert res.is_success is True
         assert res.action_type == "right_click"
+        assert res.message == (
+            "Right-clicked 'Submit' in browser "
+            "(settle_error: settle result unknown: NoneType, "
+            "not dict; settled: not measured (post-action "
+            "state unknown); landed, do not retry)")
         assert ctrl.submit_count == 1
 
     def test_press_key_dispatches_submit(self):
         ctrl = FakeController()
         adapter = BrowserAdapter(ctrl)
         res = asyncio.run(adapter.press_key("Enter"))
-        assert res.is_success
+        assert res.is_success is True
+        assert res.message == "Pressed key 'Enter' in browser"
         assert res.action_type == "press_key"
         assert res.target == "Enter"
         assert ctrl.submit_count == 1
@@ -345,7 +376,8 @@ class TestSubmitBackedMethods:
         ctrl = FakeController()
         adapter = BrowserAdapter(ctrl)
         res = asyncio.run(adapter.press_hotkey(["ctrl", "s"]))
-        assert res.is_success
+        assert res.is_success is True
+        assert res.message == "Pressed hotkey 'ctrl+s' in browser"
         assert res.action_type == "press_hotkey"
         assert res.target == "ctrl+s"
         assert ctrl.submit_count == 1
@@ -354,22 +386,32 @@ class TestSubmitBackedMethods:
         ctrl = FakeController(urls=["https://same.com", "https://same.com"])
         adapter = BrowserAdapter(ctrl)
         res = asyncio.run(adapter.scroll("down", 3))
-        assert res.is_success
+        assert res.is_success is True
+        assert res.target == "down x3"
         assert res.action_type == "scroll"
         # A dispatched wheel is not measured state change: with
         # the URL unchanged, state_changed must not be fabricated.
         assert res.evidence.state_changed is False
-        assert "effect not measured" in res.message
+        assert res.message == (
+            "Scrolled down by 3 in browser (effect not "
+            "measured) (settle_error: settle result unknown: "
+            "NoneType, not dict; settled: not measured "
+            "(post-action state unknown); landed, do not retry)")
 
     def test_drag_dispatches_submit_and_marks_state_changed(self):
         ctrl = FakeController()
         adapter = BrowserAdapter(ctrl)
         res = asyncio.run(adapter.drag(resolved(text="A"), resolved(text="B")))
-        assert res.is_success
+        assert res.is_success is True
+        assert res.target == "A -> B"
         assert res.action_type == "drag"
         # Same honesty rule as scroll: dispatch != measured change.
         assert res.evidence.state_changed is False
-        assert "effect not measured" in res.message
+        assert res.message == (
+            "Dragged 'A' to 'B' in browser (effect not "
+            "measured) (settle_error: settle result unknown: "
+            "NoneType, not dict; settled: not measured "
+            "(post-action state unknown); landed, do not retry)")
         assert ctrl.submit_count == 1
 
 
@@ -381,7 +423,10 @@ class TestFocusWindow:
     def test_focus_window_always_fails(self):
         adapter = BrowserAdapter(FakeController())
         res = asyncio.run(adapter.focus_window(Target(window_title="Notepad")))
-        assert not res.is_success
+        assert res.is_success is False
         assert res.status == ActionStatus.FAILED
         assert res.error_category == "adapter_failed"
-        assert res.repair_hints
+        assert res.error == "Browser adapter cannot switch OS windows"
+        assert res.target == "Notepad"
+        assert res.repair_hints == [
+            "try_alternative_adapter", "use_desktop_adapter"]

@@ -296,8 +296,20 @@ def test_scheduler_tick_malformed_results_do_not_raise(tmp_path):
     panel.scheduler.results = [None, "x", {"job": "j1",
                                            "status": "ok"}] * 50
     daemon._scheduler_tick()
+    # Malformed rows are skipped, the ok row is clean: no
+    # scheduler tick error is recorded.
+    assert "scheduler" not in daemon._tick_errors
     panel.scheduler.results = None
     daemon._scheduler_tick()
+    assert "scheduler" not in daemon._tick_errors
+    # An explicit failure row does record, and the next clean
+    # tick clears it (isolation is not silence).
+    panel.scheduler.results = [{"job": "j2", "status": "failed"}]
+    daemon._scheduler_tick()
+    assert daemon._tick_errors["scheduler"]["count"] == 1
+    panel.scheduler.results = []
+    daemon._scheduler_tick()
+    assert "scheduler" not in daemon._tick_errors
 
 
 def test_watcher_tick_failure_isolated(tmp_path):
@@ -307,6 +319,13 @@ def test_watcher_tick_failure_isolated(tmp_path):
         raise RuntimeError("watcher store down")
     panel.scheduler.has_watchers = boom
     daemon._watcher_tick()
+    # Isolated, not silent: the failure is named in tick state.
+    entry = daemon._tick_errors["watchers"]
+    assert entry["count"] == 1
+    assert "watcher store down" in entry["error"]
+    panel.scheduler.has_watchers = lambda: False
+    daemon._watcher_tick()
+    assert "watchers" not in daemon._tick_errors
 
 
 def test_heartbeat_tick_substep_failures_isolated(tmp_path):
@@ -515,8 +534,8 @@ def test_log_setup_bounds_and_rewire(tmp_path):
     logger = setup_daemon_logging(tmp_path / "logs2", max_bytes=0,
                                   backups=999)
     handler = logger.handlers[0]
-    assert handler.maxBytes >= 1024
-    assert handler.backupCount <= 20
+    assert handler.maxBytes == 1024
+    assert handler.backupCount == 20
     # Re-setup to a new dir: old handler must leave the jarvis
     # parent too (no cross-profile duplicate writes).
     old_target = handler.baseFilename

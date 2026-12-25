@@ -248,24 +248,26 @@ def test_composite_void_actions_explicit_failure_raises():
 
 def test_benign_composite_void_none_actions_pass():
     # Benign guard: legacy void (None) hands still work.
+    calls = []
+
     class Hand:
         def click(self, element):
-            return None
+            calls.append(("click", element.attrs["source"]))
 
         def type_text(self, element, text, **kw):
-            return None
+            calls.append(("type_text", text))
 
         def press_key(self, key):
-            return None
+            calls.append(("press_key", key))
 
         def scroll(self, direction, amount):
-            return None
+            calls.append(("scroll", direction, amount))
 
         def attach_vision_provider(self, provider):
-            return None
+            calls.append(("attach_vision_provider",))
 
         def set_cancel_check(self, check):
-            return None
+            calls.append(("set_cancel_check", check()))
 
     surface = CompositeSurface(Hand(), Hand())
     surface.click(NS(attrs={"source": "ocr"}))
@@ -274,6 +276,15 @@ def test_benign_composite_void_none_actions_pass():
     surface.scroll("down", 3)
     surface.attach_vision_provider(object())
     surface.set_cancel_check(lambda: False)
+    # Void (None) returns pass, and every action actually
+    # reached a hand with its arguments (cancel check is
+    # installed on both hands by design).
+    assert calls == [
+        ("click", "ocr"), ("type_text", "hi"),
+        ("press_key", "Enter"), ("scroll", "down", 3),
+        ("attach_vision_provider",),
+        ("set_cancel_check", False),
+        ("set_cancel_check", False)]
 
 
 def test_composite_dict_passthrough_corrupt_honest():
@@ -577,7 +588,8 @@ def test_loopback_encoded_traversal_refused():
         assert w._loopback_base_url(bad) is None, bad
     # Benign guard.
     assert w._loopback_base_url(
-        "http://127.0.0.1:11434/v1") is not None
+        "http://127.0.0.1:11434/v1") == \
+        "http://127.0.0.1:11434/v1"
 
 
 def test_local_chat_error_beside_ready_not_available():

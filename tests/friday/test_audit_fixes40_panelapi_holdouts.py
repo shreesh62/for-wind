@@ -161,7 +161,26 @@ def test_broadcast_corrupt_clients_does_not_mask_command(tmp_path):
     from friday.api.routes.commands import _broadcast
     ctx = SimpleNamespace(ws_clients=12345)
     import asyncio
-    asyncio.run(_broadcast(ctx, {"type": "x"}))  # no raise
+    assert asyncio.run(_broadcast(ctx, {"type": "x"})) is None
+    assert ctx.ws_clients == 12345  # registry left untouched
+    # Neighbour: a live list delivers to good clients and
+    # drops dead ones, so corrupt-registry silence is a lane,
+    # not broadcast being a no-op in general.
+    sent = []
+
+    class Good:
+        async def send_json(self, message):
+            sent.append(message)
+
+    class Dead:
+        async def send_json(self, message):
+            raise RuntimeError("gone")
+
+    good, dead = Good(), Dead()
+    ctx2 = SimpleNamespace(ws_clients=[dead, good])
+    asyncio.run(_broadcast(ctx2, {"type": "y"}))
+    assert sent == [{"type": "y"}]
+    assert ctx2.ws_clients == [good]
 
 
 # --------------------------------------------------------- server

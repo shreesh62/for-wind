@@ -13,20 +13,21 @@ def test_result_contradiction_spelling_and_verdict_variants():
                  {"done": False}, {"sent": False},
                  {"Failed": True}, {"ERROR": "boom"}):
         r = ActionResult(ActionStatus.SUCCESS, "x", metadata=meta)
-        assert not r.is_success, meta
+        assert r.is_success is False, meta
         assert r.to_dict()["success"] is False, meta
     # Mutation revalidates, incl. error_category beside success.
     r = ActionResult.success(action="x")
     r.error_category = "timeout"
-    assert not r.is_success and r.to_dict()["status"] != "success"
+    assert r.is_success is False
+    assert r.to_dict()["status"] == "failed"
     r2 = ActionResult.success(action="x", error_category="timeout")
-    assert not r2.is_success
+    assert r2.is_success is False
     # Pinned: verified=False / approved=False are not outcome
     # contradictions (dispatched-unmeasured stays honest success).
     r3 = ActionResult.success(
         action="x", metadata={"verified": False,
                               "approved": False, "landed": True})
-    assert r3.is_success and not r3.verified
+    assert r3.is_success is True and r3.verified is False
 
 
 def test_result_duplicate_keys_merge_fail_safe():
@@ -35,7 +36,7 @@ def test_result_duplicate_keys_merge_fail_safe():
                  {"OK": False, "ok": True},
                  {"ok": True, "ok ": False}):
         r = ActionResult.success(action="x", metadata=meta)
-        assert not r.is_success, meta
+        assert r.is_success is False, meta
     r = ActionResult.failed(
         action="x", error="e",
         metadata={"do_not_retry": True, "DO_NOT_RETRY": False})
@@ -55,7 +56,7 @@ def test_result_safety_survives_huge_metadata():
                   "do_not_retry": True})
     r2 = ActionResult.success(action="x", metadata=meta2)
     assert r2.metadata["do_not_retry"] is True
-    assert not r2.is_success
+    assert r2.is_success is False
 
 
 def test_result_secret_label_variants_redacted():
@@ -83,24 +84,24 @@ def test_failure_evidence_suffix_and_pending_variants():
                 "no sent record", "absent from Sent",
                 "success: false", "completed with errors",
                 "partially sent", "unchanged", "ok. failed"):
-        assert failure_evidence_text(txt), txt
+        assert failure_evidence_text(txt) is True, txt
     for txt in ("launched Documents", "sent ok",
                 "value read-back verified (len=3)",
                 "done, verified", "no errors found"):
-        assert not failure_evidence_text(txt), txt
+        assert failure_evidence_text(txt) is False, txt
 
 
 def test_delivery_contradictory_result_and_evidence():
     from friday.actions.delivery import (
         DeliveryChannel, DeliveryGate, DeliveryRequest,
         DeliveryResult)
-    assert not DeliveryResult(
-        sent=True, confirmed=False).success
-    assert not DeliveryResult(
-        sent=True, confirmed=True, reason="failed").success
-    assert not DeliveryResult(
+    assert DeliveryResult(
+        sent=True, confirmed=False).success is False
+    assert DeliveryResult(
+        sent=True, confirmed=True, reason="failed").success is False
+    assert DeliveryResult(
         sent=True, confirmed=True,
-        confirmation_detail="still queued").success
+        confirmation_detail="still queued").success is False
     for ev in ("message not in Sent folder", "still queued",
                "draft only", "launch failed"):
         gate = DeliveryGate(
@@ -109,7 +110,7 @@ def test_delivery_contradictory_result_and_evidence():
         out = gate.deliver(DeliveryRequest(
             channel=DeliveryChannel.MESSAGE, recipient="a",
             body="hi"))
-        assert out.sent is False and not out.success, ev
+        assert out.sent is False and out.success is False, ev
 
 
 def test_delivery_preview_app_truncation_refuses_confirm():
@@ -123,8 +124,10 @@ def test_delivery_preview_app_truncation_refuses_confirm():
     out = gate.deliver(DeliveryRequest(
         channel=DeliveryChannel.MESSAGE, recipient="a",
         body="hi", app="x" * 500))
-    assert out.sent is False and not sent
-    assert "truncat" in out.reason
+    assert out.sent is False and sent == []
+    assert out.reason == (
+        "preview would truncate the delivery; refusing "
+        "confirmation of a partial preview")
 
 
 def test_resolver_exclude_spelling_variants():
@@ -158,14 +161,14 @@ def test_adapter_corrupt_element_fails_not_crashes(monkeypatch):
     monkeypatch.setattr(da, "pyautogui", fake)
     monkeypatch.setattr(vision, "pyautogui", fake)
     res = asyncio.run(da.DesktopActionsAdapter().click(None))
-    assert not res.is_success and not calls
+    assert res.is_success is False and calls == []
     res = asyncio.run(vision.VisionAdapter().click(None))
-    assert not res.is_success and not calls
+    assert res.is_success is False and calls == []
     # Named element with corrupt geometry: no screen-center
     # scroll substitution.
     res = asyncio.run(da.DesktopActionsAdapter().scroll(
         "down", 3, SimpleNamespace(bbox=("bad",), text="elem")))
-    assert not res.is_success and not calls
+    assert res.is_success is False and calls == []
     assert res.error_category == "invalid_input"
 
 
@@ -198,7 +201,7 @@ def test_primitives_corrupt_shapes_do_not_crash_or_fake():
     try:
         res = asyncio.run(prim.click(Target(text="x"),
                                      SimpleNamespace()))
-        assert not res.is_success
+        assert res.is_success is False
         assert res.metadata["do_not_retry"] is True
         # Huge cursor is unknown coordinates, not a crash.
         # (press_key primitive retired; type_text is live.)
@@ -215,9 +218,9 @@ def test_primitives_corrupt_shapes_do_not_crash_or_fake():
         sources_used=["uia"], browser_elements="abc",
         ui_elements=None, ocr_regions=[],
         to_summary=lambda: "s", browser_connected=False)))
-    assert not res.is_success
+    assert res.is_success is False
     res = asyncio.run(prim.verify("x", None))
-    assert not res.is_success
+    assert res.is_success is False
 
 
 def test_primitives_click_timeout_and_labelling():
@@ -252,13 +255,13 @@ def test_primitives_click_timeout_and_labelling():
         prim._resolver = AdapterResolver([Slow()])
         res = asyncio.run(prim.click(
             Target(text="x"), SimpleNamespace(), timeout_ms=50))
-        assert not res.is_success
+        assert res.is_success is False
         assert res.metadata["do_not_retry"] is True
-        assert "retry" not in res.repair_hints
+        assert res.repair_hints == ["check_state", "re_observe"]
         prim._resolver = AdapterResolver([Fast()])
         res = asyncio.run(prim.click(
             Target(text="x"), SimpleNamespace()))
-        assert res.is_success
+        assert res.is_success is True
         assert res.metadata["source"] == "unknown"
     finally:
         prim._resolver = old
@@ -271,15 +274,16 @@ def test_system_unc_exec_and_inventory_shapes(monkeypatch):
                    "//host/share/evil.exe",
                    "/\\host/share/evil.exe"):
         res = actions.launch_app(target)
-        assert not res.is_success, target
+        assert res.is_success is False, target
         assert res.error_category == "invalid_input"
     res = actions.open_file("/\\host/share/notes.txt")
     assert res.error_category == "invalid_input"
     for name in ("evil.msc", "evil.chm", "evil.iso",
                  "evil.msix", "evil.pif"):
         res = actions.open_file("C:\\x\\" + name)
-        assert not res.is_success, name
-        assert "executable" in (res.error or "")
+        assert res.is_success is False, name
+        assert res.error == (
+            "refusing to open an executable target"), name
     monkeypatch.setattr(system, "pyautogui", SimpleNamespace(
         getAllWindows=lambda: "abc"))
     assert actions.list_windows() == []
@@ -292,7 +296,7 @@ def test_system_unc_exec_and_inventory_shapes(monkeypatch):
     monkeypatch.setattr(system, "pyautogui", SimpleNamespace(
         getWindowsWithTitle=lambda t: "abc"))
     res = actions.focus_window("Doc")
-    assert not res.is_success
+    assert res.is_success is False
     assert res.error_category == "ambiguous"
 
 
@@ -306,10 +310,10 @@ def test_system_spawn_exception_landed_unknown(monkeypatch):
 
     monkeypatch.setattr(actions, "_spawn", boom)
     res = actions.launch_app("notepad")
-    assert not res.is_success
+    assert res.is_success is False
     assert res.metadata["landed_unknown"] is True
     assert res.metadata["do_not_retry"] is True
-    assert "retry" not in res.repair_hints
+    assert res.repair_hints == ["re_observe", "check_app_open"]
 
 
 def test_filetool_secret_and_repo_name_variants(tmp_path):
@@ -325,29 +329,29 @@ def test_filetool_secret_and_repo_name_variants(tmp_path):
                  "config.env", "magic-link.txt", "Local State",
                  "x/.hg/hgrc", "x/.svn/entries"):
         res = tool.create_file(name, "hi")
-        assert not res.is_success, name
+        assert res.is_success is False, name
     # Repo config in a workspace root is refused; the same
     # draft inside the inert output dir stays allowed.
     res = tool.create_file(str(work / ".gitmodules"), "hi")
-    assert not res.is_success
+    assert res.is_success is False
     res = tool.create_file(str(work / ".gitattributes"), "hi")
-    assert not res.is_success
-    assert tool.create_file(".gitmodules", "hi").is_success
+    assert res.is_success is False
+    assert tool.create_file(".gitmodules", "hi").is_success is True
     # Ordinary neighbours stay usable.
     for name in ("key-points.txt", "keyboard-layout.txt",
                  "secret-recipe.txt", "environment.txt"):
-        assert tool.create_file(name, "hi").is_success, name
+        assert tool.create_file(name, "hi").is_success is True, name
 
 
 def test_filetool_surrogate_content_never_truncates(tmp_path):
     from friday.actions.file_tool import FileTool
     tool = FileTool(output_dir=tmp_path)
-    assert tool.create_file("note.txt", "original").is_success
+    assert tool.create_file("note.txt", "original").is_success is True
     res = tool.create_file("note.txt", "bad\ud800text")
-    assert not res.is_success
+    assert res.is_success is False
     assert (tmp_path / "note.txt").read_text(encoding="utf-8") == "original"
     res = tool.append_file("fresh.txt", "bad\ud800")
-    assert not res.is_success
+    assert res.is_success is False
     assert not (tmp_path / "fresh.txt").exists()
 
 
@@ -368,17 +372,31 @@ def test_shell_csp_extra_directives_and_connect():
     from friday.shell.validate import _validate_csp
     base = ("default-src 'self'; script-src 'self'; "
             "frame-src http://127.0.0.1:8801; "
-            "connect-src 'self' http://127.0.0.1:8801")
+            "connect-src 'self' http://127.0.0.1:8801; "
+            "object-src 'none'; base-uri 'none'; "
+            "form-action 'none'")
     assert _validate_csp(base) == []
     for extra in ("; navigate-to https://evil.example",
                   "; report-uri https://evil.example/r",
                   "; report-to collector",
                   "; sandbox allow-scripts"):
-        assert _validate_csp(base + extra), extra
+        directive = extra.split("; ")[1].split(" ")[0]
+        assert _validate_csp(base + extra) == [
+            f"CSP {directive} is refused: the shell neither "
+            "navigates by policy, reports to a collector, "
+            "nor sandboxes its own frontend"], extra
     no_connect = ("default-src 'self' http://127.0.0.1:8801 "
                   "data:; script-src 'self'; "
                   "frame-src http://127.0.0.1:8801")
-    assert _validate_csp(no_connect)
+    assert _validate_csp(no_connect) == [
+        "CSP connect-src missing: daemon traffic must be "
+        "named explicitly",
+        "CSP object-src must be exactly 'none' (the shell "
+        "has no plugins, base element or forms)",
+        "CSP base-uri must be exactly 'none' (the shell "
+        "has no plugins, base element or forms)",
+        "CSP form-action must be exactly 'none' (the shell "
+        "has no plugins, base element or forms)"]
 
 
 def test_shell_overcap_and_window_url_spellings():
@@ -394,22 +412,27 @@ def test_shell_overcap_and_window_url_spellings():
         .read_text(encoding="utf-8"))
     bad = copy.deepcopy(conf)
     bad["bundle"]["icon"] = ["icon.ico"] * 501
-    assert any("too many bundle icons" in p
-               for p in validate_tauri_config(bad))
+    assert validate_tauri_config(bad)[0] == (
+        "too many bundle icons; refusing a truncated "
+        "validation")
     bad = copy.deepcopy(conf)
     bad["bundle"]["resources"] = {f"r{i}": "x"
                                   for i in range(101)}
-    assert any("too many bundle resources" in p
-               for p in validate_tauri_config(bad))
+    assert validate_tauri_config(bad)[0] == (
+        "too many bundle resources; refusing a truncated "
+        "validation")
     for url in ("\\\\host\\share\\orb.html",
                 "/\\host/share/orb.html",
                 " javascript:alert(1)", "vbscript:msgbox"):
         bad = copy.deepcopy(conf)
         bad["app"]["windows"][0]["url"] = url
-        assert any("remote/non-local" in p
-                   for p in validate_tauri_config(bad)), url
+        problems = validate_tauri_config(bad)
+        assert problems[0] == (
+            "window orb url is remote/non-local: shell "
+            "windows load only the bundled frontend"), url
     caps = {"x.json": {"identifier": "x",
                        "windows": ["panel"] * 101,
                        "permissions": []}}
-    assert any("too many capability windows" in p
-               for p in validate_capabilities(caps))
+    assert validate_capabilities(caps) == [
+        "x.json: too many capability windows; refusing a "
+        "truncated validation"]

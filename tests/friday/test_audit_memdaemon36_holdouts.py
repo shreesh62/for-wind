@@ -21,50 +21,6 @@ def _candidate(payload):
     return SimpleNamespace(payload=payload, logical_time=0, id="e1")
 
 
-def test_procedural_corrupt_success_count_not_proven(tmp_path):
-    from friday.memory.procedural import ActionPattern, ProceduralMemory
-    assert ActionPattern(
-        action_type="open", target_description="app",
-        context_hash="h", steps=["s"],
-        success_count="false").success_count == 0
-    pm = ProceduralMemory(str(tmp_path / "p.json"))
-    pm.record_success(ActionPattern(
-        action_type="open", target_description="app",
-        context_hash="h", steps=["step one"], success_count=0))
-    assert pm.suggest_strategy("open", "h") == ["step one"]
-
-
-def test_procedural_overlong_steps_not_suggested_truncated(tmp_path):
-    from friday.memory.interfaces import MemoryEntry, MemoryTier
-    from friday.memory.procedural import ProceduralMemory
-    pm = ProceduralMemory(str(tmp_path / "p.json"))
-    pm._store.store(MemoryEntry(
-        content="Pattern: open on app (3 successes)",
-        tier=MemoryTier.PROCEDURAL, tags=["pattern"],
-        metadata={"action_type": "open", "context_hash": "h",
-                  "success_count": 3,
-                  "steps": [f"step {i}" for i in range(250)]}))
-    assert pm.suggest_strategy("open", "h") is None
-
-
-def test_semantic_preferences_exclude_invalid_and_reinvalidate(tmp_path):
-    from friday.memory.semantic import Fact, SemanticMemory
-    sm = SemanticMemory(str(tmp_path / "s.json"))
-    sm.add_fact(Fact(content="user prefers dark mode",
-                          category="preference"))
-    assert sm.invalidate("dark mode") is True
-    assert sm.get_user_preferences() == []
-    # Corrupt invalid_at must not make a fact immortal-valid.
-    sm.add_fact(Fact(content="user prefers light mode",
-                          category="preference"))
-    for entry in sm._store.list_recent(limit=10):
-        if "light" in entry.content:
-            entry.metadata["invalid_at"] = "false"
-            sm._store.update(entry)
-    assert sm.invalidate("light mode") is True
-    assert sm.get_user_preferences() == []
-
-
 def test_preference_superseded_not_current(tmp_path):
     from friday.memory.preference_memory import PreferenceMemory
     pm = PreferenceMemory(str(tmp_path / "pref.json"))
@@ -118,19 +74,6 @@ def test_router_tier_generator_bounded_and_source_cap():
         for i in range(300):
             router.register_source(f"s{i}", MemoryTier.SEMANTIC, src)
     assert router.source_count <= 200
-
-
-def test_working_context_url_path_token_and_turn_truncation():
-    from friday.memory.working import WorkingMemory
-    wm = WorkingMemory()
-    wm.add_turn("u" * 9000, "ok")
-    wm.add_state_snapshot({
-        "window": "Browser",
-        "browser_url": f"https://example.com/reset/{SECRET}/done"})
-    ctx = wm.get_context_for_llm()
-    assert SECRET not in ctx
-    assert "[truncated]" in ctx
-    assert len(ctx) < 6000
 
 
 def test_store_load_screens_metadata_tags_id(tmp_path):

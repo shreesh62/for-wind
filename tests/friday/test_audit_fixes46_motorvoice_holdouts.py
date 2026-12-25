@@ -122,22 +122,25 @@ def test_stream_none_still_sync_first_execution():
 
 
 def test_secret_label_residual_forms_masked():
-    assert "hunter2" not in safe_text("pass phrase is hunter2secret")
-    assert "hunter2" not in safe_text("pwd hunter2secret")
-    assert "MG Road" not in safe_text("address is 12 MG Road, Thane")
-    assert "2009" not in safe_text("born 1 Feb 2009")
-    assert "6789" not in safe_text(
-        "social security number 123 45 6789")
-    assert "hunter2" not in verbalize_for_speech(
-        "pass phrase is hunter2secret")
-    assert "MG Road" not in verbalize_for_speech(
-        "home address 12 MG Road, Thane")
-    assert "2009" not in verbalize_for_speech(
-        "date of birth 01/02/2009")
+    assert safe_text("pass phrase is hunter2secret") == \
+        "pass phrase [redacted]"
+    assert safe_text("pwd hunter2secret") == "pwd [redacted]"
+    assert safe_text("address is 12 MG Road, Thane") == \
+        "address: [address]"
+    assert safe_text("born 1 Feb 2009") == "born [date]"
+    assert safe_text("social security number 123 45 6789") == \
+        "social security number [redacted]"
+    assert verbalize_for_speech(
+        "pass phrase is hunter2secret") == \
+        "pass phrase redacted"
+    assert verbalize_for_speech(
+        "home address 12 MG Road, Thane") == "home address address"
+    assert verbalize_for_speech(
+        "date of birth 01/02/2009") == "date of birth date"
     for field in ("passphrase", "seed phrase", "verification code",
                   "ssn", "private key"):
-        assert "characters" not in step_label(
-            "type", field, typed_chars=12)
+        assert step_label("type", field, typed_chars=12) == \
+            "Typing in a secure field", field
 
 
 def test_settle_corrupt_require_stable_not_downgraded():

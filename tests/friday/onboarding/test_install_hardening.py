@@ -6,7 +6,7 @@ import zipfile
 from pathlib import Path
 
 from friday.onboarding import MANIFEST, ModelDownloader, ModelSpec
-from friday.onboarding.models import _HttpsOnlyRedirectHandler
+from friday.onboarding.models import DownloadError, _default_opener
 
 DATA = b"model-bytes-" * 1000
 SHA = hashlib.sha256(DATA).hexdigest()
@@ -150,20 +150,44 @@ def test_spaced_path_and_consent(tmp_path):
     assert (spaced / "m.onnx").read_bytes() == DATA
 
 
-def test_https_downgrade_redirect_refused():
-    handler = _HttpsOnlyRedirectHandler()
+def test_https_downgrade_redirect_refused(monkeypatch):
+    # observer41: pinned_stream lane.  An http start URL is
+    # refused before any fetch; a redirect landing on http
+    # is refused and the stream closed.
+    import friday.safety.web_fetch as wf
 
-    class Req:
-        full_url = "https://example.invalid/m.onnx"
+    calls = []
+    closed = []
 
+    class Ctx:
+        def __enter__(self):
+            return type("R", (), {
+                "status": 200, "headers": {},
+                "chunks": iter([b"x"]),
+                "final_url": "http://example.invalid/m.onnx"})()
+
+        def __exit__(self, *exc):
+            closed.append(True)
+            return False
+
+    def fake_stream(method, url, **kw):
+        calls.append((method, url, kw))
+        return Ctx()
+
+    monkeypatch.setattr(wf, "pinned_stream", fake_stream)
     try:
-        handler.redirect_request(
-            Req(), io.BytesIO(b""), 302, "Found", {},
-            "http://example.invalid/m.onnx")
+        _default_opener("http://example.invalid/m.onnx", {})
+        raise AssertionError("http start was allowed")
+    except DownloadError as exc:
+        assert "must be https" in str(exc)
+    assert calls == []
+    try:
+        _default_opener("https://example.invalid/m.onnx", {})
         raise AssertionError("downgrade was allowed")
-    except Exception as exc:
-        assert "downgrade" in str(exc).lower() or \
-            "https" in str(exc).lower()
+    except DownloadError as exc:
+        assert str(exc) == "refusing https downgrade redirect"
+    assert closed == [True]
+    assert calls[0][0] == "GET"
 
 
 def test_archive_corrupt_member_repaired(tmp_path):

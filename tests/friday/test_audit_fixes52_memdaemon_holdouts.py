@@ -133,24 +133,17 @@ def test_embeddings_failure_beside_success_rejected():
 
 def test_embeddings_duplicate_json_response_rejected(monkeypatch):
     import friday.memory_brain.embeddings as emb
+    import friday.safety.web_fetch as wf
+    from types import SimpleNamespace
 
-    class _Resp:
-        def __enter__(self):
-            return self
+    def fake_pinned(method, url, **kw):
+        return SimpleNamespace(
+            status=200, headers={}, truncated=False,
+            body=(b'{"ok": false, "ok": true,'
+                  b' "data": [{"embedding": [1.0, 0.0]}]}'))
 
-        def __exit__(self, *args):
-            return False
-
-        def read(self, size=-1):
-            return (b'{"ok": false, "ok": true,'
-                    b' "data": [{"embedding": [1.0, 0.0]}]}')
-
-    class _Opener:
-        def open(self, req, timeout=None):
-            return _Resp()
-
-    monkeypatch.setattr(
-        emb.urllib.request, "build_opener", lambda *a: _Opener())
+    # Observer41: pinned-fetch seam, not a generic opener.
+    monkeypatch.setattr(wf, "pinned_fetch", fake_pinned)
     with pytest.raises(ValueError):
         emb._post_json("http://127.0.0.1:1/embeddings", {}, 1.0)
 
@@ -162,4 +155,4 @@ def test_import_secret_hint_widened():
                  "passphrase=plain901",
                  "security answer: plain456",
                  "recovery phrase: plain567"):
-        assert _SECRET_HINT.search(text), text
+        assert _SECRET_HINT.search(text) is not None, text

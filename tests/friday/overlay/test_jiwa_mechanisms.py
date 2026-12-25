@@ -2,9 +2,12 @@
 derivative; code read, never executed -- these tests are JARVIS's
 own evidence for the reimplementations).
 
-Adopted: glide, badges/target box, track/follow fail-closed,
-hover-disambiguate-confirm-reverify.  Rejected and pinned absent:
-overshoot/tremor, hands-free confirm, approved-click following.
+Covered in this file: glide and badges/target box.  Track/follow
+and hover-disambiguate are adopted mechanisms but are NOT
+exercised here (their sections were empty placeholders, now
+removed so the file does not overclaim coverage).  Rejected and
+pinned absent: overshoot/tremor, hands-free confirm,
+approved-click following.
 """
 import math
 
@@ -105,10 +108,5 @@ def test_numbered_badges_and_padded_clamped_target_box():
     texts = [c["text"] for c in cmds if c["op"] == "text"]
     assert "1" in texts and "2" in texts and "Save" in texts
 
-
-# ---------------------------------------------------------------- track
-
-
-# ---------------------------------------------------------------- hover
 
 

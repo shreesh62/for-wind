@@ -1,7 +1,5 @@
 """Audit fixes5 holdouts: approve-to-test repair gate, bounded
 sandbox runner, FileTool roots wired from profile settings."""
-import os
-
 from friday.repair import PatchProposal, RepairPipeline, TestResult
 from friday.repair.core import _job_limit_flags, default_test_runner
 
@@ -39,7 +37,8 @@ def test_consequential_patch_never_executes_before_approval(tmp_path):
         encoding="utf-8") == "X = 1\n"
     events = [e for e in pipe.audit.entries()
               if e.get("event") == "needs_approval"]
-    assert events and events[-1].get("phase") == "test"
+    assert len(events) == 1
+    assert events[0].get("phase") == "test"
 
 
 def test_approval_consulted_test_then_promote(tmp_path):
@@ -83,11 +82,8 @@ def test_nonconsequential_patch_needs_no_approval(tmp_path):
 
 
 def test_job_limit_flags_cover_kill_caps():
-    flags = _job_limit_flags()
-    assert flags & 0x2000  # kill on close
-    assert flags & 0x8     # active process limit
-    assert flags & 0x100   # process memory
-    assert flags & 0x200   # job memory
+    # kill-on-close | active-process | process-memory | job-memory
+    assert _job_limit_flags() == 0x2000 | 0x8 | 0x100 | 0x200
 
 
 def test_runner_scrubs_env_and_bounds_output(tmp_path, monkeypatch):
@@ -113,17 +109,17 @@ def test_executor_file_tool_roots_from_settings(tmp_path):
     ex = GoalExecutor(settings_provider=lambda: settings)
     tool = ex._file_tool_for()
     inside = tool.create_file(str(workspace / "note.txt"), "hi")
-    assert inside.is_success, inside.error
+    assert inside.is_success is True, inside.error
     outside = tool.create_file(
         str(tmp_path / "elsewhere.txt"), "hi")
-    assert not outside.is_success
+    assert outside.is_success is False
     # live settings change applies without rebuilding executor
     settings["files.workspace_roots"] = ""
     tool2 = ex._file_tool_for()
     assert tool2 is not tool
     refused = tool2.create_file(
         str(workspace / "note2.txt"), "hi")
-    assert not refused.is_success
+    assert refused.is_success is False
 
 
 def test_executor_terminal_root_counts_as_workspace(tmp_path):
@@ -135,7 +131,7 @@ def test_executor_terminal_root_counts_as_workspace(tmp_path):
         "terminal.root": str(root)})
     result = ex._file_tool_for().create_file(
         str(root / "a.txt"), "x")
-    assert result.is_success, result.error
+    assert result.is_success is True, result.error
 
 
 def test_files_settings_registered():

@@ -9,8 +9,6 @@ fake-tested only; no real scheduler is touched.
 import json
 import os
 import socket
-import subprocess
-import sys
 import threading
 import time
 
@@ -543,7 +541,14 @@ def test_autostart_install_symlink_xml_target_untouched(tmp_path):
     target.write_text("keep me", encoding="utf-8")
     xml_path = tmp_path / "task.xml"
     xml_path.symlink_to(target)
-    manager = AutostartManager(runner=lambda argv: (0, "ok"),
+    # Fake schtasks must answer the verification query in
+    # LIST shape; a bare "ok" verifies no task (strict
+    # install verification is pinned elsewhere).
+    def runner(argv):
+        if "/Query" in argv:
+            return 0, "TaskName: \\JARVIS Daemon\nStatus: Ready\n"
+        return 0, "SUCCESS"
+    manager = AutostartManager(runner=runner,
                                platform_name="win32")
     result = manager.install(default_spec(tmp_path), xml_path)
     assert result["installed"] is True

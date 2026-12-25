@@ -497,7 +497,7 @@ def test_learn_preferences_gates_curator_not_explicit(tmp_path):
     out = panel.memory_brain.remember(
         "explicit fact the user asked to keep",
         tier="semantic", domain="personal", source="user")
-    assert out["status"] in ("active", "contested")
+    assert out["status"] == "active"
 
 
 # --------------------------------------------------- local model
@@ -617,7 +617,7 @@ def test_observation_mode_drives_planner(tmp_path):
         "people.observation_mode": "preview_only"})
     with client_for(panel) as c:
         r = c.post("/api/panel/observer/run-once").json()
-        assert r["status"] == "done"
+        assert r["status"] == "plan_only"  # no observation ran
         assert r["plan"]["mode"] == "preview_only"
         actions = [s["action"] for s in r["plan"]["steps"]]
         assert "open_changed_chat" not in actions
@@ -768,6 +768,10 @@ def test_settings_roundtrip_every_registry_key(tmp_path):
                     value = entry["default"] - 1
             elif key == "voice.voice":
                 continue  # validated against voice catalogue
+            elif key == "terminal.protected_roots":
+                # Domain-validated absolute path list
+                # (crazy119); a bare sample string is refused.
+                value = str(tmp_path / "canon")
             else:
                 value = samples[typ](entry["default"])
             r = c.put("/api/panel/settings",

@@ -4,12 +4,11 @@ autostart generation, control file, tray/orb status."""
 import json
 import os
 import time
-from pathlib import Path
 
 import pytest
 
 from friday.api.routes.panel import PanelState
-from friday.daemon.autostart import AutostartManager, AutostartSpec, default_spec, schtasks_install_argv, task_xml
+from friday.daemon.autostart import AutostartManager, AutostartSpec, default_spec, task_xml
 from friday.daemon.core import JarvisDaemon
 from friday.daemon.lock import AlreadyRunning, SingleInstanceLock
 from friday.daemon.logs import redact, setup_daemon_logging
@@ -45,7 +44,7 @@ def test_single_instance_lock_contention(tmp_path):
     assert exc.value.holder["pid"] == os.getpid()
     first.release()
     second.acquire()
-    assert second.held
+    assert second.held is True
     second.release()
 
 
@@ -58,14 +57,14 @@ def test_stale_lock_dead_pid_taken_over(tmp_path):
         "heartbeat": time.time() - 9999}), encoding="utf-8")
     lock = SingleInstanceLock(path)
     lock.acquire()  # dead pid: stale, deliberate takeover
-    assert lock.held
+    assert lock.held is True
     lock.release()
 
 
 def test_lock_context_manager(tmp_path):
     with SingleInstanceLock(tmp_path / "x.lock") as lock:
-        assert lock.held
-    assert not lock.held
+        assert lock.held is True
+    assert lock.held is False
 
 
 # --------------------------------------------------------------- supervisor
@@ -174,10 +173,10 @@ def test_daemon_pause_blocks_scheduler(tmp_path):
 def test_daemon_kill_and_reset(tmp_path):
     panel = make_panel(tmp_path)
     panel.daemon.kill(source="test")
-    assert panel.kill.tripped
+    assert panel.kill.tripped is True
     assert panel.daemon.state() == "killed"
     panel.daemon.reset_kill(source="test")
-    assert not panel.kill.tripped
+    assert panel.kill.tripped is False
 
 
 def test_daemon_control_file(tmp_path):
@@ -185,13 +184,13 @@ def test_daemon_control_file(tmp_path):
     daemon = panel.daemon
     daemon.request("pause", source="cli")
     daemon._control_tick()
-    assert daemon.paused
+    assert daemon.paused is True
     daemon.request("resume", source="cli")
     # Newer timestamp required.
     time.sleep(0.01)
     daemon.request("resume", source="cli")
     daemon._control_tick()
-    assert not daemon.paused
+    assert daemon.paused is False
 
 
 def test_daemon_watcher_tick(tmp_path):
@@ -283,17 +282,27 @@ def test_task_xml_shape():
 def test_autostart_install_uninstall_fake_runner(tmp_path):
     calls = []
 
+    present = {"task": False}
+
     def runner(argv):
         calls.append(argv)
-        return 0, "SUCCESS"
+        if "/Create" in argv:
+            present["task"] = True
+            return 0, "SUCCESS"
+        if "/Delete" in argv:
+            present["task"] = False
+            return 0, "SUCCESS"
+        if present["task"]:
+            return 0, "TaskName: \\JARVIS Daemon\nStatus: Ready\n"
+        return 1, "ERROR: The system cannot find the file specified."
     manager = AutostartManager(runner=runner, platform_name="win32")
     spec = default_spec(tmp_path)
     result = manager.install(spec, tmp_path / "task.xml")
-    assert result["installed"]
+    assert result["installed"] is True
     assert (tmp_path / "task.xml").exists()
     assert calls[0][0] == "schtasks" and "/Create" in calls[0]
-    assert manager.uninstall()["uninstalled"]
-    assert "/Delete" in calls[-1]
+    assert manager.uninstall()["uninstalled"] is True
+    assert "/Delete" in calls[-2] and "/Query" in calls[-1]
 
 
 def test_autostart_non_windows_honest(tmp_path):

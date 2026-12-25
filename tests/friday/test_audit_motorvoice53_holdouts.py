@@ -4,7 +4,6 @@ VM-only fakes/static: no PC, network, mic, speaker or Windows.
 Voice stays off; these probe verdict/secret/kill/progress/
 snapshot honesty only.
 """
-import math
 
 import pytest
 
@@ -13,10 +12,8 @@ from friday.motor.executor import (
     _explicit_failure as motor_failure)
 from friday.motor.plan import (
     MotorPlan, MotorRefusal, MotorStep, Stroke, group_by_style)
-from friday.motor.primitives import drag_drop_plan, rotate_plan
 from friday.motor.settle import element_signature
 from friday.overlay.animation import CursorFrame, trail_points
-from friday.overlay.geometry import Monitor, Rect
 from friday.overlay.privacy import safe_text, step_label
 from friday.overlay.progress import ProgressTracker
 from friday.overlay.wiring import _explicit_failure as wiring_failure
@@ -105,7 +102,7 @@ def test_progress_pause_request_blocks_done():
     tracker.plan_ready(tid, [{"label": "A"}])
     assert tracker.request_pause(tid) is True
     tracker.task_done(tid)
-    assert tracker.get(tid)["state"] != "done"
+    assert tracker.get(tid)["state"] == "running"
 
 
 def test_progress_corrupt_clock_and_id():
@@ -113,7 +110,7 @@ def test_progress_corrupt_clock_and_id():
     tid = tracker.create_task("goal")
     assert tracker.snapshot()["tasks"][0]["elapsed_s"] == 0.0
     assert tracker.get(["x"]) is None
-    assert tid
+    assert tid != ""
 
 
 def test_progress_duplicate_id_different_lane_refused():
@@ -130,7 +127,7 @@ def test_progress_terminal_step_not_reverified_and_cursor_dedup():
     tracker.plan_ready(tid, [{"label": "A"}])
     tracker.step_done(tid, 0)
     tracker.step_verifying(tid, 0)
-    assert tracker.get(tid)["state"] != "verifying"
+    assert tracker.get(tid)["state"] == "running"
     tracker.task_done(tid)
     for _ in range(3):
         tracker.cursor_intent(tid, {"visible": True,
@@ -199,7 +196,7 @@ def test_wake_status_code_and_numpy_score():
 
     frame = b"\x01\x00" * 512
     assert LiveKitWakeDetector(model=Bad()).score(frame) == 0.0
-    assert LiveKitWakeDetector(model=Good()).score(frame) > 0.9
+    assert LiveKitWakeDetector(model=Good()).score(frame) == pytest.approx(0.99)
 
 
 def test_vad_extra_logits_unknown():
@@ -276,4 +273,4 @@ def test_executor_delivery_flip_mid_stroke_refused():
         backend, sleeper=lambda s: None,
         return_pointer=False).execute(plan)
     assert result.ok is False
-    assert not backend.buttons_held
+    assert backend.buttons_held == set()

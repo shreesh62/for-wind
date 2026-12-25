@@ -472,7 +472,8 @@ def test_build_installer_requirement_and_lock_slips():
         "    --hash=sha256:" + "a" * 64 + "\n")
     assert errors
     assert bi._OWNER_ACTION_MARKERS == (
-        "updater pubkey is a placeholder", "Cargo.lock missing")
+        "updater pubkey is a placeholder", "Cargo.lock missing",
+        "bundle.createUpdaterArtifacts must be true")
     src = _read("scripts/build_installer.py")
     assert "is_symlink" in src.split("def dry_run")[1]
 

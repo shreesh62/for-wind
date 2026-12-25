@@ -1,5 +1,4 @@
 """Win32 overlay construction (fake DLLs) + panel API + rendering."""
-import ctypes
 import json
 import os
 import time
@@ -445,4 +444,9 @@ def test_panel_html_progress_ui(panel_client):
     # (Pin updated in a11y18: it named a pre-fixes7 expression
     # that no longer existed on bf03c9e, so it failed on base.)
     assert "const frac = num(t.fraction, null);" in html
-    assert "Math.round(frac * 100)" in html
+    # Bar width is verified steps only, capped at 99 until
+    # done; a raw fraction percent must not reappear.
+    assert "Math.round(100 * stepsDone / stepsTotal)" in html
+    assert "t.state === \"done\" ? 100 : 99" in html or \
+        't.state === "done"? 100: 99' in html
+    assert "Math.round(frac * 100)" not in html

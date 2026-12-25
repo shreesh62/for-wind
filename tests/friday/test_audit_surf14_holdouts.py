@@ -70,8 +70,11 @@ def test_poll_already_met_costs_no_sleep():
     surface = make_surface(clock)
     out = surface._poll_until(
         lambda: (True, "ready"), timeout_s=0.9, interval_s=0.15)
-    assert out.met and out.value == "ready" and out.attempts == 1
-    assert clock.slept == [] and out.elapsed_s == 0.0
+    assert out.met is True
+    assert out.value == "ready"
+    assert out.attempts == 1
+    assert clock.slept == []
+    assert out.elapsed_s == 0.0
     assert surface._last_poll_outcome is out
 
 
@@ -123,8 +126,10 @@ def test_poll_noop_sleeper_cannot_busy_spin():
         return False, None
 
     out = surface._poll_until(check, timeout_s=0.7, interval_s=0.175)
-    assert out.timed_out is True and not out.met
-    assert calls["n"] <= 6  # attempt cap, not wall-clock spin
+    assert out.timed_out is True
+    assert out.met is False
+    assert calls["n"] == 5  # attempt cap, not wall-clock spin
+    assert out.attempts == 5
 
 
 # ------------------------------------------- converted site: exact
@@ -146,10 +151,11 @@ def test_exact_rescue_polls_instead_of_fixed_settle():
         lambda audio, query, current, deadline=None: current)
     result = surface._exact_advancing_rescue_inner(
         audio, "Amber Quarry by The Hollow Pines")
-    assert result is not None and result.playing
+    assert result.title == "Amber Quarry"
+    assert result.playing is True
     assert audio.actions == ["play"]
     assert sum(clock.slept) == pytest.approx(0.1)
-    assert surface._last_poll_outcome.met
+    assert surface._last_poll_outcome.met is True
 
 
 def test_exact_rescue_timeout_is_none_not_success():
@@ -161,7 +167,8 @@ def test_exact_rescue_timeout_is_none_not_success():
         lambda *a, **kw: confirmed.append(1))
     result = surface._exact_advancing_rescue_inner(
         audio, "Amber Quarry by The Hollow Pines")
-    assert result is None and confirmed == []
+    assert result is None
+    assert confirmed == []
     assert sum(clock.slept) == pytest.approx(0.3)  # old fixed max
     assert surface._last_poll_outcome.timed_out is True
     assert surface._last_poll_outcome.met is False

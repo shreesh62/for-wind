@@ -41,16 +41,16 @@ def test_log_glued_and_compound_assignments_masked():
 
 
 def test_log_authorization_cookie_url_shapes_masked():
-    out = redact(
-        f"Authorization: Digest username=u, response={SECRET}")
-    assert SECRET not in out
-    out = redact(f"Authorization: Bearer {SECRET}")
-    assert SECRET not in out
-    assert "Bearer [redacted]" in out
-    out = redact(f"Authorization={SECRET}")
-    assert SECRET not in out
-    out = redact(f"Cookie: session={SECRET}; other=1")
-    assert SECRET not in out
+    assert redact(
+        f"Authorization: Digest username=u, "
+        f"response={SECRET}") == \
+        "Authorization: Digest [redacted]"
+    assert redact(f"Authorization: Bearer {SECRET}") == \
+        "Authorization: Bearer [redacted]"
+    assert redact(f"Authorization={SECRET}") == \
+        "Authorization=[redacted]"
+    assert redact(f"Cookie: session={SECRET}; other=1") == \
+        "Cookie: [redacted]"
     out = redact(
         f"https://user:{SECRET}@example.com/x"
         f"?my_token={SECRET}&ok=1")
@@ -62,26 +62,27 @@ def test_log_authorization_cookie_url_shapes_masked():
 
 
 def test_log_home_paths_masked_rest_kept():
-    out = redact("open /home/aliceuser/project/file.txt done")
-    assert "aliceuser" not in out
-    assert "/project/file.txt" in out
-    out = redact("open /Users/aliceuser/project/file.txt done")
-    assert "aliceuser" not in out
-    assert "/project/file.txt" in out
-    out = redact(r"open C:\Users\AliceUser\project\file.txt done")
-    assert "AliceUser" not in out
-    assert r"\project\file.txt" in out
-    out = redact("open ~aliceuser/project/file.txt done")
-    assert "aliceuser" not in out
-    assert "/project/file.txt" in out
+    assert redact(
+        "open /home/aliceuser/project/file.txt done") == \
+        "open /home/[redacted]/project/file.txt done"
+    assert redact(
+        "open /Users/aliceuser/project/file.txt done") == \
+        "open /Users/[redacted]/project/file.txt done"
+    assert redact(
+        r"open C:\Users\AliceUser\project\file.txt done") == \
+        r"open C:\Users\[redacted]\project\file.txt done"
+    assert redact(
+        "open ~aliceuser/project/file.txt done") == \
+        "open ~[redacted]/project/file.txt done"
 
 
 def test_log_benign_metadata_and_prose_kept():
     assert redact("token count is 5") == "token count is 5"
     assert redact("password field required") == \
         "password field required"
-    assert "token_count=5" in redact("token_count=5 done")
-    assert "password_length=12" in redact("password_length=12")
+    assert redact("token_count=5 done") == "token_count=5 done"
+    assert redact("password_length=12") == \
+        "password_length=12"
 
 
 def test_log_secret_straddling_redact_cap_masked():
@@ -138,7 +139,8 @@ def test_log_format_and_rotation_kept(tmp_path):
     for handler in logger.handlers:
         handler.flush()
     files = list(tmp_path.glob("daemon.log*"))
-    assert len(files) >= 2
+    assert sorted(f.name for f in files) == [
+        "daemon.log", "daemon.log.1", "daemon.log.2"]
     text = "".join(
         f.read_text(encoding="utf-8", errors="replace")
         for f in files)
@@ -222,8 +224,12 @@ def test_answers_benign_input_unchanged():
 
 
 def test_answers_corrupt_language_shapes_do_not_crash():
-    assert "JARVIS" in answer_system_prompt(language=["en"])
-    assert correction_instruction(["empty"], language={"x": 1})
+    assert answer_system_prompt(language=["en"]).startswith(
+        "You are JARVIS, the user's personal assistant. "
+        "Answer only in English.")
+    assert correction_instruction(
+        ["empty"], language={"x": 1}).startswith(
+        "That answer was not usable: you gave no answer.")
     assert answer_language_for(123) == "en"
     assert answer_system_prompt(
         detail="yes", exact_short=1) == answer_system_prompt()

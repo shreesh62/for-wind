@@ -2,7 +2,6 @@
 import json
 import random
 import threading
-import time
 
 import pytest
 
@@ -39,10 +38,10 @@ def test_fraction_counts_verified_steps_only():
     tracker.step_started(tid, 0, action="click", target="A")
     assert tracker.get(tid)["fraction"] == 0.0  # started != done
     tracker.step_done(tid, 0, evidence="seen")
-    assert tracker.get(tid)["fraction"] == pytest.approx(1 / 3, abs=1e-3)
+    assert tracker.get(tid)["fraction"] == 0.3333
     tracker.step_started(tid, 1, action="click", target="B")
     tracker.step_failed(tid, 1, evidence="nope")
-    assert tracker.get(tid)["fraction"] == pytest.approx(1 / 3, abs=1e-3)
+    assert tracker.get(tid)["fraction"] == 0.3333
     task = tracker.get(tid)
     assert task["current_step"]["label"] == "Clicking B"
     assert task["next_step"]["label"] == "Clicking C"
@@ -89,11 +88,11 @@ def test_cancel_pause_resume_flags():
     tracker = ProgressTracker()
     tid = tracker.create_task("job")
     tracker.task_started(tid)
-    assert tracker.request_pause(tid)
+    assert tracker.request_pause(tid) is True
     assert tracker.control_flags(tid)["pause"] is True
-    assert tracker.request_resume(tid)
+    assert tracker.request_resume(tid) is True
     assert tracker.control_flags(tid)["pause"] is False
-    assert tracker.request_cancel(tid)
+    assert tracker.request_cancel(tid) is True
     task = tracker.get(tid)
     assert task["state"] == "cancelling"
     assert task["can_cancel"] is False
@@ -108,7 +107,7 @@ def test_concurrent_tasks_queue_and_snapshot_cap():
     snap = tracker.snapshot()
     assert snap["active"] == 20 and snap["queued"] == 20
     positions = [t["queue_position"] for t in snap["tasks"]]
-    assert positions[:3] == [1, 2, 3]
+    assert positions == list(range(1, 21))
     for tid in ids:
         tracker.task_done(tid)
     snap = tracker.snapshot()
@@ -140,11 +139,12 @@ def test_concurrent_emitters_thread_safe():
         t.start()
     for t in threads:
         t.join(timeout=30)
-    assert not errors
-    seqs = [e["seq"] for e in
-            tracker.events_since(0, limit=10000)["events"]]
-    assert seqs == sorted(seqs)
-    assert len(set(seqs)) == len(seqs)
+    assert errors == []
+    batch = tracker.events_since(0, limit=10000)
+    seqs = [e["seq"] for e in batch["events"]]
+    assert seqs == list(range(seqs[0], seqs[0] + len(seqs)))
+    assert batch["latest_seq"] == seqs[-1]
+    assert len(seqs) > 0
 
 
 def test_event_ring_gap_detection():
@@ -154,7 +154,9 @@ def test_event_ring_gap_detection():
         tracker.task_done(tid)
     batch = tracker.events_since(1)
     assert batch["gap"] is True
+    assert batch["events"][0]["seq"] > 2
     assert tracker.events_since(batch["latest_seq"])["events"] == []
+    assert tracker.events_since(batch["latest_seq"])["gap"] is False
 
 
 def test_restart_restore_states():
@@ -207,10 +209,18 @@ def test_random_event_fuzz_invariants():
         task = tracker.get(tid)
         if task["fraction"] is not None:
             assert 0.0 <= task["fraction"] <= 1.0
-        assert task["steps_done"] <= 3
+            # Real step fraction, capped below 1.0 until the
+            # task itself is verified done (crazy71).
+            expected = round(task["steps_done"] / 3, 4)
+            if task["steps_done"] == 3 \
+                    and task["state"] != "done":
+                expected = 0.99
+            assert task["fraction"] == expected
+        assert task["steps_done"] in (0, 1, 2, 3)
+        assert task["steps_total"] == 3
     seqs = [e["seq"] for e in
             tracker.events_since(0, limit=10000)["events"]]
-    assert seqs == sorted(seqs)
+    assert seqs == list(range(seqs[0], seqs[0] + len(seqs)))
 
 
 def test_elapsed_uses_clock():
@@ -279,9 +289,9 @@ def test_cursor_travels_and_settles():
     cursor = VirtualCursor(monitors=MON, clock=lambda: now[0])
     intent = cursor.intent("t", "click", Rect(900, 500, 120, 40),
                            label="Clicking OK")
-    assert intent.visible
+    assert intent.visible is True
     frame = cursor.tick(now=0.0)
-    assert frame["visible"] and frame["phase"] == "moving"
+    assert frame["visible"] is True and frame["phase"] == "moving"
     now[0] += 2.0
     frame = cursor.tick()
     assert frame["phase"] == "click"
@@ -308,10 +318,13 @@ def test_cursor_toggle_off_and_no_target():
     cursor = VirtualCursor(OverlaySettings(enabled=False),
                            monitors=MON)
     intent = cursor.intent("t", "click", Rect(0, 0, 10, 10))
-    assert not intent.visible and "off" in intent.reason
+    assert intent.visible is False
+    assert intent.reason == "cursor overlay is off"
     cursor.settings.enabled = True
     intent = cursor.intent("t", "click", None)
-    assert not intent.visible and "progress only" in intent.reason
+    assert intent.visible is False
+    assert intent.reason == (
+        "no visible target for this step; progress only")
     assert cursor.tick()["visible"] is False
 
 
@@ -326,25 +339,36 @@ def test_cursor_reduced_motion_and_labels_off():
     assert (frame["x"], frame["y"]) == (550, 420)
     assert frame["label"] == "" and frame["trail"] == []
     assert frame["highlight"] is None
-    assert cursor.arrival_wait_ms() <= 60
+    assert cursor.arrival_wait_ms() == 60.0
 
 
 def test_cursor_geometry_refusals_recorded():
     cursor = VirtualCursor(monitors=MON)
+    # Fixed wall clock: age is exactly 90s however loaded
+    # the suite is (a wall-clock taken_at flaked past the
+    # asserted window under load).
     stale = TargetGeometry(space="uia_screen",
                            bounds=Rect(10, 10, 50, 20),
-                           taken_at=time.time() - 90)
+                           taken_at=1000.0)
     intent = cursor.intent_for_geometry(
-        "t", "click", stale, action="click", target="OK")
-    assert not intent.visible and intent.reason
+        "t", "click", stale, action="click", target="OK",
+        now_wall=1090.0)
+    assert intent.visible is False
+    assert intent.reason.startswith("observation is 9")
+    assert intent.reason.endswith(
+        "s old; re-observe before pointing")
+    age = float(intent.reason.split()[2].rstrip("s"))
+    assert 89.0 < age < 92.0
     intent = cursor.intent_for_geometry(
         "t", "click", None, action="click", target="OK")
-    assert not intent.visible
+    assert intent.visible is False
+    assert intent.reason == (
+        "no visible target for this step; progress only")
     fresh = TargetGeometry(space="uia_screen",
                            bounds=Rect(100, 100, 80, 30))
     intent = cursor.intent_for_geometry(
         "t", "type", fresh, action="type", target="Password")
-    assert intent.visible
+    assert intent.visible is True
     assert intent.label == "Typing in a password field"
 
 
@@ -352,8 +376,7 @@ def test_cursor_first_appearance_near_target():
     cursor = VirtualCursor(monitors=MON)
     cursor.intent("t", "hover", Rect(1500, 800, 100, 40))
     frame = cursor.tick(now=cursor._started_at)
-    assert abs(frame["x"] - 1550) < 400
-    assert abs(frame["y"] - 820) < 300
+    assert (frame["x"], frame["y"]) == (1370.0, 700.0)
 
 
 def test_settings_round_trip_and_clamps():
@@ -364,3 +387,16 @@ def test_settings_round_trip_and_clamps():
     assert settings.fps == 120
     assert settings.idle_hide_s == 0.5
     assert OverlaySettings.from_dict(settings.to_dict()) == settings
+
+
+
+def test_glide_progress_is_eased_like_position():
+    # Holdout (tests6): glide progress was linear t while the
+    # position followed minimum-jerk, so trail/opacity shaping
+    # disagreed with where the cursor actually was.
+    from friday.overlay.animation import glide_path, minimum_jerk
+    frames = glide_path((0, 0), (100, 0))
+    assert [f.progress for f in frames] == [
+        minimum_jerk(i / (len(frames) - 1))
+        for i in range(len(frames))]
+    assert frames[-1].x == 100.0 and frames[-1].progress == 1.0

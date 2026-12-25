@@ -7,20 +7,18 @@ import struct
 
 import pytest
 
-from friday.motor.coords import map_stroke_to_canvas
 from friday.motor.executor import (
     MotorExecutor, MotorResult, RecordingBackend)
 from friday.motor.executor import _explicit_failure as motor_failure
 from friday.motor.plan import MotorPlan, MotorStep, Stroke
 from friday.motor.settle import element_signature, settle_poll
 from friday.overlay.animation import CursorFrame
-from friday.overlay.geometry import Monitor, Rect
 from friday.overlay.privacy import safe_text, step_label
 from friday.overlay.progress import ProgressTracker
 from friday.overlay.render import _display_text
 from friday.overlay.wiring import _contradictory_failure
 from friday.profile import Profile
-from friday.voice.interfaces import LiveKitWakeDetector, SileroVAD, VoiceDependencyError, clean_transcript, redact_bounded, verbalize_for_speech
+from friday.voice.interfaces import LiveKitWakeDetector, SileroVAD, clean_transcript, redact_bounded, verbalize_for_speech
 from friday.voice.loop import VoiceLoop
 from friday.voice.pipeline import VoicePipeline
 from friday.voice.pipeline import _explicit_failure as pipe_failure

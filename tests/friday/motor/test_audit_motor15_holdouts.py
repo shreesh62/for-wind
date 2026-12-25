@@ -61,7 +61,8 @@ def test_baseline_change_then_stable_returns_early():
     out = _poll([_els("Editor"), _els("Editor")], clock,
                 baseline_signature=element_signature(
                     _els("Home")))
-    assert out.met and not out.timed_out
+    assert out.met is True
+    assert out.timed_out is False
     assert out.attempts == 2
     assert clock.waits == [0.1]          # << old 0.4s wait
     assert out.elapsed_s < 0.4
@@ -75,9 +76,10 @@ def test_unchanged_baseline_never_early_proof():
     out = _poll([_els("Home")], clock,
                 baseline_signature=element_signature(
                     _els("Home")))
-    assert not out.met and out.timed_out
+    assert out.met is False
+    assert out.timed_out is True
     assert abs(sum(clock.waits) - 0.4) < 1e-9
-    assert out.value is not None         # downstream decides
+    assert [e.name for e in out.value] == ["Home"]
 
 
 def test_never_stabilises_deadline_typed_timeout():
@@ -92,7 +94,8 @@ def test_never_stabilises_deadline_typed_timeout():
         discover, timeout_s=0.4, wait=clock.wait, clock=clock,
         baseline_signature=element_signature(_els("Home")),
         signature=element_signature)
-    assert not out.met and out.timed_out
+    assert out.met is False
+    assert out.timed_out is True
     assert abs(sum(clock.waits) - 0.4) < 1e-9
     assert max(clock.waits) <= 0.1       # never overshoots
 
@@ -113,9 +116,10 @@ def test_discovery_always_raises_unknown_not_empty():
     out = _poll([RuntimeError("uia gone")], clock,
                 baseline_signature=element_signature(
                     _els("Home")))
-    assert not out.met and out.timed_out
+    assert out.met is False
+    assert out.timed_out is True
     assert out.value is None             # unknown, not empty
-    assert "RuntimeError" in out.settle_error
+    assert out.settle_error == "RuntimeError: uia gone"
     assert abs(sum(clock.waits) - 0.4) < 1e-9
 
 
@@ -124,8 +128,10 @@ def test_empty_discovery_is_unknown_never_stable():
     out = _poll([[]], clock,
                 baseline_signature=element_signature(
                     _els("Home")))
-    assert not out.met and out.timed_out
-    assert "unknown" in out.settle_error
+    assert out.met is False
+    assert out.timed_out is True
+    assert out.settle_error == \
+        "discovery unknown (empty/failed scan)"
 
 
 def test_signature_change_resets_stability():
@@ -177,7 +183,8 @@ def test_noop_wait_cannot_busy_spin():
         clock=lambda: 100.0,
         baseline_signature=element_signature(_els("Home")),
         signature=element_signature)
-    assert out.timed_out and out.attempts <= 8
+    assert out.timed_out is True
+    assert out.attempts == 5
 
 
 # ------------------------------------------- Paint integration

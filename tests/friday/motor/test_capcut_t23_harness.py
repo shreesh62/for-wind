@@ -48,7 +48,8 @@ def test_t23_spec_valid_and_command_parses_as_spec():
     assert harness.validate_spec(spec) == []
     command = harness.command_for_spec(spec)
     lint = harness.parse_lint(spec, command, ROOT)
-    assert lint["available"] and lint["ok"], lint
+    assert lint["available"] is True, lint
+    assert lint["ok"] is True, lint
 
 
 def test_holdout_spec_command_and_expectation_derive_generally():
@@ -56,7 +57,8 @@ def test_holdout_spec_command_and_expectation_derive_generally():
     assert harness.validate_spec(spec) == []
     lint = harness.parse_lint(
         spec, harness.command_for_spec(spec), ROOT)
-    assert lint["available"] and lint["ok"], lint
+    assert lint["available"] is True, lint
+    assert lint["ok"] is True, lint
     expect = harness.expected_timeline(spec)
     assert [s["colour"] for s in expect["timeline"]] == [
         "orange", "lime"]
@@ -81,7 +83,10 @@ def test_spec_validation_refuses_pro_and_nonsense():
 
 def test_discovery_gate_blocks_without_export_stage(tmp_path):
     gate = harness.discovery_gate(tmp_path)
-    assert not gate["ok"] and gate["blockers"]
+    assert gate["ok"] is False
+    assert gate["blockers"] == [
+        "no CapCut discovery summary found; run "
+        "pc_capcut_discovery.py --guided first"]
     stage_dir = tmp_path / "capcut-discovery" / "20261221-120000"
     stage_dir.mkdir(parents=True)
     (stage_dir / "summary.json").write_text(json.dumps({
@@ -90,7 +95,7 @@ def test_discovery_gate_blocks_without_export_stage(tmp_path):
             {"home_ready": True, "editor_ready": False}]}]}),
         encoding="utf-8")
     gate = harness.discovery_gate(tmp_path)
-    assert not gate["ok"]
+    assert gate["ok"] is False
     assert any("export-dialog" in b for b in gate["blockers"])
     assert any("editor_ready" in b for b in gate["blockers"])
 
@@ -109,7 +114,8 @@ def test_discovery_gate_passes_with_warnings_recorded(tmp_path):
                  "truncated": True}]},
         ]}), encoding="utf-8")
     gate = harness.discovery_gate(tmp_path)
-    assert gate["ok"] and gate["blockers"] == []
+    assert gate["ok"] is True
+    assert gate["blockers"] == []
     assert any("ambiguous" in w for w in gate["warnings"])
     assert any("truncated" in w for w in gate["warnings"])
 

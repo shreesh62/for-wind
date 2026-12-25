@@ -107,11 +107,15 @@ def _read_event_types(path: Path) -> List[str]:
         if not raw:
             continue
         try:
-            types.append(str(json.loads(raw).get("event_type", "")))
+            event = json.loads(raw)
         except json.JSONDecodeError:
             if index == len(lines) - 1:
                 break
             raise
+        # A valid-JSON non-object line is not an event; it must
+        # not crash the probe out of its fail verdict.
+        if isinstance(event, dict):
+            types.append(str(event.get("event_type", "")))
     return types
 
 
@@ -143,8 +147,27 @@ def _invoke_with_goal_id(fn: Callable[..., Any], goal_id: str) -> Tuple[bool, st
         result = fn(goal_id) if params else fn()
     except Exception as exc:  # noqa: BLE001 — reported, not swallowed
         return False, f"{type(exc).__name__}: {exc}"
-    if result is False:
+    try:
+        _zero = result == 0
+    except Exception:
+        _zero = False
+    if result is False or (_zero is True
+                            and not isinstance(result, str)):
         return False, "entry point returned False (refused)"
+    if isinstance(result, str) and result.strip().lower() in (
+            "false", "refused", "failed", "error", "denied"):
+        return False, f"entry point returned {result!r} (refused)"
+    if isinstance(result, dict):
+        for key in ("ok", "done", "complete", "success"):
+            if result.get(key) is False:
+                return False, f"entry point reported {key}=False"
+        status = str(result.get("status") or result.get("state")
+                     or "").strip().lower()
+        if status in ("failed", "failure", "refused", "error",
+                      "denied", "partial"):
+            return False, f"entry point reported status {status!r}"
+        if result.get("errors"):
+            return False, "entry point reported errors"
     return True, ""
 
 
@@ -165,6 +188,12 @@ class InterruptResumeProbe:
         from friday.kernel.kernel import CognitiveKernel
 
         store_path = Path(context.workdir) / "interrupt-ev.jsonl"
+        # A reused workdir's old log must not supply this
+        # run's suspension/completion evidence.
+        try:
+            store_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         goal_text = getattr(context.scenario, "goal_text", "") or ""
         assertions: List[str] = []
 
@@ -334,6 +363,11 @@ class InterruptResumeProbe:
                 f"suspension was honored: {terminal} was recorded only AFTER "
                 f"goal.resumed (order: {final_types})"
             )
+            if submit_error:
+                return ProbeVerdict(
+                    probe_id=PROBE_ID, result=RESULT_FAIL,
+                    assertions=tuple(assertions),
+                    error=f"submit raised: {submit_error['error']}")
             if operator.run_calls != 1:
                 return ProbeVerdict(
                     probe_id=PROBE_ID, result=RESULT_FAIL,
@@ -369,8 +403,16 @@ class InterruptResumeProbe:
                 event = json.loads(raw)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(event, dict):
+                continue
             if event.get("event_type") == "goal.created":
-                return str((event.get("payload") or {}).get("goal_id", ""))
+                payload = event.get("payload")
+                if not isinstance(payload, dict):
+                    return ""
+                gid = payload.get("goal_id", "")
+                return gid if isinstance(gid, str) else (
+                    str(gid) if isinstance(gid, int)
+                    and not isinstance(gid, bool) else "")
         return ""
 
     def _missing_capability_verdict(
@@ -398,9 +440,12 @@ class InterruptResumeProbe:
             n for n in dir(runtime)
             if not n.startswith("_") and callable(getattr(runtime, n, None))
         )
+        _types = _read_event_types(store_path)
         assertions.append(
-            f"uninterrupted run completed with operator.run invoked "
-            f"{operator.run_calls} time(s): {_read_event_types(store_path)}"
+            f"uninterrupted run "
+            f"{'completed' if 'goal.completed' in _types else 'did not complete'}"
+            f" with operator.run invoked "
+            f"{operator.run_calls} time(s): {_types}"
         )
         assertions.append(f"CognitiveKernel public callables: {kernel_public}")
         assertions.append(f"GoalExecutionRuntime public callables: {runtime_public}")

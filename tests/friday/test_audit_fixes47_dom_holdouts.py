@@ -204,7 +204,8 @@ def test_fields_nonsettled_always_typed_error(outcome):
 
 def test_benign_fields_clean_and_timeout_preserved():
     # benign pins from earlier rounds.
-    assert SettleOutcome(settled=True).fields() == {
+    assert SettleOutcome(settled=True, attempts=3,
+                         samples=3).fields() == {
         "settled": True, "settle_timed_out": False}
     fields = SettleOutcome(
         settled=False, timed_out=True,

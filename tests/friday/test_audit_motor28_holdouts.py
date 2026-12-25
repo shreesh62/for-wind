@@ -13,7 +13,6 @@ from friday.motor.coords import (canvas_to_screen, logical_to_physical,
 from friday.motor.paths import (dedupe, fitts_duration_ms, plan_samples,
     stroke_duration_ms, telemetry, PathSample)
 from friday.motor.plan import MotorPlan, MotorRefusal, MotorStep, Stroke
-from friday.motor.primitives import drag_drop_plan, resize_plan, slider_plan
 from friday.motor.executor import (MotorExecutor, RecordingBackend,
     Win32PointerBackend)
 from friday.motor.settle import element_signature, settle_poll
@@ -23,7 +22,6 @@ from friday.overlay.cursor import OverlaySettings, VirtualCursor
 from friday.overlay.progress import ProgressTracker
 from friday.overlay.privacy import safe_target_label, safe_text, step_label
 from friday.overlay.render import draw_commands, progress_card_commands
-from friday.overlay.wiring import run_terminal_tracked, scheduler_job_tracked
 from friday.overlay.win32_overlay import (_LayeredWindow, Win32OverlayService,
     commands_bbox)
 from friday.motor.drawing import drawing_plan, heart_stroke, rect_stroke, text_strokes
@@ -83,9 +81,12 @@ def test_geometry_from_observation_malformed_no_raise():
         "window_rect_screen":["bad"], "viewport_css":"bad",
         "device_pixel_ratio":"bad", "scroll_css":(NAN,0)}
     g = geometry_from_observation([0,0,10,10], o)
-    assert g is None or g.page_visible is False
-    if g is not None:
-        with pytest.raises(GeometryRefusal): g.to_screen(MON)
+    assert g is not None
+    assert g.page_visible is False
+    assert g.viewport_css is None
+    assert g.device_pixel_ratio == 0.0
+    assert g.taken_at == 0.0
+    with pytest.raises(GeometryRefusal): g.to_screen(MON)
 
 def test_coords_strict_and_bounded():
     with pytest.raises(GeometryRefusal): screen_to_canvas((1,1), Rect(NAN,0,100,100))
@@ -100,8 +101,10 @@ def test_coords_strict_and_bounded():
 
 def test_paths_negative_bool_bounded():
     with pytest.raises(ValueError): fitts_duration_ms(-100)
-    assert fitts_duration_ms(500, min_ms=-50) >= 0
-    assert stroke_duration_ms(500, min_ms=-50) >= 0
+    assert fitts_duration_ms(500, min_ms=-50) == \
+        pytest.approx(611.8297415135119)
+    assert stroke_duration_ms(500, min_ms=-50) == \
+        pytest.approx(555.5555555555555)
     with pytest.raises(ValueError): dedupe([(True, 0), (1, 1)])
     with pytest.raises(ValueError): dedupe([("1", 0), (1, 1)])
     with pytest.raises(ValueError):
@@ -109,7 +112,8 @@ def test_paths_negative_bool_bounded():
     with pytest.raises(ValueError):
         plan_samples([(0,0),(10,0)], duration_ms=10**9)
     t = telemetry([PathSample(0, NAN, 0, NAN), PathSample(10, 1, 1, 5)])
-    assert math.isfinite(t.length_px) and math.isfinite(t.peak_speed_px_s)
+    assert (t.samples, t.length_px, t.peak_speed_px_s,
+            t.duration_ms, t.profile) == (0, 0, 0, 0, "")
 
 def test_plan_strict_bool_and_caps():
     with pytest.raises(MotorRefusal): Stroke([(0,0),(1,1)], closed="false")
@@ -151,7 +155,9 @@ def test_executor_error_redacted_and_no_fabricated_return():
         def move(self,x,y): raise RuntimeError("failed " + SECRET + " x"*500)
     plan = MotorPlan("p",[MotorStep("move",point=(10,10))])
     r = MotorExecutor(Boom()).execute(plan)
-    assert not r.ok and SECRET not in r.error and len(r.error) < 400
+    assert r.ok is False and SECRET not in r.error
+    assert r.error.startswith("RuntimeError: failed [redacted]")
+    assert len(r.error) == 300 and r.error.endswith("…")
     class NanOrigin(RecordingBackend):
         def get_position(self): return (NAN,NAN)
     be = NanOrigin(); ex = MotorExecutor(be)
@@ -173,7 +179,8 @@ def test_executor_missing_delivery_and_wait_only_first_action():
         MotorExecutor(Bare()).execute(MotorPlan("p",[MotorStep("wait",wait_ms=1)]))
     r = MotorExecutor(RecordingBackend()).execute(
         MotorPlan("p",[MotorStep("wait",wait_ms=1)]))
-    assert r.ok and r.first_action_ms is None
+    assert r.ok is True and r.first_action_ms is None
+    assert r.steps_done == 1
 
 def test_executor_click_uncertain_not_released_twice():
     class ClickBoom(RecordingBackend):
@@ -182,7 +189,7 @@ def test_executor_click_uncertain_not_released_twice():
             raise RuntimeError("uncertain after click")
     be = ClickBoom()
     r = MotorExecutor(be).execute(MotorPlan("p",[MotorStep("click",point=(5,5))]))
-    assert not r.ok
+    assert r.ok is False
     assert [e[0] for e in be.events].count("up") == 1
 
 def test_executor_clock_nan_fails_not_hangs():
@@ -192,7 +199,9 @@ def test_executor_clock_nan_fails_not_hangs():
         if calls[0]>20: raise RuntimeError("spin guard")
     ex = MotorExecutor(RecordingBackend(), clock=lambda: NAN, sleeper=sleeper)
     r = ex.execute(MotorPlan("p",[MotorStep("wait",wait_ms=1000)]))
-    assert not r.ok and "spin guard" not in r.error
+    assert r.ok is False
+    assert r.error == "ValueError: wait due time invalid: nan"
+    assert calls[0] == 0
 
 def test_settle_strict_bool_and_redaction():
     out = settle_poll(lambda: [1], timeout_s=0.05, wait=lambda s: None,
@@ -207,17 +216,25 @@ def test_settle_strict_bool_and_redaction():
     def boom(): raise RuntimeError(SECRET + " y"*500)
     out = settle_poll(boom, timeout_s=0.01, wait=lambda s: None,
                       conclusive=lambda v: True)
-    assert SECRET not in out.settle_error and len(out.settle_error) < 400
+    assert SECRET not in out.settle_error
+    assert len(out.settle_error) == 299
+    assert out.settle_error.endswith("…")
+    assert out.met is False
 
 # ---- animation / hover / tracking
 def test_animation_nan_strict_caps():
     with pytest.raises(ValueError): travel_duration_ms(NAN)
     with pytest.raises(ValueError): glide_duration_ms(-5)
-    assert travel_duration_ms(500, reduced_motion="false") > 60
+    assert travel_duration_ms(500, reduced_motion="false") == \
+        pytest.approx(596.6990456911182)
     with pytest.raises(ValueError): plan_path((0,0),(NAN,0))
-    assert len(click_pulse_frames((0,0), fps=10**9)) <= 200
+    assert len(click_pulse_frames((0,0), fps=10**9)) == 102
     frames=[CursorFrame(i,i,i) for i in range(5000)]
-    assert len(trail_points(frames, max_points=10**9)) <= 100
+    trail = trail_points(frames, max_points=10**9)
+    assert len(trail) == 99
+    assert trail[0] == {"opacity": 0.003, "radius": 3.05,
+                         "x": 4504.0, "y": 4504.0}
+    assert trail[-1]["x"] == 4994.0
 
 
 # ---- cursor / progress / privacy / render / wiring
@@ -228,8 +245,10 @@ def test_cursor_settings_and_intent_honesty():
     i=cur.intent("t","click",Rect(5000,5000,50,50),label="x")
     assert i.visible is False
     i=cur.intent("t","click",Rect(10,10,50,50),label="x",delivery="bogus")
-    assert i.visible is False or i.delivery in ("background","foreground","none")
-    assert i.delivery != "bogus"
+    # Corrupt delivery is normalised to the honest "none",
+    # never echoed back as a real delivery lane.
+    assert i.delivery == "none"
+    assert i.visible is True
     cur.follow_point(5000,5000)
     assert cur.tick()["visible"] is False
     assert OverlaySettings.from_dict("bad").enabled is True
@@ -237,7 +256,7 @@ def test_cursor_settings_and_intent_honesty():
 
 def test_progress_caps_and_restore():
     tr=ProgressTracker(max_events=10**9, max_finished=10**9)
-    assert tr._max_events<=10000 and tr._max_finished<=1000
+    assert tr._max_events == 10000 and tr._max_finished == 1000
     tid=tr.create_task("g")
     tr.plan_ready(tid,[{"action":"a"}]*2000)
     assert tr.get(tid)["fraction"] is None  # truncated total unknown
@@ -248,11 +267,12 @@ def test_progress_caps_and_restore():
     assert tr2.get("x")["fraction"] is None
 
 def test_privacy_more_shapes():
-    assert SECRET not in safe_text("go www.example.com/x?token="+SECRET)
-    assert "server" not in safe_text(r"open \\server\share\secret.txt")
+    assert safe_text("go www.example.com/x?token="+SECRET) == "go [link]"
+    assert safe_text(r"open \\server\share\secret.txt") == "open [path]"
     assert safe_target_label("1-2-3-4-5-6")=="[code]"
-    assert "characters" not in step_label("type","Search",typed_chars=-5)
-    assert len(safe_text("word "*100000))<=240
+    assert step_label("type","Search",typed_chars=-5) == "Typing in Search"
+    capped = safe_text("word "*100000)
+    assert len(capped) == 240 and capped.endswith("…")
 
 def test_render_strict_and_redacted():
     cmds=draw_commands({"visible":"false","x":10,"y":10,"label":"hi"})
@@ -261,8 +281,10 @@ def test_render_strict_and_redacted():
     assert cmds==[]
     cmds=draw_commands({"visible":True,"x":10,"y":10,"label":SECRET,
                         "opacity":5,"trail":[{"x":1,"y":1,"radius":3,"opacity":1}]*500})
-    assert SECRET not in str(cmds) and len(cmds)<60
-    assert all(c.get("opacity",1)<=1 for c in cmds)
+    assert SECRET not in str(cmds) and len(cmds) == 39
+    assert [c.get("opacity", 1) for c in cmds][-4:] == \
+        [1.0, 1.0, 1.0, 1.0]
+    assert max(c.get("opacity", 1) for c in cmds) == 1.0
     card=progress_card_commands({"goal":SECRET,"state":"running",
         "steps_total":True,"steps_done":1,"elapsed_s":NAN})
     assert SECRET not in str(card) and "nan" not in str(card).lower()
@@ -294,7 +316,8 @@ def test_win32_window_honesty_and_leaks():
         w3._draw(1,{"op":"round_rect","rect":{"x":0,"y":0,"w":10,"h":10},
                     "fill":"#10162b","fill_opacity":1,"stroke":"#ffffff"},
                  Rect(0,0,100,100))
-    assert any(c[0]=="DeleteObject" for c in g2.calls)
+    assert [c[0] for c in g2.calls].count("DeleteObject") == 2
+    assert g2.calls[-1][0] == "DeleteObject"
 
 def test_win32_current_card_future_not_held():
     tr=ProgressTracker(clock=lambda:100.0); tid=tr.create_task("g")
@@ -310,8 +333,8 @@ def test_drawing_bounds_and_privacy():
     with pytest.raises((MotorRefusal,ValueError)): rect_stroke(0,0,-1,1)
     with pytest.raises((MotorRefusal,ValueError)): heart_stroke((0.5,0.5),-0.2)
     plan=drawing_plan("house",text="HELLO",group_styles="false")
-    assert "HELLO" not in plan.name
-    assert all("HELLO" not in s.label for s in plan.strokes)
+    assert plan.name == "draw house + text (5 chars)"
+    assert [s.label for s in plan.strokes if "HELLO" in s.label] == []
 
 
 def test_paint_discovery_and_verify_bounds(tmp_path):
@@ -319,7 +342,7 @@ def test_paint_discovery_and_verify_bounds(tmp_path):
          PaintElement("4px","menuitem",Rect(0,0,40,20),enabled="false"),
          PaintElement("Canvas","pane",Rect(0,200,800,600))]
     disc=discover_paint(els)
-    assert "pencil" not in disc.tools and disc.sizes==[]
+    assert disc.tools == {} and disc.sizes == []
     p=tmp_path/"x.png"
     from PIL import Image; Image.new("RGB",(10,10),"white").save(p)
     assert verify_png(p,min_ink_fraction=NAN)["ok"] is False
@@ -328,7 +351,10 @@ def test_paint_discovery_and_verify_bounds(tmp_path):
     # unique_path second collision
     a=tmp_path/"a.png"; a.write_bytes(b"x")
     u1=unique_path(a); u1.write_bytes(b"x")
-    assert unique_path(a)!=u1
+    u2 = unique_path(a)
+    assert u1.name.startswith("a-") and u1.suffix == ".png"
+    assert u2.name == u1.stem + "-2.png"
+    assert not u2.exists()
 
 def test_paint_tool_fallback_refused(tmp_path):
     surf=SimulatedPaintSurface()
@@ -337,7 +363,11 @@ def test_paint_tool_fallback_refused(tmp_path):
     cmd=PaintCommand(subject="house",tool="brush",
                      save_path=str(tmp_path/"o.png"))
     r=run_paint(cmd,surf)
-    assert r.ok is False and "brush" in r.error.lower()
+    assert r.ok is False
+    assert r.error.startswith(
+        "MotorRefusal: Paint brush tool not found; "
+        "tools seen: ['color1', 'eraser', 'fill', "
+        "'pencil', 'select', 'size', 'text']")
 
 def test_capcut_validate_discovery_plans():
     cmd=CapCutCommand(inputs=["a.mp4"],fps=0)
@@ -348,7 +378,8 @@ def test_capcut_validate_discovery_plans():
          PaintElement("Volume 150%","slider",Rect(0,0,200,20))]
     disc=discover_capcut(els,truncated="false")
     assert disc.timeline is None and disc.truncated is False
-    assert disc.volume_value is None or disc.volume_value<=1.0
+    # 150% is corrupt, not clamped into a plausible level.
+    assert disc.volume_value is None
     clip=PaintElement("Clip 1","",Rect(0,0,200,50))
     with pytest.raises(MotorRefusal):
         TimelineCalibration.from_clip(clip,2.0,timeline_start_s=NAN)
@@ -381,4 +412,7 @@ def test_video_verify_strict(tmp_path):
     v=verify_export(p,ExportExpectation(tail_colour="red",min_bytes=1),
                     runner=runner2,which=lambda x:"/bin/x",
                     work_dir=tmp_path)
-    assert v["ok"] is False and any(c["name"]=="tail_colour" for c in v["checks"])
+    assert v["ok"] is False
+    assert "tail_colour" in [c["name"] for c in v["checks"]]
+    tail = [c for c in v["checks"] if c["name"] == "tail_colour"]
+    assert len(tail) == 1 and tail[0]["ok"] is False

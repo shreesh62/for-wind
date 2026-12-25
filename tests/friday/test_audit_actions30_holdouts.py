@@ -106,12 +106,12 @@ def test_vision_no_fabricated_evidence_or_retry(monkeypatch):
 def test_vision_rejects_bad_scroll_keys_coords(monkeypatch):
     import friday.actions.adapters.vision as v
     calls=_patch_pg(monkeypatch, v); a=v.VisionAdapter()
-    assert not run(a.scroll("sideways", 3)).is_success
-    assert not run(a.scroll("down", float("nan"))).is_success
-    assert not run(a.scroll("down", -1)).is_success
-    assert not run(a.press_key("")).is_success
-    assert not run(a.press_hotkey([])).is_success
-    assert not run(a.click(_el(bbox=(float("nan"),0,10,10)))).is_success
+    assert run(a.scroll("sideways", 3)).is_success is False
+    assert run(a.scroll("down", float("nan"))).is_success is False
+    assert run(a.scroll("down", -1)).is_success is False
+    assert run(a.press_key("")).is_success is False
+    assert run(a.press_hotkey([])).is_success is False
+    assert run(a.click(_el(bbox=(float("nan"),0,10,10)))).is_success is False
     assert calls == []
 def test_vision_type_target_not_secret(monkeypatch):
     import friday.actions.adapters.vision as v
@@ -127,7 +127,7 @@ def test_desktop_actions_no_fabricated_and_activate_missing(monkeypatch):
     monkeypatch.setattr(d.pyautogui, "getWindowsWithTitle", lambda t:[W()], raising=False)
     from friday.actions.target import Target
     r=run(a.focus_window(Target(window_title="Win")))
-    assert not r.is_success
+    assert r.is_success is False
 def test_desktop_index_out_of_range_and_automation_mismatch():
     from friday.actions.adapters.desktop import DesktopAdapter
     from friday.actions.target import Target
@@ -147,10 +147,10 @@ def test_browser_adapter_ok_strict_and_scroll(monkeypatch):
         def click(self,t): return {"ok":"false","error":"token: abcsecret123"}
         def type_text(self,t,s): return {"ok":True,"verified":"false"}
     a=BrowserAdapter(C())
-    r=run(a.click(_el())); assert not r.is_success and "abcsecret123" not in (r.error or "")
+    r=run(a.click(_el())); assert r.is_success is False and "abcsecret123" not in (r.error or "")
     r=run(a.type_text("hi", _el())); assert "not verified" in r.message or r.metadata.get("unknown_notes")
-    assert not run(a.scroll("sideways",3)).is_success
-    assert not run(a.scroll("down", float("inf"))).is_success
+    assert run(a.scroll("sideways",3)).is_success is False
+    assert run(a.scroll("down", float("inf"))).is_success is False
 def test_browser_adapter_can_handle_strict_and_index():
     from friday.actions.adapters.browser import BrowserAdapter
     from friday.actions.target import Target
@@ -171,8 +171,8 @@ def test_primitives_timeout_nan_and_empty_verify():
     import friday.actions.primitives as p
     from friday.perception.world_state import WorldState
     ws=WorldState(timestamp=0.0)
-    r=run(p.verify("", ws)); assert not r.is_success
-    r=run(p.verify("   ", ws)); assert not r.is_success
+    r=run(p.verify("", ws)); assert r.is_success is False
+    r=run(p.verify("   ", ws)); assert r.is_success is False
 def test_primitives_navigate_none_step_not_success(monkeypatch):
     import friday.actions.primitives as p
     from friday.actions.adapters.resolver import AdapterResolver
@@ -188,15 +188,15 @@ def test_primitives_navigate_none_step_not_success(monkeypatch):
         async def type_text(self,t,e=None): return None
     monkeypatch.setattr(p, "_resolver", AdapterResolver([A()]))
     r=run(p.navigate("https://example.com/?token=abcsecret123", WorldState(timestamp=0.0)))
-    assert not r.is_success and "abcsecret123" not in (r.target+r.message+(r.error or ""))
+    assert r.is_success is False and "abcsecret123" not in (r.target+r.message+(r.error or ""))
 def test_primitives_hotkey_empty_and_type_empty():
     import friday.actions.primitives as p
     from friday.perception.world_state import WorldState
     from friday.actions.adapters.desktop_actions import DesktopActionsAdapter
     assert not hasattr(p, "press_hotkey")  # retired primitive
-    assert not run(DesktopActionsAdapter().press_hotkey([])).is_success
-    assert not run(p.type_text("", WorldState(timestamp=0.0))).is_success
-    assert not run(p.scroll("sideways", 3, WorldState(timestamp=0.0))).is_success
+    assert run(DesktopActionsAdapter().press_hotkey([])).is_success is False
+    assert run(p.type_text("", WorldState(timestamp=0.0))).is_success is False
+    assert run(p.scroll("sideways", 3, WorldState(timestamp=0.0))).is_success is False
 
 # system / browser.py / url
 def test_system_empty_and_scheme_and_focus_empty():
@@ -212,7 +212,7 @@ def test_system_empty_and_scheme_and_focus_empty():
 def test_file_approved_strict_and_none_name(tmp_path):
     from friday.actions.file_tool import FileTool
     ft=FileTool(output_dir=tmp_path)
-    assert ft.create_file("a.txt","one").is_success
+    assert ft.create_file("a.txt","one").is_success is True
     assert not FileTool(output_dir=tmp_path).create_file("a.txt","two",approved="false").is_success
     assert (tmp_path/"a.txt").read_text(encoding="utf-8")=="one"
     assert not ft.delete_file("a.txt",approved=1).is_success
@@ -274,13 +274,16 @@ def test_metrics_corrupt_not_perfect():
     assert SkillMetrics(total_scenarios=1).recall==0.0
     assert ReflectionMetrics(total_scenarios=1, exact_match=99).exact_match_rate==0.0
     assert RetrievalMetrics(total_scenarios=1, covered=99).coverage==0.0
-    assert RetrievalMetrics(ranks=[float("nan")]).mean_rank==0.0 or math.isfinite(RetrievalMetrics(ranks=[float("nan")]).mean_rank)
+    # Corrupt rank present: missing sentinel, not no-data 0.0
+    # (mean rank is lower-is-better; 0 would beat perfect).
+    from friday.benchmarks.retrieval import MISSING_RANK
+    assert RetrievalMetrics(ranks=[float("nan")]).mean_rank==float(MISSING_RANK)
     assert RecoveryMetrics(total_failures=1, actionable=99).recovery_rate==0.0
 def test_speed_percentile_and_all_targets():
     from friday.benchmarks.speed import percentile, summarise
     assert percentile([1,2,3], float("nan"))==0.0
     assert percentile([float("nan"),1],50)==0.0
-    assert percentile([-5,1],50)>=0
+    assert percentile([-5, 1], 50) == 0.0
     assert summarise([])["n"]==0
     # all_targets_ok must not be True on empty verdicts: exercised via helper if present
     import friday.benchmarks.speed as sp

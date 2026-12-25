@@ -3,6 +3,8 @@ success, unknown/truncated inventory, duplicate/mutation residuals.
 Fakes only, no network/PC."""
 import math
 
+import pytest
+
 SECRET = "sk-" + "a" * 40
 GLUED = "label" + SECRET
 
@@ -183,11 +185,8 @@ def test_perception_mutated_flags_not_exact():
 
 def test_perception_fuzzy_duplicate_tie_ambiguous():
     obs = _obs(["Send message", "Send message"])
-    try:
+    with pytest.raises(LookupError):
         obs.find("Send mesage", fuzzy=True)
-        raise AssertionError("duplicate fuzzy target guessed")
-    except LookupError:
-        pass
 
 
 def test_dom_uia_corrupt_rows_and_hidden_truncated():

@@ -3,7 +3,6 @@
 Core disease: ``max(0.0, min(1.0, nan))`` is 1.0 in Python, so a
 corrupt NaN score/confidence/volume clamped to perfect/full.
 """
-import math
 from pathlib import Path
 
 NAN = float("nan")
@@ -116,4 +115,3 @@ def test_panel_frontend_null_progress():
     # (a11y18 spells the unknown out in aria-valuetext instead).
     assert "pct == null" in html
     assert 'aria-valuetext="In progress, amount unknown"' in html
-    assert math.isfinite(0.0)

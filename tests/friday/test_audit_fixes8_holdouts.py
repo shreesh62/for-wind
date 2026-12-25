@@ -11,7 +11,6 @@ Surfaces: inf rect exposed fraction clamped to perfect 1.0,
 inf media position manufactured advancing/end proof, inf
 budget = unbounded loop, NaN settle skipped the settle rescan.
 """
-import math
 from types import SimpleNamespace
 
 NAN = float("nan")
@@ -52,7 +51,7 @@ def test_login_form_recaptcha_footer_badge_is_form():
 def test_help_article_about_captcha_is_not_captcha():
     page = _obs("Why we use captcha and recaptcha to stop bots",
                 [_el("About")], title="Help centre")
-    assert _state(page) != "captcha"
+    assert _state(page) == "unknown"
 
 
 def test_robotics_label_strong_signed_in():
@@ -152,7 +151,7 @@ def test_captcha_history_url_not_captcha():
                 [_el("About")],
                 url="https://example.com/captcha-history",
                 title="Article")
-    assert _state(page) != "captcha"
+    assert _state(page) == "unknown"
 
 
 # -- surfaces NaN/inf --------------------------------------------------
@@ -193,9 +192,9 @@ def test_ctor_budgets_and_caps_finite():
     surface = _surface(
         open_timeout_s=INF, poll_s=NAN, spotify_budget_s=INF,
         element_cap=NAN, vision_max_calls=INF)
-    assert math.isfinite(surface._open_timeout_s)
-    assert math.isfinite(surface._poll_s)
-    assert math.isfinite(surface._spotify_budget_s)
+    assert surface._open_timeout_s == 10.0
+    assert surface._poll_s == 0.12
+    assert surface._spotify_budget_s == 18.0
     assert surface._element_cap == 800
     assert surface._vision_loop.max_vision_calls == 2
 
@@ -239,8 +238,8 @@ def test_short_item_note_nonfinite_duration():
     from friday.human.surfaces import DesktopSurface
     assert DesktopSurface._short_item_note(
         _media(duration_s=-INF)) == ""
-    assert "short item" in DesktopSurface._short_item_note(
-        _media(duration_s=30.0))
+    note = DesktopSurface._short_item_note(_media(duration_s=30.0))
+    assert note == "; short item (30s), identity change verified"
 
 
 def test_verify_transport_inf_position_no_advancing_proof():
@@ -270,14 +269,14 @@ def test_volume_brightness_nonfinite_rejected():
     from friday.human.surfaces import (
         SurfaceUnavailable)
     surface = _surface()
-    with pytest.raises(SurfaceUnavailable):
+    with pytest.raises(SurfaceUnavailable, match="brightness|volume|finite|number|invalid"):
         surface.set_brightness("nan")
-    with pytest.raises(SurfaceUnavailable):
+    with pytest.raises(SurfaceUnavailable, match="brightness|volume|finite|number|invalid"):
         surface.set_brightness("inf")
     backend = SimpleNamespace(
         volume_control=lambda *a: "ok")
     surface._audio_backend = lambda: backend
-    with pytest.raises(SurfaceUnavailable):
+    with pytest.raises(SurfaceUnavailable, match="brightness|volume|finite|number|invalid"):
         surface.set_volume("nan")
 
 

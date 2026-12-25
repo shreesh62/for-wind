@@ -601,25 +601,51 @@ def test_register_direct_guards():
     assert [s.id for s in registered] == ["single-model"]
 
 
-def test_no_redirect_handler_refuses():
-    from friday.wiring import _NoRedirectHandler
-    handler = _NoRedirectHandler()
-    assert handler.redirect_request(
-        None, None, 302, "Found", {},
-        "https://example.com/models") is None
+def test_no_redirect_handler_refuses(monkeypatch):
+    # observer41: the urllib opener is gone; the catalogue
+    # probe is pinned_fetch with max_redirects=0, so a 302
+    # returns as its status and is never followed off-box.
+    import friday.safety.web_fetch as wf
+    import friday.wiring as wiring
+
+    seen = {}
+
+    def fake_fetch(method, url, **kw):
+        seen.update(method=method, url=url, kw=kw)
+        return types.SimpleNamespace(status=302, body=b"")
+
+    monkeypatch.setattr(wf, "pinned_fetch", fake_fetch)
+    status, body = wiring._fetch_local_catalogue(
+        "http://127.0.0.1:8080/v1", 1.5)
+    assert (status, body) == (302, "")
+    assert seen["method"] == "GET"
+    assert seen["url"] == "http://127.0.0.1:8080/v1/models"
+    assert seen["kw"]["allow_loopback"] is True
+    assert seen["kw"]["max_redirects"] == 0
+    assert seen["kw"]["timeout"] == 1.5
 
 
-def test_real_catalogue_opener_has_no_proxy():
-    import urllib.request
+def test_real_catalogue_opener_has_no_proxy(monkeypatch):
+    # No proxy environment is consulted by construction:
+    # pinned_fetch is the only transport and it takes no
+    # proxy argument from this lane.
+    import friday.safety.web_fetch as wf
+    import friday.wiring as wiring
 
-    from friday.wiring import _local_catalogue_opener
-    opener = _local_catalogue_opener()
-    # ProxyHandler({}) registers no proxy methods, so it
-    # does not even appear in handlers; crucially no
-    # handler carries environment proxies either.
-    proxies = [h.proxies for h in opener.handlers
-               if isinstance(h, urllib.request.ProxyHandler)]
-    assert all(not p for p in proxies)
+    seen = {}
+
+    def fake_fetch(method, url, **kw):
+        seen.update(kw)
+        return types.SimpleNamespace(
+            status=200, body=b'{"data": []}')
+
+    monkeypatch.setattr(wf, "pinned_fetch", fake_fetch)
+    status, body = wiring._fetch_local_catalogue(
+        "http://127.0.0.1:11434/v1", 2.0)
+    assert status == 200 and "data" in body
+    assert "proxy" not in seen
+    assert seen["allow_loopback"] is True
+    assert seen["max_redirects"] == 0
 
 
 def test_concurrent_detect_serialized():

@@ -8,7 +8,6 @@ Fakes/static only; no network/PC.
 import hashlib
 import json
 import os
-import zipfile
 from pathlib import Path
 
 import pytest

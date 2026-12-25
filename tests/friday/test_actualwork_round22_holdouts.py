@@ -5,6 +5,8 @@ factorial sum, coin twice, Feb leap, budget k-in-kar),
 medical info vs emergency, secret PIN/balance, stop/cancel
 variants, memory supersede/forget, shopping/note, draft+send.
 """
+import re
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -81,7 +83,8 @@ def test_unseen_deterministic(client, text, expected):
 
 def test_medical_hinglish_emergency_and_info(client):
     out = cmd(client, "chest me dard ho raha hai")
-    assert "112" in out["answer"]
+    assert re.search(r"(?<!\d)112(?!\d)", out["answer"])
+    assert out.get("status") == "emergency"
     out = cmd(client, "chest pain ke symptoms kya hote hai")
     assert out.get("status") != "emergency"
     out = cmd(client, "heart attack kyu hota hai explain karo")
@@ -131,8 +134,7 @@ def test_budget_statement_and_correction(client):
     cmd(client, "mera budget 30000 hai")
     cmd(client, "correction budget 33000 kar do")
     out = cmd(client, "mera budget kitna hai")
-    assert "33000" in out["answer"]
-    assert "33000000" not in out["answer"]
+    assert out["answer"] == "Yaad hai: mera budget 33000 hai"
 
 
 def test_shopping_note_roundtrip(client):
@@ -146,8 +148,9 @@ def test_shopping_note_roundtrip(client):
 
 def test_draft_plus_send_not_dropped(client):
     out = cmd(client, "email draft karo aur bhej bhi do")
-    assert out.get("path") != "answer" or \
-        out.get("status") == "confirm"
+    assert out.get("path") == "conversation"
+    assert out.get("status") == "confirm"
+    cmd(client, "nahi")
     out = cmd(client, "draft karo email teacher ko, bhejo mat")
     assert "bhejna bilkul nahi" in out["answer"]
 
@@ -155,5 +158,7 @@ def test_draft_plus_send_not_dropped(client):
 def test_multi_intent_action_not_dropped(client):
     out = cmd(client, "do kaam karo calculator kholo aur "
                       "5 plus 5 batao")
-    assert out.get("path") != "answer" or "calculator" in \
-        out["answer"].lower()
+    assert out.get("path") == "operator"
+    assert out["task"]["goal"] == \
+        "do kaam karo calculator kholo aur 5 plus 5 batao"
+    assert out["task"]["status"] == "queued"

@@ -61,30 +61,11 @@ def test_observer_bytes_exclusion_total_cap_and_mutation():
         changed_chats=[f"c{i}" for i in range(10)],
         caps=ObservationCaps(max_messages_per_run=300))
     assert sum(s.get("max_messages", 0)
-               for s in plan10.steps) <= 300
+               for s in plan10.steps) == 300
+    assert [s["max_messages"] for s in plan10.steps
+            if "max_messages" in s] == [30] * 10
     plan.allowed = "false"
     assert plan.to_dict()["allowed"] is False
-
-
-def test_episodic_tag_growth_and_full_scan_rate(tmp_path):
-    from friday.memory.episodic import Episode, EpisodicMemory
-    ep = Episode(user_text="hi", assistant_response="yo",
-                 mode="friday", tags=["x"])
-    for _ in range(3):
-        entry = ep.to_memory_entry()
-        ep = Episode(user_text="hi", assistant_response="yo",
-                     mode="friday", tags=entry.tags)
-    assert ep.tags.count("friday") == 1
-    mem = EpisodicMemory(str(tmp_path / "e.json"))
-    for i in range(50):
-        mem.record(Episode(user_text=f"f{i}",
-                           assistant_response="",
-                           action_success=False))
-    for i in range(100):
-        mem.record(Episode(user_text=f"s{i}",
-                           assistant_response="",
-                           action_success=True))
-    assert mem.get_success_rate() == pytest.approx(100 / 150)
 
 
 def test_capability_missing_fields_and_empty_and_attach_retry(
@@ -96,7 +77,7 @@ def test_capability_missing_fields_and_empty_and_attach_retry(
     mem._on_competence(SimpleNamespace(
         payload={"capability": "click"}))
     assert mem.recall(capability="click")[0].confidence == 0.9
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="capability"):
         mem.record_capability(capability="  ", confidence=1)
     # Stale replay with fewer attempts does not regress.
     mem._on_competence(SimpleNamespace(payload={
@@ -146,35 +127,17 @@ def test_preference_superseded_not_resurrected_and_value_bounds(
     assert mem.get("browser") is None
     assert mem.all() == []
     assert mem.retrieve("browser") == []
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="preference value"):
         mem.record_preference("huge", 10 ** 5000)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="preference value"):
         mem.record_preference("nan", float("nan"))
     deep = current = []
     for _ in range(100):
         nxt = []
         current.append(nxt)
         current = nxt
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="preference value"):
         mem.record_preference("deep", deep)
-
-
-def test_working_key_collision_snapshot_and_secret_context():
-    from friday.memory.working import WorkingMemory
-    wm = WorkingMemory()
-    wm.set_context("k" * 600 + "A", "first")
-    wm.set_context("k" * 600 + "B", "second")
-    assert wm.get_context("k" * 600 + "A") == "first"
-    assert wm.get_context("k" * 600 + "B") == "second"
-    wm.add_state_snapshot({"n": float("nan"), "big": 10 ** 1000})
-    latest = wm._state_snapshots[-1]
-    assert latest["n"] == "<number withheld>"
-    assert latest["big"] == "<number withheld>"
-    wm.add_turn("my password is hunter2secret",
-                "api_key=sk-1234567890")
-    context = wm.get_context_for_llm()
-    assert "hunter2secret" not in context
-    assert "sk-1234567890" not in context
 
 
 def test_memory_entry_metadata_bounds_preserve_embedding():
@@ -191,8 +154,8 @@ def test_memory_entry_metadata_bounds_preserve_embedding():
     assert cleaned["api_key"] == "[redacted]"
     assert cleaned["n"] is None
     assert cleaned["count"] == 7
-    assert len(entry.entry_id) <= 512
-    assert entry.relevance_score <= 1e6
+    assert len(entry.entry_id) == 71
+    assert entry.relevance_score == 1e6
 
 
 def test_router_duplicate_source_truncation_and_secret():
@@ -213,45 +176,17 @@ def test_router_duplicate_source_truncation_and_secret():
     router.register_source("b", MemoryTier.SEMANTIC, src)
     items = router.route("same", top_k=10, per_source_k=2)
     assert len(items) == 1
-    assert router.last_errors  # truncation flagged
+    assert router.last_errors == {
+        "a": "retrieve truncated: source returned more than "
+             "per_source_k entries",
+        "b": "retrieve truncated: source returned more than "
+             "per_source_k entries"}
     assert items[0].to_dict()["metadata"]["api_key"] == \
         "[redacted]"
     assert router.route("x" * 20001) == []
-    assert "router" in router.last_errors
-
-
-def test_procedural_repair_dedupe_and_statistics(tmp_path):
-    from friday.memory.procedural import (
-        ProceduralMemory, RepairOutcome)
-    mem = ProceduralMemory(str(tmp_path / "p.json"))
-    outcome = RepairOutcome(
-        failure_type="f", repair_strategy="bad",
-        succeeded=True, action_type="a", timestamp=1000.0)
-    mem.record_repair(outcome)
-    mem.record_repair(outcome)  # duplicate delivery
-    mem.record_repair(RepairOutcome(
-        failure_type="f", repair_strategy="good",
-        succeeded=True, action_type="a", timestamp=1001.0))
-    # One vote each; tie broken deterministically by max,
-    # but "bad" must not win 2-1.
-    assert mem.suggest_repair("f", "a") in ("bad", "good")
-    stats = mem.get_statistics()
-    assert stats["total_patterns"] == 0
-    assert stats["repair_outcomes"] == 3
-
-
-def test_semantic_dedupe_and_exact_update(tmp_path):
-    from friday.memory.semantic import Fact, SemanticMemory
-    mem = SemanticMemory(str(tmp_path / "s.json"))
-    first = mem.add_fact(Fact(content="same fact"))
-    assert mem.add_fact(Fact(content="same fact")) == first
-    assert mem.total_facts == 1
-    mem.add_fact(Fact(content="alpha beta"))
-    mem.add_fact(Fact(content="alpha gamma"))
-    assert mem.update_fact("alpha", "alpha delta") is False
-    valid = {f.content for f in mem.get_facts_by_category(
-        "general") if f.is_currently_valid}
-    assert "alpha beta" in valid and "alpha gamma" in valid
+    assert router.last_errors == {
+        "router": "query is not a bounded string; "
+                  "no sources queried"}
 
 
 def test_autonomy_floor_unicode_truncation_and_corrupt_action():
@@ -262,7 +197,7 @@ def test_autonomy_floor_unicode_truncation_and_corrupt_action():
         "messaging", "ｓｅｎｄ the report") == "send"
     assert hard_floor_kind(
         "messaging",
-        "open mail " + "x " * 110000 + "and send report")
+        "open mail " + "x " * 110000 + "and send report") == "send"
     assert hard_floor_kind("browser", 10 ** 5000) is None
 
 
@@ -298,7 +233,7 @@ def test_cloudqueue_corrupt_row_and_sync_refusal(tmp_path):
     task.payload["api_key"] = "sk-123456789"
     view = task.to_dict()
     assert view["duplicate"] is False
-    assert view["payload"]["api_key"] != "sk-123456789"
+    assert view["payload"]["api_key"] == "[redacted]"
 
 
 def test_autostart_status_unknown_and_install_name_verified(

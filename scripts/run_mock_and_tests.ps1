@@ -15,13 +15,40 @@ if (-not (Test-Path $python -PathType Leaf)) {
 $env:DISTANCEMATRIX_BASE = 'http://127.0.0.1:5001/maps/api'
 $env:GEOCODE_BASE = 'http://127.0.0.1:5001/maps/api'
 $env:WEATHER_BASE = 'http://127.0.0.1:5001'
+# The mock binds a fixed port (tests/mocks/mock_api.py). If
+# something else already listens there, tests would silently
+# run against that foreign server: refuse instead.
+$portInUse = Get-NetTCPConnection -LocalPort 5001 -State Listen `
+    -ErrorAction SilentlyContinue
+if ($portInUse) {
+    throw "port 5001 already in use (PID $($portInUse[0].OwningProcess)); refusing to test against a foreign server"
+}
 $mock = Start-Process -FilePath $python `
     -ArgumentList 'tests\mocks\mock_api.py' `
     -WorkingDirectory $root -WindowStyle Hidden -PassThru
+$pytestExit = 1
 try {
-    Start-Sleep -Seconds 2
-    if ($mock.HasExited) {
-        throw "mock API exited early with code $($mock.ExitCode)"
+    # Poll until the mock actually answers (or dies), instead
+    # of a fixed sleep that races slow starts and wastes fast
+    # ones. Any HTTP response proves our process is serving;
+    # the port check above proves it is ours.
+    $deadline = (Get-Date).AddSeconds(30)
+    $ready = $false
+    while ((Get-Date) -lt $deadline) {
+        if ($mock.HasExited) {
+            throw "mock API exited early with code $($mock.ExitCode)"
+        }
+        try {
+            Invoke-WebRequest -Uri 'http://127.0.0.1:5001/maps/api/geocode/json?address=thane' `
+                -UseBasicParsing -TimeoutSec 2 | Out-Null
+            $ready = $true
+            break
+        } catch {
+            Start-Sleep -Milliseconds 250
+        }
+    }
+    if (-not $ready) {
+        throw "mock API did not answer on port 5001 within 30s"
     }
     & $python -m pytest -q
     $pytestExit = $LASTEXITCODE

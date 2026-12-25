@@ -7,6 +7,8 @@ included, cylinder surface, exam remaining), feeling/
 smalltalk lanes, schedule clarify supersede, notes/shopping
 recall, haan-confirm, attribute memory relevance.
 """
+import re
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -111,7 +113,8 @@ def test_secret_never_stored_but_pin_code_ok(client):
     assert "123456789" not in cmd(
         client, "mera bank account number kya hai")
     cmd(client, "mera pin code yaad rakho 400601")
-    assert "400601" in cmd(client, "mera pin code kya hai")
+    assert re.search(r"(?<!\d)400601(?!\d)",
+                     cmd(client, "mera pin code kya hai"))
 
 
 @pytest.mark.parametrize("text", [
@@ -151,7 +154,7 @@ def test_health_lanes(client):
     assert "On it" not in out
     out = cmd(client, "pair me chot lagi hai khoon nikal "
                       "raha hai")
-    assert "112" in out
+    assert re.search(r"(?<!\d)112(?!\d)", out)
 
 
 def test_schedule_clarify_superseded(client):

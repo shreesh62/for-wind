@@ -1,10 +1,11 @@
-"""Regression tests for the audit fixes (bridge wiring, injection, event loop).
+"""Regression tests for the audit fixes (panel wiring, injection, event loop).
 
 Each test pins a defect that was found by audit and fixed, so it cannot silently
 return:
 
-* the voice path in ``main.py`` bypassed ``FridayBridge`` entirely, making
-  ``USE_FRIDAY_BRIDGE=1`` a no-op for spoken commands;
+* spoken/panel commands bypassed the router adapter (the legacy
+  ``main.py`` voice path and ``FridayBridge`` lane are retired;
+  commands route through ``PanelState.handle_command_text``);
 * ``/open`` interpolated unvalidated user text into a natural-language command for
   the LLM planner (prompt injection);
 * ``launch_application`` passed args to ``cmd.exe`` unquoted, so a URL with a
@@ -17,8 +18,6 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import queue
-import subprocess
 import time
 from pathlib import Path
 
@@ -28,7 +27,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 # --------------------------------------------------------------------------- #
-# main.py — the voice path must route through the bridge (with legacy fallback)
+# panel — commands route through the router adapter; launcher stays thin
 # --------------------------------------------------------------------------- #
 def _handle_command_source() -> str:
     # Legacy main.py assistant retired; voice commands route
@@ -48,12 +47,12 @@ def _handle_command_source() -> str:
     return "\n".join(parts)
 
 
-def test_voice_path_routes_through_the_friday_bridge():
+def test_panel_commands_route_through_router_adapter():
     source = _handle_command_source()
     assert "router_adapter.complete_text(" in source
 
 
-def test_voice_path_keeps_the_legacy_fallback():
+def test_launcher_is_thin_and_groq_free():
     # No legacy fallback: main.py is a thin production launcher.
     main = (_PROJECT_ROOT / "main.py").read_text(encoding="utf-8")
     assert "groq" not in main.lower().replace(

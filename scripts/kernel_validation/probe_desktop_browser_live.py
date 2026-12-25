@@ -5,7 +5,12 @@ to a known public page, then read the page via the fused perception (OCR). Print
 what was observed so we can tell a CONTROLLER problem (focus/OCR) from a
 planner/evidence-flow problem. Drives real mouse/keyboard briefly.
 
-Usage: python scripts/kernel_validation/probe_desktop_browser_live.py [browser]
+Usage: python scripts/kernel_validation/probe_desktop_browser_live.py [chrome]
+
+Only the user's real Google Chrome may be targeted; any other
+browser/app name is refused (never Chromium, never an arbitrary
+program launch). The desktop pipeline operates the Chrome window
+as it stands; no dedicated-profile window is opened.
 """
 
 from __future__ import annotations
@@ -21,14 +26,6 @@ if str(_PROJECT_ROOT) not in sys.path:
 import os
 # FRIDAY_DRY_RUN=1 aborts in main(); never pop it.
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv(Path(__file__).resolve().parents[2] / '.env')
-except Exception:
-    pass
-
-from friday.actions.system import SystemActions
-from friday.actions.desktop_browser import DesktopBrowserController
 
 
 def main() -> int:
@@ -37,20 +34,22 @@ def main() -> int:
               "override the safety setting")
         return 2
     if len(sys.argv) > 2:
-        print("usage: probe_desktop_browser_live.py [browser]")
+        print("usage: probe_desktop_browser_live.py [chrome]")
         return 2
     browser = sys.argv[1] if len(sys.argv) > 1 else "chrome"
+    if browser.strip().lower() not in ("chrome", "google chrome"):
+        print(f"[abort] browser {browser!r} refused: only the "
+              "user's real Google Chrome may be targeted")
+        return 2
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(Path(__file__).resolve().parents[2] / '.env')
+    except Exception:
+        pass
+    from friday.actions.desktop_browser import DesktopBrowserController
     url = "https://en.wikipedia.org/wiki/Automation"
-
-    print(f"[1] launching {browser} (clean window) ...")
-    if browser.lower() in ("chrome", "google chrome"):
-        from friday.actions.chrome_launcher import ensure_chrome_debug
-        r = ensure_chrome_debug(force_dedicated=True,
-        explicit_dedicated_fallback=True)
-        print(f"    clean-window launch ok={getattr(r, 'ok', None)}")
-    else:
-        SystemActions().launch_app(browser)
-    time.sleep(4.0)
+    print("[1] operating your real Chrome window as it stands "
+          "(open Chrome first; nothing is launched) ...")
 
     c = DesktopBrowserController()
     print(f"[2] controller.available={c.available}")
@@ -67,13 +66,20 @@ def main() -> int:
 
     print("[5] observe_interactive ...")
     snap = c.observe_interactive(limit=20)
+    if not isinstance(snap, dict):
+        snap = {}
     els = snap.get("elements", [])
+    if not isinstance(els, list):
+        els = []
     print(f"    observe ok={snap.get('ok')} elements={len(els)} title={snap.get('title')!r}")
     for e in els[:6]:
-        print(f"      [{e['index']}] {e['tag']}:{e['role']} '{e['text'][:40]}' @({e['x']},{e['y']})")
+        if isinstance(e, dict):
+            print(f"      [{e.get('index')}] {e.get('tag')}:{e.get('role')} '{str(e.get('text', ''))[:40]}' @({e.get('x')},{e.get('y')})")
 
     print("[6] read_text ...")
     text = c.read_text(1200)
+    if not isinstance(text, str):
+        text = ""
     print(f"    read {len(text)} chars")
     print(f"    snippet: {text[:300]!r}")
     saw = "automation" in text.lower()

@@ -1,13 +1,11 @@
 """Practical end-to-end scenarios (final gate): realistic flows
 across memory, routing, lanes, escalation, queue and onboarding,
 not only unit behaviour. Fixtures only; no real accounts/files."""
-import json
 import shutil
 import time
 from pathlib import Path
 
 from friday.cloudqueue import LocalQueue
-from friday.escalation import AdapterResult, EscalationRequest, Escalator, MemoryBridge
 from friday.human.lanes import LaneRouter
 from friday.memory_brain import MemoryBrain
 from friday.memory_import import MemoryImportStore, PeopleKnowledge
@@ -102,7 +100,8 @@ def test_file_organise_with_undo(tmp_path):
                 journal.append((dest, path))
         return len(journal) == 4
 
-    assert organise()
+    assert organise() is True
+    assert len(journal) == 4
     assert (downloads / "Documents" / "notes.pdf").exists()
     # Undo from journal restores exactly.
     for dest, original in reversed(journal):
@@ -139,7 +138,6 @@ def test_model_expiry_mid_task_fallback():
         ChainEntry("groq", "model-new", "canary")])
     # Mid-task the active model returns 410 retired.
     promoted = lifecycle.on_retired("nvidia", "model-old")
-    assert promoted is not None
     assert promoted.model == "model-new"
     assert lifecycle.active(Role.PLANNER).model == "model-new"
     assert any("pin died" in n.text
@@ -150,7 +148,7 @@ def test_offline_queue_wake_execute(tmp_path):
     queue = LocalQueue(tmp_path)
     task = queue.enqueue("open Gmail and triage inbox", kind="gui",
                          idempotency_key="morning-mail")
-    assert task.status in ("queued_local", "queued", "pending")
+    assert task.status == "queued_local"
     duplicate = queue.enqueue("open Gmail and triage inbox",
                               kind="gui",
                               idempotency_key="morning-mail")
@@ -184,8 +182,9 @@ def test_whatsapp_told_whom_recall(tmp_path):
 def test_installer_first_run_onboarding(tmp_path):
     nsi = (ROOT / "packaging" / "installer.nsi").read_text(encoding="utf-8")
     assert "RequestExecutionLevel user" in nsi
-    assert "APPDATA" in nsi and "kept" in nsi.lower() or \
-        "survives uninstall" in nsi
+    assert "APPDATA" in nsi
+    assert "kept on uninstall" in nsi.lower()
+    assert "survives uninstall" in nsi
     assert "LICENSE" in nsi and "NOTICE.md" in nsi
     licence = (ROOT / "LICENSE").read_text(encoding="utf-8")
     assert "Apache License" in licence

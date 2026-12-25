@@ -717,17 +717,38 @@ def test_composite_apply_settings_partial_named():
     assert "RuntimeError" in applied["desktop"]["error"]
 
 
-def test_make_surface_discovery_failure_named_desktop_tried():
+def test_make_surface_discovery_failure_named_desktop_tried(
+        monkeypatch):
+    import friday.actions.chrome_profiles as profiles
+    from types import SimpleNamespace
     from friday.wiring import make_surface
 
+    # Deterministic discovery: a selected primary profile with
+    # no auto-connect endpoint (the old `errors or attached`
+    # passed on any machine state, including all-green).
+    selection = SimpleNamespace(
+        user_data_dir="/nonexistent-profile",
+        label="Primary profile", is_dedicated_fallback=False,
+        to_dict=lambda: {"mode": "primary",
+                         "label": "Primary profile",
+                         "is_dedicated_fallback": False,
+                         "never_chromium": True})
+    monkeypatch.setattr(
+        profiles, "selection_from_settings",
+        lambda _settings: selection)
+    monkeypatch.setattr(
+        profiles, "devtools_active_port", lambda _dir: None)
+    desktop = object()
     result = make_surface(
-        {}, platform="win32",
+        {}, platform="win32", environ={},
         browser_factory=lambda _ep: object(),
-        desktop_factory=lambda: object())
-    # Selection/endpoint discovery may fail on VM; either way
-    # status must carry named errors, never all-green.
-    assert result.status["errors"] or \
-        result.status["browser"] == "attached"
+        desktop_factory=lambda: desktop)
+    assert result.status["browser"] == "unavailable"
+    assert result.status["desktop"] == "attached"
+    assert any("no auto-connect endpoint" in e
+               for e in result.status["errors"])
+    assert result.surface is not None
+    assert result.surface.desktop is desktop
 
 
 def test_detect_local_models_registration_failure_not_available():
@@ -890,10 +911,12 @@ def test_vision_ocr_failure_masks_or_withholds_raw_crop():
         [Candidate(label="Send", kind="button"),
          Candidate(label="Send", kind="button")],
         foreground=True, occluded=False)
-    # OCR died: raw neighbours-safe crop must be masked
-    # before vision, or withheld entirely.
-    assert decision.neighbours_masked or decision.withheld \
-        or not seen.get("called")
+    # OCR died: the crop sent to vision is neighbours-masked
+    # (exact lane, not masked-or-withheld-or-never-called).
+    assert seen.get("called") is True
+    assert decision.neighbours_masked is True
+    assert decision.withheld is False
+    assert decision.verdict == "proceed"
     assert "RuntimeError" in loop.last_ocr_error
 
 

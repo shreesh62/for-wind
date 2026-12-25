@@ -48,7 +48,7 @@ def test_competence_secret_capability_hashed_consistently():
     cm = CompetenceModel()
     cm.record_outcome((SECRET, "env"), success=True)
     assert SECRET not in repr(cm.graph())
-    assert cm.confidence((SECRET, "env")) > 0.5
+    assert cm.confidence((SECRET, "env")) == 2 / 3
 
 
 def test_reflection_explicit_failure_not_verified():
@@ -59,8 +59,9 @@ def test_reflection_explicit_failure_not_verified():
         "prediction": {"expected_beliefs": ["a"], "confidence": 0.9},
         "satisfied": True, "status": "failed", "error": "boom"}))
     cand = [e for e in k.pub if e.event_type == "memory.candidate"]
-    assert cand and cand[0].payload["verified"] is False
-    assert cand[0].payload["competence_delta"] <= 0
+    assert len(cand) == 1
+    assert cand[0].payload["verified"] is False
+    assert cand[0].payload["competence_delta"] == 0.0
 
 
 def test_reflection_layers_explicit_failure_and_secret_label():
@@ -73,7 +74,7 @@ def test_reflection_layers_explicit_failure_and_secret_label():
     assert SECRET not in repr(sr.summaries())
     assert list(sr.summaries().values())[0]["verified_rate"] == 0.0
     assert list(sr.summaries().values())[0]["mean_error"] == 1.0
-    assert not k.pub
+    assert k.pub == []
 
 
 def test_learning_explicit_failure_not_validated():
@@ -85,8 +86,7 @@ def test_learning_explicit_failure_not_validated():
             "environment": "env", "outcome_signature": "sig",
             "verified": True, "competence_delta": 0.2,
             "status": "failed", "error": "x"}))
-    assert not [e for e in k.pub if e.event_type in
-                ("learning.validated", "memory.candidate")]
+    assert [e.event_type for e in k.pub] == []
 
 
 def test_cognition_active_with_error_and_terminal_case():
@@ -131,7 +131,7 @@ def test_skill_pipeline_explicit_failure_and_single_sample():
         "verified_rate": 1.0, "sample_count": 1}))
     assert pipe.skill("cap")["generalized"] is False
     assert pipe.skill("cap")["candidate_flag"] is False
-    assert not k.pub
+    assert k.pub == []
 
 
 # --- learning duplicate / fabricated --------------------------------------
@@ -173,7 +173,12 @@ def test_learning_models_overlong_identity_not_aliased():
     e2 = VerifiedExperience("g2", "c" * 300 + "B", "env", "s" * 600 + "B",
                             0, True, 0.2, 2, 2)
     assert e1.capability != e2.capability
+    assert len(e1.capability) == len(e2.capability) == 42
+    assert e1.capability.startswith("id-sha256:")
+    assert e2.capability.startswith("id-sha256:")
     assert e1.outcome_signature != e2.outcome_signature
+    assert len(e1.outcome_signature) == \
+        len(e2.outcome_signature) == 42
     p1 = Principle("p" * 600 + "A", "stmt", ("a" * 600 + "A",),
                    ("s" * 600 + "A", "s" * 600 + "A"), 5, 0.8)
     p2 = Principle("p" * 600 + "B", "stmt", ("a" * 600 + "B",),

@@ -318,7 +318,7 @@ def test_reembed_with_bad_embedder_not_migrated(tmp_path):
     brain.attach_embedder(NanEmbedder())
     out = brain.reembed_batch(limit=10)
     assert out["reembedded"] == 0
-    assert out["failed"] >= 1
+    assert out["failed"] == 1
     assert "ValueError" in out["error"]
     labels = [r[0] for r in brain._conn.execute(
         "SELECT embedder FROM brain_items")]

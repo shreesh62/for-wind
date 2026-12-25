@@ -38,9 +38,9 @@ def test_first_delay_zero_ticks_at_once_on_delayed_start():
     sup.add("due", ticked.set, 60.0, first_delay_s=0.0)
     sup.start(first_tick_delay=True)
     try:
-        assert ticked.wait(2.0), "due loop waited a full interval"
+        assert ticked.wait(2.0) is True, "due loop waited a full interval"
     finally:
-        assert sup.stop(timeout=2.0)
+        assert sup.stop(timeout=2.0) is True
 
 
 def test_default_first_delay_still_waits_interval():
@@ -49,10 +49,10 @@ def test_default_first_delay_still_waits_interval():
     sup.add("slow", ticked.set, 60.0)
     sup.start(first_tick_delay=True)
     try:
-        assert not ticked.wait(0.25)
+        assert ticked.wait(0.25) is False
         assert sup.loops["slow"].next_run is not None
     finally:
-        assert sup.stop(timeout=2.0)
+        assert sup.stop(timeout=2.0) is True
 
 
 def test_daemon_loops_due_at_boot_maintenance_deferred(tmp_path):

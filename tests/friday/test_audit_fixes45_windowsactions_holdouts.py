@@ -14,26 +14,26 @@ def test_result_contradictory_success_never_success():
     r = ActionResult(status=ActionStatus.SUCCESS, action_type="click",
                      error="boom",
                      evidence=ActionEvidence(state_changed=True))
-    assert not r.is_success and not r.verified
+    assert r.is_success is False and r.verified is False
     d = r.to_dict()
     assert d["success"] is False and d["verified"] is False
     assert d["status"] != "success" and "boom" in d["error"]
     # Mutation after construction revalidates too.
     r2 = ActionResult.failed(action="x", error="boom")
     r2.status = ActionStatus.SUCCESS
-    assert not r2.is_success and r2.to_dict()["success"] is False
+    assert r2.is_success is False and r2.to_dict()["success"] is False
     # Explicit failure verdicts in metadata beside success.
     for meta in ({"ok": False}, {"success": False},
                  {"failed": True}, {"error": "boom"}):
         r3 = ActionResult.success(action="x", metadata=meta)
-        assert not r3.is_success, meta
+        assert r3.is_success is False, meta
         assert r3.to_dict()["success"] is False, meta
     # Pinned: dispatched-unmeasured success carries verified=False
     # metadata and stays success (never verified).
     r4 = ActionResult.success(
         action="x", metadata={"verified": False, "landed": True,
                               "do_not_retry": True})
-    assert r4.is_success and not r4.verified
+    assert r4.is_success is True and r4.verified is False
 
 
 def test_result_flags_strict_and_survive_truncation():
@@ -58,7 +58,7 @@ def test_result_flags_strict_and_survive_truncation():
     assert m["do_not_retry"] is True
     assert m["landed_unknown"] is True and m["landed"] is True
     assert m["failed"] is True
-    assert not r2.is_success  # failed flag beside success
+    assert r2.is_success is False  # failed flag beside success
 
 
 def test_result_secret_key_variants_redacted():
@@ -93,12 +93,12 @@ def test_ladder_failure_escalates_unknown_stops():
     res = walk_ladder({
         Rung.OFFICIAL_API: lambda: "not ok",
         Rung.UI_TREE: lambda: calls.append(1) or "done, verified"})
-    assert res.ok and res.rung is Rung.UI_TREE and calls == [1]
+    assert res.ok is True and res.rung is Rung.UI_TREE and calls == [1]
     calls.clear()
     res2 = walk_ladder({
         Rung.OFFICIAL_API: lambda: "outcome unknown; may have landed",
         Rung.UI_TREE: lambda: calls.append(1) or "done"})
-    assert not res2.ok and calls == []
+    assert res2.ok is False and calls == []
 
 
 def test_delivery_unknown_evidence_not_sent():
@@ -113,9 +113,10 @@ def test_delivery_unknown_evidence_not_sent():
         out = eng.deliver(DeliveryRequest(
             channel=DeliveryChannel.MESSAGE, recipient="a",
             body="hi"))
-        assert out.sent is False and not out.success, ev
-        assert "do not resend" in out.reason or \
-            "not verified" in out.reason, ev
+        assert out.sent is False and out.success is False, ev
+        assert out.reason == (
+            "send issued but delivery not verified; "
+            "do not resend blindly"), ev
 
 
 def test_primitives_navigate_explicit_failure_not_success():
@@ -154,7 +155,7 @@ def test_primitives_navigate_explicit_failure_not_success():
             primitives._resolver = AdapterResolver([Nav(verdict)])
             res = asyncio.run(primitives.navigate(
                 "https://example.com/", ws))
-            assert not res.is_success, verdict
+            assert res.is_success is False, verdict
             assert res.metadata.get("do_not_retry") is True
     finally:
         primitives._resolver = old
@@ -198,7 +199,7 @@ def test_focus_window_truncated_inventory_refuses(monkeypatch):
         SimpleNamespace(getWindowsWithTitle=lambda title: windows))
     r = asyncio.run(DesktopAdapter().focus_window(
         Target(window_title="App")))
-    assert not r.is_success
+    assert r.is_success is False
     assert "truncat" in (r.error or "") or \
         "ambiguous" in (r.error or "")
 
@@ -211,7 +212,7 @@ def test_file_tool_reserved_superscript_and_short_name(tmp_path):
         out = ft.create_file(name, "x")
         assert not out.is_success, name
         assert not (tmp_path / name).exists(), name
-    assert ft.create_file("ordinary-notes.txt", "x").is_success
+    assert ft.create_file("ordinary-notes.txt", "x").is_success is True
 
 
 def test_file_tool_write_through_symlink_refused(tmp_path):
@@ -223,15 +224,15 @@ def test_file_tool_write_through_symlink_refused(tmp_path):
     os.symlink(real, link)
     # Approval naming the link must not recycle/overwrite/append
     # its target: identity is the named object.
-    assert not ft.delete_file("link.txt", approved=True).is_success
+    assert ft.delete_file("link.txt", approved=True).is_success is False
     assert real.exists() and os.path.lexists(link)
-    assert not ft.create_file(
-        "link.txt", "clobber", approved=True).is_success
+    assert ft.create_file(
+        "link.txt", "clobber", approved=True).is_success is False
     assert real.read_text(encoding="utf-8") == "real"
-    assert not ft.append_file("link.txt", " more").is_success
+    assert ft.append_file("link.txt", " more").is_success is False
     assert real.read_text(encoding="utf-8") == "real"
     # Reading through the link stays allowed (content only).
-    assert ft.read_file("link.txt").is_success
+    assert ft.read_file("link.txt").is_success is True
 
 
 def test_shell_launch_short_name_document_refused():
@@ -263,8 +264,10 @@ def test_browser_explicit_failure_variants():
 
     class Obj:
         success = False
-    assert _explicit_failure(Obj())
+    assert _explicit_failure(Obj()) == (
+        "automation reported success not true")
 
     class Obj2:
         status = "failed"
-    assert _explicit_failure(Obj2())
+    assert _explicit_failure(Obj2()) == (
+        "automation reported failed status")

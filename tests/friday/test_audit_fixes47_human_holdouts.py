@@ -81,18 +81,24 @@ def test_mutated_truncated_flag_corrupt_not_conclusive():
     cand = Candidate(label="Yellow", kind="track",
                      highlighted=True)
     object.__setattr__(cand, "truncated_label", "yes")
-    state, _ = loop.assess(exp, [cand], foreground=True,
-                           occluded=False, modal_present=False)
-    assert state != "conclusive"
+    state, reasons = loop.assess(
+        exp, [cand], foreground=True,
+        occluded=False, modal_present=False)
+    assert state == "ambiguous"
+    assert [r.detail for r in reasons] == [
+        "candidate truncation flag corrupt"]
 
 
 def test_empty_label_consequential_candidate_not_conclusive():
     loop = VisionClosedLoop()
     exp = Expectation(action="click", label="", kind="")
-    state, _ = loop.assess(
+    state, reasons = loop.assess(
         exp, [Candidate(label="Delete account", bounds=ROW)],
         foreground=True, occluded=False, modal_present=False)
-    assert state != "conclusive"
+    assert state == "ambiguous"
+    assert [r.detail for r in reasons] == [
+        "consequential candidate without a named target "
+        "label"]
     d = loop.verify_before(
         exp, [Candidate(label="Delete account", bounds=ROW)],
         foreground=True, occluded=False, modal_present=False)

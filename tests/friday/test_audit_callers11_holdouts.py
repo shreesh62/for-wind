@@ -447,8 +447,10 @@ def test_agent_screenshot_none_is_unknown_not_blank_page():
     result, _ = _run_agent(B(), [{"action": "done", "why": "blind"}])
     assert result.achieved is False
     assert "unknown" in result.stuck_reason
-    assert "OSError" in result.stuck_reason or any(
-        "OSError" in h for h in result.history)
+    # The screenshot failure is named in both the stuck
+    # reason and the history, not either-or.
+    assert "OSError" in result.stuck_reason
+    assert any("OSError" in h for h in result.history)
 
 
 def test_agent_navigate_failure_and_scroll_unknown_summaries():

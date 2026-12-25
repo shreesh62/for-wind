@@ -45,9 +45,10 @@ def test_memory_metadata_truncation_is_honest():
     entry = MemoryEntrySchema(
         content="x", tier="semantic", timestamp=1.0,
         metadata={f"k{i}": i for i in range(80)})
-    markers = [v for v in entry.metadata.values()
-               if isinstance(v, str) and "truncated" in v]
-    assert markers, entry.metadata
+    assert entry.metadata["..."] == "16 more keys truncated"
+    assert len(entry.metadata) == 65
+    assert entry.metadata["k63"] == 63.0
+    assert "k64" not in entry.metadata
 
 
 def test_strip_secrets_secret_key_variants_dropped():
@@ -99,13 +100,19 @@ def test_approvals_snapshot_huge_expiry_expires_not_crashes():
 
 def test_begin_task_unknown_kill_or_paused_never_runs():
     from friday.api.routes.panel import PanelTask, _begin_task_execution
-    for panel in (NS(kill=None, paused=False),
-                  NS(kill=NS(tripped="false"), paused=False),
-                  NS(kill=NS(tripped=False), paused="false"),
-                  NS(kill=NS(tripped=False), paused=None)):
+    for panel, expected in (
+            (NS(kill=None, paused=False), "killed"),
+            (NS(kill=NS(tripped="false"), paused=False),
+             "killed"),
+            (NS(kill=NS(tripped=False), paused="false"),
+             "paused"),
+            (NS(kill=NS(tripped=False), paused=None),
+             "paused")):
         task = PanelTask("t1", "goal")
-        assert _begin_task_execution(panel, task) != "run", panel
-        assert task.status in ("killed", "queued")
+        assert _begin_task_execution(panel, task) == \
+            expected, panel
+        assert task.status == (
+            "killed" if expected == "killed" else "queued")
     task = PanelTask("t1", "goal")
     assert _begin_task_execution(
         NS(kill=NS(tripped=False), paused=False), task) == "run"
@@ -137,9 +144,13 @@ def test_legacy_refusal_corrupt_kill_pinned_preserved():
     from friday.api.singular import legacy_command_refusal
     panel = NS(kill=NS(tripped="false"), paused="false",
                daemon=NS(paused=1))
-    assert legacy_command_refusal(NS(panel=panel), "open x") is None
+    assert legacy_command_refusal(
+        NS(panel=panel), "open x") is None
     panel = NS(kill=NS(tripped=True), paused=False, daemon=None)
-    assert legacy_command_refusal(NS(panel=panel), "open x")
+    assert legacy_command_refusal(
+        NS(panel=panel), "open x") == (
+        "kill switch is tripped; legacy command lane "
+        "refused (reset it in the panel/conversation)")
 
 
 def test_bridge_non_done_status_and_false_forms_not_ok():

@@ -9,7 +9,6 @@ the frozen-sidecar Playwright refusal. No cargo in the VM, so
 the Rust shell itself is statically checked only.
 """
 import base64
-import copy
 import json
 import shutil
 import struct
@@ -35,6 +34,7 @@ def real_pubkey(blob=b"Ed" + bytes(40)):
 def valid_conf():
     conf = load_conf()
     conf["plugins"]["updater"]["pubkey"] = real_pubkey()
+    conf["bundle"]["createUpdaterArtifacts"] = True
     return conf
 
 
@@ -47,15 +47,14 @@ def test_generated_icons_are_real_and_named_sizes():
         assert _png_dimensions(data) == (size, size), name
         # Orb, not a blank/placeholder square: centre opaque,
         # corner transparent.
-        assert len(data) > 500, name
+        assert len(data) > 1500, name
     sizes = _ico_sizes((icons / "icon.ico").read_bytes())
-    assert sizes is not None
-    assert {16, 32, 48, 256} <= set(sizes)
+    assert sizes == [16, 24, 32, 48, 64, 128, 256]
     # Every icon the bundle declares exists (validator agrees:
     # no icon problems in the committed tree).
     from friday.shell import validate_shell_tree
-    assert not [p for p in validate_shell_tree(SHELL)
-                if "icon" in p]
+    assert [p for p in validate_shell_tree(SHELL)
+            if "icon" in p] == []
 
 
 def test_icon_generator_is_committed_and_matches_orb_colours():
@@ -71,8 +70,7 @@ def test_csp_blind_spots_rejected():
     base_csp = valid_conf()["app"]["security"]["csp"]
     bad_csps = [
         base_csp.replace(
-            "frame-src http://127.0.0.1:8801 "
-            "http://localhost:8801", "frame-src *"),
+            "frame-src http://127.0.0.1:8801", "frame-src *"),
         base_csp.replace("http://127.0.0.1:8801",
                          "https://evil.example", 1),
         base_csp + "; connect-src https://telemetry.example",
@@ -84,7 +82,7 @@ def test_csp_blind_spots_rejected():
     for csp in bad_csps:
         conf = valid_conf()
         conf["app"]["security"]["csp"] = csp
-        assert validate_tauri_config(conf), csp
+        assert validate_tauri_config(conf) != [], csp
     assert validate_tauri_config(valid_conf()) == []
 
 

@@ -12,8 +12,14 @@ module exposing ``call(method, path, body, timeout) ->
 (status, latency_s, parsed_json)`` (the shape Muse's secure
 connector helpers use; keys never enter this script):
 
-    python scripts/language_eval.py --live \
+    python scripts/language_eval.py --live --provider nvidia \
         --helper ~/path/to/nvidia_helper.py
+
+The provider is explicit (--provider nvidia|openrouter), never
+inferred from the helper's filename. OpenRouter runs need
+explicit --en-model/--indic-model ids ending in :free; any
+non-:free OpenRouter id is refused whatever the helper is
+called.
 
 Production routing is simulated: English -> Lightning, Indic ->
 Super-VL, quality gate + one corrected retry, temperature 0.2,
@@ -27,7 +33,6 @@ import argparse
 import importlib.util
 import os
 import json
-import re
 import sys
 import time
 from pathlib import Path
@@ -44,6 +49,77 @@ from friday.conversation.parser import detect_language, parse  # noqa: E402
 
 EN_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
 INDIC_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+PROVIDERS = ("nvidia", "openrouter")
+
+
+def resolve_models(provider, en_model="", indic_model=""):
+    """(en, indic) model ids for an explicit provider, or raise.
+
+    OpenRouter: both ids must be given explicitly and end in
+    :free (paid ids refused regardless of helper filename).
+    NVIDIA: the NIM defaults, and a :free suffix is refused as
+    a provider/model mismatch rather than sent to the wrong API.
+    """
+    if provider not in PROVIDERS:
+        raise ValueError(
+            f"--provider must be one of {PROVIDERS}, "
+            f"got {provider!r}")
+    en = en_model or (EN_MODEL if provider == "nvidia" else "")
+    indic = indic_model or (
+        INDIC_MODEL if provider == "nvidia" else "")
+    for label, model in (("--en-model", en),
+                         ("--indic-model", indic)):
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError(
+                f"{label} is required for --provider "
+                f"{provider} (explicit :free id)"
+                if provider == "openrouter" else
+                f"{label} must be a non-empty model id")
+        if provider == "openrouter" \
+                and not model.endswith(":free"):
+            raise ValueError(
+                f"refused non-free OpenRouter model {model!r}: "
+                "only :free ids may be called")
+        if provider == "nvidia" and model.endswith(":free"):
+            raise ValueError(
+                f"model {model!r} is an OpenRouter :free id; "
+                "pass --provider openrouter for it")
+    return en, indic
+
+
+def _write_text_atomic(out, text: str) -> Path:
+    """Redacted, atomic, never-through-a-symlink report write.
+
+    Reports can echo model/page text, so the shared
+    friday.secrets_text policy runs before anything lands on
+    disk; the write goes to a unique temp in the same directory
+    and is renamed over the target (a pre-planted symlink at
+    the target is refused, never followed).
+    """
+    import tempfile
+    from friday.secrets_text import redact
+    path = Path(out)
+    if path.is_symlink():
+        raise OSError(f"{path} is a symlink; refusing to write "
+                      "through it")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=".report.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(redact(text))
+        if path.is_symlink():
+            raise OSError(f"{path} became a symlink; refusing "
+                          "to write through it")
+        tmp.replace(path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return path
 
 
 def offline() -> int:
@@ -76,26 +152,33 @@ def _load_helper(path: str):
     return mod
 
 
-def live(helper_path: str, out: str = "") -> int:
+def live(helper_path: str, out: str = "", provider: str = "",
+         en_model: str = "", indic_model: str = "") -> int:
     if ((os.environ.get("FRIDAY_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on") or (os.environ.get("JARVIS_DRY_RUN") or "").strip(" \t\r\n\f\v\ufeff\u200b\u200c\u200d").lower() in ("1", "true", "yes", "on")):
         print("[abort] FRIDAY_DRY_RUN=1: live eval will not "
               "override the safety setting")
+        return 2
+    try:
+        en_model, indic_model = resolve_models(
+            provider, en_model, indic_model)
+    except ValueError as exc:
+        print(f"[abort] {exc}")
         return 2
     helper = _load_helper(helper_path)
     rows = []
     for case in ANSWER_CASES:
         prev = case.get("prev")
         language = answer_language_for(case["text"], prev=prev)
-        model = EN_MODEL if language == "en" else INDIC_MODEL
-        if "openrouter" in helper_path and \
-                not model.endswith(":free"):
-            raise SystemExit(f"refused non-free model {model}")
+        model = en_model if language == "en" else indic_model
         messages, _sens, _lang = build_answer_messages(
             case["text"], prev=prev)
 
         def call(msgs):
             body = {"model": model, "messages": msgs,
-                    "provider": {"data_collection": "deny"},
+                    # data_collection=deny is an OpenRouter
+                    # field; NVIDIA never receives it.
+                    **({"provider": {"data_collection": "deny"}}
+                       if provider == "openrouter" else {}),
                     "max_tokens": 320, "temperature": 0.2,
                     "reasoning_effort": "low",
                     "chat_template_kwargs":
@@ -148,13 +231,13 @@ def live(helper_path: str, out: str = "") -> int:
     print(f"keyword {sum(r['keyword_ok'] for r in rows)}/{n} "
           f"median_lat {sorted(r['latency'] for r in rows)[n//2]}s")
     if out:
-        if Path(out).is_symlink():
-            print("[abort] --out is a symlink; refusing to "
-                  "write through it")
+        try:
+            _write_text_atomic(
+                out, json.dumps(rows, ensure_ascii=False,
+                                indent=1))
+        except OSError as exc:
+            print(f"[abort] --out not written: {exc}")
             return 2
-        Path(out).write_text(json.dumps(rows, ensure_ascii=False,
-                                        indent=1),
-                             encoding="utf-8")
     # Live eval is evidence only when every call succeeded and
     # every keyword check passed.
     return 0 if rows and all(
@@ -166,10 +249,21 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--live", action="store_true")
     ap.add_argument("--helper", default="")
+    ap.add_argument("--provider", default="",
+                    choices=("",) + PROVIDERS)
+    ap.add_argument("--en-model", default="")
+    ap.add_argument("--indic-model", default="")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
     if args.live:
         if not args.helper:
             raise SystemExit("--live needs --helper <module.py>")
-        raise SystemExit(live(args.helper, args.out))
+        if not args.provider:
+            raise SystemExit(
+                "--live needs --provider nvidia|openrouter "
+                "(never inferred from the helper filename)")
+        raise SystemExit(live(
+            args.helper, args.out, provider=args.provider,
+            en_model=args.en_model,
+            indic_model=args.indic_model))
     raise SystemExit(offline())

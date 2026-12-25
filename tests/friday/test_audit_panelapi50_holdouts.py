@@ -47,8 +47,11 @@ def test_memory_metadata_secret_key_name_and_truncation_honest():
         content="x", tier="semantic", timestamp=1.0,
         metadata={"sk-live-abcdefghijklmnop": "v",
                   "long": "y" * 5000, "author": "a"})
-    assert not any("sk-live" in k for k in entry.metadata)
-    assert "truncated" in entry.metadata["long"]
+    assert sorted(entry.metadata) == [
+        "<redacted key>", "author", "long"]
+    assert entry.metadata["<redacted key>"] == "v"
+    assert len(entry.metadata["long"]) == 3999
+    assert entry.metadata["long"].endswith("[truncated]")
     assert entry.metadata["author"] == "a"
 
 
@@ -119,9 +122,9 @@ def test_validation_errors_capped_and_loc_secret_not_echoed(tmp_path):
     resp = client.post("/api/command", headers=H, json=payload)
     assert resp.status_code == 422
     detail = resp.json()["detail"]
-    assert len(detail) <= 21
-    assert any("truncated" in str(d.get("msg", ""))
-               for d in detail)
+    assert len(detail) == 21
+    assert sum("truncated" in str(d.get("msg", ""))
+               for d in detail) == 1
     resp = client.post("/api/command", headers=H, json={
         "text": "hi", "sk_live_abcdefghijklmnop": 1,
         "password123": 2})
@@ -177,10 +180,15 @@ def test_unknown_kill_paused_blocks_execution_routes(tmp_path):
         assert resp.status_code == 409, (path, resp.status_code,
                                          resp.text[:200])
     resp = client.post("/api/panel/jobs/run-due", headers=H)
-    assert resp.json()["results"] == []
-    assert "unknown" in resp.json()["detail"]
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "results": [],
+        "detail": "kill switch state is unknown; not executing"}
     resp = client.post("/api/panel/observer/run-once", headers=H)
-    assert resp.json()["status"] == "unknown"
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "status": "unknown",
+        "detail": "kill switch state is unknown; not executing"}
     # Display/deny unaffected: approvals list still readable.
     assert client.get("/api/panel/approvals",
                       headers=H).status_code == 200
@@ -267,7 +275,8 @@ def test_memory_redact_before_truncate():
     from friday.api.routes.memory import _redact_text
     out = _redact_text("x" * 3990 + "sk-" + "a" * 40, 4000)
     assert "sk-" not in out
-    assert len(out) <= 4000
+    assert len(out) == 4000
+    assert out.endswith("[redacted]")
 
 
 def test_models_truncated_flag_caps_and_skips():
@@ -288,11 +297,14 @@ def test_panel_task_evidence_truncation_honest_and_approval_expired():
     task.evidence = {f"k{i}": i for i in range(150)}
     task.evidence["lst"] = list(range(150))
     evidence = task.to_dict()["evidence"]
-    assert any("truncated" in str(v) for v in evidence.values())
+    assert len(evidence) == 101
+    assert [v for v in evidence.values()
+            if "truncated" in str(v)] == ["51 more keys truncated"]
     task2 = PanelTask("2", "g")
     task2.evidence = {"lst": list(range(150))}
     lst = task2.to_dict()["evidence"]["lst"]
-    assert any("truncated" in str(v) for v in lst)
+    assert len(lst) == 101
+    assert lst[-1] == "...[50 more truncated]"
     approval = Approval("a1", "browser", "open x")
     approval.expires_at = 1.0
     assert approval.to_dict()["status"] == "expired"
@@ -313,7 +325,12 @@ def test_profile_import_normalised_authority_stripped(tmp_path):
         '"voice.speed" = 1.5\n', encoding="utf-8")
     profile = ProfileStore(tmp_path / "root").import_profile(src)
     assert profile.settings == {"voice.speed": 1.5}
-    assert profile.import_stripped
+    assert profile.import_stripped == [
+        "setting  router.allow_personal_gemini removed",
+        "setting router .allow_personal_providers removed",
+        "setting cloud_queue_enabled removed",
+        "setting brain.personal_provider  removed",
+        "setting payments.exact_approval removed"]
 
 
 def test_symlinked_profile_refused_and_identity_mismatch(tmp_path):
@@ -332,17 +349,22 @@ def test_symlinked_profile_refused_and_identity_mismatch(tmp_path):
 
 def test_autonomy_capability_and_homoglyph_commit_floor():
     from friday.profile.autonomy import hard_floor_kind
-    for cap in ("sendMessage", "deleteFile", "message.send",
-                "email_send", "transferMoney", "pay_now",
-                "upload-file"):
+    for cap, kind in (("sendMessage", "send"),
+                      ("deleteFile", "delete"),
+                      ("message.send", "send"),
+                      ("email_send", "send"),
+                      ("transferMoney", "payment"),
+                      ("pay_now", "payment"),
+                      ("upload-file", "post")):
         assert hard_floor_kind("browser", "open gmail",
-                               cap) is not None, cap
-    for action in ("тransfer money", "donate to charity",
-                   "sign up for an account",
-                   "charge my card", "revoke access",
-                   "cancel my subscription"):
-        assert hard_floor_kind("browser", action) is not None, \
-            action
+                               cap) == kind, cap
+    for action, kind in (("тransfer money", "payment"),
+                         ("donate to charity", "payment"),
+                         ("sign up for an account", "account"),
+                         ("charge my card", "payment"),
+                         ("revoke access", "account"),
+                         ("cancel my subscription", "account")):
+        assert hard_floor_kind("browser", action) == kind, action
     assert hard_floor_kind("browser", "read my messages") is None
     assert hard_floor_kind("browser", "open the post") is None
 
@@ -403,4 +425,4 @@ def test_server_host_colon_garbage_refused():
         with pytest.raises(ValueError):
             resolve_host_port(host, 8801)
     assert resolve_host_port("::1", 8801) == ("::1", 8801)
-    assert resolve_host_port("127.0.0.1", 8801)[0] == "127.0.0.1"
+    assert resolve_host_port("127.0.0.1", 8801) == ("127.0.0.1", 8801)

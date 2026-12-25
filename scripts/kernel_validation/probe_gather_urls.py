@@ -14,17 +14,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 # FRIDAY_DRY_RUN=1 aborts in main(); never pop it.
-try:
-    from dotenv import load_dotenv
-    load_dotenv(Path(__file__).resolve().parents[2] / '.env')
-    # FRIDAY_DRY_RUN=1 aborts in main(); never pop it.
-except Exception:
-    pass
 
-from friday.capabilities.web_search import gather
-from friday.verification.evidence_law import (
-    ExecutionEvidence, EvidenceKind, _looks_like_url,
-)
 
 
 def main() -> int:
@@ -32,6 +22,14 @@ def main() -> int:
         print("[abort] FRIDAY_DRY_RUN=1: live script will not "
               "override the safety setting")
         return 2
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(Path(__file__).resolve().parents[2] / '.env')
+    except Exception:
+        pass
+    from friday.capabilities.web_search import gather
+    from friday.verification.evidence_law import (
+        ExecutionEvidence, EvidenceKind, _looks_like_url)
     ev = ExecutionEvidence()
     result = gather("OpenAI", ev, max_sources=3)
     print("gather ok:", getattr(result, "success", None), "blocked:", getattr(result, "blocked", None))

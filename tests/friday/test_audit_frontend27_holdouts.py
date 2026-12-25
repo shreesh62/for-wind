@@ -96,7 +96,8 @@ console.log(JSON.stringify([
 
 def test_strict_truthiness_sites():
     # "false" strings / unknown must not count as on/done/read.
-    assert "isTrue(n.read)" in SCRIPT or "!isTrue(n.read)" in SCRIPT
+    assert SCRIPT.count("isTrue(n.read)") == 1
+    assert SCRIPT.count("!isTrue(n.read)") == 1
     assert "profile.onboarded !== true" in SCRIPT
     assert "isTrue(setup.ready)" in SCRIPT
     assert "isTrue(i.done)" in SCRIPT
@@ -131,9 +132,9 @@ console.log(JSON.stringify({
   markCtor: stepMark("constructor"),
   markDone: stepMark("done"),
 }));""")
-    assert out["bytesNull"] != "0 MB" and "unknown" in out["bytesNull"]
-    assert "unknown" in out["bytesBad"]
-    assert out["bytesNeg"] != "1 KB"
+    assert out["bytesNull"] == "unknown size"
+    assert out["bytesBad"] == "unknown size"
+    assert out["bytesNeg"] == "unknown size"
     assert out["bytes0"] == "0 MB"
     assert out["etaBad"] == "" and out["etaNeg"] == ""
     assert out["elBad"] == "" and out["elNeg"] == ""
@@ -156,7 +157,9 @@ def test_server_ids_are_encoded_path_segments():
     assert not re.search(r"api\(`[^`]*\$\{(?:el\.dataset|el\.getAttribute)",
                          SCRIPT)
     assert not re.search(r'api\("[^"]*" \+ el\.dataset', SCRIPT)
-    assert SCRIPT.count("encodeURIComponent(el.dataset") >= 8
+    # 13 includes the per-toggle level segment
+    # (encodeURIComponent(el.dataset.toggleLevel)).
+    assert SCRIPT.count("encodeURIComponent(el.dataset") == 13
     assert "encodeURIComponent(el.getAttribute(attr))" in SCRIPT
     # Provider key input lookup must not be selector injection.
     assert "CSS.escape(el.dataset.saveKey)" in SCRIPT
@@ -194,14 +197,15 @@ def test_list_actions_report_errors():
         idx = SCRIPT.index(f'querySelectorAll("[{marker}]")')
         window = SCRIPT[idx:idx + 700]
         assert "catch" in window, marker
-        assert "announce(" in window or "log(" in window, marker
+        assert "announce(" in window, marker
+        assert "log(" not in window, marker
 
 
 # ------------------------------------------------ races
 def test_refresh_and_search_drop_stale_responses():
     refresh = seg("async function refresh()", "/* --- settings registry")
     assert "_refreshSeq" in refresh
-    assert refresh.count("stale()") >= 3  # checked after awaits
+    assert refresh.count("stale()") == 11  # checked after awaits
     for fn, end in (("async function refreshProviders",
                      "async function refreshChromeProfiles"),
                     ("async function refreshChromeProfiles",
@@ -269,8 +273,8 @@ def test_poller_delays_are_bounded_and_fetches_time_out():
     assert "AbortSignal.timeout" in api
     assert "timeoutMs" in api
     # Poll GETs pass a timeout so a hung request cannot stall a
-    # single-flight poller forever.
-    assert SCRIPT.count("timeoutMs:") >= 4
+    # single-flight poller forever. (24: panelui39 candidates.)
+    assert SCRIPT.count("timeoutMs:") == 24
 
 
 # ------------------------------------------------ malformed payloads

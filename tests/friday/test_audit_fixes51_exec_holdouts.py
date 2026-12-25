@@ -51,10 +51,10 @@ def test_explicit_failure_compound_and_corrupt_forms():
 def test_query_extractor_drops_prohibition_clause():
     from friday.planner.query_extractor import extract_search_query
     q = extract_search_query("research laptops do not email anyone")
-    assert "email" not in q and "laptop" in q
+    assert q == "laptops"
     assert extract_search_query("do not email anyone") == ""
-    assert "laptop" in extract_search_query(
-        "search for laptops and email mom")
+    assert extract_search_query(
+        "search for laptops and email mom") == "laptops"
 
 
 def test_operator_generic_fallback_never_invents_action():
@@ -72,9 +72,9 @@ def test_operator_generic_fallback_never_invents_action():
     assert ToolCapability.GENERATE_TEXT not in caps
     # A genuine launch request still opens the app.
     plan = OperatorPlanner().plan("launch spotify")
-    assert any(s.capability is ToolCapability.OPEN_APPLICATION
-               or s.capability is ToolCapability.NAVIGATE_URL
-               for s in plan.steps)
+    assert [s.capability for s in plan.steps] == [
+        ToolCapability.OPEN_APPLICATION,
+        ToolCapability.VERIFY_GOAL]
 
 
 def test_goal_repr_and_requirement_set_redaction_and_duplicates():
@@ -191,7 +191,7 @@ def test_preference_secret_labels_and_context_boundaries():
     assert resolver._context_match_score(
         dp, {"context_scope": "for network"}) == 0.1
     assert resolver._context_match_score(
-        dp, {"context_scope": "for work"}) > 0.1
+        dp, {"context_scope": "for work"}) == 0.4
 
 
 # --- escalation -------------------------------------------------------------
@@ -241,7 +241,10 @@ def test_escalation_packet_truncation_noted_and_context_deduped():
         context=[ContextItem("note", "same fact"),
                  ContextItem("note", "same fact")]), "claude")
     assert packet.prompt.count("same fact") == 1
-    assert any("truncat" in d for d in packet.dropped)
+    assert packet.dropped == [
+        "note: duplicate context dropped",
+        "goal over cap: truncated in packet",
+        "expected_output over cap: truncated in packet"]
 
 
 def test_escalation_import_sync_corrupt_never_fabricated(tmp_path):

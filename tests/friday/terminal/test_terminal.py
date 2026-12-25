@@ -3,7 +3,6 @@ real process/file/git/python/package/network/system commands,
 chaining/injection refusal, timeouts, output capture, env scrub."""
 import os
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -98,7 +97,7 @@ def test_classify(runner, argv, level):
 ])
 def test_chaining_injection_refused(runner, text):
     result = runner.run_string(text)
-    assert not result.ok
+    assert result.ok is False
     assert result.classification == "refused"
 
 
@@ -110,7 +109,7 @@ def test_argv_metachars_are_inert_data(runner, tmp_path):
     result = runner.run(
         ["git", "commit", "-m", "msg; rm -rf / && echo pwned"],
         approved=True)
-    assert result.ok
+    assert result.ok is True
     log = runner.run(["git", "log", "--oneline", "-1"])
     assert "pwned" in log.stdout  # message stored, never executed
     assert (tmp_path / "a.txt").exists()
@@ -120,27 +119,27 @@ def test_argv_metachars_are_inert_data(runner, tmp_path):
 def test_real_git_reads(runner, tmp_path):
     git_init(tmp_path)
     status = runner.run(["git", "status", "--porcelain"])
-    assert status.ok and status.stdout.strip() == ""
+    assert status.ok is True and status.stdout.strip() == ""
     log = runner.run_string("git log --oneline -1")
-    assert log.ok and "init" in log.stdout
+    assert log.ok is True and "init" in log.stdout
 
 
 def test_real_python_and_package_queries(runner):
     version = runner.run(["python", "--version"])
-    assert version.ok and "Python 3" in (
+    assert version.ok is True and "Python 3" in (
         version.stdout + version.stderr)
     pip_list = runner.run(["python", "-m", "pip", "list"],
                           timeout_s=60)
-    assert pip_list.ok and "pip" in pip_list.stdout.lower()
+    assert pip_list.ok is True and "pip" in pip_list.stdout.lower()
 
 
 def test_real_files_and_system(runner, tmp_path):
     (tmp_path / "note.txt").write_text("line1\nline2\n", encoding="utf-8")
     ls = runner.run(["ls", "-la"]) if os.name != "nt" else \
         runner.run(["dir"])
-    assert ls.ok and "note.txt" in ls.stdout
+    assert ls.ok is True and "note.txt" in ls.stdout
     who = runner.run(["whoami"])
-    assert who.ok and who.stdout.strip()
+    assert who.ok is True and who.stdout.strip()
     info = runner.system_info()
     assert info["cpu_count"] >= 1
     assert info["disk_free_gb"] > 0
@@ -178,33 +177,33 @@ def test_real_network_socket_localhost(runner, tmp_path):
                             timeout_s=10)
     finally:
         server.close()
-    assert result.ok and "connected" in result.stdout
+    assert result.ok is True and "connected" in result.stdout
 
 
 def test_ffmpeg_probe_real(runner, tmp_path):
     if not runner.system_info()["tools"]["ffmpeg"]:
         pytest.skip("ffmpeg not on this machine")
     version = runner.run(["ffmpeg", "-version"])
-    assert version.ok and "ffmpeg" in version.stdout.lower()
+    assert version.ok is True and "ffmpeg" in version.stdout.lower()
     # Generate a 1s tone and probe it back (approval-class write).
     out = tmp_path / "tone.wav"
     made = runner.run(
         ["ffmpeg", "-y", "-f", "lavfi", "-i",
          "sine=frequency=440:duration=1", str(out)],
         approved=True, timeout_s=60)
-    assert made.ok and out.exists()
+    assert made.ok is True and out.exists()
     probe = runner.run(["ffprobe", "-v", "quiet", "-show_format",
                         str(out)])
-    assert probe.ok and "duration" in probe.stdout
+    assert probe.ok is True and "duration" in probe.stdout
 
 
 def test_approval_required_not_executed(runner, tmp_path):
     result = runner.run(["mkdir", "newdir"])
-    assert not result.ok
+    assert result.ok is False
     assert result.classification == "approval"
     assert not (tmp_path / "newdir").exists()
     result = runner.run(["mkdir", "newdir"], approved=True)
-    assert result.ok and (tmp_path / "newdir").exists()
+    assert result.ok is True and (tmp_path / "newdir").exists()
 
 
 def test_timeout_kills_tree(runner, tmp_path):
@@ -221,7 +220,7 @@ def test_output_cap(runner, tmp_path):
     script = tmp_path / "loud.py"
     script.write_text("print('x' * 200000)\n", encoding="utf-8")
     result = runner.run(["python", "loud.py"], approved=True)
-    assert result.ok and result.truncated
+    assert result.ok is True and result.truncated is True
     assert len(result.stdout) <= runner.max_output_chars + 100
     assert "truncated" in result.stdout
 
@@ -234,18 +233,18 @@ def test_env_scrubbed(runner, tmp_path, monkeypatch):
         "import os; print(sorted(k for k in os.environ "
         "if 'KEY' in k or 'TOKEN' in k))\n", encoding="utf-8")
     result = runner.run(["python", "env.py"], approved=True)
-    assert result.ok
+    assert result.ok is True
     assert "super-secret-value" not in result.stdout
     assert "MY_API_KEY" not in result.stdout
 
 
 def test_cwd_confinement(runner, tmp_path):
     result = runner.run(["ls"], cwd="../")
-    assert not result.ok and result.classification == "refused"
+    assert result.ok is False and result.classification == "refused"
     (tmp_path / "sub").mkdir()
     result = runner.run(["pwd"] if os.name != "nt" else ["dir"],
                         cwd="sub")
-    assert result.ok
+    assert result.ok is True
 
 
 def test_script_outside_root_refused(runner):
@@ -264,7 +263,7 @@ def test_missing_binary_honest(runner):
 def test_kill_switch_blocks(runner):
     runner.kill_check = lambda: True
     result = runner.run(["whoami"])
-    assert not result.ok and "kill" in result.detail
+    assert result.ok is False and "kill" in result.detail
 
 
 def test_parse_command_string_quotes():

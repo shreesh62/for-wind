@@ -36,7 +36,6 @@ from friday.actions.primitives import (
     verify,
 )
 from friday.tools.registry import (
-    Tool,
     ToolCapability,
     ToolRegistry,
     build_default_registry,
@@ -105,7 +104,8 @@ def test_all_universal_tool_names_use_prefix(empty_registry, name):
     """All registered universal tools use the 'universal.' name prefix."""
     tool = empty_registry.find_by_name(name)
     assert tool is not None
-    assert tool.name.startswith("universal.")
+    assert tool.name == name
+    assert name.split(".")[0] == "universal"
 
 
 # ---------------------------------------------------------------------------
@@ -182,8 +182,28 @@ def test_universal_tools_have_description_and_capabilities(empty_registry, name)
     """Each universal tool carries a non-empty description and at least one
     declared capability."""
     tool = empty_registry.find_by_name(name)
-    assert tool.description
-    assert len(tool.capabilities) >= 1
+    assert tool.description == {
+        "universal.click": "Click a target element (environment-agnostic)",
+        "universal.type_text":
+            "Type text into focused element (environment-agnostic)",
+        "universal.scroll": "Scroll in any environment",
+        "universal.switch_window":
+            "Switch to a window (environment-agnostic)",
+        "universal.verify":
+            "Verify a condition in the current environment",
+        "universal.observe": "Observe current environment state",
+        "universal.navigate":
+            "Navigate the browser to a URL (environment-agnostic)",
+    }[name]
+    assert [c.value for c in tool.capabilities] == [{
+        "universal.click": "click_element",
+        "universal.type_text": "type_text",
+        "universal.scroll": "scroll",
+        "universal.switch_window": "switch_window",
+        "universal.verify": "verify_result",
+        "universal.observe": "read_screen",
+        "universal.navigate": "navigate_url",
+    }[name]]
 
 
 @pytest.mark.parametrize("name", UNIVERSAL_TOOL_NAMES)
@@ -215,7 +235,15 @@ def test_universal_primitive_outranks_environment_tools(
     assert tools, f"no tool found for {capability}"
     assert tools[0].name == expected_name
     # And there is genuinely a competing environment-specific tool present.
-    assert len(tools) > 1
+    assert [t.name for t in tools] == {
+        "universal.click": ["universal.click", "browser.click",
+                            "desktop.click"],
+        "universal.type_text": ["universal.type_text", "browser.type",
+                                "desktop.type"],
+        "universal.switch_window": ["universal.switch_window",
+                                    "desktop.focus_window"],
+        "universal.navigate": ["universal.navigate", "browser.navigate"],
+    }[expected_name]
 
 
 def test_environment_specific_tools_still_present(full_registry):

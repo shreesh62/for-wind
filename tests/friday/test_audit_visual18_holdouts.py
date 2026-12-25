@@ -151,12 +151,13 @@ def test_orb_fallback_text_and_live_label():
     assert 'role="img"' in PANEL
     assert "Jarvis status orb. The current state is shown in text" \
         in PANEL
-    assert '"Jarvis status: " + s' in PANEL
+    assert '"Jarvis status: " + label' in PANEL
     # Shell orb is keyboard-operable and announces its state.
     assert 'role="button" tabindex="0"' in ORB
-    assert 'aria-label="Jarvis status: idle. Open panel"' in ORB
+    assert 'data-state="unknown"' in ORB
+    assert 'aria-label="Jarvis status: unknown. Open panel"' in ORB
     assert 'orb.addEventListener("keydown"' in ORB
-    assert '"Jarvis status: " + orb.dataset.state' in ORB
+    assert '"Jarvis status: " + stateLabel(orb.dataset.state)' in ORB
 
 
 def test_shell_panel_contrast_and_viewport():

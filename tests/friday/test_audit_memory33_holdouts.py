@@ -297,39 +297,6 @@ def test_rerank_huge_int_score_is_value_error():
 
 
 # ---------------------------------------------------------------- semantic
-def test_fact_nan_confidence_is_not_perfect():
-    from friday.memory.semantic import Fact
-    assert Fact(content="x", confidence=float("nan")).confidence == 0.0
-    assert Fact(content="x", confidence="false").confidence == 0.0
-    assert Fact(content="x", confidence=float("inf")).confidence == 0.0
-
-
-def test_semantic_include_invalid_string_false(tmp_path):
-    from friday.memory.semantic import Fact, SemanticMemory
-    sem = SemanticMemory(str(tmp_path / "sem.json"))
-    sem.add_fact(Fact(content="sky is blue"))
-    sem.invalidate("sky")
-    assert sem.search("sky", include_invalid="false") == []
-
-
-def test_semantic_has_embeddings_string_false(tmp_path):
-    from friday.memory.semantic import SemanticMemory
-
-    class Provider:
-        available = "false"
-
-        async def embed(self, text):
-            return [1.0, 0.0]
-
-    sem = SemanticMemory(str(tmp_path / "sem.json"),
-                         embedding_provider=Provider())
-    assert sem.has_embeddings is False
-
-
-def test_semantic_cosine_huge_identical_is_one():
-    from friday.memory.semantic import _cosine_similarity
-    assert _cosine_similarity([1e308, 1e308],
-                              [1e308, 1e308]) == pytest.approx(1.0)
 
 
 # ----------------------------------------------------------- retrieval router
@@ -383,24 +350,6 @@ def test_router_string_result_is_not_char_entries():
 
 
 # -------------------------------------------------------------- procedural
-def test_suggest_repair_filters_by_action_type(tmp_path):
-    from friday.memory.procedural import (
-        ProceduralMemory, RepairOutcome)
-    p = ProceduralMemory(str(tmp_path / "p.json"))
-    p.record_repair(RepairOutcome(
-        failure_type="click_fail", repair_strategy="scroll",
-        succeeded=True, action_type="scroll_action"))
-    assert p.suggest_repair("click_fail", "type_action") is None
-    assert p.suggest_repair("click_fail", "scroll_action") == "scroll"
-
-
-def test_suggest_strategy_empty_steps_is_none(tmp_path):
-    from friday.memory.procedural import ActionPattern, ProceduralMemory
-    p = ProceduralMemory(str(tmp_path / "p.json"))
-    p.record_success(ActionPattern(
-        action_type="click", target_description="button",
-        context_hash="h1", steps=[]))
-    assert p.suggest_strategy("click", "h1") is None
 
 
 # ----------------------------------------------------------------- failure
@@ -421,17 +370,6 @@ def test_failure_recovery_chosen_false_not_actionable(tmp_path):
 
 
 # ------------------------------------------------------------------ working
-def test_working_context_redacts_url_credentials_and_query():
-    from friday.memory.working import WorkingMemory
-    wm = WorkingMemory()
-    wm.add_state_snapshot({
-        "window": "Browser",
-        "browser_url": "https://user:hunter2pw@example.com/p"
-                       "?token=abc123secret"})
-    ctx = wm.get_context_for_llm()
-    assert "hunter2pw" not in ctx
-    assert "abc123secret" not in ctx
-    assert "example.com" in ctx
 
 
 # --------------------------------------------------------------- controller

@@ -55,12 +55,12 @@ def test_permission_event_secret_straddling_cap_redacted():
         def publish_event(self, event):
             events.append(event)
     manager = PermissionManager()
-    assert manager.attach(Kernel())
+    assert manager.attach(Kernel()) is True
     manager._on_action_requested(NS(payload={
         "action": "x" * 190 + " sk-" + "A" * 40,
         "level": 0, "trust_zone": "trusted",
         "reversible": True, "confidence": 1}))
-    assert events
+    assert len(events) == 1
     assert "sk-AAA" not in events[0].payload["action"]
 
 
@@ -77,7 +77,7 @@ def test_frozen_obfuscated_commit_label_asks(target):
 
 def test_frozen_benign_neighbour_still_allows():
     from friday.safety.frozen_gates import PlannedAction, classify_v13
-    assert classify_v13(PlannedAction("click", "open report")).allowed
+    assert classify_v13(PlannedAction("click", "open report")).allowed is True
     assert classify_v13(PlannedAction(
         "select", "insurance",
         detail="without the extra insurance")).allowed
@@ -155,23 +155,24 @@ def test_sensitive_header_variants():
     from friday.safety.web_fetch import _is_sensitive_header
     for name in ("x-csrf", "x-jwt", "x-signature", "authentication",
                  "x-hmac", "cookie2"):
-        assert _is_sensitive_header(name), name
-    assert not _is_sensitive_header("x-request-id")
+        assert _is_sensitive_header(name) is True, name
+    assert _is_sensitive_header("x-request-id") is False
 
 
 def test_capped_read_malformed_chunk_not_eof():
-    from friday.safety.web_fetch import (FetchError, capped_read,
+    # capped_read retired (suite68): every fetch lane goes
+    # through pinned_fetch/pinned_stream now; the live
+    # capped-stream judge keeps the malformed-chunk refusal.
+    from friday.safety.web_fetch import (FetchError,
                                          read_capped_stream)
     with pytest.raises(FetchError):
-        capped_read(NS(read=lambda n: 0), 100)
-    with pytest.raises(FetchError):
         read_capped_stream([b"abc", 0], cap=100)
-    assert capped_read(NS(read=lambda n: b""), 100) == b""
+    assert read_capped_stream([b""], cap=100)[0] == b""
 
 
 def test_fetch_result_contradictory_flags():
     from friday.safety.web_fetch import FetchResult
-    assert FetchResult(0, {}, b"", "https://example.com/").truncated
+    assert FetchResult(0, {}, b"", "https://example.com/").truncated is True
     result = FetchResult(200, {"password=x": "y", "x-ok": "1"},
                          b"", "https://example.com/",
                          pinned_ip="not-an-ip")
@@ -291,8 +292,8 @@ def test_signin_secret_scan_and_phishing_leet():
         "gmail p\u0430ssword hunter2")[2] is True
     assert parse_service_request("gmail passw0rd hunter2")[2] is True
     for host in ("g00gle.com", "paypa1.com", "instagrarn.com"):
-        assert is_phishing_host(host, []), host
-    assert not is_phishing_host("example.com", [])
+        assert is_phishing_host(host, []) is True, host
+    assert is_phishing_host("example.com", []) is False
 
 
 def test_signin_homograph_email_not_identity():

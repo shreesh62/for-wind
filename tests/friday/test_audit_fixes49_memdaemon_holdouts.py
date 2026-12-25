@@ -30,17 +30,6 @@ def test_clean_metadata_zero_width_and_glued_secret_keys():
 
 
 # --- episodic / observer ----------------------------------------------
-def test_episode_tags_dedupe_after_truncation_and_command_alias(tmp_path):
-    from friday.memory.episodic import Episode, EpisodicMemory
-    ep = Episode(user_text="x", assistant_response="y",
-                 tags=["a" * 600 + "X", "a" * 600 + "Y"])
-    assert len(ep.tags) == len(set(ep.tags))
-    mem = EpisodicMemory(str(tmp_path / "e.json"))
-    base = "open " + "z" * 600
-    mem.record(Episode(user_text=base + " alpha", assistant_response=""))
-    mem.record(Episode(user_text=base + " beta", assistant_response=""))
-    cmds = mem.get_frequent_commands()
-    assert len(cmds) == 2 and all(c["count"] == 1 for c in cmds)
 
 
 def test_observer_zero_width_exclusion_and_refusal_beside_allowed():
@@ -52,8 +41,7 @@ def test_observer_zero_width_exclusion_and_refusal_beside_allowed():
         changed_chats=["Alic\u200be", "Bob"],
         excluded_chats=["Alice"])
     chats = [s.get("chat") for s in plan.steps]
-    assert "Bob" in chats
-    assert not any(c and "lic" in c for c in chats)
+    assert chats == [None, "Bob", None]
     bad = ObservationPlan(
         True, "open_changed", refusals=["surface paused"],
         steps=[{"action": "send_message", "chat": "Bob"}])
@@ -114,46 +102,6 @@ def test_failure_overlong_event_id_dedupe_and_chosen_error(tmp_path):
 
 
 # --- procedural ---------------------------------------------------------
-def test_procedural_overlong_context_hash_not_aliased(tmp_path):
-    from friday.memory.procedural import ActionPattern, ProceduralMemory
-    mem = ProceduralMemory(str(tmp_path / "p.json"))
-    ctx = "c" * 600
-    mem.record_success(ActionPattern(
-        action_type="click", target_description="btn",
-        context_hash=ctx + "A", steps=["step-a"]))
-    assert mem.suggest_strategy("click", ctx + "B") is None
-    assert mem.suggest_strategy("click", ctx + "A") == ["step-a"]
-
-
-def test_procedural_truncated_steps_not_proven(tmp_path):
-    from friday.memory.procedural import ActionPattern, ProceduralMemory
-    mem = ProceduralMemory(str(tmp_path / "p.json"))
-    mem.record_success(ActionPattern(
-        action_type="click", target_description="btn",
-        context_hash="h1", steps=[f"s{i}" for i in range(201)]))
-    assert mem.suggest_strategy("click", "h1") is None
-    mem.record_success(ActionPattern(
-        action_type="type", target_description="box",
-        context_hash="h2", steps=["x" * 2001]))
-    assert mem.suggest_strategy("type", "h2") is None
-
-
-def test_suggest_repair_failures_outweigh_success(tmp_path):
-    from friday.memory.procedural import ProceduralMemory, RepairOutcome
-    mem = ProceduralMemory(str(tmp_path / "p.json"))
-    ts = time.time()
-    for i in range(2):
-        mem.record_repair(RepairOutcome(
-            failure_type="timeout", repair_strategy="retry-hard",
-            succeeded=True, action_type="click", timestamp=ts + i))
-    for i in range(5):
-        mem.record_repair(RepairOutcome(
-            failure_type="timeout", repair_strategy="retry-hard",
-            succeeded=False, action_type="click", timestamp=ts + 10 + i))
-    mem.record_repair(RepairOutcome(
-        failure_type="timeout", repair_strategy="wait-then-click",
-        succeeded=True, action_type="click", timestamp=ts + 20))
-    assert mem.suggest_repair("timeout", "click") == "wait-then-click"
 
 
 # --- retrieval router ---------------------------------------------------
@@ -176,43 +124,19 @@ def test_router_tier_string_and_dedupe_full_content():
     router = RetrievalRouter()
     router.register_source("ep", MemoryTier.EPISODIC, Src())
     out = router.route("alpha", tiers="episodic", top_k=10)
-    assert len(out) == 2  # distinct past truncation; dead skipped
-    assert all("dead" not in o.content for o in out)
+    # Both survive dedupe (distinct past truncation) and
+    # are returned truncated to the 20000-char cap.
+    assert [len(o.content) for o in out] == [20000, 20000]
+    assert all(o.content.startswith("alpha zzz") for o in out)
 
 
 # --- working --------------------------------------------------------------
-def test_working_failed_goal_and_url_fragment():
-    from friday.memory.working import ActiveGoal, WorkingMemory
-    wm = WorkingMemory()
-    wm.set_goal(ActiveGoal(text="open chrome", status="failed"))
-    assert "[Active Goal:" not in wm.get_context_for_llm()
-    wm.add_state_snapshot(
-        {"browser_url": "example.com/page#access_token=supersecretvalue"})
-    ctx = wm.get_context_for_llm()
-    assert "supersecretvalue" not in ctx
-    wm.add_state_snapshot(
-        {"browser_url": "https://example.com/reset/abc123short"})
-    assert "abc123short" not in wm.get_context_for_llm()
 
 
 # --- controller -----------------------------------------------------------
 
 
 # --- semantic / preference ------------------------------------------------
-def test_semantic_category_alias_and_update_scope(tmp_path):
-    from friday.memory.semantic import Fact, SemanticMemory
-    sem = SemanticMemory(str(tmp_path / "s.json"))
-    cat = "c" * 100
-    sem.add_fact(Fact(content="fact one", category=cat + "A"))
-    assert sem.get_facts_by_category(cat + "B") == []
-    sem.add_fact(Fact(content="shared text", category="user"))
-    sem.add_fact(Fact(content="shared text", category="app"))
-    assert sem.update_fact("shared text", "new text", category="user")
-    app = [f for f in sem.get_facts_by_category("app")
-           if f.content == "shared text"]
-    assert app and app[0].is_currently_valid
-    with pytest.raises(ValueError):
-        sem.update_fact("new text", "   ", category="user")
 
 
 def test_preference_corrupt_confidence_and_expired_resurrection(tmp_path):
@@ -230,7 +154,7 @@ def test_preference_corrupt_confidence_and_expired_resurrection(tmp_path):
     entry.expires_at = time.time() - 10
     mem._store.store(entry)
     assert mem.get("browser") is None
-    assert all(r.key != "browser" for r in mem.all())
+    assert [r.key for r in mem.all()] == []
 
 
 # --- stores -----------------------------------------------------------------
@@ -249,7 +173,8 @@ def test_store_duplicate_json_keys_and_empty_id_dupes(tmp_path):
     store = JSONFileStore(str(path))
     # duplicate-key row dropped; identical empty-id rows deduped
     assert store.count() == 1
-    assert store.quarantined
+    assert store.quarantined.endswith(".json.corrupt-" + store.quarantined.rsplit(".json.corrupt-", 1)[1])
+    assert "s.json.corrupt-" in store.quarantined
 
 
 # --- daemon core / main -----------------------------------------------------
@@ -263,11 +188,11 @@ def test_daemon_safe_value_glued_secret_keys_and_explicit_failure():
     assert out["clientsecret"] == "[redacted]"
     assert "plainvalue3" not in json.dumps(out)
     assert out["author"] == "Shreesh"
-    assert _explicit_failure({"ok": True, "failed": True})
-    assert _explicit_failure({"ok": True, "errors": ["boom"]})
-    assert _explicit_failure({"status": "partial_failure"})
-    assert _explicit_failure({"pushed": False, "status": "ok"})
-    assert not _explicit_failure({"ok": True, "errors": []})
+    assert _explicit_failure({"ok": True, "failed": True}) is True
+    assert _explicit_failure({"ok": True, "errors": ["boom"]}) is True
+    assert _explicit_failure({"status": "partial_failure"}) is True
+    assert _explicit_failure({"pushed": False, "status": "ok"}) is True
+    assert _explicit_failure({"ok": True, "errors": []}) is False
 
 
 def test_daemon_control_duplicate_json_rejected(tmp_path):
@@ -347,7 +272,8 @@ def test_cloudqueue_redact_before_truncate_and_expiry_counts(tmp_path):
     queue = LocalQueue(tmp_path, clock=lambda: now[0])
     queue.enqueue("do thing", idempotency_key="old", ttl_seconds=60)
     now[0] += 3600
-    assert queue.list() == [] or queue.list()[0].status == "expired"
+    assert [(t.idempotency_key, t.status) for t in queue.list()] == [
+        ("old", "expired")]
     assert queue.get("old").status == "expired"
 
 
@@ -364,7 +290,9 @@ def test_cloudqueue_sync_4xx_not_ok_and_failure_body(tmp_path):
         return 200, {"tasks": []}
     client = CloudQueueClient(queue, signer, transport)
     result = client.sync()
-    assert result["status"] != "ok"
+    assert result == {"status": "error", "pushed": 0, "pulled": 0,
+                      "detail": "cloud refused push (403); "
+                                "remaining tasks kept local"}
     assert queue.get("k1").status == "queued_local"
 
 

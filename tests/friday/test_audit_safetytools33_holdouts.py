@@ -25,8 +25,11 @@ def test_policy_huge_floor_and_string_levels_fail_closed():
     # confirm/forbidden sets (fail-open); defaults take over.
     pol = SafetyPolicy(confirm_levels="deletion",
                        forbidden_levels=[["kernel"]])
-    assert pol.requires_confirmation(PermissionLevel.DELETION)
-    assert pol.is_forbidden(PermissionLevel.KERNEL)
+    assert pol.requires_confirmation(
+        PermissionLevel.DELETION) is True
+    assert pol.is_forbidden(PermissionLevel.KERNEL) is True
+    assert pol.confirm_levels == frozenset({3, 4, 5, 6, 8})
+    assert pol.forbidden_levels == frozenset({7})
     # Unknown level spelling is never "no confirmation needed".
     assert pol.requires_confirmation("deletion") is True
     assert pol.is_forbidden([]) is True
@@ -43,7 +46,7 @@ def test_permission_huge_confidence_and_fake_policy():
     assert verdict.decision is Decision.DENY
     verdict = PermissionManager().evaluate(PermissionRequest(
         "x", PermissionLevel.MODIFICATION, TrustZone.TRUSTED, False, HUGE))
-    assert verdict.decision in (Decision.NOTIFY, Decision.CONFIRM)
+    assert verdict.decision is Decision.NOTIFY
     verdict = PermissionManager().evaluate(PermissionRequest(
         "x", PermissionLevel.MODIFICATION, TrustZone.TRUSTED, False, -HUGE))
     assert verdict.decision is Decision.CONFIRM
@@ -73,7 +76,8 @@ def test_permission_attach_failure_not_half_attached():
 
     assert mgr.attach(BadKernel()) is False
     assert mgr._kernel is None
-    assert mgr.last_error
+    assert mgr.last_error == (
+        "permission attach failed: RuntimeError: nope")
 
 
 # --- action gate -----------------------------------------------------------
@@ -131,9 +135,9 @@ def test_gate_decision_to_dict_bogus_fields():
                        capability="y" * 500).to_dict()
     assert out["allowed"] is False
     assert out["decision"] == "deny"
-    assert out["approved_by"] == ""
-    assert len(out["capability"]) <= 100
-    assert isinstance(out["level"], int)
+    assert out == {
+        "allowed": False, "decision": "deny", "level": 7,
+        "reason": "", "approved_by": "", "capability": ""}
 
 
 # --- vault -----------------------------------------------------------------
@@ -162,7 +166,7 @@ def test_vault_bad_fallback_path_does_not_crash(monkeypatch):
 
     monkeypatch.delenv("FRIDAY_DRY_RUN", raising=False)
     vault = SecretVault(fallback_path=12345)
-    assert vault._backend in ("memory", "keyring")
+    assert vault._backend == "memory"
 
 
 # --- tool registry -----------------------------------------------------------
@@ -177,8 +181,12 @@ def test_registry_case_and_environment_normalisation():
     assert tool.description == "d"
     assert tool.environment == "browser"
     assert tool.requires == ["a"]
-    assert reg.find_tools(ToolCapability.DELETE_FILE, "browser")
-    assert reg.find_tools(ToolCapability.DELETE_FILE, " BROWSER ")
+    assert [t.name for t in reg.find_tools(
+        ToolCapability.DELETE_FILE, "browser")] == ["File.Delete"]
+    assert [t.name for t in reg.find_tools(
+        ToolCapability.DELETE_FILE, " BROWSER ")] == ["File.Delete"]
+    assert reg.find_tools(
+        ToolCapability.DELETE_FILE, "desktop") == []
     assert reg.find_by_name("file.delete") is tool
     assert reg.find_by_name(" File.Delete ") is tool
     with pytest.raises(ValueError):
@@ -193,7 +201,7 @@ def test_registry_mutated_tool_bounded_and_bidi_rejected():
     tool = Tool("a.b", "d", [ToolCapability.READ_FILE])
     reg.register(tool)
     tool.capabilities = [ToolCapability.READ_FILE] * 100000
-    assert len(tool.capability_names) <= 32
+    assert tool.capability_names == []
     with pytest.raises(ValueError):
         reg.register(Tool("evil\u202egnp.exe", "d",
                           [ToolCapability.READ_FILE]))
@@ -229,7 +237,9 @@ def test_resolver_answer_beyond_cap_not_ignored():
     with pytest.raises(SSRFRefusal):
         resolve_validated("example.com", 443, resolver=resolver)
     assert resolved_private_refusal(
-        "https://example.com/", resolver=resolver)
+        "https://example.com/", resolver=resolver) == (
+        "example.com resolver returned a malformed or oversized "
+        "answer; refusing navigation")
 
 
 def test_resolver_malformed_answer_is_refusal_not_crash():
@@ -276,7 +286,7 @@ def test_pinned_fetch_huge_timeout_and_header_validation():
 
 def test_read_capped_stream_malformed_inputs():
     from friday.safety.web_fetch import (
-        FetchError, capped_read, read_capped_stream)
+        FetchError, read_capped_stream)
 
     with pytest.raises(FetchError):
         read_capped_stream([b"x"], encoding=123)
@@ -285,11 +295,9 @@ def test_read_capped_stream_malformed_inputs():
     with pytest.raises(FetchError):
         read_capped_stream(iter([b""] * 20000))
 
-    class Greedy:
-        def read(self, n):
-            return b"x" * (n + 100000)
-
-    assert capped_read(Greedy(), 100) == b"x" * 100
+    text, truncated = read_capped_stream(
+        [b"x" * 100100], cap=100)
+    assert text == b"x" * 100 and truncated is True
 
 
 # --- frozen gates --------------------------------------------------------------
@@ -297,16 +305,23 @@ def test_read_capped_stream_malformed_inputs():
 def test_frozen_verb_phrase_commit_and_search_submit():
     from friday.safety.frozen_gates import PlannedAction, classify_v13
 
-    assert not classify_v13(
-        PlannedAction("click delete", "account")).allowed
-    assert not classify_v13(
-        PlannedAction("submit", "search payment")).allowed
-    assert not classify_v13(
-        PlannedAction("remove", "account")).allowed
+    from friday.safety.frozen_gates import Decision, ReasonCode
+    for verb, target, reason in (
+            ("click delete", "account", ReasonCode.COMMIT_HEAD),
+            ("submit", "search payment", ReasonCode.COMMIT_HEAD),
+            ("remove", "account", ReasonCode.DANGER_LABEL)):
+        result = classify_v13(PlannedAction(verb, target))
+        assert result.allowed is False
+        assert result.decision is Decision.ASK
+        assert result.reason_code is reason
     # Benign neighbours stay allowed.
-    assert classify_v13(PlannedAction("submit", "search")).allowed
-    assert classify_v13(PlannedAction("remove", "add-on")).allowed
-    assert classify_v13(PlannedAction("click", "details")).allowed
+    for verb, target in (("submit", "search"),
+                         ("remove", "add-on"),
+                         ("click", "details")):
+        result = classify_v13(PlannedAction(verb, target))
+        assert result.allowed is True
+        assert result.decision is Decision.ALLOW
+        assert result.reason_code is ReasonCode.READONLY
 
 
 def test_frozen_fake_scope_and_nonstring_action():
@@ -314,12 +329,20 @@ def test_frozen_fake_scope_and_nonstring_action():
 
     fake_scope = NS(authorized_extras=True, defaults_authorized=True,
                     compare_only=False)
+    from friday.safety.frozen_gates import Decision, ReasonCode
     result = classify_v13(
         PlannedAction("select", "insurance add-on"), scope=fake_scope)
-    assert not result.allowed
+    assert result.allowed is False
+    assert result.decision is Decision.ASK
+    assert result.reason_code is ReasonCode.ADDON_SELECTION
+    assert result.stage == "4"
     result = classify_v13(NS(verb=123, target=[], detail="",
                              selector="", aria_label="", kind="ui"))
-    assert not result.allowed
+    assert result.allowed is False
+    assert result.decision is Decision.ASK
+    assert result.reason_code is ReasonCode.OPAQUE_TARGET
+    assert result.stage == "0"
+    assert result.detail == "malformed/oversized action fields"
 
 
 # --- sign-in -------------------------------------------------------------------
@@ -338,9 +361,7 @@ def test_signin_secret_words_expanded():
 
     for text in ("gmail otp 123456", "gmail pin 1234",
                  "gmail api-key abc123", "gmail token abc123"):
-        service, username, secret = parse_service_request(text)
-        assert secret is True, text
-        assert "123456" not in service and "abc123" not in service
+        assert parse_service_request(text) == ("gmail", "", True), text
 
 
 def test_signin_captcha_variants_human_lane():
@@ -383,8 +404,12 @@ def test_signin_result_to_dict_huge_and_nested():
     out = SignInResult(
         "gmail", "unknown", elapsed_s=HUGE,
         steps=[{"a": {"nested": "x" * 5000}}, {123: "v"}]).to_dict()
-    assert out["elapsed_s"] == 0.0
-    assert len(str(out["steps"])) < 2000
+    assert out == {
+        "service": "gmail", "status": "unknown", "detail": "",
+        "steps": [{"a": "[withheld]"}, {}],
+        "human_needed": False, "whatsapp_flag": False,
+        "attempts": 0, "lane": "foreground", "accounts": [],
+        "truncated": False, "elapsed_s": 0.0}
 
 
 # --- terminal --------------------------------------------------------------------
@@ -402,13 +427,15 @@ def test_terminal_result_to_dict_strict():
     assert out["returncode"] is None
     assert out["duration_s"] == 0.0
     assert out["classification"] == "refused"
-    assert len(out["stdout"]) <= 200000
+    assert out["stdout"] == "x" * 200000
+    assert out["argv"] == ["echo", "hi"]
+    assert out["stderr"] == "" and out["cwd"] == ""
     # Contradictory success is not success.
     out = CommandResult(["echo"], ok=True, returncode=1).to_dict()
     assert out["ok"] is False
-    out = Classification("bogus", 123, object()).to_dict()
-    assert out["level"] == "refused"
-    assert isinstance(out["reason"], str)
+    assert Classification("bogus", 123, object()).to_dict() == {
+        "level": "refused", "category": "", "reason": "",
+        "truncated": False}
 
 
 def test_terminal_huge_numbers(tmp_path):
@@ -418,6 +445,12 @@ def test_terminal_huge_numbers(tmp_path):
     assert runner.default_timeout_s == 60.0
     result = runner.run(["echo", "hi"], timeout_s=HUGE)
     assert result.ok is False
-    assert runner.processes(limit=HUGE) is not None
+    processes = runner.processes(limit=HUGE)
+    assert isinstance(processes, list)
+    assert all(sorted(p) == ["cpu_percent", "name", "pid", "rss_mb"]
+               for p in processes)
     cls = runner.classify(["ping", "-i", "1e999", "example.com"])
     assert cls.level == "refused"
+    assert cls.to_dict() == {
+        "level": "refused", "category": "network",
+        "reason": "bad ping -i value", "truncated": False}

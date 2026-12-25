@@ -88,9 +88,11 @@ def test_lanes(client):
     assert "Koi baat nahi" in cmd(client, "sorry galti ho gayi")
     assert "Koi baat nahi" in cmd(client, "sorry yaar")
     assert "Good night" in cmd(client, "good night jarvis")
-    assert "internet slow" not in cmd(
-        client, "internet slow hai").lower() or \
-        "rest" in cmd(client, "laptop hang ho raha hai")
+    # Both tech-complaint phrasings get the ack/rest lane;
+    # a disjunction would pass if either regressed (and the
+    # second cmd only ran when the first assert failed).
+    assert "rest" in cmd(client, "internet slow hai").lower()
+    assert "rest" in cmd(client, "laptop hang ho raha hai").lower()
 
 
 def test_names(client):

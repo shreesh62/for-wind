@@ -161,9 +161,13 @@ def test_never_settles_submit_times_out_honest_within_deadline(slept):
     assert result.status == "wrong_password", result.to_dict()
     assert result.attempts == 1
     assert surface.actions.count(("click", "Log in")) == 1
-    assert broker.locked_seconds(handle) > 0
+    assert broker.locked_seconds(handle) == pytest.approx(30, abs=1)
     assert 0.19 <= elapsed < 1.0            # full settle, no more
-    assert sum(slept) == pytest.approx(0.2, abs=0.06)
+    # Recorded sleep total is load-sensitive (each poll/sleep
+    # overshoots real time under load, so fewer sleeps fit the
+    # deadline); elapsed above is the invariant. Sleep must
+    # still happen and never exceed the settle budget.
+    assert 0 < sum(slept) <= 0.2 + 0.06
 
 
 def test_captcha_after_submit_still_human_lane(slept):
@@ -173,7 +177,8 @@ def test_captcha_after_submit_still_human_lane(slept):
     result = SignInExecutor(surface, broker, profile,
                             settle_seconds=0.35).sign_in("instagram")
     assert result.status == "human_lane", result.to_dict()
-    assert result.human_needed and result.whatsapp_flag
+    assert result.human_needed is True
+    assert result.whatsapp_flag is True
     assert result.attempts == 1
     assert surface.actions.count(("click", "Log in")) == 1
 
@@ -188,7 +193,7 @@ def test_wrong_password_marker_not_masked(slept):
                             settle_seconds=0.35).sign_in("instagram")
     assert result.status == "wrong_password", result.to_dict()
     assert slept == []                      # met on first check
-    assert broker.locked_seconds(handle) > 0
+    assert broker.locked_seconds(handle) == pytest.approx(30, abs=1)
 
 
 def _gmail_chooser():
@@ -218,8 +223,8 @@ def test_chooser_stale_page_not_reclicked_exact_account(slept):
         "gmail", username="bob@example.com")
     assert result.status == "signed_in", result.to_dict()
     assert surface.actions.count(("click", "bob@example.com")) == 1
-    assert not any(a == ("click", "alice@example.com")
-                   for a in surface.actions)
+    assert [a for a in surface.actions if a[0] == "click"] == [
+        ("click", "bob@example.com")]
     # Identical redirect-back kept the old minimum window.
     assert time.monotonic() - started >= 0.24
 
@@ -232,7 +237,7 @@ def test_chooser_without_exact_match_not_clicked(slept):
                             settle_seconds=0.15).sign_in(
         "gmail", username="carol@example.com")
     assert result.status == "needs_choice", result.to_dict()
-    assert not any(a[0] == "click" for a in surface.actions)
+    assert [a for a in surface.actions if a[0] == "click"] == []
 
 
 def test_chooser_landing_wrong_account_not_masked(slept):
@@ -258,7 +263,7 @@ def test_open_never_settles_unknown_honest(slept):
         "instagram", start_url="https://www.instagram.com/")
     elapsed = time.monotonic() - started
     assert result.status == "unknown", result.to_dict()
-    assert result.human_needed and result.attempts == 0
+    assert result.human_needed is True and result.attempts == 0
     assert surface.typed == {}
     assert 0.19 <= elapsed < 1.0
 
@@ -304,7 +309,8 @@ def test_username_first_delayed_password_page_next_once(slept):
     # time out honestly rather than report signed-in.
     assert result.attempts == 1, result.to_dict()
     assert result.status == "wrong_password", result.to_dict()
-    assert ("type", "Password") in surface.actions
+    assert surface.actions.count(("type", "Password")) == 1
+    assert surface.actions.count(("click", "Next")) == 2
 
 
 def test_sign_out_menu_delayed_then_logged_out(slept):
@@ -332,7 +338,7 @@ def test_sign_out_never_transitions_unknown_honest(slept):
                             settle_seconds=0.2).sign_out("instagram")
     elapsed = time.monotonic() - started
     assert result.status == "unknown", result.to_dict()
-    assert result.human_needed
+    assert result.human_needed is True
     assert 0.19 <= elapsed < 1.0
 
 

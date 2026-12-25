@@ -13,8 +13,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
-from friday.models.router import ModelRouter, ModelCapability
-from friday.models.providers.nvidia_provider import NvidiaProvider
 
 
 async def main() -> int:
@@ -22,8 +20,13 @@ async def main() -> int:
         print("[abort] FRIDAY_DRY_RUN=1: live script will not "
               "override the safety setting")
         return 2
-    from dotenv import load_dotenv
-    load_dotenv(Path(__file__).resolve().parent.parent / '.env')
+    from friday.models.router import ModelRouter, ModelCapability
+    from friday.models.providers.nvidia_provider import NvidiaProvider
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(Path(__file__).resolve().parent.parent / '.env')
+    except Exception:
+        pass
     failures = 0
     print("=" * 60)
     print("FRIDAY Model Router — Live Verification")

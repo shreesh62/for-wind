@@ -159,7 +159,6 @@ class ConfirmationGateProbe:
         from friday.events.store import EventStore
         from friday.kernel.kernel import CognitiveKernel
         from friday.safety import (
-            Decision,
             PermissionLevel,
             PermissionManager,
             PermissionRequest,

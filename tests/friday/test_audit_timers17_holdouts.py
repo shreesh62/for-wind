@@ -12,7 +12,6 @@ executed under node with fake timers when node is available.
 from __future__ import annotations
 
 import json
-import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -34,15 +33,26 @@ def block(src: str, start: str, end: str) -> str:
 def test_no_set_interval_anywhere_in_panel_or_shell():
     for src in (PANEL, ORB, SHELL_PANEL, BRIDGE):
         assert "setInterval" not in src
-    # Shell panel/bridge have no timers at all (one-shot queue
-    # status only); every remaining timer is accounted for.
-    for src in (SHELL_PANEL, BRIDGE):
-        assert "setTimeout" not in src
-        assert "requestAnimationFrame" not in src
+    # Shell panel has exactly
+    # the one accounted settings/queue sync chain: a
+    # self-rescheduling setTimeout (never setInterval, so a
+    # slow sync cannot pile up), skipping work while hidden.
+    # Bridge's only timer is the one-shot panel-fetch abort,
+    # always cleared; it never polls.
+    assert BRIDGE.count("setTimeout(") == 1
+    assert "clearTimeout(timer)" in BRIDGE
+    assert "requestAnimationFrame" not in BRIDGE
+    assert "requestAnimationFrame" not in SHELL_PANEL
+    assert SHELL_PANEL.count("setTimeout(") == 2
+    assert "setTimeout(shellSyncTick, 15000)" in SHELL_PANEL
+    assert "if (!document.hidden) { syncShellSettings(); " \
+        "refreshQueue(); }" in SHELL_PANEL
     # Panel timers: poller schedule, orb idle throttle, command
     # refresh.  Shell orb: its single poll schedule.
     assert PANEL.count("setTimeout(") == 3
-    assert ORB.count("setTimeout(") == 1
+    # Orb: poll schedule + one-shot drag-click reset.
+    assert ORB.count("setTimeout(") == 2
+    assert "setTimeout(() => { dragged = false; }, 50)" in ORB
     # Orb loop + a11y18 announce() clear-then-set (one-shot, not
     # a poller): exactly two accounted rAF call sites.
     assert PANEL.count("requestAnimationFrame(") == 2
@@ -85,7 +95,7 @@ def test_poll_failures_are_reported_not_swallowed():
     # refreshProgress/refreshOps used to catch-and-hide errors, so
     # a dead daemon was polled at full rate forever.
     assert "catch (e) { return false; }" in PANEL
-    assert PANEL.count("return false;") >= 2
+    assert PANEL.count("catch (e) { return false; }") == 3
     # Panel orb failure is honest offline, then backs off.
     assert 'catch (e) { setState("offline"); throw e; }' in PANEL
     assert 'orb.dataset.state = "offline"' in ORB
@@ -96,15 +106,17 @@ def test_direct_refreshes_coalesce_through_pollers():
     # or one coalesced rerun) instead of stacking raw requests.
     assert "refreshOps();" not in PANEL
     assert "refreshProgress();" not in PANEL
-    assert PANEL.count("opsPoller.kick();") >= 8
-    assert PANEL.count("progressPoller.kick();") >= 3
+    # 13: panelui39 adds sign-out and profile-restore kicks.
+    assert PANEL.count("opsPoller.kick();") == 13
+    assert PANEL.count("progressPoller.kick();") == 4
     # Reconnecting with a key kicks pollers out of 401 backoff.
     assert "progressPoller.kick(); opsPoller.kick(); orbPoller.kick();" \
         in PANEL
     # Kill switch path: same endpoint/state/kick (a11y18 adds
     # failure feedback around it, cadence unchanged).
     assert 'await api("/api/panel/kill", {method:"POST"})' in PANEL
-    assert '$("killState").textContent = "KILLED"' in PANEL
+    assert 'r.killed === true' in PANEL
+    assert '"KILLED"' in PANEL
     assert 'api("/api/panel/kill/reset", {method:"POST"})' in PANEL
 
 
@@ -321,26 +333,16 @@ def test_poller_helper_executed_under_node():
                           text=True, timeout=30, encoding="utf-8")
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert out["a_calls_while_inflight"] == 1
-    assert out["a_calls_after_queued_rerun"] == 2
-    assert out["a_calls_before_interval"] == 2
-    assert out["a_calls_at_interval"] == 3
-    assert out["b_calls_while_hidden"] == 2
-    assert out["b_calls_on_visible"] == 3
-    assert out["b_calls_before_next"] == 3
-    assert out["b_calls_next_interval"] == 4
-    assert "c_bad_step" not in out
-    assert out["c_delays"] == [2400, 4800, 9600, 19200, 30000, 30000]
-    assert out["c_reset_early"] == 0
-    assert out["c_reset_at_interval"] == 1
-    assert out["d_before_1000"] == 1
-    assert out["d_at_1000"] == 2
-    assert out["d_after_stop"] == 3
-    assert out["d_after_kick"] == 4
-    assert out["d_retry_early"] == 4
-    assert out["d_retry_at_3000"] == 5
-    assert out["e_calls_hidden"] == 0
-    assert out["e_calls_visible"] == 1
-    assert out["f_calls_hidden"] == 1
-    assert out["f_calls_visible"] == 2
-    assert out["g_visible_once"] == 1
+    assert out == {
+        "a_calls_while_inflight": 1, "a_calls_after_queued_rerun": 2,
+        "a_calls_before_interval": 2, "a_calls_at_interval": 3,
+        "b_calls_while_hidden": 2, "b_calls_on_visible": 3,
+        "b_calls_before_next": 3, "b_calls_next_interval": 4,
+        "c_delays": [2400, 4800, 9600, 19200, 30000, 30000],
+        "c_reset_early": 0, "c_reset_at_interval": 1, "c_ok_at": 126000,
+        "d_before_1000": 1, "d_at_1000": 2, "d_after_stop": 3,
+        "d_after_kick": 4, "d_retry_early": 4, "d_retry_at_3000": 5,
+        "e_calls_hidden": 0, "e_calls_visible": 1,
+        "f_calls_hidden": 1, "f_calls_visible": 2,
+        "g_visible_once": 1,
+    }

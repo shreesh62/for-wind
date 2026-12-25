@@ -287,7 +287,7 @@ def test_detect_state_marker_variants(text, state):
 def test_signin_success_contradiction_not_success(kwargs):
     from friday.signin.core import SignInResult
     result = SignInResult(service="gmail", status="signed_in", **kwargs)
-    assert result.to_dict()["status"] != "signed_in"
+    assert result.to_dict()["status"] == "unknown"
 
 
 def test_signin_clean_success_still_success():

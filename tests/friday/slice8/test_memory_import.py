@@ -206,12 +206,13 @@ def test_contradictions_review_and_forget(tmp_path):
         "MEMORY.md", consent=True)
     assert store.search("uniquetokenzz")
     out = store.forget(source="muse", title="MEMORY.md")
-    assert out["deleted_messages"] >= 1
+    assert out["deleted_messages"] == 2
     assert store.search("uniquetokenzz") == []
     again = store.import_bytes(
         b"- Remember that uniquetokenzz is the code word\n",
         "MEMORY.md", consent=True)
-    assert again["tombstoned"] >= 1
+    assert again["tombstoned"] == 1
+    assert again["imported"] == 0
     assert store.search("uniquetokenzz") == []
 
 

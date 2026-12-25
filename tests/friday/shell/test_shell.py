@@ -38,6 +38,9 @@ def test_valid_config_with_real_shaped_pubkey_passes():
     from friday.shell import validate_tauri_config
     conf = load_conf()
     conf["plugins"]["updater"]["pubkey"] = _real_shaped_pubkey()
+    # Real pubkey pairs with createUpdaterArtifacts=true (the
+    # committed config is placeholder + false pre-release).
+    conf["bundle"]["createUpdaterArtifacts"] = True
     conf["plugins"]["updater"]["endpoints"] = [
         "https://github.com/example/jarvis/releases/latest/"
         "download/latest.json"]
@@ -65,6 +68,7 @@ def test_bad_updater_configs_rejected():
         # start from otherwise-valid
         conf["plugins"]["updater"]["pubkey"] = \
             _real_shaped_pubkey()
+        conf["bundle"]["createUpdaterArtifacts"] = True
         mutate(conf)
         assert validate_tauri_config(conf), mutate
 
@@ -130,8 +134,7 @@ def test_shell_frontend_no_external_urls():
         text = (ROOT / "shell/src" / name).read_text(encoding="utf-8")
         for line in text.splitlines():
             if "http" in line:
-                assert "127.0.0.1" in line or "localhost" in line, \
-                    (name, line)
+                assert "http://127.0.0.1:8801" in line, (name, line)
 
 
 def test_panel_queue_repair_onboarding_endpoints(tmp_path,

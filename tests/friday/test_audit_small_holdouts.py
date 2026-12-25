@@ -171,11 +171,16 @@ def test_wall_real_challenge_still_detected():
     from friday.capabilities.verification_wall import _wall_present
     from friday.verification.screenshot_evidence import is_blocked_page
 
-    assert _wall_present(_Browser(text="Please complete the captcha below"))
-    assert _wall_present(_Browser(url="https://example.com/captcha"))
-    assert _wall_present(_Browser(text="Verify you are human to continue"))
-    assert is_blocked_page("Please complete the reCAPTCHA to continue")
-    assert is_blocked_page("", url="https://example.com/challenge")
+    assert _wall_present(_Browser(
+        text="Please complete the captcha below")) is True
+    assert _wall_present(_Browser(
+        url="https://example.com/captcha")) is True
+    assert _wall_present(_Browser(
+        text="Verify you are human to continue")) is True
+    assert is_blocked_page(
+        "Please complete the reCAPTCHA to continue") is True
+    assert is_blocked_page(
+        "", url="https://example.com/challenge") is True
 
 
 # ------------------------------------------------------------ DesiredWorld
@@ -229,7 +234,8 @@ def test_competence_record_corrupt_counts_do_not_fabricate():
 
     assert CompetenceRecord(attempts=0, successes=5).confidence == 0.5
     assert CompetenceRecord(attempts=-4, successes=-1).confidence == 0.5
-    assert CompetenceRecord(attempts=10, successes=10).confidence > 0.9
+    assert CompetenceRecord(
+        attempts=10, successes=10).confidence == 11 / 12
 
 
 # --------------------------------------------------------- contract stubs

@@ -78,13 +78,14 @@ def make_service(tmp_path, settings=None):
 def test_cloudflare_without_valid_account_not_ready(settings, code):
     registry = ProviderRegistry(settings=settings)
     error = registry.config_error("cloudflare")
-    assert error is not None and error.code == code
+    assert error is not None
+    assert error.code == code
     with pytest.raises(ProviderConfigError) as caught:
         registry.base_url("cloudflare")
     assert caught.value.code == code
     # Personal/public/secret all fail closed while unresolved.
     for sensitivity in Sensitivity:
-        assert not registry.privacy_allows("cloudflare", sensitivity)
+        assert registry.privacy_allows("cloudflare", sensitivity) is False
 
 
 def test_malformed_account_id_never_echoed():
@@ -104,9 +105,9 @@ def test_valid_account_id_still_resolves_and_allows_personal():
         "https://api.cloudflare.com/client/v4/accounts/"
         "Acct_123-xyz/ai/v1")
     assert registry.privacy_allows(
-        "cloudflare", Sensitivity.PERSONAL)
-    assert not registry.privacy_allows(
-        "cloudflare", Sensitivity.SECRET)
+        "cloudflare", Sensitivity.PERSONAL) is True
+    assert registry.privacy_allows(
+        "cloudflare", Sensitivity.SECRET) is False
 
 
 def test_clean_base_url_override_needs_no_account_id():
@@ -115,8 +116,9 @@ def test_clean_base_url_override_needs_no_account_id():
             "https://api.cloudflare.com/client/v4/accounts/"
             "realacct/ai/v1"})
     assert registry.config_error("cloudflare") is None
-    assert registry.base_url("cloudflare").endswith(
-        "/accounts/realacct/ai/v1")
+    assert registry.base_url("cloudflare") == (
+        "https://api.cloudflare.com/client/v4/accounts/"
+        "realacct/ai/v1")
 
 
 def test_generic_template_provider_same_rule():
@@ -129,12 +131,14 @@ def test_generic_template_provider_same_rule():
     error = registry.config_error("acme")
     assert error.code == "unresolved_url_template"
     assert error.placeholder == "tenant"
-    assert not registry.privacy_allows("acme", Sensitivity.PUBLIC)
+    assert registry.privacy_allows("acme", Sensitivity.PUBLIC) is False
     # A resolvable generic template still resolves.
     assert spec.resolve_base_url({"tenant": "team-1"}) == \
         "https://api.acme.example/team-1/v1"
-    with pytest.raises(ProviderConfigError):
+    with pytest.raises(ProviderConfigError) as caught:
         spec.resolve_base_url({"tenant": "a/b"})
+    assert caught.value.code == "invalid_url_template_value"
+    assert caught.value.placeholder == "tenant"
     broken = ProviderSpec(
         id="broken", name="Broken",
         base_url="https://api.example/{tenant/v1")
@@ -165,7 +169,7 @@ def test_keyed_cloudflare_without_account_never_routes(tmp_path):
     assert stored["saved"] is True
     assert stored["state"] == "not_ready"
     assert stored["code"] == "missing_account_id"
-    assert not service.vault.has_key("cloudflare")
+    assert service.vault.has_key("cloudflare") is False
     assert "cloudflare" not in \
         RouterServiceAdapter(service).keyed_providers()
     view = next(p for p in service.providers_view()
@@ -186,7 +190,7 @@ def test_keyed_cloudflare_without_account_never_routes(tmp_path):
                      sensitivity=Sensitivity.PERSONAL,
                      pinned_provider="cloudflare"),
         [{"role": "user", "content": "summarise my inbox"}])
-    assert not result.ok
+    assert result.ok is False
     assert transport.calls == []  # personal data sent nowhere
 
     state = service.route_state(role="executor",
@@ -214,7 +218,7 @@ def test_valid_account_key_routes_personal_and_tests(tmp_path):
         "router.cloudflare_account_id": "acct-123"})
     stored = service.store_key("cloudflare", FAKE_KEY)
     assert stored["state"] == "saved"
-    assert service.vault.has_key("cloudflare")
+    assert service.vault.has_key("cloudflare") is True
     assert "cloudflare" in \
         RouterServiceAdapter(service).keyed_providers()
     result = service.router.execute(
@@ -222,11 +226,11 @@ def test_valid_account_key_routes_personal_and_tests(tmp_path):
                      sensitivity=Sensitivity.PERSONAL,
                      pinned_provider="cloudflare"),
         [{"role": "user", "content": "summarise my inbox"}])
-    assert result.ok and result.provider == "cloudflare"
-    assert transport.calls
-    assert all("{account_id}" not in c["url"]
-               and "/accounts/acct-123/" in c["url"]
-               for c in transport.calls)
+    assert result.ok is True
+    assert result.provider == "cloudflare"
+    assert len(transport.calls) == 1
+    assert "/accounts/acct-123/" in transport.calls[0]["url"]
+    assert "{account_id}" not in transport.calls[0]["url"]
 
 
 def test_account_removed_after_green_drops_readiness(tmp_path):
@@ -240,7 +244,7 @@ def test_account_removed_after_green_drops_readiness(tmp_path):
     assert status.saved is True
     assert status.state == "not_ready"
     assert status.code == "missing_account_id"
-    assert not service.vault.has_key("cloudflare")
+    assert service.vault.has_key("cloudflare") is False
     # Fixing the setting live restores the prior green state
     # (the overlay masked it, it did not destroy it).
     service.apply_settings(

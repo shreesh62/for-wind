@@ -1,20 +1,9 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "panel",
-  "description": "Panel window: updater, relaunch, autostart toggle, window controls. Daemon does all fs/shell work via localhost API.",
+  "description": "Panel window: no plugin/core permissions. Autostart, updater, hide and quit are custom Rust commands invoked by name; the daemon does all fs/shell work via the localhost API.",
   "windows": [
     "panel"
   ],
-  "permissions": [
-    "core:window:allow-close",
-    "core:window:allow-hide",
-    "core:window:allow-show",
-    "core:event:allow-listen",
-    "core:event:allow-emit",
-    "updater:default",
-    "process:allow-restart",
-    "autostart:allow-enable",
-    "autostart:allow-disable",
-    "autostart:allow-is-enabled"
-  ]
+  "permissions": []
 }

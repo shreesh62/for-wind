@@ -147,15 +147,16 @@ def test_readme_and_quickstart_state_voice_off_and_canonical_install():
         assert ("pip install -c constraints.txt -r requirements.txt"
                 in t), f"{name} lost the canonical install command"
         assert "python start_jarvis.py" in t
-    assert (ROOT / "start_jarvis.py").exists()
-    assert (ROOT / "packaging" / "first_run.py").exists()
+    assert (ROOT / "start_jarvis.py").is_file()
+    assert (ROOT / "packaging" / "first_run.py").is_file()
 
 
 def test_documented_port_matches_server_default():
     server = _text(ROOT / "friday" / "api" / "server.py")
     m = re.search(r"DEFAULT_PORT\s*=\s*(\d+)", server)
-    assert m, "DEFAULT_PORT not found in server code"
+    assert m is not None, "DEFAULT_PORT not found in server code"
     port = m.group(1)
+    assert port == "8801"
     assert f"127.0.0.1:{port}/panel" in _text(
         ROOT / "docs" / "QUICKSTART.md")
 
@@ -204,8 +205,10 @@ def test_nine_toggles_claim_matches_profile_model():
         if isinstance(node, ast.AnnAssign) and getattr(
                 node.target, "id", "") == "TOGGLES":
             toggles = [k.value for k in node.value.keys]
-    assert toggles is not None and len(toggles) == 9, toggles
-    assert "voice_listening" in toggles
+    assert toggles == [
+        "browser", "email", "files", "messaging", "coding",
+        "shopping_payments", "voice_listening",
+        "proactive_scheduled", "system_control"], toggles
     # Voice off in every preset is a code floor; docs must not
     # claim a preset or default turns it on.
     for p in _current_docs():

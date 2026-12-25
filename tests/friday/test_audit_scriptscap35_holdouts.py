@@ -90,9 +90,13 @@ def test_powershell_and_nsis_static_guards():
     assert "-notlike" not in install
     nsis = _read("packaging/installer.nsi")
     uninstall = nsis.split('Section "Uninstall"')[1]
+    # Uninstall runs the SAME CheckInstDir macro as install
+    # (un. variant), so the guards live in the macro body.
+    assert "Call un.CheckInstDir" in uninstall
+    assert '!insertmacro CheckInstDir "un."' in nsis
     for guard in ("$APPDATA", "$LOCALAPPDATA", "$PROGRAMFILES",
                   "$SMPROGRAMS"):
-        assert guard in uninstall, guard
+        assert guard in nsis, guard
 
 
 # --- capabilities ------------------------------------------------------

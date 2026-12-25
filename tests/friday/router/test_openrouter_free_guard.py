@@ -23,6 +23,11 @@ def test_free_model_allowed_reasoning_none():
 
 def test_all_openrouter_seeds_free_and_no_groq():
     reg = ProviderRegistry()
-    assert all(m.id.endswith(":free")
-               for m in reg.get("openrouter").models)
-    assert "groq" not in [p.id for p in reg.all()]
+    models = reg.get("openrouter").models
+    # Non-empty first: all() over an empty seed list would
+    # pass even if every free model had been dropped.
+    assert models
+    assert all(m.id.endswith(":free") for m in models)
+    provider_ids = [p.id for p in reg.all()]
+    assert "openrouter" in provider_ids
+    assert "groq" not in provider_ids

@@ -83,8 +83,24 @@ def _flag_value(argv, flag):
 
 
 def _parse_target_browser() -> Optional[str]:
-    """Read an optional ``--target-browser <name>`` CLI arg (M23 web-independence)."""
-    return _flag_value(sys.argv, "--target-browser")
+    """Optional ``--target-browser`` (M23): real Google Chrome only.
+
+    Any other value (Chromium, Edge, an arbitrary app name to
+    launch) raises ValueError: JARVIS operates the user's real
+    Chrome, never a substitute browser or arbitrary program.
+    """
+    raw = _flag_value(sys.argv, "--target-browser")
+    if raw is None:
+        # Flag with no value (or a following flag): no target
+        # named, same as every other flag parser here. An
+        # explicitly named non-Chrome target below is refused.
+        return None
+    if raw.strip().lower() not in ("chrome", "google chrome"):
+        raise ValueError(
+            f"--target-browser {raw!r} refused: only the user's "
+            "real Google Chrome ('chrome') may be targeted; "
+            "never Chromium or an arbitrary app")
+    return "chrome"
 
 
 def _parse_only_benchmarks() -> Optional[set]:
@@ -96,32 +112,22 @@ def _parse_only_benchmarks() -> Optional[set]:
 
 
 def _build_desktop_controller_for_web(target_browser: Optional[str]):
-    """Launch the target browser (if named) and return a started, CDP-free
-    DesktopBrowserController operating the active window. None if unavailable."""
-    if target_browser:
-        launched = False
-        # Chromium browsers on a machine whose main profile is already open show a
-        # profile-picker on a bare launch (no address bar → can't navigate). Open a
-        # CLEAN dedicated-profile window instead so the desktop pipeline gets a real
-        # browsing window. This is a LAUNCH convenience for the proof only — the
-        # execution path stays CDP-free (we do NOT connect Playwright/CDP).
-        if target_browser.lower() in ("chrome", "google chrome"):
-            try:
-                from friday.actions.chrome_launcher import ensure_chrome_debug
-                r = ensure_chrome_debug(force_dedicated=True,
-        explicit_dedicated_fallback=True)
-                launched = getattr(r, "ok", False) is True
-                if launched:
-                    print("[info] opened a clean Chrome window (dedicated profile, no picker).")
-            except Exception as exc:  # noqa: BLE001
-                print(f"[warn] clean-window launch failed: {exc}")
-        if not launched:
-            try:
-                from friday.actions.system import SystemActions
-                SystemActions().launch_app(target_browser)
-            except Exception as exc:  # noqa: BLE001
-                print(f"[warn] could not launch '{target_browser}': {exc}")
-        time.sleep(4.0)  # let the window come to the foreground
+    """Return a started, CDP-free DesktopBrowserController on the
+    user's real Chrome window. None if unavailable.
+
+    ``target_browser`` is already constrained to real Chrome by
+    _parse_target_browser; anything else is refused here too
+    (defence in depth for direct callers) and no arbitrary app
+    is ever launched. No dedicated-profile window is opened:
+    the desktop pipeline operates the user's own Chrome/profile
+    exactly as it stands.
+    """
+    if target_browser is not None and \
+            str(target_browser).strip().lower() not in (
+                "chrome", "google chrome"):
+        print(f"[abort] target browser {target_browser!r} refused: "
+              "only real Google Chrome may be targeted")
+        return None
     try:
         from friday.actions.desktop_browser import DesktopBrowserController
         c = DesktopBrowserController()
@@ -164,7 +170,11 @@ def run_web_independence(router, timeout_s: float) -> int:
             return 2
         print(f"[info] --only filter active: running {[b.id for b in suite]}")
 
-    target = _parse_target_browser()
+    try:
+        target = _parse_target_browser()
+    except ValueError as exc:
+        print(f"[abort] {exc}")
+        return 2
     controller = _build_desktop_controller_for_web(target)
     execute = _real_execute_factory(router, browser_controller=controller)
     label = target or "active window"
@@ -269,11 +279,18 @@ def run_domain(
             print(f"{'PASS' if passed else 'fail'} ({dt:.1f}s)", flush=True)
         except _cf.TimeoutError:
             passed = False
-            print(f"TIMEOUT (>{timeout_s:.0f}s) — scored fail", flush=True)
-            # Abandon the wedged worker without blocking the rest of the run.
+            print(f"TIMEOUT (>{timeout_s:.0f}s) — scored fail; "
+                  "stopping the run (the timed-out worker may "
+                  "still be acting, so no further benchmark may "
+                  "start beside it)", flush=True)
             if pool is not None:
                 pool.shutdown(wait=False)
                 pool = None
+            results.append((b, passed))
+            _cleanup_launched_apps()
+            # Incomplete domain: no score may be recorded or
+            # ratcheted from a partial subset.
+            return None
         except Exception as exc:  # noqa: BLE001 — a failed run scores as a fail, never crashes
             passed = False
             dt = time.perf_counter() - t0
@@ -404,7 +421,17 @@ def _maybe_start_browser():
         return None
 
     use_real = "--real-chrome" in sys.argv
-    port = int(os.environ.get("CHROME_REMOTE_DEBUG_PORT", "9222"))
+    _raw_port = os.environ.get("CHROME_REMOTE_DEBUG_PORT")
+    if _raw_port is None:
+        port = 9222
+    elif not _raw_port or len(_raw_port) > 5 or not all(
+            c in "0123456789" for c in _raw_port) \
+            or not 1024 <= int(_raw_port) <= 65535:
+        print(f"[warn] CHROME_REMOTE_DEBUG_PORT {_raw_port!r} is "
+              "not a plain port 1024-65535; browser not started")
+        return None
+    else:
+        port = int(_raw_port)
     controller = BrowserController(
         require_real_chrome=True,
         remote_debug_port=port,

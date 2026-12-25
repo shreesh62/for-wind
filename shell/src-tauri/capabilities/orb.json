@@ -1,15 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "orb",
-  "description": "Orb window: drag, show/hide panel, listen for state. No fs/shell/http.",
+  "description": "Orb window: native drag and click-through when hidden. Panel opening is the custom open_panel command. No fs/shell/http/event permissions: nothing in orb.html listens or emits.",
   "windows": [
     "orb"
   ],
   "permissions": [
     "core:window:allow-start-dragging",
-    "core:window:allow-show",
-    "core:window:allow-hide",
-    "core:event:allow-listen",
-    "core:event:allow-emit"
+    "core:window:allow-set-ignore-cursor-events"
   ]
 }

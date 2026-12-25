@@ -4,10 +4,13 @@ What this probe actuates, in order:
 
 1. Refuse to proceed without a live controller: no controller, or a controller
    that never started, is ``skipped`` with the reason (never a pass).
-2. Establish the "before" state from a **real** operation — ``navigate`` to a
-   neutral ``about:blank`` plus a ``current_url`` read — alongside the
-   controller's ``connection_mode``. A kill only proves something if the session
-   demonstrably worked first.
+2. Check ``connection_mode`` FIRST: only an explicitly disposable
+   controller-launched browser may be touched at all. A real-profile
+   session is skipped without navigating its live tab anywhere.
+   Then establish the "before" state from a **real** operation —
+   ``navigate`` to a neutral ``about:blank`` plus a ``current_url``
+   read. A kill only proves something if the session demonstrably
+   worked first.
 3. Attribute the browser process. ``BrowserController`` keeps no PID of its own,
    so the only sound attribution is structural: the controller's Playwright
    instance owns a driver process (``node``), and when the controller *launched*
@@ -147,22 +150,6 @@ class BrowserKillProbe:
         mode = getattr(controller, "connection_mode", None)
         assertions: List[str] = [f"pre-kill connection_mode: {mode!r}"]
 
-        pre = controller.navigate(_NEUTRAL_URL)
-        if not isinstance(pre, dict) or pre.get("ok") is not True:
-            return ProbeVerdict(
-                probe_id=PROBE_ID, result=RESULT_SKIPPED,
-                assertions=tuple(assertions),
-                error=(
-                    "pre-kill operation already failed, so no working session "
-                    f"existed to kill: {pre.get('error', '')!r}"
-                ),
-            )
-        pre_url = controller.current_url()
-        assertions.append(
-            f"pre-kill session worked: navigate({_NEUTRAL_URL}) ok, "
-            f"current_url={pre_url!r}"
-        )
-
         # Current controller modes are never the legacy "cdp":
         # autoconnect/cdp/launch on the real profile and the
         # dedicated fallback are all the user's Chrome (or their
@@ -181,6 +168,22 @@ class BrowserKillProbe:
                     "violate Requirement 3.4, so no kill was actuated"
                 ),
             )
+
+        pre = controller.navigate(_NEUTRAL_URL)
+        if not isinstance(pre, dict) or pre.get("ok") is not True:
+            return ProbeVerdict(
+                probe_id=PROBE_ID, result=RESULT_SKIPPED,
+                assertions=tuple(assertions),
+                error=(
+                    "pre-kill operation already failed, so no working session "
+                    f"existed to kill: {(pre.get('error', '') if isinstance(pre, dict) else type(pre).__name__)!r}"
+                ),
+            )
+        pre_url = controller.current_url()
+        assertions.append(
+            f"pre-kill session worked: navigate({_NEUTRAL_URL}) ok, "
+            f"current_url={pre_url!r}"
+        )
 
         driver_pid, why = _driver_pid(controller)
         if driver_pid is None:

@@ -128,22 +128,22 @@ def test_panel_command_and_conversation_bounded_by_slots(tmp_path):
         "task": None}
     app, client = make_client(panel)
     slots, acquired = _drain_slots(app)
-    assert acquired >= 1
+    assert acquired == 8
     try:
         with client as c:
             r = c.post("/api/panel/command",
                        json={"text": "hello there friend"})
             assert r.status_code == 409, r.text
-            assert "busy" in r.text.lower() or \
-                "too many" in r.text.lower()
+            assert r.json() == {
+                "detail": "busy: too many commands in flight; "
+                          "try again shortly"}
             r = c.post("/api/panel/conversation",
                        json={"text": "hello there friend"})
             assert r.status_code == 409, r.text
             assert handled == []
             # Safety controls are never slot-starved.
             r = c.post("/api/panel/command", json={"text": "kill"})
-            assert r.status_code != 409 or \
-                "busy" not in r.text.lower()
+            assert r.status_code == 200, r.text
     finally:
         for _ in range(acquired):
             slots.release()
@@ -172,7 +172,7 @@ def test_executor_finish_after_kill_does_not_overwrite(tmp_path):
     panel = make_panel(tmp_path)
     panel.operator = SimpleNamespace()  # agent path
 
-    async def run_goal(goal, task_id=""):
+    async def run_goal(goal, task_id="", **_kw):
         # Kill cleanup lands while the executor is finishing.
         panel.kill.trip()
         task.status = "killed"
@@ -189,14 +189,14 @@ def test_executor_finish_after_kill_does_not_overwrite(tmp_path):
     assert task.status == "killed"
     assert task.result == "kill switch tripped"
     card = panel.progress.get(task.id)
-    assert card is None or card.get("state") != "done"
+    assert card["state"] == "killed"
 
 
 def test_executor_exception_after_kill_stays_killed(tmp_path):
     panel = make_panel(tmp_path)
     panel.operator = SimpleNamespace()
 
-    async def run_goal(goal, task_id=""):
+    async def run_goal(goal, task_id="", **_kw):
         panel.kill.trip()
         task.status = "killed"
         task.result = "kill switch tripped"
@@ -216,7 +216,7 @@ def test_executor_never_resurrects_terminal_task(tmp_path, terminal):
     panel.operator = SimpleNamespace()
     ran = []
 
-    async def run_goal(goal, task_id=""):
+    async def run_goal(goal, task_id="", **_kw):
         ran.append(goal)
         return {"status": "done", "verified": True,
                 "detail": "done", "state": {}}
@@ -298,13 +298,13 @@ def test_profile_level_corrupt_toggle_is_off_not_crash(corrupt):
 def test_profile_level_corrupt_containers_and_preset():
     profile = Profile(user_name="Test")
     profile.toggle_levels = "corrupt"  # not a dict at all
-    assert profile.level("browser") in tuple(AutonomyLevel)
+    assert profile.level("browser") is AutonomyLevel.FREE
     assert profile.explicitly_enabled("voice_listening") is False
     profile.toggle_levels = None
-    assert profile.level("browser") in tuple(AutonomyLevel)
+    assert profile.level("browser") is AutonomyLevel.FREE
     profile.toggle_levels = {}
     profile.autonomy_preset = ["unhashable"]
-    assert profile.level("browser") in tuple(AutonomyLevel)
+    assert profile.level("browser") is AutonomyLevel.FREE
     profile.autonomy_preset = None
     assert profile.level("voice_listening") is AutonomyLevel.OFF
     with pytest.raises(KeyError):
@@ -324,7 +324,7 @@ def test_profile_level_valid_values_still_work():
     assert profile.level("voice_listening") is AutonomyLevel.OFF
     profile.autonomy_preset = ["unhashable"]
     profile.set_enabled("browser", True)  # must not crash
-    assert profile.level("browser") > AutonomyLevel.OFF
+    assert profile.level("browser") is AutonomyLevel.FREE
 
 
 # ------------------------------------------- (5) voice preview
@@ -363,7 +363,8 @@ def test_voice_preview_under_kill_never_plays(tmp_path):
         r = c.post("/api/panel/voice/preview",
                    json={"voice": "af_bella"})
     assert r.status_code == 409, r.text
-    assert "playing" not in r.text
+    assert r.json() == {
+        "detail": "kill switch is tripped"}
     assert tts.synth_calls == 0
     assert played == []
 
@@ -388,7 +389,8 @@ def test_voice_preview_kill_during_synth_not_playing(tmp_path):
         r = c.post("/api/panel/voice/preview",
                    json={"voice": "af_bella"})
     assert r.status_code == 409, r.text
-    assert r.json().get("status") != "playing"
+    assert r.json() == {"detail": "kill switch is tripped"}
+    assert played == []
 
 
 def test_voice_preview_play_refused_is_honest(tmp_path):
@@ -399,7 +401,9 @@ def test_voice_preview_play_refused_is_honest(tmp_path):
         r = c.post("/api/panel/voice/preview",
                    json={"voice": "af_bella"})
     assert r.status_code == 409, r.text
-    assert r.json().get("status") != "playing"
+    assert r.json() == {
+        "detail": "speaker refused the preview audio; "
+                  "nothing is playing"}
 
 
 def test_voice_preview_still_plays_when_clear(tmp_path):
@@ -412,5 +416,7 @@ def test_voice_preview_still_plays_when_clear(tmp_path):
         r = c.post("/api/panel/voice/preview",
                    json={"voice": "af_bella"})
     assert r.status_code == 200, r.text
-    assert r.json()["status"] == "playing"
-    assert played
+    assert r.json() == {
+        "status": "playing", "voice": "af_bella",
+        "lang": "en-us", "bytes": 3200, "seconds": 0.1}
+    assert [len(x) for x in played] == [3200]

@@ -7,7 +7,6 @@ Fakes/tmp only; no network/PC/browser.
 """
 import hashlib
 import json
-import os
 import sqlite3
 import zipfile
 

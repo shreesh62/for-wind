@@ -1,7 +1,6 @@
 """Audit safety29 holdouts: strict-bool, NaN, fabricated success,
 bounds, redaction across safety/escalation/recovery/hardening/
 verification/observability/mechanisms/self_awareness. Fakes only."""
-import io
 import json
 import math
 import zipfile
@@ -173,7 +172,7 @@ def test_web_fetch_allow_loopback_string_false_refused():
 
 
 def test_web_fetch_caps_sanitised():
-    from friday.safety.web_fetch import capped_read, pinned_fetch
+    from friday.safety.web_fetch import pinned_fetch
     with pytest.raises((ValueError, TypeError)):
         pinned_fetch("GET", "https://example.com", max_bytes=10 ** 12,
                      resolver=lambda *a, **k: [])
@@ -181,15 +180,18 @@ def test_web_fetch_caps_sanitised():
         pinned_fetch("GET", "https://example.com", timeout=math.inf,
                      resolver=lambda *a, **k: [])
     with pytest.raises((ValueError, TypeError)):
-        capped_read(io.BytesIO(b"x" * 10), math.nan)
+        pinned_fetch("GET", "https://example.com",
+                     max_bytes=math.nan,
+                     resolver=lambda *a, **k: [])
 
 
 def test_web_fetch_capped_read_fake_stream_cannot_exceed_cap():
-    from friday.safety.web_fetch import capped_read
-    class Greedy:
-        def read(self, n):
-            return b"x" * 100000
-    assert len(capped_read(Greedy(), 100)) <= 100
+    # capped_read retired (suite68); read_capped_stream is
+    # the live capped judge and slices greedy chunks.
+    from friday.safety.web_fetch import read_capped_stream
+    text, truncated = read_capped_stream(
+        [b"x" * 100000], cap=100)
+    assert len(text) <= 100 and truncated is True
 
 
 def test_web_fetch_resolved_private_empty_answer_not_clean():

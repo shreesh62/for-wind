@@ -124,8 +124,9 @@ def test_apply_settings_live_strict_bool_and_numbers(tmp_path):
     # Only an explicit False disables the approval requirement.
     assert panel.repair.require_approval is True
     assert 1 <= panel.repair.max_attempts <= 10
-    assert "errors" not in applied or \
-        "repair" not in applied.get("errors", {})
+    assert "errors" not in applied
+    assert applied["repair"] == {
+        "max_attempts": 3, "require_approval": True}
 
 
 def test_onboarded_false_string_not_onboarded(tmp_path):
@@ -260,7 +261,8 @@ def _terminal_approval(panel, approval_id="ap1"):
     action = "terminal:echo hello"
     approval = Approval(
         approval_id, "coding", action, "echo hello", None,
-        binding=exact_approval_binding(action, None, "echo hello"))
+        binding=exact_approval_binding(action, None, "echo hello",
+                                       toggle="coding"))
     panel._add_approval(approval)
     return approval
 
@@ -329,7 +331,8 @@ def test_decide_cap_must_be_finite_positive(tmp_path, cap):
     action = "open example"
     approval = Approval(
         "ap1", "browser", action, "", 10.0,
-        binding=exact_approval_binding(action, 10.0, ""))
+        binding=exact_approval_binding(action, 10.0, "",
+                                       toggle="browser"))
     panel._add_approval(approval)
     with pytest.raises(HTTPException) as caught:
         _decide_approval(panel, SimpleNamespace(bridge=None),
@@ -345,7 +348,8 @@ def test_decide_repair_missing_pending_stays_pending(tmp_path):
     detail = "test and promote"
     approval = Approval(
         "ap1", "coding", action, detail, None,
-        binding=exact_approval_binding(action, None, detail))
+        binding=exact_approval_binding(action, None, detail,
+                                       toggle="coding"))
     panel._add_approval(approval)
     with pytest.raises(HTTPException) as caught:
         _decide_approval(panel, SimpleNamespace(bridge=None),
@@ -453,6 +457,7 @@ def test_queue_sync_kill_and_no_premature_complete(tmp_path):
         sync=lambda: synced.append(1) or {"ok": True})
     with client_for(panel) as c:
         r = c.post("/api/panel/queue/sync")
+    assert r.status_code != 200
     assert r.status_code == 409 or \
         r.json().get("sync", {}).get("status") == "killed"
     assert synced == []

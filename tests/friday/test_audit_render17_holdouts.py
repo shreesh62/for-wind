@@ -105,9 +105,9 @@ def test_unbounded_lists_capped_with_truncation_notes():
         '"notices"', '"presets"', '"toggles"', '"setup items"',
         '"scheduled jobs"', '"notifications"', '"standing rules"',
         '"settings"', '"providers"', '"memory items"', '"tasks"',
-        '"saved logins"', '"doctor checks"',
+        '"saved logins"', '"doctor checks"', '"entries"',
     ):
-        assert f"capNote(" in HTML and noun in HTML, noun
+        assert HTML.count("capNote(") == 9 and noun in HTML, noun
     # The note itself is honest and escaped.
     helpers = segment("const RENDER_CAPS", "async function api")
     assert "Showing ${num(shown)} of ${num(total)} ${esc(noun)}." in helpers
@@ -301,4 +301,4 @@ def test_render_helpers_behaviour_under_node(tmp_path):
         ["node", str(path)], capture_output=True, text=True,
         timeout=60, encoding="utf-8")
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "render17-node-ok" in proc.stdout
+    assert proc.stdout.strip() == "render17-node-ok"

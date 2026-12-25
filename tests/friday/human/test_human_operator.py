@@ -14,7 +14,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from friday.human import BrowserSurface, DesktopSurface, Element, HumanOperator, KillSwitch, Observation, OcrFallback, RoutineStep, RoutineStore, SurfaceUnavailable, diff
+from friday.human import BrowserSurface, Element, HumanOperator, KillSwitch, Observation, RoutineStep, RoutineStore, SurfaceUnavailable, diff
 from friday.human.perception import observation_from_dom  # noqa: E402
 from friday.profile import Profile, ProfileGate  # noqa: E402
 
@@ -197,7 +197,10 @@ def test_routine_replay_is_fast_and_verified(tmp_path):
     site.url = "about:blank"
     replay = op.run("open compose", "email")   # no steps: routine replay
     assert replay.ok and replay.via_routine
-    assert op.routines.get("open compose").successes >= 2
+    routine = op.routines.get("open compose")
+    assert routine.successes == 2
+    assert routine.failures == 0
+    assert routine.valid is True
 
 
 def test_layout_change_repair_fuzzy_then_replan(tmp_path):
@@ -289,6 +292,9 @@ def test_dom_snapshot_parsing_and_diff():
 
 def test_browser_surface_with_fake_page():
     class FakePage:
+        def is_closed(self):
+            return False
+
         def evaluate(self, js):
             return {"title": "T", "url": "https://x.example",
                     "text": "Hello",
@@ -299,7 +305,11 @@ def test_browser_surface_with_fake_page():
             self.url = url
     surface = BrowserSurface(FakePage())
     obs = surface.observe()
-    assert obs.find("Go") is not None
+    found = obs.find("Go")
+    assert found is not None
+    assert (found.role, found.name, found.enabled) == \
+        ("button", "Go", True)
+    assert found.attrs["selector"] == "#go"
     with pytest.raises(SurfaceUnavailable):
         BrowserSurface().observe()
 

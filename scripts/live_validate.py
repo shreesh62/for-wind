@@ -18,15 +18,14 @@ import sys
 import time
 
 # Real run: dry-run OFF (this script only does generate + file, nothing visible)
+from pathlib import Path as _Path
+sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
 # Live run: FRIDAY_DRY_RUN=1 aborts in main(); never
 # silently override the operator safety setting.
 # Belt-and-suspenders: forbid any browser/app path for this validation.
 os.environ["FRIDAY_REQUIRE_REAL_CHROME"] = "0"
 os.environ["AUTO_LAUNCH_CHROME"] = "0"
 
-from dotenv import load_dotenv
-from pathlib import Path as _Path
-load_dotenv(_Path(__file__).resolve().parents[1] / '.env')
 
 
 def build_router():
@@ -47,6 +46,12 @@ def main() -> int:
         print("[abort] FRIDAY_DRY_RUN=1: live script will not "
               "override the safety setting")
         return 2
+    from pathlib import Path
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(Path(__file__).resolve().parent.parent / '.env')
+    except Exception:
+        pass
     print("=" * 70)
     print("LIVE VALIDATION — real LLM, file-only goal (nothing phantom can open)")
     print("=" * 70)

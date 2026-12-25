@@ -1,9 +1,9 @@
-"""M13 — the validation scenario catalog (18 realistic goal categories).
+"""M13 — the validation scenario catalog (19 realistic goal categories).
 
 Each :class:`ValidationScenario` is a realistic end-to-end goal, not a synthetic
 unit test. Scenarios needing real browser/desktop/network/GPU are flagged
 ``requires_live=True`` so the runner SKIPS them under ``FRIDAY_DRY_RUN`` (never
-fabricating pass/fail). The catalog covers all 18 required categories from the
+fabricating pass/fail). The catalog covers all 19 required categories from the
 M13 milestone.
 """
 
@@ -44,7 +44,7 @@ class ValidationScenario:
             raise TypeError("requires_live must be a bool")
 
 
-# The 18 required validation categories (Requirement 1.5).
+# The 19 required validation categories (Requirement 1.5).
 CATEGORIES: Tuple[str, ...] = (
     "browser_automation",
     "desktop_automation",

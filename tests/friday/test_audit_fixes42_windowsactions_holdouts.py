@@ -37,7 +37,7 @@ def test_evidence_mutated_hash_types_not_evidence():
 def test_success_with_error_is_not_success():
     from friday.actions.result import ActionResult
     r = ActionResult.success(action="x", error="boom")
-    assert not r.is_success and "boom" in (r.error or "")
+    assert r.is_success is False and "boom" in (r.error or "")
 
 
 def test_target_mutated_hint_and_fractional_coords():
@@ -52,9 +52,9 @@ def test_target_mutated_hint_and_fractional_coords():
 def test_validate_typed_text_and_index():
     from friday.actions.adapters._validate import (
         valid_index, valid_typed_text)
-    assert not valid_typed_text("hi\nsend")
-    assert not valid_typed_text("café", ascii_only=True)
-    assert valid_typed_text("café")
+    assert valid_typed_text("hi\nsend") is False
+    assert valid_typed_text("café", ascii_only=True) is False
+    assert valid_typed_text("café") is True
     assert valid_index(-1, 3) is None
     assert valid_index(True, 3) is None
     assert valid_index(2, 3) == 2
@@ -131,7 +131,7 @@ def test_browser_double_click_ambiguous_refuses():
                          clickable=True, bbox=(0, 0, 10, 10),
                          raw_element=None)
     res = asyncio.run(BrowserAdapter(ctrl).double_click(el))
-    assert not res.is_success and clicks == []
+    assert res.is_success is False and clicks == []
     assert res.metadata.get("do_not_retry") is True
 
 
@@ -155,7 +155,7 @@ def test_desktop_password_not_matched_and_focus_ambiguous(monkeypatch):
     monkeypatch.setattr(mod, "pyautogui", SimpleNamespace(
         getWindowsWithTitle=lambda title: wins))
     res = asyncio.run(ad.focus_window(Target(window_title="Doc")))
-    assert not res.is_success
+    assert res.is_success is False
     assert res.error_category == "ambiguous"
 
 
@@ -163,17 +163,22 @@ def test_desktop_type_newline_refused_and_clipboard_restored(monkeypatch):
     from friday.actions.adapters import desktop as mod
     ad = mod.DesktopAdapter()
     res = asyncio.run(ad.type_text("hi\nsend"))
-    assert not res.is_success
+    assert res.is_success is False
     copied = []
+    _clip = {"value": "original-clip"}
+
+    def _copy(text):
+        copied.append(text)
+        _clip["value"] = text
+
     fake_clip = SimpleNamespace(
-        paste=lambda: "original-clip",
-        copy=lambda text: copied.append(text))
+        paste=lambda: _clip["value"], copy=_copy)
     monkeypatch.setitem(__import__("sys").modules, "pyperclip",
                         fake_clip)
     monkeypatch.setattr(mod, "pyautogui", SimpleNamespace(
         hotkey=lambda *a: None))
     res = asyncio.run(ad.type_text("café"))
-    assert res.is_success
+    assert res.is_success is True
     assert copied == ["café", "original-clip"]
 
 
@@ -185,7 +190,7 @@ def test_vision_text_not_seen_no_coordinate_fallback():
     assert ad.can_handle(t, _ws()) is False
     assert ad.resolve_element(t, _ws()) is None
     res = asyncio.run(ad.type_text("café"))
-    assert not res.is_success
+    assert res.is_success is False
 
 
 def test_desktop_actions_unobserved_window_unresolved(monkeypatch):
@@ -209,21 +214,21 @@ def test_desktop_actions_unobserved_window_unresolved(monkeypatch):
 def test_file_tool_hardlink_overwrite_refused(tmp_path):
     from friday.actions.file_tool import FileTool
     tool = FileTool(output_dir=tmp_path)
-    assert tool.create_file("a.txt", "one").is_success
+    assert tool.create_file("a.txt", "one").is_success is True
     os.link(tmp_path / "a.txt", tmp_path / "b.txt")
     res = tool.create_file("a.txt", "two", approved=True)
-    assert not res.is_success
+    assert res.is_success is False
     assert (tmp_path / "b.txt").read_text(encoding="utf-8") == "one"
 
 
 def test_file_tool_created_identity_recreated_file(tmp_path):
     from friday.actions.file_tool import FileTool
     tool = FileTool(output_dir=tmp_path)
-    assert tool.create_file("a.txt", "one").is_success
+    assert tool.create_file("a.txt", "one").is_success is True
     (tmp_path / "a.txt").unlink()
     (tmp_path / "a.txt").write_text("user version", encoding="utf-8")
     res = tool.create_file("a.txt", "overwrite")
-    assert not res.is_success
+    assert res.is_success is False
     assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "user version"
 
 
@@ -232,12 +237,12 @@ def test_file_tool_secret_dir_and_names_and_lossy(tmp_path):
     tool = FileTool(output_dir=tmp_path)
     (tmp_path / "credentials").mkdir()
     (tmp_path / "credentials" / "notes.txt").write_text(SECRET, encoding="utf-8")
-    assert not tool.read_file("credentials/notes.txt").is_success
+    assert tool.read_file("credentials/notes.txt").is_success is False
     (tmp_path / "cookies.txt").write_text(SECRET, encoding="utf-8")
-    assert not tool.read_file("cookies.txt").is_success
+    assert tool.read_file("cookies.txt").is_success is False
     (tmp_path / "bin.txt").write_bytes(b"ok\xff\xfe")
     res = tool.read_file("bin.txt")
-    assert res.is_success and res.evidence.raw["lossy"] is True
+    assert res.is_success is True and res.evidence.raw["lossy"] is True
     assert "lossy" in res.message
 
 
@@ -294,11 +299,11 @@ def test_matrix_payment_synonyms_and_failure_evidence():
     result = walk_ladder({
         Rung.OFFICIAL_API: lambda: "failed: nope",
         Rung.UI_TREE: lambda: "evidence: done"})
-    assert result.ok and result.rung is Rung.UI_TREE
+    assert result.ok is True and result.rung is Rung.UI_TREE
     result = walk_ladder({
         Rung.OFFICIAL_API: lambda: "unknown outcome",
         Rung.UI_TREE: lambda: "evidence: done"})
-    assert not result.ok
+    assert result.ok is False
 
 
 def test_delivery_mutation_snapshot_and_verify_failure():
@@ -321,7 +326,7 @@ def test_delivery_mutation_snapshot_and_verify_failure():
                         verify_fn=lambda r: "not sent")
     result = gate.deliver(req)
     assert sent == [("A", "hello")]
-    assert not result.success
+    assert result.success is False
 
 
 def test_delivery_header_injection_and_truncated_preview():
@@ -331,11 +336,11 @@ def test_delivery_header_injection_and_truncated_preview():
                         send_fn=lambda r: True)
     bad = DeliveryRequest(channel=DeliveryChannel.EMAIL,
                           recipient="a@x\nBcc: evil@x", body="hi")
-    assert not gate.deliver(bad).success
+    assert gate.deliver(bad).success is False
     long = DeliveryRequest(channel=DeliveryChannel.MESSAGE,
                            recipient="A", body="x" * 900)
     result = gate.deliver(long)
-    assert not result.success and "truncate" in result.reason
+    assert result.success is False and "truncate" in result.reason
 
 
 def test_primitives_timeout_enforced_and_contradictory_success():
@@ -370,7 +375,7 @@ def test_primitives_timeout_enforced_and_contradictory_success():
             Target(text="Go"), _ws(), timeout_ms=20))
     finally:
         primitives._resolver = old
-    assert not res.is_success
+    assert res.is_success is False
     assert res.metadata.get("do_not_retry") is True
 
 
@@ -379,16 +384,16 @@ def test_primitives_cursor_huge_and_navigate_bare_host():
     res = asyncio.run(primitives.scroll(
         "down", 1, _ws(browser_connected=False,
                        cursor_position=(10 ** 30, 0))))
-    assert not res.is_success  # no crash, no fabricated coords
+    assert res.is_success is False  # no crash, no fabricated coords
 
 
 def test_system_open_file_ads_and_dry_run_env(monkeypatch, tmp_path):
     from friday.actions.system import SystemActions
     res = SystemActions().open_file("notes.txt:evil")
-    assert not res.is_success
+    assert res.is_success is False
     monkeypatch.setenv("FRIDAY_DRY_RUN", "true")
     res = SystemActions().launch_app("notepad")
-    assert res.is_success and res.metadata.get("dry_run") is True
+    assert res.is_success is True and res.metadata.get("dry_run") is True
 
 
 def test_chrome_gmail_query_not_truncated():

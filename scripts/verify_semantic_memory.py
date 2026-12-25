@@ -9,8 +9,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
-from friday.models.providers.nvidia_provider import NvidiaProvider
-from friday.memory.semantic import SemanticMemory, Fact
 import tempfile
 
 
@@ -19,8 +17,13 @@ def main() -> int:
         print("[abort] FRIDAY_DRY_RUN=1: live script will not "
               "override the safety setting")
         return 2
-    from dotenv import load_dotenv
-    load_dotenv(Path(__file__).resolve().parent.parent / '.env')
+    from friday.models.providers.nvidia_provider import NvidiaProvider
+    from friday.memory.semantic import SemanticMemory, Fact
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(Path(__file__).resolve().parent.parent / '.env')
+    except Exception:
+        pass
     print("=" * 55)
     print("Semantic Memory — Live Embedding Verification")
     print("=" * 55)
@@ -42,7 +45,7 @@ def main() -> int:
         # Add facts
         print("\nAdding facts...")
         facts = [
-            Fact(content="Shreesh prefers DOM access over screenshots", category="preference"),
+            Fact(content="The user prefers DOM access over screenshots", category="preference"),
             Fact(content="FRIDAY uses NVIDIA NIM as primary model provider", category="general"),
             Fact(content="The capital of France is Paris", category="general"),
             Fact(content="Python is the primary language for the backend", category="general"),

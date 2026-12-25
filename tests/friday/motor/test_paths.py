@@ -1,9 +1,8 @@
 """Motor paths: profiles, curves, sampling, telemetry."""
-import math
 
 import pytest
 
-from friday.motor.paths import arc_points, catmull_rom, chaikin_smooth, cubic_bezier, fitts_duration_ms, plan_samples, polyline_length, profile_derivative, profile_value, quadratic_bezier, simplify_polyline, stroke_duration_ms, telemetry, travel_samples
+from friday.motor.paths import arc_points, catmull_rom, chaikin_smooth, cubic_bezier, fitts_duration_ms, plan_samples, profile_derivative, profile_value, quadratic_bezier, simplify_polyline, stroke_duration_ms, telemetry, travel_samples
 
 
 @pytest.mark.parametrize("profile", ["minimum_jerk", "linear",

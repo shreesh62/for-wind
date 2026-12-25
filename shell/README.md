@@ -1,11 +1,19 @@
 # JARVIS shell (Tauri 2 scaffold)
 
-Orb always-on-top window + panel window, autostart, signed updater
-via GitHub Releases. The Python daemon does all the work; the shell
+Orb always-on-top window + panel window (no tray icon is built
+or claimed), autostart and signed updater via GitHub Releases.
+Both are opt-in Settings (`shell.autostart`,
+`shell.update_check`, off by default) synced by the panel page
+from the daemon; update check only checks and prompts in the
+panel, install is an explicit click followed by relaunch,
+never a silent download. The Python daemon does all the work; the shell
 talks only to `http://127.0.0.1:8801/api/panel` (see `src/bridge.js`).
 Capabilities are least-privilege: no window gets fs/shell/http
-permissions, and only the panel window holds
-updater/process/autostart. Config, icons, frontend origins,
+permissions; the orb holds only drag + click-through, the panel
+holds none (autostart/updater/hide/quit are custom Rust
+commands, verified against frontend use by the validator).
+Closing the panel hides it and the orb refuses close, so the
+explicit Quit shell button in the panel is the exit. Config, icons, frontend origins,
 capability wiring and version consistency are validated by
 `friday/shell/validate.py` in the test suite. Exactly two known
 blockers remain, both owner/Windows actions that fail validation
@@ -43,7 +51,11 @@ npm run tauri signer generate -- -w $env:USERPROFILE\.tauri\jarvis.key
 # (updater endpoint already points at shreesh62/for-wind releases)
 # full sequence: docs/release-signing.md (currently unsigned)
 npm run tauri dev     # orb + panel against a running daemon
-npm run tauri build   # NSIS installer + signed updater artifacts
+npm run tauri build -- --no-bundle   # shell exe only (bundle.active=false)
+# The one canonical installer is packaging/installer.nsi (shell +
+# daemon sidecar); updater artifacts exist only after the Tauri
+# bundle is proven complete and re-enabled -- see
+# docs/release-signing.md step 2.
 ```
 
 Icons: `src-tauri/icons/` contains a generated orb set (the same
@@ -55,7 +67,12 @@ builds, not final branding; replace it wholesale with
 ## Updates
 
 Releases publish the NSIS installer, its `.sig`, and `latest.json`
-(version + windows-x86_64 url/signature) to GitHub Releases. The
+(version + windows-x86_64 url/signature) to GitHub Releases.
+Generate the manifest with `python scripts/make_latest_json.py
+--version X.Y.Z --url <release installer URL> --sig-file
+<installer>.sig --out latest.json`; it refuses unsigned,
+placeholder or malformed manifests and never signs anything
+itself. The
 updater verifies the minisign signature against the embedded
 pubkey before installing; a bad signature is refused by design.
 Losing the private signing key means existing installs can never

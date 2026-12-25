@@ -46,17 +46,21 @@ def test_explicit_failure_unseen_forms():
 def test_postfix_and_hyphenated_prohibitions():
     from friday.planner._constraints import (
         positive_text, prohibited_categories)
-    for text in ("compare prices; sending email is forbidden",
-                 "draft it but sending is not allowed",
-                 "write the report, deleting files is prohibited",
-                 "never-ever send that",
-                 "do-not email anyone"):
-        assert prohibited_categories(text), text
-    assert "communicate" in prohibited_categories(
-        "compare prices; sending email is forbidden")
-    assert "send" not in positive_text("never-ever send that")
+    expected = {
+        "compare prices; sending email is forbidden":
+            {"communicate"},
+        "draft it but sending is not allowed": {"communicate"},
+        "write the report, deleting files is prohibited":
+            {"delete", "file"},
+        "never-ever send that": {"communicate"},
+        "do-not email anyone": {"communicate"},
+    }
+    for text, categories in expected.items():
+        assert prohibited_categories(text) == categories, text
+    assert positive_text("never-ever send that") == ""
     assert prohibited_categories("send the email") == set()
-    assert "send" in positive_text("email is allowed, send it")
+    assert positive_text("email is allowed, send it") == \
+        "email is allowed send it"
 
 
 # --- deliberation -----------------------------------------------------------

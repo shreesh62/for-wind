@@ -79,7 +79,7 @@ def test_embed_huge_finite_components_do_not_overflow():
 ])
 def test_embed_malformed_responses_raise_value_error(data):
     emb, _ = embedder_returning(data)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="embedding|embed"):
         emb.embed("x")
 
 
@@ -93,13 +93,14 @@ def test_embed_input_truncated_to_cap():
     emb, calls = embedder_returning(
         {"data": [{"embedding": [1.0]}]})
     emb.embed("y" * (EMBED_MAX_INPUT_CHARS + 500))
-    assert len(calls[0][1]["input"]) == EMBED_MAX_INPUT_CHARS
+    assert calls[0][1]["input"] == "y" * EMBED_MAX_INPUT_CHARS
+    assert len(calls) == 1
 
 
 def test_embed_non_string_input_refused_without_call():
     emb, calls = embedder_returning(
         {"data": [{"embedding": [1.0]}]})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="must be a string"):
         emb.embed(None)
     assert calls == []
 
@@ -107,7 +108,7 @@ def test_embed_non_string_input_refused_without_call():
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"),
                                  float("-inf"), "10", True, None])
 def test_embed_timeout_must_be_finite_number(bad):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="timeout_s must be a finite number"):
         HttpEmbedder(LOOP, "m", timeout_s=bad)
 
 
@@ -120,7 +121,7 @@ def test_embed_timeout_clamped():
 def test_embed_host_rule_unchanged_cloudflare_allowed():
     HttpEmbedder("https://api.cloudflare.com/v1", "m")
     HttpEmbedder("http://localhost:11434/v1", "m")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="embed|endpoint|host|loopback|cloudflare"):
         HttpEmbedder("https://example.com/v1", "m")
 
 
@@ -193,7 +194,7 @@ def test_rerank_empty_texts_no_transport_call():
 ])
 def test_rerank_malformed_responses_raise_value_error(data):
     rr, _ = reranker_returning(data)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="rerank|result|index|score"):
         rr.rerank("q", ["a", "b", "c"])
 
 
@@ -207,7 +208,7 @@ def test_rerank_malformed_responses_raise_value_error(data):
     "",
 ])
 def test_reranker_loopback_only(bad):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="rerank|endpoint|loopback|host|URL"):
         HttpReranker(bad, "m")
 
 
@@ -217,7 +218,9 @@ def test_reranker_loopback_only(bad):
     "http://[::1]:8080/v1",
 ])
 def test_reranker_loopback_hosts_accepted(good):
-    HttpReranker(good, "m")
+    rr = HttpReranker(good, "m")
+    assert rr.model == "m"
+    assert rr.base_url == good.rstrip("/")
 
 
 def test_rerank_cap_bounds_sent_and_keeps_tail_order():
@@ -251,13 +254,13 @@ def test_rerank_query_and_text_lengths_capped():
     rr.rerank("q" * (RERANK_MAX_QUERY_CHARS + 100),
               ["t" * (RERANK_MAX_TEXT_CHARS + 100)])
     payload = calls[0][1]
-    assert len(payload["query"]) == RERANK_MAX_QUERY_CHARS
-    assert len(payload["documents"][0]) == RERANK_MAX_TEXT_CHARS
+    assert payload["query"] == "q" * RERANK_MAX_QUERY_CHARS
+    assert payload["documents"] == ["t" * RERANK_MAX_TEXT_CHARS]
 
 
 def test_rerank_rejects_bare_string_texts_without_call():
     rr, calls = reranker_returning({"results": []})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="rerank texts must be a sequence"):
         rr.rerank("q", "just one string")
     assert calls == []
 
@@ -265,7 +268,7 @@ def test_rerank_rejects_bare_string_texts_without_call():
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"),
                                  "20", False])
 def test_reranker_timeout_must_be_finite_number(bad):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="timeout_s must be a finite number"):
         HttpReranker(LOOP, "m", timeout_s=bad)
 
 

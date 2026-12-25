@@ -20,12 +20,17 @@ def test_truncated_inventory_diff_is_not_click_evidence():
     from friday.human.executor import HumanOperator
     from friday.human.routines import RoutineStep
     before, after = _obs(["A"], True), _obs(["B"], True)
-    assert HumanOperator._verify(
-        RoutineStep("click", "x"), before, after, "")[0] is False
-    assert HumanOperator._verify(
-        RoutineStep("open", "notepad"), before, after, "")[0] is False
-    assert HumanOperator._verify(
-        RoutineStep("media", "next"), before, after, "")[0] is False
+    for action, target, detail in (
+            ("click", "x",
+             "no observable change after action (inventory "
+             "truncated; change may be past the cap)"),
+            ("open", "notepad",
+             "open produced no observable change"),
+            ("media", "next",
+             "media control gave no playback evidence")):
+        assert HumanOperator._verify(
+            RoutineStep(action, target), before, after,
+            "") == (False, detail)
 
 
 def test_truncated_before_newly_present_is_not_evidence():
@@ -42,13 +47,14 @@ def test_truncated_before_newly_present_is_not_evidence():
 def test_reliable_change_still_evidence_when_truncated():
     from friday.human.executor import HumanOperator
     from friday.human.routines import RoutineStep
-    ok, _ = HumanOperator._verify(
+    assert HumanOperator._verify(
         RoutineStep("click", "x"),
-        _obs(["A"], True, "One"), _obs(["A"], True, "Two"), "")
-    assert ok is True
-    ok, _ = HumanOperator._verify(
-        RoutineStep("click", "x"), _obs(["A"]), _obs(["B"]), "")
-    assert ok is True  # complete inventory diff unchanged
+        _obs(["A"], True, "One"), _obs(["A"], True, "Two"),
+        "") == (True, "evidence: layout changed")
+    # Complete inventory diff unchanged.
+    assert HumanOperator._verify(
+        RoutineStep("click", "x"), _obs(["A"]), _obs(["B"]),
+        "")[0] is True
 
 
 def test_gate_allowed_beside_needs_approval_not_allowed():
@@ -102,7 +108,8 @@ def test_background_register_false_never_unregisters_other():
     router = LaneRouter()
     # Fill registry so register_background returns False.
     for i in range(128):
-        assert router.register_background(f"t{i}", "other work")
+        assert router.register_background(
+            f"t{i}", "other work") is True
     op = HumanOperator(Surface(), Gate(), lane_router=router,
                        pace_seconds=0)
     op.run("open thing", "browser",
@@ -116,8 +123,14 @@ def test_action_kind_truncation_to_safe_refused():
     from friday.human.background import BackgroundSession
     from friday.human.lanes import LaneRouter
     evil = "cdp_dom" + "_" * 121 + "send_input"
-    assert LaneRouter().route(evil).lane != "background"
-    assert BackgroundSession().check_action(evil) is not None
+    decision = LaneRouter().route(evil)
+    assert decision.lane == "foreground"
+    assert decision.status == "background_unavailable"
+    assert decision.reason == (
+        "unknown action kind: refused in background until "
+        "classified")
+    assert BackgroundSession().check_action(evil) == (
+        "unknown action kind: refused in background lane")
     assert LaneRouter().route("cdp_dom").lane == "background"
 
 
@@ -153,18 +166,18 @@ def test_lane_decision_mutated_never_serialises_background_ok():
     d = LaneDecision("background", "ok", "fine")
     d.lane = "bogus"
     d.reason = SECRET
-    out = d.to_dict()
-    assert out["lane"] == "foreground"
-    assert SECRET not in str(out)
+    assert d.to_dict() == {
+        "lane": "foreground",
+        "status": "background_unavailable",
+        "reason": "[redacted]"}
 
 
 def test_background_capability_mutated_not_yes():
     from friday.human.background import BackgroundCapability
     row = BackgroundCapability("x", "yes", SECRET)
     row.feasible = "maybe"
-    out = row.to_dict()
-    assert out["feasible"] == "no"
-    assert SECRET not in str(out)
+    assert row.to_dict() == {
+        "surface": "x", "feasible": "no", "note": "[redacted]"}
 
 
 # ------------------------------------------------ operator contract
@@ -245,12 +258,18 @@ def test_routine_step_to_dict_strict_and_secret_free():
     step = RoutineStep("click", "x")
     step.exact = "false"
     step.text = SECRET
-    out = step.to_dict()
-    assert out["exact"] is False
-    assert SECRET not in str(out)
+    assert step.to_dict() == {
+        "action": "click", "target": "x", "text": "",
+        "expect": "", "layout_hash": "", "selector": "",
+        "aria_label": "", "exact": False, "preserve_draft": False,
+        "allow_submit_keys": False, "optional": False}
     routine = Routine("g", "browser", [RoutineStep("click")])
     routine.valid = "false"
-    assert routine.to_dict()["valid"] is False
+    out = routine.to_dict()
+    assert out["valid"] is False
+    assert out["goal_key"] == "g" and out["toggle"] == "browser"
+    assert out["successes"] == 0 and out["failures"] == 0
+    assert len(out["steps"]) == 1
 
 
 def test_only_if_value_never_prefix_truncated():
@@ -276,8 +295,7 @@ def test_element_truncated_label_not_exact_identity():
     obs = _obs(["A" * 1500])
     assert obs.elements[0].label_truncated is True
     assert obs.find("A" * 1000, exact_only=True) is None
-    assert all(c["score"] < 1.0
-               for c in obs.candidates("A" * 1000))
+    assert obs.candidates("A" * 1000) == []
 
 
 def test_observation_overlong_url_truncated_flag():
@@ -301,8 +319,8 @@ def test_dom_sliced_label_flagged():
 
 def test_unknown_ui_app_whole_word_only():
     from friday.human.unknown_ui import app_key
-    assert app_key(process="notgmailx.exe") != "gmail"
-    assert app_key(process="painting.exe") != "paint"
+    assert app_key(process="notgmailx.exe") == "notgmailx"
+    assert app_key(process="painting.exe") == "painting"
     assert app_key(process="gmail.exe") == "gmail"
 
 
@@ -331,7 +349,9 @@ def test_snapshot_diff_zero_identity_unknown():
         {"hwnd": 0, "pid": 0, "process": "b", "title": "U"}])
     after = Inventory(windows=[
         {"hwnd": 0, "pid": 0, "process": "a", "title": "T"}])
-    assert snapshot_diff(before, after)["unknown"] is True
+    assert snapshot_diff(before, after) == {
+        "new": 0, "gone": 0, "changed": 0, "first": False,
+        "unknown": True}
 
 
 def test_truncated_inventory_duplicates_preserved():
@@ -345,7 +365,11 @@ def test_truncated_inventory_duplicates_preserved():
         {"hwnd": 2, "pid": 3, "process": "app.exe",
          "title": "App"}], truncated=True)
     plan = plan_duplicate_windows(inv, ledger)
-    assert plan and all(p["action"] == "preserve" for p in plan)
+    assert len(plan) == 1
+    assert plan[0]["action"] == "preserve"
+    assert plan[0]["reason"] == "inventory-truncated"
+    assert plan[0]["window"]["hwnd"] == 2
+    assert plan[0]["window"]["pid"] == 3
 
 
 def test_classify_tab_modified_tail_preserved():
@@ -356,7 +380,8 @@ def test_classify_tab_modified_tail_preserved():
     result = classify_tab(
         "jarvis-note.txt" + " " * 1000 + "●", ledger,
         file_exists=lambda p: False)
-    assert result["action"] == "preserve"
+    assert result == {"action": "preserve",
+                      "reason": "identity-too-long", "entry": None}
 
 
 def test_window_owned_overlong_process_unproven():
@@ -378,7 +403,10 @@ def test_vision_decision_contradiction_not_ok():
 def test_session_key_literal_hash_no_collision():
     from friday.conversation.engine import ConversationEngine
     hashed = ConversationEngine._session_key("x" * 300)
-    assert ConversationEngine._session_key(hashed) != hashed
+    assert hashed.startswith("sha256:")
+    assert len(hashed) == len("sha256:") + 64
+    assert ConversationEngine._session_key(hashed) == (
+        "esc:" + hashed)
     assert ConversationEngine._session_key("chat") == "chat"
 
 
@@ -404,7 +432,7 @@ def test_parsed_corrupt_slots_gated():
     parsed = Parsed("send", slots={"a": "y" * 30000})
     assert parsed.confidence == 0.0
     assert parsed.consequential is True
-    assert "corrupt_parsed" in parsed.needs
+    assert parsed.needs == ["corrupt_parsed"]
     parsed2 = Parsed("x")
     parsed2.consequential = "false"
     parsed2.confidence = float("nan")

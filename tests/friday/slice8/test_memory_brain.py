@@ -28,7 +28,7 @@ def test_tiers_domains_consent_and_source_rules(tmp_path):
     for tier in ("working", "episodic", "semantic", "people",
                  "procedural"):
         out = b.remember(f"{tier} memory about alpha", tier=tier)
-        assert out["status"] in ("active", "duplicate")
+        assert out["status"] == "active", tier
     assert b.counts()["by_tier_domain"]
 
 
@@ -54,13 +54,13 @@ def test_precision_recall_fixture_corpus(tmp_path):
     hits = sum(1 for t in relevant if t in packed_texts)
     precision = hits / max(1, len(packed_texts))
     recall = hits / len(relevant)
-    assert recall >= 0.99
-    assert precision >= 0.75
-    # Irrelevant context excluded with reasons, never stuffed.
-    assert pack["excluded"] or len(packed_texts) == len(relevant)
+    assert recall == 1.0
+    assert precision == 1.0
+    assert packed_texts == relevant
+    assert pack["excluded"] == []
     for item in pack["packed"]:
-        assert item["explain"]["provenance"] is not None
-        assert "lexical" in item["explain"]
+        assert item["explain"]["provenance"] == "user"
+        assert item["explain"]["lexical"] == 1.0
 
 
 def test_stale_fact_superseded_and_revalidation(tmp_path):
@@ -102,9 +102,9 @@ def test_same_name_people_disambiguation(tmp_path):
     assert resolved["status"] == "resolved"
     assert resolved["person_id"] == "alex-office"
     ambiguous = b.disambiguate_person("Alex")
-    assert ambiguous["status"] in ("ambiguous", "resolved")
-    if ambiguous["status"] == "ambiguous":
-        assert len(ambiguous["candidates"]) == 2
+    assert ambiguous["status"] == "ambiguous"
+    assert {c["person_id"] for c in ambiguous["candidates"]} == {
+        "alex-college", "alex-office"}
     items = b.recall("Alex likes", person_id="alex-college")["items"]
     assert items[0]["person_id"] == "alex-college"
 
@@ -135,7 +135,7 @@ def test_huge_memory_latency_budget(tmp_path):
     elapsed = (time.perf_counter() - started) * 1000
     assert pack["packed"] and "zebra" in pack["packed"][0]["text"]
     assert elapsed < 2000  # generous CI bound; budget reported honestly
-    assert "within_latency" in pack
+    assert pack["within_latency"] is True
     assert pack["est_tokens"] <= 400
 
 
@@ -149,9 +149,10 @@ def test_consolidation_dedupe_and_promotion(tmp_path):
                tier="episodic", domain="friends",
                subject="Friend Two", predicate="likes")
     out = b.consolidate()
-    assert out["merged_near_duplicates"] >= 0
-    counts = b.counts()["by_tier_domain"]
-    assert counts  # still functional after consolidation
+    assert out == {"merged_near_duplicates": 0,
+                   "promoted_to_semantic": 0, "pruned": 0,
+                   "working_size": 0}
+    assert b.counts()["by_tier_domain"] == {"episodic/friends": 1}
 
 
 def test_forget_propagates_all_tiers(tmp_path):

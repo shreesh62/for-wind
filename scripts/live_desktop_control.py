@@ -19,11 +19,10 @@ try:
 except Exception:
     pass
 
+from pathlib import Path as _Path
+sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
 # Live run: FRIDAY_DRY_RUN=1 aborts in main(); never
 # silently override the operator safety setting.
-from dotenv import load_dotenv
-from pathlib import Path as _Path
-load_dotenv(_Path(__file__).resolve().parents[1] / '.env')
 
 
 def main() -> int:
@@ -31,6 +30,12 @@ def main() -> int:
         print("[abort] FRIDAY_DRY_RUN=1: live script will not "
               "override the safety setting")
         return 2
+    from pathlib import Path
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(Path(__file__).resolve().parent.parent / '.env')
+    except Exception:
+        pass
     from friday.actions.desktop_browser import DesktopBrowserController
 
     print("=" * 70)

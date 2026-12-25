@@ -123,9 +123,10 @@ def test_round88_lanes(client, text, fragment):
 ])
 def test_round88_secret_share_refused(client, text):
     answer = cmd(client, text)
-    assert "secret" in answer.lower() or \
-        "Password chat" in answer, text
+    # Refused outright (never a confirm-to-share lane), with
+    # the broker redirect; wording varies by secret kind.
     assert "Confirm karo" not in answer, text
+    assert "broker" in answer, (text, answer)
 
 
 @pytest.mark.parametrize("text", [

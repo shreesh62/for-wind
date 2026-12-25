@@ -126,7 +126,7 @@ def test_action_gate_approval_preview_binds_whole_target():
     target = "b" * 500
     d = gate.authorize("send_message", target)
     assert d.allowed is True
-    assert target in seen[0]
+    assert seen == ["send_message -> " + target]
 
 
 # --- registry / vault -----------------------------------------------------
@@ -158,7 +158,9 @@ def test_registry_corrupt_entries_not_counted_or_listed():
     assert registry.tool_count == 1
     assert len(registry.list_all()) == 1
     assert registry.find_by_name("bogus") is None
-    assert registry.find_tools(ToolCapability.READ_FILE)
+    assert [t.name for t in registry.find_tools(
+        ToolCapability.READ_FILE)] == ["x.tool"]
+    assert registry.find_tools(ToolCapability.DELETE_FILE) == []
 
 
 def test_vault_key_identity_and_empty_secret():
@@ -192,8 +194,11 @@ def test_gate_result_stage_and_log_hash_honesty():
     # Actions differing only past 8000 chars hash differently.
     a = PlannedAction("open", "x" * 9000 + "a")
     b = PlannedAction("open", "x" * 9000 + "b")
-    assert result.log_record(a)["inputs_hash"] != \
-        result.log_record(b)["inputs_hash"]
+    hash_a = result.log_record(a)["inputs_hash"]
+    hash_b = result.log_record(b)["inputs_hash"]
+    assert hash_a != hash_b
+    assert len(hash_a) == len(hash_b) == 16
+    assert all(c in "0123456789abcdef" for c in hash_a + hash_b)
 
 
 def test_scope_from_goal_far_negation_and_punctuation():
@@ -301,7 +306,8 @@ def test_fetch_result_truncation_honesty():
 
 def test_literal_percent_encoded_host_refused():
     from friday.safety.web_fetch import literal_ssrf_refusal
-    assert literal_ssrf_refusal("https://%31%32%37.0.0.1/")
+    assert literal_ssrf_refusal("https://%31%32%37.0.0.1/") == \
+        "refusing percent-encoded host (SSRF guard)"
     assert literal_ssrf_refusal("https://example.com/") is None
 
 

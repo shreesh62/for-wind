@@ -19,8 +19,28 @@ logins then persist for every run. Your normal Chrome is never touched.
 
 import os
 import sys
+from pathlib import Path
 
-from friday.actions.chrome_launcher import ensure_chrome_debug, cdp_reachable
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+def _cdp_port() -> int:
+    """CHROME_REMOTE_DEBUG_PORT, strictly parsed (default 9222).
+
+    Only plain ASCII digits in 1024-65535: int() alone would
+    accept " 9222 ", "+9222" and "9_222", silently honouring a
+    port the operator did not plainly write.
+    """
+    raw = os.environ.get("CHROME_REMOTE_DEBUG_PORT")
+    if raw is None:
+        return 9222
+    if not raw or len(raw) > 5 or not all(
+            c in "0123456789" for c in raw) \
+            or not 1024 <= int(raw) <= 65535:
+        raise ValueError(
+            "CHROME_REMOTE_DEBUG_PORT must be a plain port "
+            f"number 1024-65535, got {raw!r}")
+    return int(raw)
 
 
 def main() -> int:
@@ -28,13 +48,18 @@ def main() -> int:
         print("[abort] FRIDAY_DRY_RUN=1: live script will not "
               "override the safety setting")
         return 2
-    port = 9222
-    print(f"Checking CDP on port {port} ...")
-    if cdp_reachable(port) is True:
-        print(f"[OK] CDP already reachable on {port}. FRIDAY can use real Chrome.")
-        return 0
-
-    print("Explicit fallback: launching the dedicated JARVIS "
+    from friday.actions.chrome_launcher import ensure_chrome_debug
+    try:
+        port = _cdp_port()
+    except ValueError as exc:
+        print(f"[FAIL] {exc}")
+        return 2
+    # No cdp_reachable shortcut: anything listening on the port
+    # is not thereby Chrome, let alone the dedicated profile.
+    # ensure_chrome_debug verifies the endpoint's identity and
+    # profile provenance (the dedicated dir's DevToolsActivePort)
+    # and refuses an unverifiable endpoint instead of claiming it.
+    print("Explicit fallback: ensuring the dedicated JARVIS "
           "Chrome profile (not your real profile) ...")
     result = ensure_chrome_debug(port=port, force_dedicated=True,
         explicit_dedicated_fallback=True)
@@ -45,12 +70,18 @@ def main() -> int:
     print(f"  already_running: {result.already_running}")
     print(f"  launched      : {result.launched}")
 
-    if result.ok is True:
-        print(f"[OK] CDP reachable on {port}. FRIDAY can now operate its Chrome.")
+    if result.ok is True and result.used_dedicated_profile is True:
+        print(f"[OK] Dedicated-profile Chrome verified on "
+              f"{result.port or port} ({result.profile_label}).")
         print("     First time? Sign into your sites once:")
         print("       python scripts/friday_browser_login.py")
         return 0
 
+    if result.ok is True:
+        print("[FAIL] endpoint verified as Chrome but not as the "
+              "dedicated JARVIS profile; refusing to claim it or "
+              "invite sign-in there.")
+        return 1
     print(f"[FAIL] {result.error}")
     return 1
 

@@ -81,4 +81,5 @@ def test_bogus_ids_rejected(client):
     assert client.get("/api/panel/tasks/bogus-id").status_code == 404
     r = client.post("/api/panel/toggles/nope_xyz",
                     json={"enabled": False})
-    assert r.status_code in (400, 404, 422)
+    assert r.status_code == 404
+    assert r.json()["detail"] == "unknown toggle"

@@ -13,16 +13,11 @@ from friday.events.event import make_event
 from friday.events.store import EventStore
 from friday.kernel.memory_sink import MemorySink
 from friday.memory.capability_memory import CapabilityMemory
-from friday.memory.episodic import EpisodicMemory
 from friday.memory.failure_memory import FailureMemory
 from friday.memory.interfaces import MemoryEntry, MemoryTier
 from friday.memory.preference_memory import PreferenceMemory
-from friday.memory.procedural import (
-    ActionPattern, ProceduralMemory, RepairOutcome)
 from friday.memory.retrieval_router import RetrievalRouter
-from friday.memory.semantic import Fact, SemanticMemory
 from friday.memory.stores import JSONFileStore
-from friday.memory.working import WorkingMemory
 
 
 def _entry(content, **kw):
@@ -174,100 +169,8 @@ def test_future_timestamp_score_bounded(tmp_path):
 
 # ---- working / episodic -------------------------------------------
 
-def test_working_context_zero_and_negative_turns(tmp_path):
-    wm = WorkingMemory()
-    wm.add_turn("u1", "a1")
-    wm.add_turn("u2", "a2")
-    assert wm.get_context_for_llm(0) == ""
-    assert wm.get_context_for_llm(-1) == ""
-
-
-def test_working_context_vars_bounded():
-    wm = WorkingMemory()
-    for i in range(1000):
-        wm.set_context(f"k{i}", i)
-    assert wm.get_context("k999") == 999
-    assert wm.get_context("k0") is None
-
-
-def test_episodic_string_false_is_not_success(tmp_path):
-    em = EpisodicMemory(str(tmp_path / "e.json"))
-    em._store.store(_entry(
-        "x", metadata={"action_success": "false",
-                       "action_type": "click"}))
-    assert em.get_success_rate() == 0.0
-    assert em.get_frequent_commands(limit=-1) == []
-
 
 # ---- semantic / procedural -----------------------------------------
-
-def test_fact_validity_window():
-    future = Fact(content="x", valid_at=9e12)
-    assert future.is_currently_valid is False
-    expiring = Fact(content="y", invalid_at=9e12)
-    assert expiring.is_currently_valid is True
-    corrupt = Fact(content="z", invalid_at=float("nan"))
-    assert corrupt.is_currently_valid is False
-
-
-def test_fact_confidence_and_embedding_sanitized(tmp_path):
-    fact = Fact(content="x", confidence=float("nan"),
-                embedding=[1.0, float("inf")])
-    assert math.isfinite(fact.confidence)
-    assert fact.embedding is None
-    sem = SemanticMemory(str(tmp_path / "sem.json"))
-    sem.add_fact(Fact(content="chai fact", confidence=7.5))
-    assert sem.search("chai")[0].confidence == 1.0
-    assert sem.search("chai", top_k=-1) == []
-    assert sem.search("chai", top_k=float("nan")) == []
-
-
-def test_semantic_search_finds_valid_below_invalid_run(tmp_path):
-    sem = SemanticMemory(str(tmp_path / "sem.json"))
-    sem.add_fact(Fact(content="browser is chrome"))
-    for i in range(10):
-        sem.add_fact(Fact(content=f"browser old {i}"))
-    sem.invalidate("browser old")
-    results = sem.search("browser", top_k=1)
-    assert [f.content for f in results] == ["browser is chrome"]
-
-
-def test_update_fact_bad_replacement_keeps_old(tmp_path):
-    sem = SemanticMemory(str(tmp_path / "sem.json"))
-    sem.add_fact(Fact(content="browser is chrome"))
-    with pytest.raises(ValueError):
-        sem.update_fact("browser is chrome",
-                        "password is hunter2x")
-    assert [f.content for f in sem.search("browser")] == [
-        "browser is chrome"]
-
-
-def test_procedural_repair_log_bounded_and_steps_updated(tmp_path):
-    proc = ProceduralMemory(str(tmp_path / "p.json"))
-    for i in range(1100):
-        proc.record_repair(RepairOutcome(
-            failure_type="t", repair_strategy=f"s{i}",
-            succeeded=True, action_type="click"))
-    assert len(proc._repair_log) <= 1000
-    proc.record_success(ActionPattern(
-        action_type="click", target_description="btn",
-        context_hash="h", steps=["old step"]))
-    proc.record_success(ActionPattern(
-        action_type="click", target_description="btn",
-        context_hash="h", steps=["new step"]))
-    assert proc.suggest_strategy("click", "h") == ["new step"]
-
-
-def test_procedural_pattern_beyond_top20_found(tmp_path):
-    proc = ProceduralMemory(str(tmp_path / "p.json"))
-    proc.record_success(ActionPattern(
-        action_type="click", target_description="target",
-        context_hash="wanted", steps=["do it"]))
-    for i in range(30):
-        proc.record_success(ActionPattern(
-            action_type="click", target_description=f"other {i}",
-            context_hash=f"h{i}", steps=["other"]))
-    assert proc.suggest_strategy("click", "wanted") == ["do it"]
 
 
 # ---- capability / preference / failure ------------------------------

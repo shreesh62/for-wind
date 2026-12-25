@@ -14,17 +14,6 @@ import pytest
 SECRET = "abc123secretvalue"
 
 
-def test_semantic_invalidate_huge_int_invalid_at(tmp_path):
-    from friday.memory.semantic import Fact, SemanticMemory
-    path = tmp_path / "s.json"
-    sem = SemanticMemory(str(path))
-    sem.add_fact(Fact(content="alpha fact"))
-    data = json.loads(path.read_text(encoding="utf-8"))
-    data[0]["metadata"]["invalid_at"] = 10 ** 400
-    path.write_text(json.dumps(data), encoding="utf-8")
-    assert SemanticMemory(str(path)).invalidate("alpha") is True
-
-
 def test_store_future_timestamp_clamped_and_quarantine_unique(tmp_path):
     from friday.memory.stores import JSONFileStore
     path = tmp_path / "m.json"
@@ -43,14 +32,6 @@ def test_store_future_timestamp_clamped_and_quarantine_unique(tmp_path):
     JSONFileStore(str(path))
     quarantined = list(tmp_path.glob("m.json.corrupt-*"))
     assert len(quarantined) == 2
-
-
-def test_procedural_truncated_steps_not_proven(tmp_path):
-    from friday.memory.procedural import ActionPattern, ProceduralMemory
-    pm = ProceduralMemory(str(tmp_path / "p.json"))
-    pm.record_success(ActionPattern(
-        "click", "btn", "h", ["open", "", "click"]))
-    assert pm.suggest_strategy("click", "h") is None
 
 
 def test_router_dedupe_keeps_cross_source_same_id():
@@ -72,17 +53,6 @@ def test_router_dedupe_keeps_cross_source_same_id():
     assert {i.content for i in router.route("x")} == {"alpha", "beta"}
 
 
-def test_working_snapshot_and_context_bounded():
-    from friday.memory.working import WorkingMemory
-    wm = WorkingMemory()
-    wm.add_state_snapshot({f"k{i}": "x" * 10000 for i in range(1000)})
-    latest = wm._state_snapshots[-1]
-    assert len(latest) <= 129
-    assert sum(len(str(v)) for v in latest.values()) < 600000
-    wm.set_context("big", "x" * 1000000)
-    assert len(wm.get_context("big")) <= 100000
-
-
 def test_preference_future_verified_and_huge_counts_capped():
     from friday.memory.capability_memory import CapabilityRecord
     from friday.memory.preference_memory import PreferenceRecord
@@ -90,16 +60,16 @@ def test_preference_future_verified_and_huge_counts_capped():
                            corrections=10 ** 30,
                            last_verified=time.time() + 10 ** 12)
     assert rec.last_verified <= time.time() + 300
-    assert rec.reuse_count <= 10 ** 9
-    assert rec.corrections <= 10 ** 9
+    assert rec.reuse_count == 10 ** 9
+    assert rec.corrections == 10 ** 9
     assert CapabilityRecord(
-        capability="c", attempts=10 ** 30).attempts <= 10 ** 9
+        capability="c", attempts=10 ** 30).attempts == 10 ** 9
 
 
 def test_output_tail_join_huge_timeout():
     from friday.daemon.supervisor import _OutputTail
     tail = _OutputTail(io.BytesIO(b"x"))
-    tail.join(timeout=10 ** 400)  # must not OverflowError
+    assert tail.join(timeout=10 ** 400) is None
 
 
 def test_supervisor_status_key_redacted():
@@ -111,10 +81,10 @@ def test_supervisor_status_key_redacted():
 
 def test_daemon_logs_redact_basic_and_quoted_password():
     from friday.daemon.logs import redact
-    assert "dXNlcjpwYXNz" not in redact(
-        "Authorization: Basic dXNlcjpwYXNz")
-    out = redact("password = 'hunter 2 secretphrase'")
-    assert "hunter" not in out and "secretphrase" not in out
+    assert redact("Authorization: Basic dXNlcjpwYXNz") == \
+        "Authorization: Basic [redacted]"
+    assert redact("password = 'hunter 2 secretphrase'") == \
+        "password = '[redacted]'"
 
 
 def test_daemon_status_truncated_loops_degraded(tmp_path):

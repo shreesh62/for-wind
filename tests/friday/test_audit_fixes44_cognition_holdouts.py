@@ -36,6 +36,9 @@ def test_belief_overlong_id_and_evidence_not_aliased():
     b = Belief("d", 0.5, "s", id=LONG + "B",
                supporting_evidence=[LONG + "B"])
     assert a.id != b.id
+    # Overlong ids are hashed, not truncated into aliases.
+    assert a.id.startswith("id-sha256:") and len(a.id) == 42
+    assert b.id.startswith("id-sha256:") and len(b.id) == 42
     assert a.supporting_evidence != b.supporting_evidence
 
 
@@ -155,7 +158,7 @@ def test_skill_pipeline_duplicate_events_and_rejection_stage():
         id="r1", payload={"capability": "cap"}))
     record = pipe.skill("cap")
     # A rejected skill must not still read as registry-stage/emitted.
-    assert record["stage"] != "registry"
+    assert record["stage"] == "observation"
     assert record["emitted"] is False
     assert record["candidate_flag"] is False
 
@@ -190,7 +193,7 @@ def test_provenance_verified_needs_support_without_contradiction():
     prov = BeliefProvenance(
         contradicting_observations=["o1"],
         verification_status=VerificationStatus.VERIFIED)
-    assert prov.verification_status is not VerificationStatus.VERIFIED
+    assert prov.verification_status is VerificationStatus.CONTRADICTED
     prov = BeliefProvenance(verification_status=VerificationStatus.VERIFIED)
     assert prov.verification_status is VerificationStatus.UNVERIFIED
 
@@ -232,7 +235,8 @@ def test_generalizer_merge_same_signature_not_double_counted():
     # accumulates, provenance signature recorded exactly once.
     assert merged.support == principle.support + pattern.support
     assert merged.source_signatures == principle.source_signatures
-    assert merged.confidence >= principle.confidence
+    assert principle.confidence == 0.75
+    assert merged.confidence == 0.8571428571428572
 
 
 def test_score_domain_anonymous_duplicate_benchmark_counted_once():

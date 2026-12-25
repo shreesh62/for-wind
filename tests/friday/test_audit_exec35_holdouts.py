@@ -512,14 +512,33 @@ def test_confirm_without_action_is_not_done():
 
 
 def test_confirm_overwrite_runs_previous_on_cancel():
+    # Stale pin refreshed (crazy125): crazy112 made a second
+    # confirm queue behind the active one instead of
+    # overwriting it (approval for one clause is not
+    # approval for another, neither silently dropped), so
+    # on_cancel no longer runs at queue time.  The cleanup
+    # is preserved, not lost: declining the first runs its
+    # on_cancel and surfaces the second, which still needs
+    # its own haan and never runs on the first's answer.
     from friday.conversation.parser import Parsed
     engine = _engine()
     cancelled = []
+    ran = []
     engine._confirm("chat", Parsed("operator_task"), "first?",
-                    lambda: {}, on_cancel=lambda: cancelled.append(1))
-    engine._confirm("chat", Parsed("operator_task"), "second?",
-                    lambda: {})
-    assert cancelled == [1]
+                    lambda: ran.append(1),
+                    on_cancel=lambda: cancelled.append(1))
+    out = engine._confirm(
+        "chat", Parsed("operator_task"), "second?",
+        lambda: ran.append(2))
+    assert cancelled == []
+    assert "second?" in out["answer"], out
+    out = engine.handle("nahi", session="chat")
+    assert cancelled == [1], out
+    assert ran == [], out
+    assert "second?" in out["answer"], out
+    out = engine.handle("nahi", session="chat")
+    assert ran == [], out
+    assert "chat" not in engine._pending, out
 
 
 def test_approval_decide_corrupt_slots_never_approve():

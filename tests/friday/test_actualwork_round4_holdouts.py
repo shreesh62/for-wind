@@ -1,7 +1,6 @@
 """Actual-work round 4 holdouts (2026-12-23, VM): Hinglish
 percent/square arithmetic deterministic; memory-ask wrapper
 stripping so stored facts recall cross-phrasing."""
-import os
 
 import pytest
 

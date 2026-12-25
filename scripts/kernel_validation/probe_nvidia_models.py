@@ -20,14 +20,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-try:
-    from dotenv import load_dotenv
 
-    load_dotenv(Path(__file__).resolve().parents[2] / '.env')
-except Exception:  # noqa: BLE001
-    pass
-
-from friday.models.providers.nvidia_provider import NvidiaConfig, NvidiaProvider
 
 # The models the router actually uses for the general reasoning/coding/prose path.
 CANDIDATES = [
@@ -41,7 +34,7 @@ CANDIDATES = [
 PER_MODEL_TIMEOUT = 25.0
 
 
-async def probe_one(provider: NvidiaProvider, model: str) -> bool:
+async def probe_one(provider, model: str) -> bool:
     print(f"  [probe] {model} ... ", end="", flush=True)
     t0 = time.perf_counter()
     try:
@@ -76,6 +69,12 @@ async def main() -> int:
         print("[abort] FRIDAY_DRY_RUN=1: live script will not "
               "override the safety setting")
         return 2
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(Path(__file__).resolve().parents[2] / '.env')
+    except Exception:
+        pass
+    from friday.models.providers.nvidia_provider import NvidiaConfig, NvidiaProvider
     # Short client timeout so a wedged call fails fast instead of 60s x 2 retries.
     provider = NvidiaProvider(NvidiaConfig(timeout=20.0, max_retries=1))
     if provider.available is not True:

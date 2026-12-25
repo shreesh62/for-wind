@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import os
 import tempfile
-from typing import Any, Dict, List, Tuple
+from typing import List, Tuple
 
 from scripts.kernel_validation.faults import (
     RESULT_FAIL,

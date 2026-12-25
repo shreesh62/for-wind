@@ -13,9 +13,7 @@ its outputs/evidence asserted.
 from __future__ import annotations
 
 import json
-import os
 import runpy
-import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -144,7 +142,6 @@ def test_daemon_cli_status_and_control_file(tmp_path, capsys):
 def test_daemon_cli_autostart_and_run(tmp_path, capsys,
                                        monkeypatch):
     import friday.daemon.autostart as autostart
-    import friday.daemon.core as daemon_core
     from friday.daemon.__main__ import main
 
     calls = {}

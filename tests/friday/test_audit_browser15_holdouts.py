@@ -387,12 +387,28 @@ def test_coords_pacing_unreadable_fails_closed_no_click(controller):
             raise EmptyError()
         return 0
     page.evaluate = evaluate
-    els = [{"index": 0, "text": "Go", "tag": "button",
+    # Coords-only element (canvas/icon: no text/selector
+    # identity to re-locate) is the legitimate coords
+    # fallback; pacing unreadable must fail closed.
+    els = [{"index": 0, "text": "", "tag": "canvas",
             "selector": "", "x": 5, "y": 400}]
     res = controller(page).click_index(0, els)
     assert res["ok"] is False
     assert "EmptyError" in res["error"]
     assert page.mouse_clicks == []
+
+
+def test_named_element_gone_live_is_stale_no_coords_click(
+        controller):
+    # A named element that cleanly has zero live matches is
+    # a stale identity: frozen coordinates could now hit a
+    # different element, so no coords fallback click.
+    page = ControllerPage(count_value=0)
+    els = [{"index": 0, "text": "Go", "tag": "button",
+            "selector": "", "x": 5, "y": 400}]
+    res = controller(page).click_index(0, els)
+    assert res["ok"] is False and res.get("stale") is True
+    assert page.mouse_clicks == [] and page.clicks == 0
 
 
 def test_fill_focus_pacing_unreadable_no_typing(controller):

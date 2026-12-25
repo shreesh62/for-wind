@@ -194,7 +194,7 @@ def test_worker_auth_hash_nonce_pagination(tmp_path):
     assert out["replay"]["status"] == 401        # atomic nonce claim
     assert out["seenCount"] == 106               # k1 + 105, no wedge
     assert out["seenUnique"] == 106
-    assert out["pageCount"] >= 2
+    assert out["pageCount"] == 2
     # cross-language canonical hash vector (Devanagari, float 1.0)
     assert out["hashVector"] == payload_hash(
         "मम्मी को message", "gui",
@@ -208,10 +208,10 @@ def test_personal_identifier_and_first_person():
                  "I feel anxious and cannot sleep, kya karu",
                  "main bimar hun, dawai kab lun",
                  "where am i right now"):
-        assert is_personal_question(text), text
+        assert is_personal_question(text) is True, text
     for text in ("what is a upi id", "pin kaise badlu",
                  "credit score kaise improve karu"):
-        assert not is_personal_question(text), text
+        assert is_personal_question(text) is False, text
 
 
 def test_personal_transform_supplied_content():

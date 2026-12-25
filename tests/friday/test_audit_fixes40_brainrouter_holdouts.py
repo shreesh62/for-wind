@@ -61,7 +61,10 @@ def test_scheduler_runner_explicit_failure_not_done(tmp_path):
                             "failed": True, "truncated": True})
     job = sched.create(Job(goal="remind x", run_at=time.time() - 10))
     result = sched.run_due()
-    assert result[0]["status"] != "done"
+    assert result[0]["status"] == "error"
+    assert result[0]["detail"] == (
+        "runner claimed success with explicit failure "
+        "evidence; ")
     assert sched.get(job.id).status == "active"
 
 
@@ -286,11 +289,11 @@ def test_request_router_explicit_failure_and_truncation_flag():
                                    "message": "done successfully"})
     result = router.route("open chrome")
     assert result.metadata.get("error") == "action_failed"
-    assert "done successfully" not in result.response
+    assert result.response == "Action failed."
     router2 = RequestRouter(jarvis_handler=lambda *a: "x" * 100001)
     result2 = router2.route("what is x?")
     assert result2.metadata.get("truncated") is True
-    assert len(result2.response) <= 100000
+    assert len(result2.response) == 100000
 
 
 def test_answer_quote_tax_percent_and_paren_arithmetic():

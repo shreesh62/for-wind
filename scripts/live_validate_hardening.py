@@ -10,7 +10,7 @@ Tests in real Chrome (CDP dedicated profile):
   7. Tab management: open a new tab, list, switch back
 
 Run:  python scripts/live_validate_hardening.py
-Requires: Chrome closed. Uses dedicated CDP profile (port 9222).
+Requires: Chrome closed. Uses dedicated CDP profile (CHROME_REMOTE_DEBUG_PORT, default 9222).
 """
 
 import os
@@ -26,10 +26,27 @@ except Exception:
 # silently override the operator safety setting.
 os.environ.setdefault("FRIDAY_SEARCH_ENGINE", "duckduckgo")
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from dotenv import load_dotenv
 from pathlib import Path as _Path
-load_dotenv(_Path(__file__).resolve().parents[1] / '.env')
+sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
+
+
+def _cdp_port() -> int:
+    """CHROME_REMOTE_DEBUG_PORT, strictly parsed (default 9222).
+
+    Only plain ASCII digits in 1024-65535: int() alone would
+    accept " 9222 ", "+9222" and "9_222", silently honouring a
+    port the operator did not plainly write.
+    """
+    raw = os.environ.get("CHROME_REMOTE_DEBUG_PORT")
+    if raw is None:
+        return 9222
+    if not raw or len(raw) > 5 or not all(
+            c in "0123456789" for c in raw) \
+            or not 1024 <= int(raw) <= 65535:
+        raise ValueError(
+            "CHROME_REMOTE_DEBUG_PORT must be a plain port "
+            f"number 1024-65535, got {raw!r}")
+    return int(raw)
 
 
 def main() -> int:
@@ -37,7 +54,13 @@ def main() -> int:
         print("[abort] FRIDAY_DRY_RUN=1: live script will not "
               "override the safety setting")
         return 2
-    from friday.actions.chrome_launcher import ensure_chrome_debug, cdp_reachable
+    from pathlib import Path
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(Path(__file__).resolve().parent.parent / '.env')
+    except Exception:
+        pass
+    from friday.actions.chrome_launcher import ensure_chrome_debug
     from friday.actions.browser_controller import BrowserController
 
     print("=" * 70)
@@ -45,19 +68,31 @@ def main() -> int:
     print("=" * 70)
 
     # --- LAUNCH ---
-    if cdp_reachable(9222) is not True:
-        launch = ensure_chrome_debug(port=9222, force_dedicated=True,
+    # ensure_chrome_debug verifies any existing endpoint's
+    # identity/profile; a bare reachable port proves nothing.
+    try:
+        port = _cdp_port()
+    except ValueError as exc:
+        print(f"[FAIL] {exc}")
+        return 2
+    launch = ensure_chrome_debug(port=port, force_dedicated=True,
         explicit_dedicated_fallback=True)
-        print(f"launch: ok={launch.ok} dedicated={launch.used_dedicated_profile}")
-        if launch.ok is not True:
-            print(f"[FAIL] CDP launch: {launch.error}")
-            return 1
-    else:
-        print("CDP already reachable on 9222")
+    print(f"launch: ok={launch.ok} dedicated={launch.used_dedicated_profile}")
+    if launch.ok is not True or launch.used_dedicated_profile is not True:
+        print(f"[FAIL] CDP launch: "
+              f"{launch.error or 'not the dedicated profile'}")
+        return 1
 
-    ctrl = BrowserController(remote_debug_port=9222, require_real_chrome=True)
+    ctrl = BrowserController(remote_debug_port=launch.port or port,
+                             require_real_chrome=True)
     if ctrl.start() is not True:
         print(f"[FAIL] controller start: {ctrl.last_error}")
+        return 1
+    if ctrl.is_dedicated_fallback is not True:
+        print(f"[FAIL] connected mode={ctrl.connection_mode} is "
+              "not the verified dedicated fallback; refusing to "
+              "operate an unverified profile")
+        ctrl.stop()
         return 1
     print(f"[OK] connected mode={ctrl.connection_mode}")
 

@@ -56,11 +56,11 @@ def test_search_batch_detail_kinds_and_missing_rows(tmp_path):
         ("fact", "ghostref", "chrome ghost entry"))
     m._conn.commit()
     results = m.search("chrome", limit=20)
-    assert any(r["text"] == "browser: chrome"
-               for r in results if r["kind"] == "preference")
-    assert all(r["id"] != "ghostref" for r in results)
-    assert all("ghost" not in r["text"] for r in results)
-    assert all(r["source"] for r in results)
+    assert [(r["kind"], r["text"], r["source"])
+            for r in results] == [
+        ("preference", "browser: chrome", "user"),
+        ("event", "opened chrome for research", "jarvis"),
+        ("fact", "chrome is the main browser", "user")]
 
 
 def test_search_favourite_filter_still_applies(tmp_path):
@@ -68,8 +68,8 @@ def test_search_favourite_filter_still_applies(tmp_path):
     m.add_fact("mera favourite khana biryani hai")
     m.add_fact("mera favourite rang neela hai")
     results = m.search("mera favourite khana")
-    assert results and all("khana" in r["text"] or "food" in r["text"]
-                           for r in results)
+    assert [r["text"] for r in results] == [
+        "mera favourite khana biryani hai"]
 
 
 def _sched(tmp_path):
@@ -200,7 +200,11 @@ def test_progress_events_since_gap_and_tail():
     for i in range(150):
         t.note(tid, f"n{i}")
     tail = t.events_since(10 ** 9)
-    assert tail["events"] == [] and tail["gap"] is False
+    # Cursor ahead of latest is a gap (panel19 seq-reset: a
+    # pre-restart cursor must resnapshot, not starve); the
+    # original perf16 expectation predated that fix.
+    assert tail["events"] == [] and tail["gap"] is True
+    assert t.events_since(tail["latest_seq"])["gap"] is False
     assert t.events_since(1)["gap"] is True
     batch = t.events_since(tail["latest_seq"] - 3)
     assert [e["seq"] for e in batch["events"]] == \

@@ -168,14 +168,14 @@ def test_sendinput_absolute_virtual_desktop():
                                 MONITORS)
     assert (ax, ay) == (65535, 65535)
     mid = sendinput_absolute((0, 720), MONITORS)
-    assert 0 < mid[0] < 65535
+    assert mid == (19664, 36786)
 
 
 def test_clamp_highlight_to_monitor():
     rect = Rect(2500, 100, 200, 60)  # straddles bezel at x=2560
     clamped = clamp_rect_to_monitors(rect, MONITORS)
-    assert clamped.right <= 4480
-    assert clamped.x >= 2560 or clamped.right <= 2560
+    assert clamped == Rect(2560, 100, 140, 60)
+    assert clamped.right == 2700
 
 
 def test_geometry_from_observation_spaces():
@@ -216,10 +216,12 @@ def test_minimum_jerk_endpoints_and_monotonic():
 @pytest.mark.parametrize("distance", [0, 5, 50, 200, 800, 2000, 5000])
 def test_travel_duration_bounds(distance):
     ms = travel_duration_ms(distance)
-    assert 0 <= ms <= 900
-    if distance > 2:
-        assert ms >= 160
-    assert travel_duration_ms(distance, fast=True) <= 240
+    assert ms == pytest.approx({
+        0: 0.0, 5: 160.0, 50: 273.86715464122676,
+        200: 448.0003952565435, 800: 678.5845339994655,
+        2000: 843.9548749062498, 5000: 900.0}[distance])
+    assert travel_duration_ms(distance, fast=True) == (
+        0.0 if distance == 0 else 160.0 if distance == 5 else 240.0)
     assert travel_duration_ms(distance, reduced_motion=True) == 60
 
 
@@ -244,7 +246,8 @@ def test_plan_path_exact_arrival_and_shape(start, end):
 def test_plan_path_arc_bows_up_and_returns():
     frames = plan_path((0, 500), (1000, 500), fps=60)
     mid = frames[len(frames) // 2]
-    assert mid.y < 500  # lifted arc
+    assert mid.y == pytest.approx(410.0600436466784)  # lifted arc
+    assert len(frames) == 44
     assert frames[-1].y == 500
     straight = plan_path((0, 500), (1000, 500), fps=60, arc=False)
     assert all(f.y == 500 for f in straight)
@@ -255,15 +258,17 @@ def test_plan_path_velocity_profile_human():
     speeds = [math.hypot(b.x - a.x, b.y - a.y)
               for a, b in zip(frames, frames[1:])]
     peak = speeds.index(max(speeds))
-    assert 0.3 * len(speeds) < peak < 0.7 * len(speeds)
-    assert speeds[0] < max(speeds) / 3
-    assert speeds[-1] < max(speeds) / 3
+    assert len(speeds) == 43
+    assert peak == 21
+    assert speeds[0] == pytest.approx(0.12142839986408126)
+    assert max(speeds) == pytest.approx(43.58893182754139)
+    assert speeds[-1] == pytest.approx(speeds[0])
 
 
 def test_reduced_motion_no_travel():
     frames = plan_path((0, 0), (1500, 900), reduced_motion=True)
     assert all((f.x, f.y) == (1500, 900) for f in frames)
-    assert frames[-1].t_ms <= 60
+    assert [f.t_ms for f in frames] == [0.0, 15.0, 30.0, 45.0, 60.0]
     pulse = click_pulse_frames((0, 0), reduced_motion=True)
     assert len({p["radius"] for p in pulse}) == 1
 
@@ -275,7 +280,7 @@ def test_click_pulse_and_trail():
     assert pulse[-1]["opacity"] == pytest.approx(0, abs=0.01)
     frames = plan_path((0, 0), (800, 400), fps=60)
     trail = trail_points(frames)
-    assert 0 < len(trail) <= 14
+    assert len(trail) == 13
     opacities = [t["opacity"] for t in trail]
     assert opacities == sorted(opacities)
 

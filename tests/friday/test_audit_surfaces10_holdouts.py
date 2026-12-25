@@ -79,7 +79,9 @@ def test_pointer_user_active_unknown_yields_not_seizes():
     surface._active_pointer_guard = SimpleNamespace(
         user_moved_now=raiser())
     assert surface._pointer_user_active() is True
-    assert "EmptyBoom" in surface.last_pointer_error
+    assert surface.last_pointer_error == (
+        "pointer user-activity check failed: "
+        "EmptyBoom (empty message)")
 
 
 def test_pointer_landing_note_failure_recorded():
@@ -87,7 +89,8 @@ def test_pointer_landing_note_failure_recorded():
     surface._active_pointer_guard = SimpleNamespace(
         expect=raiser())
     surface._note_pointer_landing((10, 20))
-    assert "EmptyBoom" in surface.last_pointer_error
+    assert surface.last_pointer_error == (
+        "pointer landing note failed: EmptyBoom (empty message)")
 
 
 def test_command_guard_unavailable_named_in_evidence():
@@ -95,9 +98,9 @@ def test_command_guard_unavailable_named_in_evidence():
         pointer_guard_factory=raiser())
     surface._spotify_window_candidates = lambda: []
     out = surface.volume_control("set", "40")
-    assert "volume set" in out
-    assert "pointer-guard unavailable" in out
-    assert "EmptyBoom" in out
+    assert out.endswith(
+        "pointer-guard unavailable: EmptyBoom (empty message) "
+        "| volume set")
 
 
 def test_command_guard_restore_failure_named_in_evidence():
@@ -114,8 +117,9 @@ def test_command_guard_restore_failure_named_in_evidence():
         pointer_guard_factory=lambda **kw: BadGuard())
     surface._spotify_window_candidates = lambda: []
     out = surface.volume_control("set", "40")
-    assert "pointer-guard restore failed" in out
-    assert "EmptyBoom" in out
+    assert out.endswith(
+        "pointer-guard restore failed: EmptyBoom (empty message) "
+        "| volume set")
     assert surface._pointer_rest is None
 
 
@@ -127,7 +131,8 @@ def test_ensure_overlay_closed_enumeration_failure_not_closed():
     surface._spotify_window_candidates = raiser()
     assert surface._ensure_quick_search_closed(detect=True) is False
     assert surface._spotify_overlay_stuck is True
-    assert "EmptyBoom" in surface.last_overlay_error
+    assert surface.last_overlay_error == (
+        "overlay window check failed: EmptyBoom (empty message)")
 
 
 def test_quick_search_already_open_unknown_does_not_toggle():
@@ -137,7 +142,9 @@ def test_quick_search_already_open_unknown_does_not_toggle():
     surface._spotify_elements = raiser()
     assert surface._quick_search_already_open() is True
     assert surface._spotify_quick_search_open is True
-    assert "EmptyBoom" in surface.last_overlay_error
+    assert surface.last_overlay_error == (
+        "quick-search open check failed: "
+        "EmptyBoom (empty message)")
 
 
 def test_promo_dismiss_rescan_failure_not_verified():
@@ -150,16 +157,18 @@ def test_promo_dismiss_rescan_failure_not_verified():
     surface._spotify_promo_dismiss_failed = set()
     assert surface._dismiss_spotify_promo(
         elements=[ctrl]) is False
-    assert "EmptyBoom" in surface.last_promo_error
+    assert surface.last_promo_error == (
+        "promo close verification scan failed: "
+        "EmptyBoom (empty message)")
 
 
 def test_volume_overlay_check_failure_noted_unverified():
     surface = make_surface()
     surface._ensure_quick_search_closed = raiser()
     out = surface.volume_control("set", "40")
-    assert "volume set" in out
-    assert "overlay state unverified" in out
-    assert "EmptyBoom" in out
+    assert out.endswith(
+        "volume set; quick-search overlay close check failed "
+        "(EmptyBoom (empty message)); overlay state unverified")
 
 
 # ---------------------------------------------------------- editor proof
@@ -174,9 +183,11 @@ def test_vision_verify_editor_select_failure_never_captures():
     surface._vision_gate_after = raiser(
         AssertionError("must not capture"))
     note = surface._vision_verify_editor("notes.txt", object())
-    assert "visual proof skipped" in note
-    assert "EmptyBoom" in note
-    assert "neighbour" in note
+    assert note == (
+        "; editor visual proof skipped: exact tab selection "
+        "check failed (EmptyBoom (empty message)), not "
+        "capturing a neighbour document (structured exact-file "
+        "proof stands)")
 
 
 def test_reopen_end_state_names_empty_exception():
@@ -184,14 +195,13 @@ def test_reopen_end_state_names_empty_exception():
     surface._select_exact_file_tab = raiser()
     verified, note = surface._reopen_end_state("a.txt", "a.txt")
     assert verified is False
-    assert "EmptyBoom" in note
+    assert note == "exact tab check failed: EmptyBoom (empty message)"
 
 
 def test_select_exact_tab_patternless_iface_is_absent():
     # iface_selection_item raises empty (pattern-less row):
     # selection falls to title proof, never crashes/claims.
     surface = make_surface()
-    tab = SimpleNamespace()
 
     class Patternless:
         @property
@@ -206,7 +216,7 @@ def test_select_exact_tab_patternless_iface_is_absent():
     _win, _tab, selected = surface._select_exact_file_tab(
         "ledger.txt")
     assert selected is True
-    assert tab is not None
+    assert _win.window_text() == "ledger.txt - Editor"
 
 
 # ---------------------------------------------------------- activation
@@ -255,7 +265,9 @@ def test_main_play_unreadable_position_never_clicked():
     assert surface._click_main_play_button(
         query="Glass Meadow by The Ferns") is False
     assert clicks == []
-    assert "EmptyBoom" in surface.last_click_error
+    assert surface.last_click_error == (
+        "page Play position unreadable: "
+        "EmptyBoom (empty message)")
 
 
 def test_generic_click_pattern_failure_keeps_type():
@@ -273,9 +285,12 @@ def test_generic_click_pattern_failure_keeps_type():
     with pytest.raises(SurfaceUnavailable) as caught:
         surface.click(Element(ref="d0", name="Zebra", role="Button"))
     assert calls == []
-    assert "delivery_uncertain" in str(caught.value)
-    assert "invoke" in surface.last_click_error
-    assert "EmptyBoom" in surface.last_click_error
+    assert str(caught.value) == (
+        "desktop element activation delivery_uncertain: "
+        "invoke: EmptyBoom (empty message) "
+        "rungs=['invoke:uncertain:EmptyBoom']")
+    assert surface.last_click_error == (
+        "invoke: EmptyBoom (empty message)")
 
 
 # ---------------------------------------------------------- diagnostics
@@ -290,7 +305,7 @@ def test_window_lister_failure_distinguishable_from_empty():
 
     surface = make_surface(window_lister=lister)
     assert surface._windows() == []
-    assert "EmptyBoom" in surface.last_window_list_error
+    assert surface.last_window_list_error == "EmptyBoom (empty message)"
     state["fail"] = False
     assert surface._windows() == []
     assert surface.last_window_list_error == ""
@@ -302,7 +317,8 @@ def test_ocr_fallback_empty_exception_keeps_type():
         screenshot_fn=raiser())
     obs = Observation(surface="desktop", title="App", elements=())
     assert surface._maybe_ocr_merge(obs) is obs
-    assert "EmptyBoom" in surface.last_fallback_error
+    assert surface.last_fallback_error == (
+        "OCR fallback unavailable: EmptyBoom (empty message)")
 
 
 def test_registry_save_failure_recorded(tmp_path):
@@ -313,7 +329,8 @@ def test_registry_save_failure_recorded(tmp_path):
     surface._jarvis_files = {
         "a.txt": {"path": "a.txt", "sha256": "abc"}}
     surface._save_jarvis_registry()
-    assert "registry save failed" in surface.last_registry_error
+    assert surface.last_registry_error.startswith(
+        "registry save failed: FileExistsError:")
 
 
 def test_cleanup_tabs_ledger_failure_recorded(tmp_path):
@@ -325,7 +342,8 @@ def test_cleanup_tabs_ledger_failure_recorded(tmp_path):
     surface._close_tab_by_name = lambda name: True
     surface._ledger = raiser()
     assert surface.cleanup_jarvis_test_tabs() == ["gone.txt"]
-    assert "EmptyBoom" in surface.last_cleanup_error
+    assert surface.last_cleanup_error == (
+        "ledger mark-closed failed: EmptyBoom (empty message)")
 
 
 # ---------------------------------------------------------- paint save name

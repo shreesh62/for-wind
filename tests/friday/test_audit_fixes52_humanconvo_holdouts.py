@@ -117,14 +117,14 @@ def test_vision_noun_neighbours_ordinary(label):
     "Empty cart", "Sign up",
 ])
 def test_executor_consequential_labels(label):
-    assert _consequential_search(label)
+    assert _consequential_search(label) is not None, label
 
 
 @pytest.mark.parametrize("label", [
     "Merge sort", "Archive folder", "click Play",
 ])
 def test_executor_noun_neighbours_ordinary(label):
-    assert not _consequential_search(label)
+    assert _consequential_search(label) is None, label
 
 
 @pytest.mark.parametrize("label", [
@@ -304,7 +304,8 @@ def test_dm_plan_steps_bound_to_identity():
     assert "alice" in plan.confirm_prompt
     assert plan.routine_key == "dm:instagram:alice"
     plan.send_steps[0].target = "Delete"
-    assert plan.confirm_prompt.startswith("Invalid")
+    assert plan.confirm_prompt == \
+        "Invalid message plan; nothing to confirm."
     assert plan.routine_key == "dm:invalid"
     assert plan.clear_steps == []
 

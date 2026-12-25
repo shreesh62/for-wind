@@ -11,9 +11,10 @@ reason, because no information was actually gathered.
 """
 
 import os
+import sys
+from pathlib import Path
 
-from friday.operator import Operator
-from friday.verification.evidence_law import classify_requirement
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
 def main() -> int:
@@ -22,6 +23,8 @@ def main() -> int:
         print("[abort] dry-run: live script will not override "
               "the safety setting")
         return 2
+    from friday.operator import Operator
+    from friday.verification.evidence_law import classify_requirement
     goal = "Research laptops and create a summary"
     print("=" * 70)
     print(f"GOAL: {goal}")

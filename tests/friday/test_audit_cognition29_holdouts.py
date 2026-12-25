@@ -3,7 +3,6 @@
 Fakes only; no network, no PC, no real keys. Secret-looking strings below
 are synthetic test markers, not credentials.
 """
-import math
 from types import SimpleNamespace
 
 import pytest
@@ -89,7 +88,7 @@ def test_competence_strict_success_and_unknown_risk():
     # Mutating a returned node must not fabricate competence.
     node.record.successes = 999
     node.record.attempts = 999
-    assert model.confidence(("cap", "env")) < 0.6
+    assert model.confidence(("cap", "env")) == 0.25
     for _ in range(50):
         model.record_outcome(("cap", "env"), success=True, tick=3)
     assert model.is_permitted(("cap", "env"), "unknown-risk") is False
@@ -126,14 +125,14 @@ def test_reflection_record_strict_verified_and_bounds():
         verified="false", calibration_delta=True)
     assert record.verified is False
     assert record.predicted_beliefs == ("one belief",)
-    assert len(record.observed_beliefs) <= 512
+    assert len(record.observed_beliefs) == 512
     assert record.predicted_confidence == 0.0
     assert record.prediction_error == 1.0
     assert record.questions.reality_changed_as_expected is False
-    assert len(record.questions.new_knowledge) <= 32
+    assert len(record.questions.new_knowledge) == 32
     payload = record.to_candidate_payload()
     assert payload["verified"] is False
-    assert payload["competence_delta"] <= 0.0
+    assert payload["competence_delta"] == -0.05
 
 
 def test_reflection_engine_string_false_not_verified():
@@ -152,10 +151,12 @@ def test_reflection_engine_string_false_not_verified():
                        "reversible": "false"}})
     candidates = [e for e in kernel.events
                   if e.event_type == "memory.candidate"]
-    assert candidates and candidates[0].payload["verified"] is False
+    assert len(candidates) == 1
+    assert candidates[0].payload["verified"] is False
     completed = [e for e in kernel.events
                  if e.event_type == "reflection.completed"]
-    assert completed and completed[0].payload["verified"] is False
+    assert len(completed) == 1
+    assert completed[0].payload["verified"] is False
 
 
 def test_reflection_layers_absent_verified_is_not_fabricated():
@@ -168,8 +169,8 @@ def test_reflection_layers_absent_verified_is_not_fabricated():
         kernel.fire("reflection.completed", {
             "capability": "cap", "prediction_error": 0.0})
     assert skill.summaries()["cap"]["verified_rate"] == 0.0
-    assert not [e for e in kernel.events
-                if e.event_type == "reflection.skill"]
+    assert [e for e in kernel.events
+            if e.event_type == "reflection.skill"] == []
     for _ in range(5):
         kernel.fire("reflection.completed", {
             "capability": "cap2", "prediction_error": 0.0,
@@ -181,8 +182,8 @@ def test_reflection_layers_bounded_window_config():
     from friday.cognition.reflection_layers import LongTermReflector
 
     layer = LongTermReflector(window=10 ** 12, min_samples=NAN)
-    assert layer._window <= 10000
-    assert 1 <= layer._min_samples <= 10000
+    assert layer._window == 10000
+    assert layer._min_samples == 5
 
 
 # --- deliberation ----------------------------------------------------------
@@ -201,11 +202,11 @@ def test_candidate_sanitises_numbers_and_protected_flag():
         expected_value=INF, cost=-100.0, risk=NAN,
         information_gain=INF, time_cost=-100.0, touches_protected="false",
         recovery_contract=RecoveryContract(undoable="false", rollback="  "))
-    assert math.isfinite(cand.expected_value)
-    assert cand.cost >= 0.0
+    assert cand.expected_value == 0.0
+    assert cand.cost == 1.0
     assert cand.risk == 1.0
     assert cand.information_gain == 0.0
-    assert cand.time_cost >= 0.0
+    assert cand.time_cost == 1.0
     assert cand.touches_protected is False
     assert cand.has_undo_path is False
 
@@ -236,7 +237,7 @@ def test_preference_resolver_nan_thresholds_ask():
     result = resolver.resolve_sync(dp)
     assert result["autonomous"] is False
     assert result["needs_user_input"] is True
-    assert math.isfinite(result["confidence"])
+    assert result["confidence"] == 0.0
 
 
 def test_preference_apply_rejects_secret_and_get_failure_no_overwrite():
@@ -310,7 +311,7 @@ def test_learning_models_sanitise():
     assert principle.confidence == 0.0
     result = ValidationResult(ValidationStatus.VALIDATED, "p", NAN, "ok")
     assert result.status is ValidationStatus.REJECTED
-    assert math.isfinite(result.improvement)
+    assert result.improvement == 0.0
 
 
 def test_pattern_discovery_single_success_and_bounds():
@@ -322,11 +323,12 @@ def test_pattern_discovery_single_success_and_bounds():
 
     discovery = PatternDiscovery(min_repetitions=0)
     assert discovery.observe(exp()) is None  # never a single success
-    assert discovery.observe(exp()) is not None
+    pattern = discovery.observe(exp())
+    assert pattern.support == 2
     bounded = PatternDiscovery(min_repetitions=2)
     for i in range(5000):
         bounded.observe(exp(sig=f"s{i}"))
-    assert len(bounded._buckets) <= 4096
+    assert len(bounded._buckets) == 4096
 
 
 def test_validator_nan_measurement_rejected():
@@ -355,12 +357,14 @@ def test_learning_engine_string_verified_and_competence_bounds():
             "goal_id": "g", "prediction_error": 0.0, "capability": "cap",
             "environment": "env", "verified": "false",
             "competence_delta": 1.0})
-    assert not [e for e in kernel.events
-                if e.event_type in ("learning.validated", "memory.candidate")]
+    assert [e for e in kernel.events
+            if e.event_type in ("learning.validated",
+                                "memory.candidate")] == []
     for i in range(5000):
         engine._on_competence_updated(SimpleNamespace(payload={
             "capability": f"c{i}", "environment": "e", "confidence": NAN}))
-    assert len(engine._competence_history) <= 4096
+    # NaN-confidence updates store no history at all.
+    assert len(engine._competence_history) == 0
     assert engine.improvement(("c0", "e")) == 0.0
 
 
@@ -369,15 +373,15 @@ def test_skill_pipeline_requires_explicit_candidate_true():
 
     kernel = FakeKernel()
     pipe = SkillEvolutionPipeline(max_skills=10 ** 12)
-    assert pipe._max_skills <= 10000
+    assert pipe._max_skills == 10000
     pipe.attach(kernel)
     kernel.fire("learning.validated", {"capability": "cap"})
     kernel.fire("reflection.skill", {
         "capability": "cap", "candidate": "false",
         "mean_error": -1.0, "verified_rate": 5.0, "sample_count": -3})
     assert pipe.skill("cap")["candidate_flag"] is False
-    assert not [e for e in kernel.events
-                if e.event_type == "skill.candidate"]
+    assert [e for e in kernel.events
+            if e.event_type == "skill.candidate"] == []
 
 
 # --- temporal --------------------------------------------------------------

@@ -102,8 +102,7 @@ def test_chat_local_still_keyed_with_alias(tmp_path):
     # Mixed: only the chat provider is keyed-chat.
     assert adapter.keyed_providers() == [LLAMA]
     available = adapter.get_available_providers()
-    assert LLAMA in available and "local" in available
-    assert OLLAMA not in available
+    assert available == [LLAMA, "local"]
     assert adapter.available is True
 
 

@@ -4,16 +4,24 @@
 <style>
   html,body{margin:0;background:transparent;overflow:hidden;
     font-family:system-ui,sans-serif}
-  #orb{width:72px;height:72px;margin:12px;border-radius:50%;
+  #orb{box-sizing:border-box;width:72px;height:72px;margin:12px;border-radius:50%;
     background:radial-gradient(circle at 35% 35%,#bcd7ff,#5b8cff 55%,#274b9f);
-    box-shadow:0 0 24px rgba(91,140,255,.55);cursor:pointer;
-    -webkit-app-region:drag}
+    box-shadow:0 0 24px rgba(91,140,255,.55);cursor:pointer}
   #orb[data-state="listening"]{box-shadow:0 0 32px rgba(80,255,190,.8)}
   #orb[data-state="acting"],#orb[data-state="thinking"]{
     animation:pulse 1.2s ease-in-out infinite}
   #orb[data-state="waiting"]{background:radial-gradient(circle at 35% 35%,#ffe9b8,#ffb84d 55%,#9f6a27)}
   #orb[data-state="error"]{background:radial-gradient(circle at 35% 35%,#ffc4c4,#ff5b5b 55%,#9f2727)}
   #orb[data-state="offline"]{filter:grayscale(.8);opacity:.7}
+  #orb[data-state="paused"]{background:radial-gradient(circle at 35% 35%,#ffe9b8,#b48cff 55%,#5b3a8c);
+    box-shadow:0 0 18px rgba(180,140,255,.6);border:3px dashed #ffb454}
+  #orb[data-state="background_busy"]{background:radial-gradient(circle at 35% 35%,#b8fff2,#2ec4b6 55%,#17635c);
+    animation:pulse 2.4s ease-in-out infinite}
+  #orb[data-state="unknown"]{background:repeating-linear-gradient(45deg,#9aa3b2 0 8px,#5c6470 8px 16px);
+    box-shadow:none;filter:grayscale(.4)}
+  #orb[data-state="killed"]{background:radial-gradient(circle at 35% 35%,#7a1f1f,#3d0a0a 60%,#1a0505);
+    box-shadow:none;border:3px solid #ff5b5b}
+  #orb[data-state="idle"]{background:radial-gradient(circle at 35% 35%,#bcd7ff,#5b8cff 55%,#274b9f)}
   @keyframes pulse{50%{transform:scale(1.07)}}
   #orb:focus-visible{outline:3px solid #39d0ff;outline-offset:3px}
   @media (prefers-reduced-motion: reduce){#orb{animation:none}}
@@ -23,18 +31,81 @@
   }
 </style></head>
 <body>
-<div id="orb" data-state="idle" role="button" tabindex="0"
+<div id="orb" data-state="unknown" role="button" tabindex="0"
   title="Jarvis — click for panel"
-  aria-label="Jarvis status: idle. Open panel"></div>
+  aria-label="Jarvis status: unknown. Open panel"></div>
 <script type="module">
 import { orbState } from "./bridge.js";
 const orb = document.getElementById("orb");
-const openPanel = async () => {
-  try {
-    if (window.__TAURI__) await window.__TAURI__.core.invoke("open_panel");
-  } catch (e) { /* plain-browser preview: no shell */ }
+const LABELS = {background_busy: "background busy",
+  killed: "kill switch tripped"};
+const stateLabel = (s) => LABELS[s] || s;
+let panelError = "";
+const renderLabel = () => {
+  const label = "Jarvis status: " + stateLabel(orb.dataset.state) +
+    ". Open panel" + (panelError ? ". " + panelError : "");
+  orb.setAttribute("aria-label", label);
+  orb.title = label;
 };
-orb.addEventListener("click", openPanel);
+const openPanel = async () => {
+  if (!window.__TAURI__) {
+    panelError = "Panel opens only in the desktop shell";
+    renderLabel(); return;
+  }
+  try {
+    await window.__TAURI__.core.invoke("open_panel");
+    panelError = "";
+  } catch (e) {
+    panelError = "Panel failed to open: " +
+      String(e).slice(0, 120);
+  }
+  renderLabel();
+};
+// Dragging: -webkit-app-region is Electron, not Tauri/WebView2,
+// so the orb could never be moved despite the granted
+// core:window:allow-start-dragging capability.  Start a native
+// drag only after a small movement threshold, so a plain click
+// still opens the panel; the click that ends a drag is swallowed.
+let dragStart = null, dragged = false, dragPointer = null;
+orb.addEventListener("pointerdown", (e) => {
+  // One drag at a time, owned by its pointer: a second
+  // touch/pen press must not reset the origin or end it.
+  if (e.button === 0 && dragStart === null) {
+    dragStart = [e.clientX, e.clientY];
+    dragPointer = e.pointerId;
+    dragged = false;
+  }
+});
+orb.addEventListener("pointermove", async (e) => {
+  if (!dragStart || dragged || e.pointerId !== dragPointer)
+    return;
+  if (Math.hypot(e.clientX - dragStart[0],
+                 e.clientY - dragStart[1]) < 4) return;
+  dragged = true;
+  if (!window.__TAURI__) return;  // plain-browser preview
+  try {
+    await window.__TAURI__.window.getCurrentWindow().startDragging();
+  } catch (err) {
+    panelError = "Orb drag failed: " + String(err).slice(0, 120);
+    renderLabel();
+  }
+});
+const endPointer = (e) => {
+  if (e && dragPointer !== null &&
+      e.pointerId !== dragPointer) return;
+  dragStart = null;
+  dragPointer = null;
+  // A native drag may consume the click entirely; without this
+  // reset the NEXT genuine click would be swallowed as a drag.
+  // The click that ends a drag fires before this timer.
+  if (dragged) setTimeout(() => { dragged = false; }, 50);
+};
+orb.addEventListener("pointerup", endPointer);
+orb.addEventListener("pointercancel", endPointer);
+orb.addEventListener("click", () => {
+  if (dragged) { dragged = false; return; }
+  openPanel();
+});
 orb.addEventListener("keydown", (e) => {
   if (e.repeat || e.isComposing
       || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -49,6 +120,7 @@ orb.addEventListener("keydown", (e) => {
 // Note: polling continues while the orb itself is hidden by
 // always_visible, so turning it back on is picked up live.
 let inFlight = false, queued = false, failures = 0, timer = null;
+let ignoreEvents = null;
 function schedule(delay) {
   if (timer != null) clearTimeout(timer);
   timer = null;
@@ -65,23 +137,44 @@ async function poll() {
     const s = await orbState();
     const KNOWN_STATES = ["idle", "listening", "acting",
       "thinking", "waiting", "error", "offline", "paused",
-      "background_busy", "unknown"];
-    orb.dataset.state = KNOWN_STATES.includes(s && s.state)
-      ? s.state : "unknown";
-    orb.setAttribute("aria-label",
-      "Jarvis status: " + orb.dataset.state + ". Open panel");
+      "background_busy", "unknown", "killed"];
+    // Listening needs voice enabled in the same payload:
+    // a stale server claim must not show a live mic.
+    const claimed = s && s.state === "listening" &&
+        !(s.voice && s.voice.enabled === true)
+      ? "unknown" : (s && s.state);
+    orb.dataset.state = KNOWN_STATES.includes(claimed)
+      ? claimed : "unknown";
+    renderLabel();
     // ui.orb_always_visible: hide the orb (and its click
     // target) when the user turned it off in Settings.
     // Corrupt visibility ("false"/1) hides rather than shows:
     // only a known-visible value (true or absent) shows the orb.
-    const visible = s.always_visible === true ||
-      s.always_visible === undefined;
+    const visible = !!s && (s.always_visible === true ||
+      s.always_visible === undefined);
     orb.style.visibility = visible ? "" : "hidden";
     orb.style.pointerEvents = visible ? "" : "none";
+    // Hidden orb leaves keyboard/screen-reader order too, and
+    // the transparent window stops eating clicks meant for the
+    // app underneath (96px dead zone otherwise).
+    orb.tabIndex = visible ? 0 : -1;
+    orb.setAttribute("aria-hidden", visible ? "false" : "true");
+    if (!visible && document.activeElement === orb) orb.blur();
+    if (window.__TAURI__ && ignoreEvents !== !visible) {
+      ignoreEvents = !visible;
+      try {
+        await window.__TAURI__.window.getCurrentWindow()
+          .setIgnoreCursorEvents(ignoreEvents);
+      } catch (e) {
+        ignoreEvents = null;  // retry next poll, do not claim it
+        panelError = "Orb click-through failed: " +
+          String(e).slice(0, 120);
+        renderLabel();
+      }
+    }
   } catch (e) {
     orb.dataset.state = "offline"; // honest, never stale-as-fresh
-    orb.setAttribute("aria-label",
-      "Jarvis status: offline. Open panel");
+    renderLabel();
     failed = true;
   }
   inFlight = false;

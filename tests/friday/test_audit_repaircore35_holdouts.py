@@ -3,9 +3,7 @@ repair/recovery/hardening/observability/events + core wiring
 helpers. Fakes/tmp only; no network/PC/Windows calls."""
 from __future__ import annotations
 
-import hashlib
 import json
-import zipfile
 from types import SimpleNamespace
 
 import pytest

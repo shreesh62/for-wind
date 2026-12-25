@@ -7,7 +7,6 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
 
 SECRET = "hunter2secretvalue"
 
@@ -135,7 +134,8 @@ def test_daemon_resume_duplicate_and_failure_not_counted(tmp_path):
     daemon = _daemon(tmp_path)
     daemon.panel.agents = SimpleNamespace(
         store=SimpleNamespace(incomplete=lambda: [
-            {"id": "a", "stage": "plan", "state": {}}]),
+            {"id": "a", "stage": "plan", "state": {},
+             "identity_match": True}]),
         resume_incomplete=lambda: _async_results())
     out = daemon._resume_agents()
     assert out["resumed"] == 1  # dup id once, ok:False excluded

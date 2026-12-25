@@ -182,6 +182,7 @@ class TestResolveElement:
         )
         assert element is not None
         assert element.source == PerceptionSource.OCR
+        assert element.bbox == (100, 200, 40, 20)
 
     def test_resolve_returns_none_when_unresolvable(self):
         adapter = VisionAdapter()

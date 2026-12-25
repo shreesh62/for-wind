@@ -144,7 +144,8 @@ def test_governance_property_raising_is_unknown_blocked():
 
     assert _kill_tripped(Panel()) is False
     assert _kill_blocked(Panel()) is True
-    assert "unknown" in _execution_block_reason(Panel())
+    assert _execution_block_reason(Panel()) == \
+        "kill switch state is unknown; not executing"
 
 
 def test_unknown_governance_blocks_remaining_execution(tmp_path):
@@ -188,7 +189,8 @@ def test_unknown_governance_blocks_remaining_execution(tmp_path):
     resp = client.post(
         "/api/panel/memory-import/candidates/f1/review",
         headers=H, json={"decision": "reject"})
-    assert resp.status_code != 409
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "not_found"}
     # Display/deny unaffected.
     assert client.get("/api/panel/approvals",
                       headers=H).status_code == 200
@@ -269,20 +271,22 @@ def test_task_status_pending_step_and_zero_total_not_complete():
 
 def test_autonomy_homoglyph_capability_and_possessive_account():
     from friday.profile.autonomy import hard_floor_kind
-    for cap in ("sеndMessage", "SЕND_MESSAGE",
-                "dеleteFile", "pаyInvoice"):
+    for cap, kind in (("sеndMessage", "send"),
+                      ("SЕND_MESSAGE", "send"),
+                      ("dеleteFile", "delete"),
+                      ("pаyInvoice", "payment")):
         assert hard_floor_kind(
-            "browser", "open x", cap) is not None, cap
-    for action in ("close my account",
-                   "change my password",
-                   "delete your account",
-                   "wire money to him",
-                   "refund the order",
-                   "place the order",
-                   "sign the contract",
-                   "format the drive"):
+            "browser", "open x", cap) == kind, cap
+    for action, kind in (("close my account", "account"),
+                         ("change my password", "account"),
+                         ("delete your account", "account"),
+                         ("wire money to him", "payment"),
+                         ("refund the order", "payment"),
+                         ("place the order", "payment"),
+                         ("sign the contract", "account"),
+                         ("format the drive", "delete")):
         assert hard_floor_kind(
-            "browser", action) is not None, action
+            "browser", action) == kind, action
     assert hard_floor_kind("browser", "read my messages") is None
     assert hard_floor_kind("browser", "open the post") is None
     assert hard_floor_kind("browser", "sign in to gmail") is None

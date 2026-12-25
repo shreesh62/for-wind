@@ -28,7 +28,8 @@ def test_core_after_perception_failure_not_success_no_retry():
     assert ran == [1]
     assert result.is_success is False
     assert result.metadata["do_not_retry"] is True
-    assert "RuntimeError" in result.error
+    assert result.error == "perception_unavailable:RuntimeError"
+    assert result.error_category == "outcome_unknown"
 
 
 def test_core_repair_never_reruns_unknown_outcome():
@@ -107,9 +108,9 @@ def test_delivery_verify_failure_is_unknown_not_unverified():
         raise RuntimeError("sent-folder unreadable")
     result = _delivery(send_fn=lambda r: True, verify_fn=boom)
     assert result.sent is False
-    assert "delivery unknown" in result.reason
-    assert "RuntimeError" in result.reason
-    assert "do not resend" in result.reason
+    assert result.reason == (
+        "send issued but delivery unknown: verification "
+        "failed (RuntimeError); do not resend blindly")
 
 
 def test_delivery_send_raise_is_unknown():
@@ -117,7 +118,9 @@ def test_delivery_send_raise_is_unknown():
         raise ConnectionError("dropped after submit")
     result = _delivery(send_fn=boom)
     assert result.sent is False
-    assert "outcome unknown" in result.reason
+    assert result.reason == (
+        "send outcome unknown (ConnectionError: dropped "
+        "after submit); do not resend blindly")
 
 
 # --- fingerprint unknown != empty -----------------------------------
@@ -175,10 +178,10 @@ def test_web_fetch_corrupt_flush_not_complete_body():
     dec = _CappedDecoder("gzip", 1024)
     comp = zlib.compressobj(wbits=31)
     data = comp.compress(b"hello") + comp.flush()
-    assert dec.feed(data[:5]) in (True, False)
+    assert dec.feed(data[:5]) is True
     dec._obj = NS(flush=lambda room: (_ for _ in ()).throw(
         zlib.error("corrupt tail")))
-    with pytest.raises(FetchError):
+    with pytest.raises(FetchError, match="compressed body ended early"):
         dec.finish()
 
 
@@ -187,7 +190,9 @@ def test_web_fetch_malformed_resolution_refused():
     refusal = resolved_private_refusal(
         "https://example.com/",
         resolver=lambda *a, **k: [(2, 1, 6, "", None)])
-    assert refusal and "malformed" in refusal
+    assert refusal == (
+        "example.com resolved to a malformed address; "
+        "refusing navigation")
 
 
 def test_web_fetch_no_retry_after_request_sent(monkeypatch):
@@ -256,7 +261,7 @@ def test_onboarding_unknown_state_not_queued_zero(tmp_path):
             OSError("disk"))), spec)
     assert entry["status"] == "unknown"
     assert entry["percent"] is None
-    assert "OSError" in entry["detail"]
+    assert entry["detail"] == "install state unknown (OSError)"
 
 
 def test_bridge_settings_failure_not_stale_snapshot():
@@ -333,8 +338,12 @@ def test_self_awareness_memory_failure_not_no_facts():
         RuntimeError("db")))
     decision = decide("what do you remember about me",
                       memory=memory)
-    if decision.answer:
-        assert "could not read" in decision.answer
+    assert decision.mode == "answer"
+    assert decision.intent == "memory_self"
+    assert decision.answer == (
+        "I could not read my stored facts just now "
+        "(RuntimeError), so I do not know whether any are "
+        "saved.")
 
 
 # --- tracking / router / timezones ------------------------------------

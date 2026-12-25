@@ -69,12 +69,13 @@ def test_default_public_routes_to_available_free(tmp_path):
         "research community library funding models",
         privacy=PrivacyClass.PUBLIC)
     assert resp.text == "ok"
-    assert resp.provider in ("nvidia", "openrouter")
-    assert transport.calls
-    if resp.provider == "openrouter":
-        assert resp.model_used.endswith(":free")
-        payload = transport.calls[-1]["payload"]
-        assert payload["provider"] == {"data_collection": "deny"}
+    # Deterministic with this fixture: NVIDIA free route wins;
+    # a provider-in-tuple + conditional payload check let a
+    # silent substitution to any listed provider pass.
+    assert resp.provider == "nvidia"
+    assert resp.model_used == \
+        "nvidia/nemotron-3.5-lightning-30b-a3b"
+    assert len(transport.calls) == 1
     assert ledger.used_today("auto-public") == 1
 
 
@@ -96,7 +97,8 @@ def test_default_personal_routes_to_personal_eligible(tmp_path):
     resp = privacy.complete_sync(
         "summarise my inbox", privacy=PrivacyClass.PERSONAL)
     assert resp.provider == "cloudflare"
-    assert transport.calls
+    assert resp.model_used == "@cf/google/gemma-4-26b-a4b-it"
+    assert len(transport.calls) == 1
 
 
 def test_explicit_provider_and_model_honoured_exactly(tmp_path):
@@ -181,7 +183,7 @@ def test_planner_uses_default_auto_route(tmp_path):
         "workshop tour for schools")
     assert plan.source == "model"
     assert [s.action for s in plan.steps] == ["open"]
-    assert transport.calls
+    assert len(transport.calls) == 1
 
 
 @pytest.mark.parametrize("bad", ["lots", True, 0, -5, 100001,
@@ -204,8 +206,11 @@ def test_route_pin_fallback_stays_on_provider(tmp_path):
         role=Role.PLANNER, sensitivity=Sensitivity.PUBLIC,
         pinned_provider="nvidia"))
     assert decision.primary.provider == "nvidia"
-    assert decision.fallback is None or \
-        decision.fallback.provider == "nvidia"
+    assert decision.primary.model == \
+        "nvidia/nemotron-3.5-lightning-30b-a3b"
+    assert decision.fallback is not None
+    assert decision.fallback.provider == "nvidia"
+    assert decision.fallback.model == "qwen/qwen4-35b-a3b"
     decision = service.router.route(RouteRequest(
         role=Role.PLANNER, sensitivity=Sensitivity.PUBLIC,
         pinned_provider="nvidia",

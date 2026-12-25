@@ -332,6 +332,8 @@ def test_property_10_failure_implies_category_and_hints(target):
     assert result.status == ActionStatus.FAILED
     assert result.error_category is not None
     assert len(result.repair_hints) >= 1
+    assert all(isinstance(h, str) and h.strip()
+               for h in result.repair_hints)
 
 
 # ===========================================================================
@@ -715,6 +717,8 @@ def test_property_4_exhaustion_lists_attempted_adapters(target, specs):
     assert result.status == ActionStatus.FAILED
     assert result.error_category is not None
     assert len(result.repair_hints) >= 1
+    assert all(isinstance(h, str) and h.strip()
+               for h in result.repair_hints)
     # Every attempted adapter must be recorded on the failed result.
     attempted = set(result.metadata.get("adapters_attempted", []))
     expected = {name for (name, _prio, _can) in specs}

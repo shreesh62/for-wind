@@ -2,7 +2,6 @@
 report toggle state for state-change negations, never for
 service mentions.  Found by VM end-to-end actual-work testing:
 "do not open gmail" answered "email abhi on hai"."""
-import os
 
 import pytest
 from fastapi.testclient import TestClient

@@ -86,7 +86,10 @@ def test_generalize_secret_capability_not_leaked():
     object.__setattr__(pattern, "capability", SECRET)
     principle = Generalizer().generalize(pattern)
     assert SECRET not in principle.statement
-    assert all(SECRET not in token for token in principle.applicability)
+    assert len(principle.applicability) == 2
+    assert principle.applicability[1] == \
+        principle.applicability[0] + "::*"
+    assert principle.applicability[0].startswith("id-sha256:")
 
 
 # --- corrupt numerics fail closed ---

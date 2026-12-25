@@ -7,7 +7,8 @@ from friday.motor.capcut import CapCutCommand
 from friday.motor.drawing import text_strokes
 from friday.motor.executor import _explicit_failure as motor_failure
 from friday.motor.paint import PaintElement, discover_paint
-from friday.motor.plan import AbortToken, MotorPlan, MotorStep
+from friday.motor.plan import (
+    AbortToken, MotorPlan, MotorRefusal, MotorStep)
 from friday.motor.settle import element_signature
 from friday.motor.video_verify import ExportExpectation
 from friday.overlay.animation import plan_path
@@ -67,32 +68,35 @@ def test_kill_contradictory_attrs_block():
 
 
 def test_secret_labels_masked():
-    assert "654" not in safe_text("call (987) 654-3210")
-    assert "hunter2" not in safe_text("pass\u200bword: hunter2secret")
-    assert "MG Road" not in _display_text("address: 12 MG Road")
-    assert "01/02" not in _display_text("date of birth 01/02/2009")
+    assert safe_text("call (987) 654-3210") == "call [number]"
+    assert safe_text("pass\u200bword: hunter2secret") == \
+        "password: [redacted]"
+    assert _display_text("address: 12 MG Road") == \
+        "address: [address]"
+    assert _display_text("date of birth 01/02/2009") == \
+        "date of birth [date]"
     assert step_label("key", "hunter2secret") == "Pressing a key"
     assert step_label("key", "ctrl+l") == "Pressing ctrl+l"
-    assert "hunter2" not in verbalize_for_speech(
-        "password&#58; hunter2secret please")
-    assert "654" not in verbalize_for_speech("call (987) 654-3210 now")
+    assert verbalize_for_speech(
+        "password&#58; hunter2secret please") == \
+        "password, redacted please"
+    assert verbalize_for_speech(
+        "call (987) 654-3210 now") == "call the number now"
 
 
 def test_card_unknown_state_not_running():
     texts = [c.get("text") for c in progress_card_commands(
         {"goal": "x", "state": "bogus", "steps_total": 3,
          "steps_done": 99, "elapsed_s": 1e308}) if c["op"] == "text"]
-    assert "Working…" not in texts
-    assert "3/3 steps" not in texts
-    assert all(len(str(t)) < 40 for t in texts)
+    assert texts == ["x", "Unknown",
+                     "Done, but not verified", "168h 00m"]
 
 
 def test_draw_commands_huge_geometry_not_drawn():
     cmds = draw_commands({"cursor": {"x": 1e308, "y": 0},
                           "highlight": {"x": 0, "y": 0,
                                         "w": 1e308, "h": 10}})
-    assert all(abs(float(c.get("x", 0))) <= 1_000_000
-               for c in cmds if isinstance(c.get("x"), (int, float)))
+    assert cmds == []
 
 
 def _tracker():
@@ -132,7 +136,7 @@ def test_cancel_paused_is_terminal():
     tid = tr.create_task("g", task_id="t1")
     tr.mark_paused(tid)
     tr.request_cancel(tid)
-    assert tr.get(tid)["state"] != "cancelling"
+    assert tr.get(tid)["state"] == "killed"
 
 
 def test_tracked_task_exit_waiting_not_done():
@@ -145,7 +149,8 @@ def test_tracked_task_exit_waiting_not_done():
 def test_cursor_tick_huge_int_no_crash():
     cursor = VirtualCursor()
     frame = cursor.tick(now=10 ** 400)
-    assert isinstance(frame, dict)
+    assert frame == {"visible": False, "phase": "idle",
+                     "x": 0, "y": 0, "label": "", "trail": []}
 
 
 def test_geometry_huge_rect_refused():
@@ -173,13 +178,18 @@ def test_abort_token_falsy_event_kept():
 
 def test_plan_telemetry_huge_scale_refused():
     plan = MotorPlan(name="x", steps=[MotorStep("wait")])
-    with pytest.raises(Exception):
+    with pytest.raises(
+            MotorRefusal,
+            match="scale_px must be finite/positive"):
         plan.telemetry(scale_px=10 ** 400)
 
 
 def test_stroke_summary_redacts_label():
     plan = MotorPlan(name="password: hunter2secret", steps=[MotorStep("wait")])
-    assert "hunter2" not in str(plan.summary())
+    assert plan.summary() == {
+        "name": "password: [redacted]",
+        "delivery": "foreground", "space": "screen",
+        "steps": 1, "strokes": 0, "labels": ["wait"]}
 
 
 def test_settle_role_past_cap_distinguished():
@@ -191,25 +201,25 @@ def test_settle_role_past_cap_distinguished():
     a = element_signature([El("r" * 150 + "A")])
     b = element_signature([El("r" * 150 + "B")])
     assert a != b
+    assert len(a) == len(b)
 
 
 def test_text_strokes_labels_length_only():
     strokes = text_strokes("hi")
-    assert all("letter h" not in s.label and "letter i" not in s.label
-               for s in strokes)
+    assert [s.label for s in strokes] == ["text letter"] * 6
 
 
 def test_capcut_from_dict_truncation_refused():
     data = {f"k{i}": i for i in range(40)}
     data["pro_requested"] = ["x"]
     cmd = CapCutCommand.from_dict(data)
-    assert cmd.clarify
+    assert cmd.clarify == "command has too many fields"
 
 
 def test_export_expectation_dropped_check_flagged():
     data = {f"k{i}": i for i in range(70)}
     exp = ExportExpectation.from_dict(data)
-    assert (-1.0, "red") in exp.colour_probes
+    assert exp.colour_probes == [(-1.0, "red")]
 
 
 def test_paint_duplicate_canvas_ambiguous():

@@ -427,7 +427,7 @@ def test_fixture_wrong_password_stops_and_locks(fixture_site,
     # Second ask while locked: no further login POST.
     locked = ex.sign_in("instagram",
                         start_url=fixture_site.url("/instagram"))
-    assert locked.status in ("locked", "wrong_password")
+    assert locked.status == "locked"
     assert fixture_site.login_posts == before + 1
     # Rotate to the real fixture password clears lockout; login works.
     broker.rotate(handle,
@@ -471,7 +471,8 @@ def test_fixture_phishing_page_refused(fixture_site, browser_surface):
     before = fixture_site.login_posts
     result = ex.sign_in("instagram",
                         start_url=fixture_site.url("/phish"))
-    assert result.status in ("phishing", "refused"), result.to_dict()
+    # Unallowed start origin is refused before opening.
+    assert result.status == "refused", result.to_dict()
     assert fixture_site.login_posts == before
 
 
@@ -748,7 +749,7 @@ def test_http_downgrade_and_punycode_refused_nothing_clicked():
     result = SignInExecutor(surface, broker, profile).sign_in(
         "instagram",
         start_url="http://www.instagram.com/accounts/login/")
-    assert result.status in ("refused", "phishing")
+    assert result.status == "refused"
     assert surface.typed == {}
     # Punycode homograph with no handle: one-click never clicked.
     profile2, broker2 = broker_for(preset="limitless")
@@ -812,7 +813,7 @@ def test_sign_out_origin_check_and_generic_sso_chooser():
     surface = FakeSurface([evil])
     result = SignInExecutor(surface, broker, profile).sign_out(
         "instagram", start_url="https://evil.example/")
-    assert result.status in ("refused", "phishing")
+    assert result.status == "refused"
     assert not any(a[0] == "click" for a in surface.actions)
     # Generic service redirecting to a vetted SSO chooser works.
     profile2, broker2 = broker_for(preset="limitless")

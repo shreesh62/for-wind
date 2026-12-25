@@ -3,7 +3,6 @@
 VM-only fakes/static checks. No PC, network, browser, microphone,
 speaker, or Windows calls; voice opt-in is only a fake profile flag.
 """
-import io
 import json
 from types import SimpleNamespace
 
