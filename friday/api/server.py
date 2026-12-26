@@ -524,9 +524,6 @@ def start_server(host: str = None, port: int = None):
     import uvicorn
     load_env()
     host, port = resolve_host_port(host, port)
-    # Record the actual bind so the panel Doctor reports the
-    # real exposure, not just the configured default.
-    os.environ["JARVIS_HOST"] = host
     # Fail closed on exposure: never bind beyond localhost
     # without a key (checked after .env load, so a key that
     # only lives in .env counts).
@@ -539,6 +536,11 @@ def start_server(host: str = None, port: int = None):
             "not count). Run python packaging/first_run.py "
             "--no-input to generate one, or set REMOTE_API_KEY "
             "to a long random value.")
+    # Record the actual bind so the panel Doctor reports the
+    # real exposure, not just the configured default.  Only
+    # after the refusal above: a refused start binds nothing,
+    # so it must not leave the process claiming that host.
+    os.environ["JARVIS_HOST"] = host
     print("=" * 50)
     print("  JARVIS API Server")
     print("=" * 50)

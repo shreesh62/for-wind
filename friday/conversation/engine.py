@@ -5059,17 +5059,111 @@ class ConversationEngine:
                             "brave", "opera", "slack",
                             "discord", "outlook"})
                         - _prev_toks)
-                    _bound = (any(
+                    # bajao") stays an independent no.  The
+                    # contrastive connector alone must not
+                    # smear a concrete, unrelated negated
+                    # action onto its sibling when other
+                    # clauses follow (suite3 shard1: "open
+                    # chrome but do not play song, what is
+                    # 2+2" queued a constrained chrome goal).
+                    # Generic side-effect verbs (karo: "file
+                    # open karo lekin edit mat karo, ..."),
+                    # a shared object, a modifier-only
+                    # negation ("incognito/history/loud mat
+                    # kholo/bajao"), and a media app with a
+                    # media negation ("spotify kholo lekin
+                    # gaana mat bajao, ...") still bind as
+                    # the sibling's constraint, as does any
+                    # two-clause compound.  Same verb with a
+                    # different concrete object ("chrome
+                    # kholo, calculator mat kholo, what is
+                    # 1+2", crazy171) is likewise an
+                    # independent no, not a constraint.
+                    _neg_toks = set(re.findall(r"[a-z]+", _cl))
+                    _concrete = _verbs & {
+                        "kholo", "bajao", "chalao", "open",
+                        "play", "close", "lagao", "dikhao",
+                        "padho", "likho", "search", "delete",
+                        "send", "bhejo", "hatao"}
+                    _content = _neg_toks - _verbs - {
+                        "mat", "nahi", "nahin", "do", "not",
+                        "dont", "don", "never", "bhi",
+                        "bilkul", "please", "the", "a", "an"}
+                    _shared_obj = bool(_content & _prev_toks)
+                    _modifier_only = _content <= {
+                        "incognito", "history", "loud",
+                        "zyada", "bada", "badi", "chhota",
+                        "chhoti", "big", "small", "slow",
+                        "fast", "quiet", "ads", "ad", "sound",
+                        "volume", "tab", "window", "page",
+                        "it", "that", "this", "anything",
+                        "nothing", "something", "usko",
+                        "isko", "use", "ise", "file", "files"}
+                    _media_related = bool(
+                        _prev_toks & {
+                            "spotify", "youtube", "music",
+                            "gaana", "gana", "song", "video"}
+                        and _neg_toks & {
+                            "gaana", "gana", "song", "music",
+                            "video", "play", "bajao",
+                            "chalao", "lagao"})
+                    _independent = bool(
+                        len(_clauses) > 2
+                        and _prev_ops[-1] < _i and _concrete
+                        and not _shared_obj
+                        and not _modifier_only
+                        and not _media_related)
+                    _manner = bool(re.findall(
+                        r"[a-z]+", _cl)) and set(re.findall(
+                        r"[a-z]+", _cl)) <= (
+                        _verbs | {
+                            "mat", "nako", "nahi", "nahin",
+                            "do", "not", "never", "don", "t",
+                            "please", "bhi", "pan", "hi",
+                            "incognito", "history", "loud",
+                            "ads", "volume", "sound",
+                            "music", "slow", "fast", "quiet",
+                            "bada", "badi", "big", "zyada",
+                            "kam", "tez", "dheere", "dhire"})
+                    _bound = not _independent and ((any(
                         c and (c in _cl or _cl in c)
                         for c in _whole_cons) and bool(
-                        _contrast
+                        # Suite3: a contrastive connector
+                        # alone does not bind a full
+                        # different-verb prohibition
+                        # ("chrome kholo lekin gaana mat
+                        # bajao, what is 2+2" folded the
+                        # gaana clause onto chrome); it
+                        # binds only when it shares the
+                        # live verb or is manner/bare
+                        # ("lekin incognito mat kholo",
+                        # "lekin mat bhejo").  A lone
+                        # two-clause constraint still
+                        # binds via the clause-count lane
+                        # below ("notepad kholo lekin
+                        # file save mat karo").
+                        (_contrast
+                         and (_verbs & _prev_toks
+                              or _manner))
                         # Round14 (crazy335): a negation-
                         # first clause sharing its verb
                         # with the following live clause
                         # ("chrome mat kholo, calculator
                         # kholo") is an independent no.
+                        # Suite3: several full negated
+                        # clauses beside a live clause are
+                        # an independent prohibition list
+                        # ("chrome kholo, gaana mat bajao,
+                        # calculator mat kholo, ..."), so
+                        # sharing the live verb alone must
+                        # not fold the same-verb one in as
+                        # a constraint while its siblings
+                        # ack independently; a lone or
+                        # manner-only negation still binds.
                         or (_verbs & _prev_toks
-                            and _prev_ops[-1] < _i)
+                            and _prev_ops[-1] < _i
+                            and (len(_neg_idx) == 1
+                                 or _manner))
                         # Round14 (crazy335): two full
                         # negated actions beside one live
                         # clause are independent nos, not
@@ -5077,8 +5171,8 @@ class ConversationEngine:
                         or (len(_neg_idx) == 1
                             and len(_clauses) == 2))) \
                         or (_contrast
-                            and bool(_verbs & _prev_toks))
-                    if _distinct_target and len(_clauses) > 2:
+                            and bool(_verbs & _prev_toks)))
+                    if _independent or (_distinct_target and len(_clauses) > 2):
                         _bound = False
                     if not (_fragment or _bound):
                         continue

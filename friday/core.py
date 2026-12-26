@@ -12,6 +12,7 @@ The engine ensures NO action returns unverified success.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, replace as _dc_replace
 from typing import Any, Callable, Dict, Optional
 
@@ -87,23 +88,70 @@ def _status_is_failure(status: str) -> bool:
         or any(head.startswith(f + "_") for f in _FAILURE_STATUSES)
 
 
+def _simulated_marker(value: Any) -> bool:
+    """True when a result/metadata mapping says the action was
+    only simulated (dry-run): nothing observably happened, so
+    ambient desktop churn must never verify it as done.  On a
+    real Windows desktop the screenshot/cursor hash changes
+    between snapshots on its own (win4); a simulated launch
+    riding that change was reported 'completed successfully'."""
+    if not isinstance(value, dict):
+        return False
+    for key, item in value.items():
+        if not isinstance(key, str):
+            continue
+        canon = re.sub(r"[^a-z0-9]", "", key.lower())
+        if canon in ("simulated", "dryrun") and item is True:
+            return True
+        if canon in ("metadata", "raw", "evidence") and \
+                _simulated_marker(item):
+            return True
+    return False
+
+
+# Failure/simulated-headed dispatch strings: the bridge's
+# simple-action lane reports outcomes as text ("Failed: ...",
+# "Not executed: ...", "[DRY-RUN] Would launch ...",
+# "Opened ... (unconfirmed)").  Head-anchored so a success
+# message merely mentioning a failure later is untouched.
+_FAILURE_STRING_RE = re.compile(
+    r"^\s*(?:\[dry[- ]run\]|dry[- ]run\b|simulated\b|"
+    r"failed\b|failure\b|not executed\b|action failed\b|"
+    r"action needs repair\b|unverified\b|error\s*[:\-])"
+    r"|\boutcome unknown\b|\(unconfirmed\)\s*$",
+    re.IGNORECASE)
+
+
 def _explicit_failure(raw: Any) -> bool:
     """True when the action's own return verdict is failure:
     bare False, a dict/object whose verdict field (ok/success/
     verified/approved/completed/succeeded/done) is present and
     not exactly True, a failure status, a non-empty error(s),
-    or a failed ActionResult."""
+    a failed ActionResult, a simulated/dry-run result (nothing
+    actually ran), or a failure-headed outcome string."""
     if raw is False:
         return True
+    if isinstance(raw, str):
+        return bool(_FAILURE_STRING_RE.search(raw[:2000]))
     if isinstance(raw, ActionResult):
-        return raw.is_success is not True
+        if raw.is_success is not True:
+            return True
+        if _simulated_marker(getattr(raw, "metadata", None)):
+            return True
+        evidence = getattr(raw, "evidence", None)
+        return _simulated_marker(
+            getattr(evidence, "raw", None))
     if isinstance(raw, dict):
         try:
             # Alias spellings (OK, settleError-style camelCase)
             # are the same verdict fields; exact-key-only
             # reading let OK=False ride beside a clean result.
             from friday.browser_unknown import _canonical_result
+            if _simulated_marker(raw):
+                return True
             raw = _canonical_result(raw)
+            if _simulated_marker(raw):
+                return True
             if any(key in raw and raw[key] is not True
                    for key in _VERDICT_KEYS):
                 return True
@@ -147,6 +195,11 @@ def _explicit_failure(raw: Any) -> bool:
             if value is not True:
                 return True
     try:
+        if getattr(raw, "simulated", None) is True or \
+                getattr(raw, "dry_run", None) is True or \
+                _simulated_marker(
+                    getattr(raw, "metadata", None)):
+            return True
         if getattr(raw, "truncated", None) is True:
             return True
         if any(_code_present(getattr(raw, key, None))

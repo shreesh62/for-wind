@@ -28,6 +28,21 @@ cannot busy-spin for the whole wall-clock deadline, and a clock
 that jumps backwards cannot extend the total slept time past
 roughly the timeout: every sleep is at most the (sanitised)
 interval and never past the deadline.
+
+One exception, for sleepers that return early: Windows
+``time.sleep`` rounds down to the timer tick (~15.6ms), so a
+5ms nap can return instantly and four 50ms naps can total
+188ms.  Declaring timeout then, merely because the nominal
+sleep budget is spent, would classify a still-settling page
+before the deadline the caller asked for.  So when the budget
+or attempt cap is exhausted but the wall clock has demonstrably
+progressed and the deadline has not arrived, a bounded number
+of top-up naps wait for the actual deadline (the final-stretch
+nap carries a margin over one timer tick so it cannot round
+down to nothing; it may overshoot the deadline by that margin).
+Only a shortfall explainable by per-nap tick rounding earns
+top-ups: a frozen/backwards clock, or a no-op sleeper whose
+clock merely creeps, still stops on the nominal budget.
 """
 from __future__ import annotations
 
@@ -47,6 +62,18 @@ MAX_TIMEOUT_S = 3600.0
 DEFAULT_INTERVAL_S = 0.05
 _MIN_INTERVAL_S = 0.001
 _MAX_ATTEMPTS = 100_000
+#: Remaining time at/below this is the deadline (float noise,
+#: far below any timer granularity).
+_DEADLINE_EPSILON_S = 1e-9
+#: Bounded top-up naps for an early-returning sleeper (see the
+#: module docstring); each must show clock progress.
+_MAX_UNDERSHOOT_TOPUPS = 8
+#: Added to a final-stretch top-up nap: over one Windows timer
+#: tick (15.625ms) so rounding down cannot make it a no-op.
+_UNDERSHOOT_MARGIN_S = 0.02
+#: Most a single nap can lose to timer-tick rounding; a larger
+#: total shortfall is a no-op/broken sleeper, not undershoot.
+_MAX_TICK_LOSS_S = 0.016
 
 
 @dataclass(frozen=True)
@@ -219,6 +246,43 @@ def _elapsed(start: float, now: float) -> float:
     return max(0.0, now - start)
 
 
+def _next_nap(*, timeout: float, interval: float,
+              remaining: float, budget: float, attempts: int,
+              cap: int, elapsed: float, topups: int,
+              last_topup_elapsed: float):
+    """(nap, topups, last_topup_elapsed), or None for timeout.
+
+    Normal naps are at most the interval, never past the
+    deadline, and never past the nominal sleep budget (the
+    budget is what stops a frozen/backwards clock extending
+    the wait).  When budget/cap is spent but the deadline has
+    not arrived and the clock has progressed since the last
+    top-up, the sleeper returned early (timer-tick rounding):
+    top up towards the real deadline instead of timing out
+    early.  No progress (frozen/backwards clock), or a
+    shortfall larger than per-nap tick rounding can explain
+    (no-op sleeper, creeping clock), means no top-up, so the
+    wait stays bounded.
+    """
+    if remaining <= _DEADLINE_EPSILON_S:
+        return None
+    if budget > 0 and attempts < cap:
+        return (min(interval, remaining, budget),
+                topups, last_topup_elapsed)
+    if topups < _MAX_UNDERSHOOT_TOPUPS \
+            and remaining < timeout \
+            and remaining <= attempts * _MAX_TICK_LOSS_S \
+            and elapsed > last_topup_elapsed:
+        nap = min(interval, remaining)
+        if remaining <= interval:
+            # Final stretch: a nap of just ``remaining`` can
+            # round down to an instant return on a coarse
+            # timer and never reach the deadline.
+            nap = remaining + _UNDERSHOOT_MARGIN_S
+        return nap, topups + 1, elapsed
+    return None
+
+
 def poll_until(
     check: Check,
     *,
@@ -242,6 +306,8 @@ def poll_until(
     cap = _max_attempts(timeout, interval)
     attempts = 0
     slept = 0.0
+    topups = 0
+    last_topup_elapsed = 0.0
     value: Any = None
     while True:
         if cancelled is not None:
@@ -270,17 +336,23 @@ def poll_until(
         if met:
             return PollOutcome(True, value, attempts,
                                _elapsed(start, now), clamped=clamped)
-        remaining = deadline - now
         # Nominal sleep budget too: a frozen/backwards clock
         # must not let the sleeps themselves sum past the
         # timeout (the old fixed wait) even though the
-        # wall-clock deadline never arrives.
-        budget = timeout - slept
-        if remaining <= 0 or budget <= 0 or attempts >= cap:
+        # wall-clock deadline never arrives.  An early-returning
+        # sleeper is the opposite failure and tops up instead
+        # (see _next_nap).
+        step = _next_nap(
+            timeout=timeout, interval=interval,
+            remaining=deadline - now, budget=timeout - slept,
+            attempts=attempts, cap=cap,
+            elapsed=_elapsed(start, now), topups=topups,
+            last_topup_elapsed=last_topup_elapsed)
+        if step is None:
             return PollOutcome(False, value, attempts,
                                _elapsed(start, now), timed_out=True,
                                clamped=clamped)
-        nap = min(interval, remaining, budget)
+        nap, topups, last_topup_elapsed = step
         slept += nap
         sleep(nap)
 
@@ -308,6 +380,8 @@ async def async_poll_until(
     cap = _max_attempts(timeout, interval)
     attempts = 0
     slept = 0.0
+    topups = 0
+    last_topup_elapsed = 0.0
     value: Any = None
     while True:
         if cancelled is not None:
@@ -335,12 +409,17 @@ async def async_poll_until(
         if met:
             return PollOutcome(True, value, attempts,
                                _elapsed(start, now), clamped=clamped)
-        remaining = deadline - now
-        budget = timeout - slept
-        if remaining <= 0 or budget <= 0 or attempts >= cap:
+        # Same budget/top-up decision as the sync twin.
+        step = _next_nap(
+            timeout=timeout, interval=interval,
+            remaining=deadline - now, budget=timeout - slept,
+            attempts=attempts, cap=cap,
+            elapsed=_elapsed(start, now), topups=topups,
+            last_topup_elapsed=last_topup_elapsed)
+        if step is None:
             return PollOutcome(False, value, attempts,
                                _elapsed(start, now), timed_out=True,
                                clamped=clamped)
-        nap = min(interval, remaining, budget)
+        nap, topups, last_topup_elapsed = step
         slept += nap
         await sleep(nap)

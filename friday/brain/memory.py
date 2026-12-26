@@ -349,6 +349,64 @@ def normalise(text: str) -> str:
     return " ".join(text.split())
 
 
+_RELATION_WORDS = {
+    "dost": "friend", "mitra": "friend", "maitrin": "friend",
+    "friend": "friend", "दोस्त": "friend", "मित्र": "friend",
+    "मैत्रीण": "friend",
+    "bhai": "brother", "bhau": "brother", "brother": "brother",
+    "भाई": "brother", "भाऊ": "brother",
+    "behen": "sister", "bahin": "sister", "sister": "sister",
+    "बहन": "sister", "बहीण": "sister",
+    "papa": "father", "baba": "father", "father": "father",
+    "पापा": "father", "बाबा": "father", "वडील": "father",
+    "maa": "mother", "aai": "mother", "mummy": "mother",
+    "mother": "mother", "माँ": "mother", "आई": "mother",
+    "मम्मी": "mother",
+    "beta": "son", "mulga": "son", "son": "son",
+    "beti": "daughter", "mulgi": "daughter",
+    "daughter": "daughter",
+    "pati": "husband", "navra": "husband",
+    "husband": "husband",
+    "patni": "wife", "bayko": "wife", "wife": "wife",
+}
+_RELATION_POSSESSIVES = (
+    "mera|meri|mere|majha|majhi|majhe|maza|mazi|maze|my|"
+    "मेरा|मेरी|मेरे|माझा|माझी|माझे")
+_RELATION_COPULAS = r"(?:hai|hain|ahe|ahet|is|है|हैं|आहे|आहेत)"
+
+
+def _relation_identity_key(text: str):
+    """(person, canonical relation) for a relation-identity
+    fact ("Rahul mera dost hai", "Rahul is my friend",
+    "राहुल माझा मित्र आहे"), else None.
+
+    One person carries one current relation to the owner:
+    a newer statement for the same person supersedes the
+    older relation instead of both being recalled.  Chains
+    ("Rahul mera dost ka bhai hai"), negations and questions
+    are not identity statements and never supersede."""
+    low = normalise(text).lower().strip(" .?")
+    if not low or re.search(
+            r"\b(?:nahi|nahin|not|kya|kaun|kon|who)\b|"
+            r"नाही|नहीं|कौन|कोण", low):
+        return None
+    match = re.match(
+        r"^(.+?)\s+(?:" + _RELATION_POSSESSIVES + r")\s+"
+        r"(\S+)\s+" + _RELATION_COPULAS + r"$", low) or re.match(
+        r"^(.+?)\s+is\s+my\s+(\S+)$", low)
+    if not match:
+        return None
+    person = " ".join(match.group(1).split())
+    relation = _RELATION_WORDS.get(match.group(2))
+    if not relation or not person or len(person.split()) > 3:
+        return None
+    if person in ("mera", "meri", "mere", "my", "main", "i",
+                  "maza", "mazi", "majha", "majhi",
+                  "मेरा", "मेरी", "माझा", "माझी"):
+        return None
+    return person, relation
+
+
 class ProfileMemory:
     def __init__(self, profile_dir: Path) -> None:
         self.dir = Path(profile_dir) / "memory"
@@ -626,7 +684,15 @@ class ProfileMemory:
                 key and (corrected
                          or any(k in key for k in _SINGULAR)))
             fav = _favourite_key(text)
-            if subject_rule or fav:
+            # Relation identity is single-valued per person
+            # at the store itself, in the same transaction as
+            # the insert: "Rahul mera bhai hai" after "Rahul
+            # mera dost hai" replaces it whichever lane stored
+            # it, even if a caller's pre-delete was missed or
+            # the two writes share one clock tick (win4: both
+            # relations were recalled on Windows).
+            relation = _relation_identity_key(text)
+            if subject_rule or fav or relation:
                 def _like(needle):
                     esc = needle.replace("\\", "\\\\").replace(
                         "%", "\\%").replace("_", "\\_")
@@ -649,6 +715,10 @@ class ProfileMemory:
                     for word in _FAVOURITE_WORDS:
                         clauses.append("norm LIKE ? ESCAPE '\\'")
                         params.append(_like(word))
+                if relation:
+                    clauses.append("norm LIKE ? ESCAPE '\\'")
+                    params.append(
+                        _like(relation[0].split()[0]))
                 rows = self._conn.execute(
                     "SELECT id,text FROM facts WHERE id!=? AND ("
                     + " OR ".join(clauses) + ") LIMIT 1000",
@@ -662,6 +732,16 @@ class ProfileMemory:
                         old = _favourite_key(_row_text(row["text"]))
                         drop = bool(old and old[:2] == fav[:2]
                                     and old[2] != fav[2])
+                    if not drop and relation:
+                        old_rel = _relation_identity_key(
+                            _row_text(row["text"]))
+                        # Same person, any prior relation (or
+                        # the same relation restated in other
+                        # words): the newest statement is the
+                        # current one.  A different person's
+                        # relation is untouched.
+                        drop = bool(old_rel
+                                    and old_rel[0] == relation[0])
                     if drop:
                         self._conn.execute(
                             "DELETE FROM facts WHERE id=?",
@@ -910,6 +990,7 @@ class ProfileMemory:
                 _item_fav = _favourite_key(r["text"])
                 return not _item_fav or _item_fav[0] == _owner
             ranked = [r for r in ranked if _fav_ok(r)]
+        ranked = self._newest_relation_only(ranked)
         # Only rows that leave are secret-redacted/bounded,
         # exactly as every candidate was before deferral.
         return [{
@@ -963,6 +1044,62 @@ class ProfileMemory:
         return detail
 
 
+    def _newest_relation_only(self, items):
+        """Drop superseded relation-identity facts from a
+        recall list, keeping the newest statement per person.
+
+        add_fact now supersedes in-transaction, but a store
+        written before that (or by a lane that bypassed it)
+        can still hold both "Rahul mera dost hai" and the
+        correcting "Rahul mera bhai hai"; recall must answer
+        with the correction only.  Newest is insertion order
+        (rowid), not ts: two writes inside one Windows clock
+        tick share a timestamp."""
+        fact_ids = [item.get("id") for item in items
+                    if isinstance(item, dict)
+                    and item.get("kind") == "fact"
+                    and isinstance(item.get("id"), str)
+                    and _relation_identity_key(
+                        item.get("text") or "")]
+        if len(fact_ids) < 2:
+            return items
+        rowids = {}
+        unique = list(dict.fromkeys(fact_ids))
+        for start in range(0, len(unique), 500):
+            chunk = unique[start:start + 500]
+            marks = ",".join("?" * len(chunk))
+            for row in self._conn.execute(
+                    "SELECT id, rowid FROM facts "
+                    f"WHERE id IN ({marks})", chunk):
+                rowids[row["id"]] = row["rowid"]
+        newest = {}
+        for item in items:
+            if not isinstance(item, dict) \
+                    or item.get("kind") != "fact":
+                continue
+            key = _relation_identity_key(item.get("text") or "")
+            if not key:
+                continue
+            order = rowids.get(item.get("id"))
+            if isinstance(order, int) and (
+                    key[0] not in newest
+                    or order > newest[key[0]]):
+                newest[key[0]] = order
+        if not newest:
+            return items
+        kept = []
+        for item in items:
+            if isinstance(item, dict) \
+                    and item.get("kind") == "fact":
+                key = _relation_identity_key(
+                    item.get("text") or "")
+                if key and key[0] in newest and \
+                        rowids.get(item.get("id")) != \
+                        newest[key[0]]:
+                    continue
+            kept.append(item)
+        return kept
+
     def list_items(self, kind: str = "fact", *,
                    limit: int = 100) -> List[dict]:
         if kind not in KINDS:
@@ -996,7 +1133,7 @@ class ProfileMemory:
             # list/export (crazy152) and oversized legacy
             # rows leave bounded at the fact cap, never as
             # a multi-KB blob in recall.
-            return [{"kind": kind,
+            items = [{"kind": kind,
                      "id": _safe_row_text(r["id"], 256),
                      "text": _safe_row_text(
                          r["text"], MAX_FACT_CHARS),
@@ -1014,6 +1151,9 @@ class ProfileMemory:
                         r["ts"],
                         r["confidence"]
                         if kind == "fact" else None)]
+            if kind == "fact":
+                items = self._newest_relation_only(items)
+            return items
 
     def counts(self) -> Dict[str, int]:
         with self._lock:

@@ -411,6 +411,12 @@ _LEGIT_REMAINDER = {
     # defaults / cleanup passes added by overnight merges
     # (re_gate regex-parse fallback, forms re.error probe,
     # repair/panel cleanup); blind inventory re-pinned.
+    # Win4 re-derivation: re_gate 7 -> 8 for the win3-c
+    # remainder branch-gate derivation handler, read in
+    # context: _derive_gate failure sets branches=None and
+    # the flat gate stands, so the remainder scan still runs
+    # exactly as before -- conservative fallback to plain
+    # scanning, never a fabricated no-match.
     ('friday/actions/browser_controller.py', 'ValueError', False, True): 1,
     ('friday/api/routes/panel.py', 'Exception', True, True): 4,
     ('friday/human/fast_dm.py', 'Exception', True, False): 1,
@@ -418,7 +424,7 @@ _LEGIT_REMAINDER = {
     ('friday/human/os_actions.py', 'Exception', True, False): 1,
     ('friday/memory_import/store.py', 'Exception', True, False): 1,
     ('friday/profile/model.py', 'Exception', True, False): 1,
-    ('friday/re_gate.py', 'Exception', True, False): 7,
+    ('friday/re_gate.py', 'Exception', True, False): 8,
     ('friday/repair/core.py', 'OSError', False, True): 4,
     ('friday/repair/core.py', 'ValueError', False, True): 1,
     ('friday/shell/validate.py', 'ValueError', False, True): 1,

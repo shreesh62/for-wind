@@ -168,6 +168,14 @@ class ActionVerifier:
             "focus": self._verify_focus,
             "dismiss_dialog": self._verify_dismiss,
             "login": self._verify_login,
+            # App launches need the target app's own window as
+            # evidence: generic state-hash change (cursor move,
+            # screenshot churn on a live Windows desktop) once
+            # verified a dry-run launch that opened nothing.
+            "open_app": self._verify_open_app,
+            "launch_app": self._verify_open_app,
+            "open_application": self._verify_open_app,
+            "launch_application": self._verify_open_app,
         }
 
     def register_strategy(
@@ -631,6 +639,141 @@ class ActionVerifier:
             confidence=0.3,
             repair_hints=["wait_for_redirect", "check_page_content"],
         )
+
+    # Process/title spellings for well-known apps whose window
+    # identity differs from the spoken name (edge -> msedge.exe,
+    # vscode -> Code.exe, terminal -> WindowsTerminal.exe).
+    _APP_ALIASES = {
+        "edge": {"edge", "msedge"},
+        "vscode": {"vscode", "code"},
+        "code": {"code", "vscode"},
+        "terminal": {"terminal", "windowsterminal", "wt"},
+        "calculator": {"calculator", "calc"},
+        "calc": {"calc", "calculator"},
+        "paint": {"paint", "mspaint"},
+        "settings": {"settings", "systemsettings"},
+        "explorer": {"explorer"},
+        "chrome": {"chrome"},
+        "firefox": {"firefox"},
+        "spotify": {"spotify"},
+        "notepad": {"notepad"},
+    }
+
+    def _verify_open_app(
+        self,
+        target: str,
+        before: WorldState,
+        after: WorldState,
+        evidence: ActionEvidence,
+        expected: Optional[Dict] = None,
+    ) -> VerificationResult:
+        """Verify an app launch from the target window itself.
+
+        Ambient state change is not launch evidence: on a live
+        desktop the screenshot hash and cursor change between
+        snapshots without anything opening.  Verified only when
+        the after-window's process/title identity names the
+        target app and the window observably changed (a launch
+        of an already-foreground app leaves no observable
+        change and stays honestly unverified, like focus)."""
+        app = ""
+        if isinstance(expected, dict):
+            for key in ("app", "application", "process",
+                        "window_title"):
+                value = expected.get(key)
+                if isinstance(value, str) and value.strip():
+                    app = value
+                    break
+        if not app and isinstance(target, str):
+            app = target
+        tokens = [t for t in re.findall(
+            r"[a-z0-9]+", app.lower())
+            if t not in ("open", "launch", "start", "run",
+                         "the", "app", "application", "please",
+                         "window")]
+        if not tokens:
+            return VerificationResult(
+                verdict=VerificationVerdict.UNVERIFIED,
+                evidence=evidence,
+                reason="No target app named for launch",
+                confidence=0.2,
+                repair_hints=["check_app_name", "re_observe"])
+        wanted = set()
+        for token in tokens:
+            wanted |= self._APP_ALIASES.get(token, {token})
+        joined = "".join(tokens)
+        wanted.add(joined)
+
+        def _window_tokens(state):
+            window = state.active_window
+            if window is None:
+                return set()
+            process = getattr(window, "process_name", "")
+            process = process if isinstance(process, str) else ""
+            stem = re.sub(r"[^a-z0-9]", "",
+                          process.lower().removesuffix(".exe"))
+            # A real process name is the identity: a Notepad
+            # window titled "chrome.txt" is not Chrome.  Only
+            # generic Windows hosts (Calculator runs under
+            # ApplicationFrameHost) fall back to the title.
+            generic_hosts = {
+                "applicationframehost", "shellexperiencehost",
+                "startmenuexperiencehost", "textinputhost",
+                "dllhost", "rundll32", "svchost", ""}
+            values = [process,
+                      getattr(window, "class_name", "")]
+            if stem in generic_hosts:
+                values.append(getattr(window, "title", ""))
+            parts = []
+            for value in values:
+                if isinstance(value, str):
+                    parts.extend(re.findall(
+                        r"[a-z0-9]+", value.lower()))
+                    parts.append(re.sub(
+                        r"[^a-z0-9]", "", value.lower()))
+            return set(parts)
+
+        after_tokens = _window_tokens(after)
+        # Every spoken token (or its alias) must be present:
+        # "visual studio code" is not verified by any window
+        # merely containing "code" in a document title, and a
+        # single-token app needs that token/alias as identity.
+        matched = bool(after_tokens) and all(
+            bool(self._APP_ALIASES.get(token, {token})
+                 & after_tokens)
+            or joined in after_tokens
+            for token in tokens)
+        if matched and evidence.window_changed is True:
+            return VerificationResult(
+                verdict=VerificationVerdict.VERIFIED,
+                evidence=evidence,
+                reason="Target app window now active",
+                confidence=0.9)
+        # Browser lane: a newly connected browser session for a
+        # browser target is launch evidence even when desktop
+        # window perception names no process.
+        if wanted & {"chrome", "edge", "msedge", "firefox"} \
+                and after.browser_connected is True \
+                and before.browser_connected is not True:
+            return VerificationResult(
+                verdict=VerificationVerdict.VERIFIED,
+                evidence=evidence,
+                reason="Browser session connected after launch",
+                confidence=0.8)
+        if matched:
+            reason = ("Target app window already active; "
+                      "no observable launch")
+        elif after.active_window is not None:
+            reason = "Active window is not the target app"
+        else:
+            reason = "No target app window observed"
+        return VerificationResult(
+            verdict=VerificationVerdict.UNVERIFIED,
+            evidence=evidence,
+            reason=reason,
+            confidence=0.3,
+            repair_hints=["check_app_open", "wait_for_window",
+                          "re_observe"])
 
     def _verify_generic(
         self,

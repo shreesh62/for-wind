@@ -158,6 +158,77 @@ def test_poll_default_sleeper_is_sync_not_asyncio():
     assert out.attempts >= 2
 
 
+class UndershootClock:
+    """Sleeper that returns early, like Windows timer-tick
+    rounding: every nap advances the clock by nap minus a
+    fixed tick loss (a sub-tick nap advances it not at all).
+    Windows run4: poll timed out at elapsed 0.015 of a 0.02
+    timeout and a 0.2s settle at 0.188, because the nominal
+    sleep budget was spent before the wall deadline."""
+
+    def __init__(self, tick_loss=0.006):
+        self.now = 0.0
+        self.tick_loss = tick_loss
+        self.slept = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        assert seconds >= 0
+        self.slept.append(seconds)
+        self.now += max(0.0, seconds - self.tick_loss)
+
+
+def test_poll_undershooting_sleeper_waits_for_deadline():
+    clock = UndershootClock()
+    out = poll_until(lambda: (False, None), timeout_s=0.02,
+                     interval_s=0.01, clock=clock,
+                     sleep=clock.sleep)
+    assert out.timed_out is True and out.met is False
+    # The full timeout actually elapses (top-up naps), instead
+    # of timing out early on the spent nominal budget, and
+    # the extra attempts stay bounded.
+    assert out.elapsed_s >= 0.02
+    assert clock.now >= 0.02
+    assert out.attempts <= 12
+
+    # A condition met in the final stretch the old code
+    # skipped is observed, not reported as a timeout.
+    clock2 = UndershootClock()
+    out2 = poll_until(lambda: (clock2.now >= 0.019, "late"),
+                      timeout_s=0.02, interval_s=0.01,
+                      clock=clock2, sleep=clock2.sleep)
+    assert out2.met is True and out2.timed_out is False
+    assert out2.value == "late"
+
+    # Settle shape from the signin failure: 0.2s deadline,
+    # 0.05 interval, coarser tick loss.
+    clock3 = UndershootClock(tick_loss=0.012)
+    out3 = poll_until(lambda: (False, None), timeout_s=0.2,
+                      interval_s=0.05, clock=clock3,
+                      sleep=clock3.sleep)
+    assert out3.timed_out is True and out3.elapsed_s >= 0.2
+    assert out3.attempts <= 14
+
+
+def test_async_poll_undershooting_sleeper_waits_for_deadline():
+    clock = UndershootClock()
+
+    async def never():
+        return False, None
+
+    async def fake_sleep(seconds):
+        clock.sleep(seconds)
+
+    out = asyncio.run(async_poll_until(
+        never, timeout_s=0.02, interval_s=0.01,
+        clock=clock, sleep=fake_sleep))
+    assert out.timed_out is True and out.met is False
+    assert out.elapsed_s >= 0.02
+    assert out.attempts <= 12
+
+
 def test_async_poll_parity_bounds_and_raising():
     clock = FakeClock()
 

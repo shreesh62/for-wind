@@ -2334,9 +2334,8 @@ class StepResult:
             # unconfirmed/none effect, an escalation, or a
             # parked/failed status beats a bare ok flag.
             "ok": self.ok is True
-            and self.effect not in ("unconfirmed", "none")
-            and (self.effect != "confirmed"
-                 or _evidence_verdict_ok(self))
+            and self.effect == "confirmed"
+            and _evidence_verdict_ok(self)
             and not (isinstance(self.escalation, str)
                      and self.escalation.strip())
             and not _failure_evidence(self.evidence)
@@ -2377,6 +2376,7 @@ class TaskResult:
         if not isinstance(self.steps, (list, tuple)) \
                 or len(self.steps) > 500:
             return False
+        _confirmed = 0
         for step in self.steps:
             if not isinstance(step, StepResult):
                 return False
@@ -2384,7 +2384,10 @@ class TaskResult:
                 continue
             if step.to_dict()["ok"] is not True:
                 return False
-        return True
+            _confirmed += 1
+        # Zero confirmed steps is fabricated success, however
+        # the ok flag was set (suite3 executor audit).
+        return _confirmed > 0
 
     def to_dict(self) -> dict:
         steps = self.steps[:500] \
@@ -4382,7 +4385,8 @@ class HumanOperator:
         if sub.ok:
             return (StepResult(step, True,
                                "repaired by re-plan",
-                               attempt, repaired=True),
+                               attempt, repaired=True,
+                               effect="confirmed"),
                     sub.final_text)
         if sub.status in ("needs_approval", "needs_choice",
                           "killed"):
@@ -4927,7 +4931,8 @@ class HumanOperator:
                                                         None),
                                                 (list, tuple))
                                             else "cache") + ")",
-                                        attempt, repaired=True), "")
+                                        attempt, repaired=True,
+                                        effect="confirmed"), "")
                                 last_evidence = evidence
                             except Exception as alt_exc:
                                 last_evidence = (
@@ -5145,7 +5150,8 @@ class HumanOperator:
                         status="needs_approval"), ""
             if ok:
                 return (StepResult(step, True, evidence, attempt,
-                                   repaired=attempt > 1),
+                                   repaired=attempt > 1,
+                                   effect="confirmed"),
                         after.text if step.action == "read" else "")
             last_evidence = evidence
             if step.action in _NON_IDEMPOTENT:
@@ -5210,7 +5216,8 @@ class HumanOperator:
                         if sub.ok:
                             return (StepResult(step, True,
                                                "repaired by re-plan",
-                                               attempt, repaired=True),
+                                               attempt, repaired=True,
+                                               effect="confirmed"),
                                     sub.final_text)
                         if sub.status in ("needs_approval",
                                           "needs_choice",

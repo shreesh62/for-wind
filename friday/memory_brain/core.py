@@ -410,6 +410,60 @@ def _favourite_key(text: str):
     return None
 
 
+_RELATION_WORDS = {
+    "dost": "friend", "mitra": "friend", "maitrin": "friend",
+    "friend": "friend", "दोस्त": "friend", "मित्र": "friend",
+    "मैत्रीण": "friend",
+    "bhai": "brother", "bhau": "brother", "brother": "brother",
+    "भाई": "brother", "भाऊ": "brother",
+    "behen": "sister", "bahin": "sister", "sister": "sister",
+    "बहन": "sister", "बहीण": "sister",
+    "papa": "father", "baba": "father", "father": "father",
+    "पापा": "father", "बाबा": "father", "वडील": "father",
+    "maa": "mother", "aai": "mother", "mummy": "mother",
+    "mother": "mother", "माँ": "mother", "आई": "mother",
+    "मम्मी": "mother",
+    "beta": "son", "mulga": "son", "son": "son",
+    "beti": "daughter", "mulgi": "daughter",
+    "daughter": "daughter",
+    "pati": "husband", "navra": "husband",
+    "husband": "husband",
+    "patni": "wife", "bayko": "wife", "wife": "wife",
+}
+
+
+def _relation_identity_key(text: str):
+    """(person, canonical relation) for a relation-identity
+    fact, else None.  Mirrors ProfileMemory's rule so both
+    stores agree: one person carries one current relation
+    to the owner, and the newest statement supersedes.
+    Chains, negations and questions never supersede."""
+    low = " ".join(
+        unicodedata.normalize(
+            "NFKC", _clean_text(text)).lower().split()
+    ).strip(" .?")
+    if not low or re.search(
+            r"\b(?:nahi|nahin|not|kya|kaun|kon|who)\b|"
+            r"नाही|नहीं|कौन|कोण", low):
+        return None
+    match = re.match(
+        r"^(.+?)\s+(?:mera|meri|mere|majha|majhi|majhe|"
+        r"maza|mazi|maze|my|मेरा|मेरी|मेरे|माझा|माझी|माझे)\s+"
+        r"(\S+)\s+(?:hai|hain|ahe|ahet|is|है|हैं|आहे|आहेत)$",
+        low) or re.match(r"^(.+?)\s+is\s+my\s+(\S+)$", low)
+    if not match:
+        return None
+    person = " ".join(match.group(1).split())
+    relation = _RELATION_WORDS.get(match.group(2))
+    if not relation or not person or len(person.split()) > 3:
+        return None
+    if person in ("mera", "meri", "mere", "my", "main", "i",
+                  "maza", "mazi", "majha", "majhi",
+                  "मेरा", "मेरी", "माझा", "माझी"):
+        return None
+    return person, relation
+
+
 # Attribute synonym groups: every member is the same
 # attribute ("color" stored, "colour"/"rang" asked).
 # Equivalence classes, not one-way aliases -- a one-way
@@ -1133,6 +1187,54 @@ class MemoryBrain:
                     old_fav = _favourite_key(_row_text(old_text))
                     if not old_fav or old_fav[:2] != fav[:2] \
                             or old_fav[2] == fav[2]:
+                        continue
+                    old_trust = SOURCE_TRUST.get(
+                        _row_text(old_source).split(":")[0],
+                        0.7) * _finite01(old_conf, 0.9)
+                    if trust < old_trust - 0.05:
+                        contested = True
+                        continue
+                    self._conn.execute(
+                        "UPDATE brain_items SET status="
+                        "'superseded', valid_to=?, "
+                        "invalidated_at=? WHERE id=?",
+                        (float(valid_from or now), now, old_id))
+                    self._conn.execute(
+                        "DELETE FROM brain_fts WHERE item_id=?",
+                        (old_id,))
+                    superseded.append(old_id)
+            # Relation-identity restatement: "Rahul mera bhai
+            # hai" after "Rahul mera dost hai" is the same
+            # person's corrected relation, never both active
+            # (win4: brain recall returned both on Windows).
+            # Subject/predicate extraction keys these by the
+            # relation word itself, so the contradiction lane
+            # above cannot see them as one fact.
+            relation = _relation_identity_key(text) \
+                if modality not in ("hypothetical", "plan") \
+                and tier != "working" else None
+            if relation:
+                trust = SOURCE_TRUST.get(
+                    source.split(":")[0], 0.7) * confidence
+                for old_id, old_text, old_conf, old_source in \
+                        self._conn.execute(
+                            "SELECT id,text,confidence,source "
+                            "FROM brain_items WHERE domain=? AND "
+                            "status='active' AND "
+                            "COALESCE(modality,'fact') NOT IN "
+                            "('hypothetical','plan') AND "
+                            "COALESCE(person_id,'')=? AND "
+                            "lower(coalesce(text,'')) LIKE ? "
+                            "ESCAPE '\\'",
+                            (domain, person_id or "",
+                             _like_pattern(
+                                 relation[0].split()[0]))
+                            ).fetchall():
+                    if old_id in superseded:
+                        continue
+                    old_rel = _relation_identity_key(
+                        _row_text(old_text))
+                    if not old_rel or old_rel[0] != relation[0]:
                         continue
                     old_trust = SOURCE_TRUST.get(
                         _row_text(old_source).split(":")[0],

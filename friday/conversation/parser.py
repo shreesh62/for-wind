@@ -41522,8 +41522,8 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             re.search(
                 r"\b(?:coupon|cashback|gstin|delivery|"
                 r"exchange|price|stock|sale|warranty|"
-                r"protection|refund|offer)\b|कॅशबॅक|रिफंड|"
-                r"वॉरंटी|ऑफर|स्टॉक|कूपन|डिलिव्हरी|एक्सचेंज",
+                r"protection|refund|offer)\b|कॅशबॅक|कैशबैक|"
+                r"रिफंड|वॉरंटी|ऑफर|स्टॉक|कूपन|डिलिव्हरी|एक्सचेंज|संरक्षण",
                 low) and re.search(
                 r"\b(?:aaye|expire|reject|khule|band hone|"
                 r"neeche|gir|kam|ho|mile|lage|khatam)\b[^.]*"
@@ -41532,15 +41532,19 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                 r"sampalyavar)\b|झाल्यावर|आल्यावर|संपल्यावर|"
                 r"\b(?:jama|credit|jhale|jhala|aala)\s+"
                 r"(?:tar|ki)\b|(?:झाला|झाले|आला)\s+"
-                r"(?:तर|की|tar|ki)\b",
+                r"(?:तर|की|tar|ki)\b|"
+                r"(?:जमा|jama)\s+(?:झाल्यावर|zhalyavar|"
+                r"jhalyavar)|\S*ल्यावर|\S*ल्यास|"
+                r"\b\w*lyavar\b|\b\w*lyas\b|"
+                r"आला\s+तर|aala\s+tar\b",
                 low) and re.search(
                 r"\b(?:yaad\s+dilana|bata\s+dena|bata\s+do|"
-                r"batao|inform|sanga|sang|alert|notify|"
-                r"remind)\b|सांगा|बताओ",
+                r"batao|inform|sanga|sang|kalva|alert|notify|"
+                r"remind)\b|सांगा|बताओ|कळवा",
                 low) and not re.search(
                 r"\b(?:order|kharid\w*|khareed\w*|checkout|"
                 r"buy|cart|use\s+karo|share\s+karo|transfer|"
-                r"redeem|claim|tabhi)\b", low)):
+                r"sweep|surrender|redeem|claim|tabhi)\b|स्वीप", low)):
         # Round11 (crazy294): a conditional price/sale
         # watcher creates no watcher and no order; the
         # condition cannot be watched, say so inertly.
