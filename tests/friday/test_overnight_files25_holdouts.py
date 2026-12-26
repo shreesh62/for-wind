@@ -297,12 +297,16 @@ def test_file_tool_case_and_unicode_twins_refused(tmp_path):
     result = ft.create_file("report.txt", "new")
     assert not result.is_success
     assert (tmp_path / "Report.txt").read_text(encoding="utf-8") == "old"
-    assert not (tmp_path / "report.txt").exists()
+    # Exact listing, not exists(): on a case-insensitive
+    # filesystem (Windows default) report.txt IS Report.txt.
+    assert [p.name for p in tmp_path.iterdir()] == ["Report.txt"]
     nfc = unicodedata.normalize("NFC", "café.txt")
     nfd = unicodedata.normalize("NFD", "café.txt")
     assert ft.create_file(nfc, "cafe").is_success
     assert not ft.create_file(nfd, "new2").is_success
-    assert not (tmp_path / nfd).exists()
+    names = [p.name for p in tmp_path.iterdir()]
+    assert nfc in names and nfd not in names
+    assert (tmp_path / nfc).read_text(encoding="utf-8") == "cafe"
 
 
 def test_file_tool_readonly_overwrite_and_append_honest(tmp_path):
@@ -590,11 +594,43 @@ def test_open_folder_default_opener_exit_nonzero_honest(
 
         def poll(self):
             return 2
+    # The exit-code lane is the POSIX opener process; on
+    # Windows the default lane is ShellExecute (os.startfile,
+    # no exit code) and really opening the folder would be
+    # the only outcome. Simulate the opener lane on any host
+    # by removing startfile, never really opening anything.
+    monkeypatch.delattr(os, "startfile", raising=False)
     with mock.patch.object(
             SystemActions, "_spawn",
             lambda self, c, a=(): FakeProc()):
         result = sa.open_file(str(folder))
     assert not result.is_success
+    assert result.metadata.get("landed") is not True
+
+
+def test_open_folder_shellexecute_refusal_honest(
+        tmp_path, monkeypatch):
+    # Windows default lane simulated on any host: ShellExecute
+    # refusing is a failure, accepting is success with the
+    # effect honestly unmeasured.
+    monkeypatch.setenv("FRIDAY_DRY_RUN", "0")
+    folder = tmp_path / "Downloads"
+    folder.mkdir()
+    sa = SystemActions()
+    monkeypatch.setattr(
+        os, "startfile",
+        mock.Mock(side_effect=OSError("shell refused")),
+        raising=False)
+    result = sa.open_file(str(folder))
+    assert not result.is_success
+    assert result.metadata.get("landed") is not True
+    opened = []
+    monkeypatch.setattr(
+        os, "startfile", lambda p: opened.append(p),
+        raising=False)
+    result = sa.open_file(str(folder))
+    assert result.is_success
+    assert opened == [str(folder)]
 
 
 # -- batch 2: other file lanes, same race shapes ----------------------

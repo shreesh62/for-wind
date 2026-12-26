@@ -260,11 +260,17 @@ def _clean(text: str) -> str:
     # (bandh spelling, elongated typos, Devanagari/Marathi
     # media words), so a plan exists for every phrasing the
     # parser routes here.
-    # "resume kar" is media shorthand, "resume karo" is
-    # JARVIS resume; canonicalisation folds kar->karo and
-    # would erase that pinned distinction.
-    text = re.sub(r"\bresume\s+kar\b", "resume kara",
-                  text, flags=re.IGNORECASE)
+    # Bare "resume kar" is media shorthand, bare "resume
+    # karo" is JARVIS resume; canonicalisation folds a
+    # final kar->karo and would erase that pinned
+    # distinction.  Only the bare form needs protecting:
+    # rewriting every "resume kar" left "resume kara do /
+    # resume kara jithe sodla", which no resume pattern
+    # knew, while kar-do and kar-plus-where-clause forms
+    # canonicalise to shapes the patterns already accept.
+    if re.fullmatch(r"resume\s+kar", text.strip(),
+                    flags=re.IGNORECASE):
+        text = "resume kara"
     from friday.conversation.parser import (
         canonicalise_command_tokens)
     text = canonicalise_command_tokens(text.strip())
@@ -1063,7 +1069,8 @@ _MEDIA_PATTERNS = (
     (r"^(?:gaana|gana|song|music|track|video|podcast|"
      r"album|reel)\s+(?:pause|band)\s+(?:karo|kar\s+do)$",
      "pause"),
-    (r"^(?:gaana|song|music)\s+(?:resume|play|chalu)\s+karo$",
+    (r"^(?:gaana|song|music)\s+(?:resume|play|chalu)\s+"
+     r"(?:karo|kar|kara|kar\s+do|kara\s+do)$",
      "play"),
     # Bare transport resumes/steps the current item: "gaana
     # chalao", "music bajao", "song lagao", "play karo",
@@ -1086,8 +1093,8 @@ _MEDIA_PATTERNS = (
     (r"^play\s+(?:karo|kar\s+do)$", "play"),
     # Bare "resume karo" is JARVIS resume, never media;
     # resume kar/kara and unpause karo keep transport.
-    (r"^(?:resume\s+(?:kar|kara|kar\s+do)|"
-     r"unpause\s+(?:karo|kar|kara|kar\s+do))$",
+    (r"^(?:resume\s+(?:kar|kara|kar\s+do|kara\s+do)|"
+     r"unpause\s+(?:karo|kar|kara|kar\s+do|kara\s+do))$",
      "play"),
     (r"^(?:next|agla)\s+(?:karo|kar\s+do)$", "next"),
     (r"^(?:previous|prev|pichla)\s+(?:karo|kar\s+do)$",
@@ -1116,7 +1123,8 @@ _MEDIA_PATTERNS = (
      r"(?:pause|rok\s+do|roko)(?:\s+karo|\s+kar\s+do)?$",
      "pause"),
     (r"^(?:spotify|music)(?:\s+ko)?\s+"
-     r"(?:resume|play|chalu)(?:\s+karo|\s+kar\s+do)?$",
+     r"(?:resume|play|chalu)(?:\s+(?:karo|kar|kara|"
+     r"kar\s+do|kara\s+do))?$",
      "play"),
     (r"^(?:gaana|song|music|track|video|podcast|album|"
      r"reel)\s+(?:rok\s+do|roko|rok\s+karo)$",
@@ -2896,7 +2904,8 @@ def _match_media(raw: str, low: str) -> Optional[DesktopPlan]:
     if re.match(r"^(?:sodlelya\s+thikanapasun|"
                 r"jithe\s+thamblo\s+tithepasun)\s+chalu\s+"
                 r"(?:karo|kar|kar\s+do)$", low) or \
-            re.match(r"^resume\s+(?:karo|kar|kar\s+do)\s+"
+            re.match(r"^resume\s+(?:karo|kar|kara|kar\s+do|"
+                     r"kara\s+do)\s+"
                      r"jithe\s+sodla$", low):
         return _state_plan("resume_position",
                            expect="resume_position")
@@ -3197,10 +3206,10 @@ def _match_media(raw: str, low: str) -> Optional[DesktopPlan]:
                 r"(?:kar\s+do|kar|karo)|"
                 r"jaha\s+chhoda\s+tha\s+wahi\s+se\s+"
                 r"(?:chalao|lagao|bajao)|"
-                r"wahi\s+se\s+resume\s+(?:kar\s+do|kar|"
-                r"karo)\s+jaha\s+ruka\s+tha|"
-                r"resume\s+(?:kar\s+do|kar|karo)\s+"
-                r"jithun\s+thamblo\s+hoto)$", low):
+                r"wahi\s+se\s+resume\s+(?:kar\s+do|kara\s+do|"
+                r"kar|kara|karo)\s+jaha\s+ruka\s+tha|"
+                r"resume\s+(?:kar\s+do|kara\s+do|kar|kara|"
+                r"karo)\s+jithun\s+thamblo\s+hoto)$", low):
         return _state_plan("resume_position",
                            expect="resume_position")
     _pl14 = (r"[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,2}"
@@ -5375,7 +5384,8 @@ def _match_media(raw: str, low: str) -> Optional[DesktopPlan]:
             (r"^resume\s+where\s+i\s+left\s+off$|^continue\s+"
              r"where\s+i\s+left\s+off$|^jahan\s+chhoda\s+tha\s+"
              r"wahan\s+se\s+(?:resume|chalao|continue)\s*"
-             r"(?:karo|kar\s+do)?$", "resume_position"),
+             r"(?:karo|kar|kara|kar\s+do|kara\s+do)?$",
+             "resume_position"),
             (r"^(?:jump|go)\s+to\s+(?:the\s+)?live(?:\s+edge)?$"
              r"|^live(?:\s+edge)?\s+(?:par|pe)\s+jao$",
              "live_edge"),

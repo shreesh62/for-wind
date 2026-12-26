@@ -218,6 +218,26 @@ class _DDGResultParser(HTMLParser):
                     self._pending_snippet = text
 
 
+_INCOMPLETE_MARKUP = re.compile(r"<(?:!--|!|\?|/?[A-Za-z])")
+
+
+def _close_html_parser(parser) -> None:
+    """Close an HTMLParser without leaking incomplete markup.
+
+    A body ending inside a comment/tag/CDATA/PI leaves that
+    fragment in ``parser.rawdata``; some Python versions flush
+    it through ``handle_data`` on ``close()``, so hidden comment
+    text (``<!-- hidden``) surfaced as page text on Windows
+    Python 3.12.10 while 3.12.3 dropped it.  Incomplete markup
+    is not visible text on any version: drop it before closing.
+    A trailing text/entity fragment (no markup opener) still
+    flushes normally, and a lone ``<`` stays visible text."""
+    raw = getattr(parser, "rawdata", "")
+    if isinstance(raw, str) and _INCOMPLETE_MARKUP.match(raw):
+        parser.rawdata = ""
+    parser.close()
+
+
 def parse_ddg_html(body: str) -> List[SearchHit]:
     """Parse a DuckDuckGo HTML results body into a bounded list of ``SearchHit``.
 
@@ -231,7 +251,7 @@ def parse_ddg_html(body: str) -> List[SearchHit]:
     parser = _DDGResultParser()
     try:
         parser.feed(body)
-        parser.close()
+        _close_html_parser(parser)
     except Exception as exc:  # noqa: BLE001
         logger.warning("search HTML parse failed (%s); "
                        "regex fallback used", type(exc).__name__)
@@ -1055,7 +1075,7 @@ def _extract_text(body: str) -> str:
     try:
         parser = _VisibleTextParser()
         parser.feed(body[:2_000_000])
-        parser.close()
+        _close_html_parser(parser)
         return re.sub(r"\s+", " ", "".join(parser.parts)).strip()
     except Exception as exc:  # noqa: BLE001
         logger.warning("web_search text extract failed (%s)",

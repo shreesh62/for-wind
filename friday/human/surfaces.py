@@ -1319,6 +1319,17 @@ class DesktopSurface:
                 raise SurfaceUnavailable(
                     "pywinauto not installed; desktop surface "
                     "unavailable") from exc
+        # An injected desktop/launcher/lister/audio/resolver
+        # is a simulated surface: its windows are fakes, so
+        # the real Win32 pointer must never be driven at
+        # their rects (on a Windows host the modal-recovery
+        # coordinate_click fallback clicked the real screen
+        # at a fake button's coordinates and reported a
+        # method no fake ever received; off Windows the
+        # backend simply failed, hiding it).  Production
+        # wiring injects none of these.  An explicitly
+        # injected pointer_clicker/guard still runs.
+        self._simulated = injected
         self._title = window_title
         self._window = None
         self._desktop_factory = desktop_factory
@@ -1727,6 +1738,16 @@ class DesktopSurface:
         an app forward leave focus where they put it."""
         if self._pointer_guard_factory is not None:
             return self._pointer_guard_factory(**kwargs)
+        if getattr(self, "_simulated", False):
+            # Simulated surface: guard the fake pointer,
+            # never capture/restore the user's real one
+            # around a fake click.
+            from friday.human.pointer_layout import (
+                PointerReturn)
+            kwargs.pop("focus_get", None)
+            kwargs.pop("focus_set", None)
+            return PointerReturn(lambda: None,
+                                 lambda point: None, **kwargs)
         from friday.human.pointer_layout import real_pointer_return
         return real_pointer_return(**kwargs)
 
@@ -1737,6 +1758,11 @@ class DesktopSurface:
         Win32 command guard, a no-op off Windows."""
         if self._pointer_guard_factory is not None:
             return self._pointer_guard_factory()
+        if getattr(self, "_simulated", False):
+            from friday.human.pointer_layout import (
+                PointerCommandGuard)
+            return PointerCommandGuard(
+                lambda: None, lambda point: None)
         from friday.human.pointer_layout import (
             real_pointer_command_guard)
         return real_pointer_command_guard()
@@ -1798,6 +1824,11 @@ class DesktopSurface:
         if self._pointer_clicker is not None:
             self._pointer_clicker(x, y)
             return True
+        if getattr(self, "_simulated", False):
+            raise SurfaceUnavailable(
+                "coordinate click unavailable on a "
+                "simulated surface without an injected "
+                "pointer clicker")
         from friday.motor.executor import Win32PointerBackend
         backend = Win32PointerBackend()
         backend.move(x, y)
@@ -21698,14 +21729,7 @@ class DesktopSurface:
             with self._pointer_guard() as guard:
                 if hasattr(guard, "expect"):
                     guard.expect((cx, cy))
-                if self._pointer_clicker is not None:
-                    self._pointer_clicker(cx, cy)
-                else:
-                    from friday.motor.executor import \
-                        Win32PointerBackend
-                    backend = Win32PointerBackend()
-                    backend.move(cx, cy)
-                    backend.click()
+                self._pointer_click_at(cx, cy)
                 if hasattr(guard, "note_landing"):
                     self._note_pointer_landing(guard.note_landing() or (cx, cy))
             self._vision_after_click(_expect, _before)
@@ -21745,7 +21769,13 @@ class DesktopSurface:
         # it may be the intentional target of following typing.
         from friday.human.pointer_layout import (
             win32_pointer_get, win32_pointer_set)
-        _get, _set = win32_pointer_get, win32_pointer_set
+        if getattr(self, "_simulated", False):
+            # Fake element bounds must not animate the
+            # user's real pointer across the screen.
+            _get = lambda: None  # noqa: E731
+            _set = lambda point: None  # noqa: E731
+        else:
+            _get, _set = win32_pointer_get, win32_pointer_set
         with self._pointer_guard() as guard:
             if element.bounds and hasattr(guard, "expect"):
                 bx, by, bw, bh = element.bounds

@@ -11,6 +11,7 @@ import os
 import socket
 import threading
 import time
+from unittest import mock
 
 import pytest
 
@@ -98,13 +99,42 @@ def test_lock_record_fixed_size_and_private(tmp_path):
         assert path.stat().st_size >= 4096
         if os.name != "nt":
             assert path.stat().st_mode & 0o777 == 0o600
-        # Record bytes only: the Windows mandatory lock byte
-        # past the record makes a whole-file read fail.
-        holder = json.loads(
-            path.read_bytes()[:4096].decode("utf-8"))
+        # Record bytes only, unbuffered: the Windows
+        # mandatory lock byte past the record makes a
+        # whole-file read fail, and a buffered read(4096)
+        # reads ahead into that byte and fails too.
+        with open(path, "rb", buffering=0) as fh:
+            holder = json.loads(fh.read(4096).decode("utf-8"))
         assert holder["token"] == lock.token
     finally:
         lock.release()
+
+
+def test_lock_holder_read_is_unbuffered(tmp_path):
+    # Simulated Windows mandatory-lock semantics on any host:
+    # a buffered read of the 4096-byte record reads ahead
+    # into the lock byte past it and fails, so the holder
+    # read must be unbuffered or AlreadyRunning loses the pid.
+    from friday.daemon.lock import AlreadyRunning, SingleInstanceLock
+    path = tmp_path / "d.lock"
+    first = SingleInstanceLock(path)
+    first.acquire()
+    try:
+        real_open = open
+        buffering = []
+
+        def spy(file, *args, **kwargs):
+            buffering.append(kwargs.get("buffering"))
+            return real_open(file, *args, **kwargs)
+
+        second = SingleInstanceLock(path)
+        with mock.patch("builtins.open", spy):
+            with pytest.raises(AlreadyRunning) as exc:
+                second.acquire()
+        assert exc.value.holder["pid"] == os.getpid()
+        assert buffering == [0]
+    finally:
+        first.release()
 
 
 def test_lock_heartbeat_truthful_and_never_clobbers(tmp_path):

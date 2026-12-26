@@ -290,17 +290,38 @@ def test_routine_record_strips_selector_for_dm_and_password(tmp_path):
 
 
 def test_verify_poll_removes_pacing_tax_on_fast_surface(tmp_path):
+    import statistics
     import time as _time
-    site = gmail()
-    op = operator(site, tmp_path, pace_seconds=0.15,
-                  sleeper=_time.sleep)
-    t0 = _time.perf_counter()
-    result = op.run("fast compose", "email", [
+    steps = lambda: [  # noqa: E731 - fresh steps per run
         RoutineStep("open", "https://example.test/", expect="Inbox"),
-        RoutineStep("click", "Compose", expect="New Message")])
-    elapsed = _time.perf_counter() - t0
-    assert result.ok is True, result.detail
-    assert elapsed < 0.15  # old blind pace: >=0.30s for two steps
+        RoutineStep("click", "Compose", expect="New Message")]
+    # Warm first: a cold first run pays lazy imports and the
+    # routine-store fsync, which on the Windows runner alone
+    # exceeded the old single-shot 0.15s wall budget (0.425s)
+    # with zero pacing sleeps requested.  The pacing tax is
+    # the sleep the executor asks for, so measure that
+    # directly, and take the wall time as a warm median.
+    warm = operator(gmail(), tmp_path, pace_seconds=0.15,
+                    sleeper=_time.sleep)
+    assert warm.run("fast compose", "email", steps()).ok is True
+    sleeps = []
+
+    def recording_sleep(seconds):
+        sleeps.append(seconds)
+        _time.sleep(seconds)
+
+    elapsed_runs = []
+    for _ in range(3):
+        op = operator(gmail(), tmp_path, pace_seconds=0.15,
+                      sleeper=recording_sleep)
+        t0 = _time.perf_counter()
+        result = op.run("fast compose", "email", steps())
+        elapsed_runs.append(_time.perf_counter() - t0)
+        assert result.ok is True, result.detail
+    # Old blind pace slept 0.15s per step (>=0.30s total);
+    # verify-poll on a fast surface requests no pace sleep.
+    assert sum(sleeps) < 0.15, sleeps
+    assert statistics.median(elapsed_runs) < 0.15, elapsed_runs
 
 
 def test_layout_hash_cached_and_stable():

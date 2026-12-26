@@ -501,26 +501,35 @@ def bench_panel(reps: int) -> Dict[str, dict]:
         panel = PanelState(
             profile=profile, store=store,
             broker=CredentialBroker(profile, InMemoryBackend()))
-        import secrets as _secrets
-        _bench_key = _secrets.token_urlsafe(32)
-        app = create_jarvis_api(api_key=_bench_key, panel=panel)
-        hdr = {"X-API-Key": _bench_key}
-        with TestClient(app, raise_server_exceptions=False) as client:
-            resp = client.get("/api/panel/profile", headers=hdr)
-            entry = summarise(_timeit(
-                lambda: client.get("/api/panel/profile", headers=hdr),
-                max(5, reps // 2)))
-            entry["status"] = resp.status_code
-            cmd = client.post("/api/panel/command", headers=hdr,
-                              json={"text": "what time is it"})
-            entry_cmd = summarise(_timeit(
-                lambda: client.post(
-                    "/api/panel/command", headers=hdr,
-                    json={"text": "what time is it"}),
-                max(5, reps // 2)))
-            entry_cmd["status"] = cmd.status_code
-            return {"panel_profile_api": entry,
-                    "panel_command_fastpath_api": entry_cmd}
+        try:
+            import secrets as _secrets
+            _bench_key = _secrets.token_urlsafe(32)
+            app = create_jarvis_api(api_key=_bench_key, panel=panel)
+            hdr = {"X-API-Key": _bench_key}
+            with TestClient(app, raise_server_exceptions=False) as client:
+                resp = client.get("/api/panel/profile", headers=hdr)
+                entry = summarise(_timeit(
+                    lambda: client.get("/api/panel/profile", headers=hdr),
+                    max(5, reps // 2)))
+                entry["status"] = resp.status_code
+                cmd = client.post("/api/panel/command", headers=hdr,
+                                  json={"text": "what time is it"})
+                entry_cmd = summarise(_timeit(
+                    lambda: client.post(
+                        "/api/panel/command", headers=hdr,
+                        json={"text": "what time is it"}),
+                    max(5, reps // 2)))
+                entry_cmd["status"] = cmd.status_code
+                return {"panel_profile_api": entry,
+                        "panel_command_fastpath_api": entry_cmd}
+        finally:
+            # Windows cannot delete the temp profile while
+            # the panel's SQLite handles (memory/memory.db
+            # and friends) are open (WinError 32); POSIX
+            # unlinking open files hid the leak.  Close
+            # every store before TemporaryDirectory cleanup,
+            # as bench_memory already does for its brain.
+            panel.close()
 
 
 def _all_targets_ok(verdicts) -> bool:

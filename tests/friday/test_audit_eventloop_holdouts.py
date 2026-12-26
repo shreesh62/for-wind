@@ -184,7 +184,14 @@ def test_task_execution_threads_bounded(panel):
         tasks.append(task)
         _execute_task(panel, None, task)
     deadline = time.time() + 15
-    while state["done"] < 10 and time.time() < deadline:
+    # fake_run_goal counts itself done before returning;
+    # the executor claims the task status after the await,
+    # so waiting on the counter alone races that claim
+    # (Windows runner: last task still "running").  Wait
+    # for the statuses the assertion actually checks.
+    while time.time() < deadline and (
+            state["done"] < 10
+            or [t.status for t in tasks] != ["done"] * 10):
         time.sleep(0.05)
     assert state["done"] == 10
     assert state["peak"] <= 4

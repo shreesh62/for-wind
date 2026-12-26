@@ -1527,7 +1527,9 @@ _CONSEQUENTIAL = re.compile(
     r"size\b[^.]*\b(?:badal\w*|badla|change)\b[^.]*\d|"
     r"(?:price|stock)\s+(?:drop\s+)?alert\b|"
     r"notify\b[^.]*\bstock\b|"
-    r"stock\b[^.]*\b(?:batao|sanga)\b|"
+    r"stock\b(?![^.]*\b(?:aalyavar|zhalyavar|"
+    r"sampalyavar|aala\s+tar|jhale\s+ki)\b)"
+    r"[^.]*\b(?:batao|sanga)\b|"
     r"subscription\b[^.]*\brok\s+do\b|"
     r"price\b[^.]*\bse\s+kam\b[^.]*\btabhi\b)"
     r"|(?:जीएसटी|गिफ्ट\s*(?:मैसेज|नोट|संदेश)|"
@@ -37379,7 +37381,9 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             r"(?:प्राइस|स्टॉक)\s*अलर्ट[^.]*"
             r"\b(?:lagao|lava|set|add)\b|"
             r"\bnotify\b[^.]*\bstock\b|"
-            r"\bstock\b[^.]*\b(?:batao|sanga)\b|"
+            r"\bstock\b(?![^.]*\b(?:aalyavar|zhalyavar|"
+            r"sampalyavar|aala\s+tar|jhale\s+ki)\b)"
+            r"[^.]*\b(?:batao|sanga)\b|"
             r"\bsubscription\b[^.]*\brok\s+do\b|"
             r"\brok\s+do\b[^.]*\bsubscription\b",
             low) and not re.search(
@@ -41502,23 +41506,41 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             # a commit verb beside it keeps its lane.
             # Round14 (crazy347): warranty/protection-
             # renew/refund/offer watchers and a Marathi
-            # cashback-credit watcher likewise.
+            # cashback-credit watcher likewise.  The
+            # completion-conditional forms (-zhalyavar /
+            # -aalyavar / -sampalyavar, Devanagari
+            # -झाल्यावर / -आल्यावर / -संपल्यावर, and
+            # jhala/jhale/aala + tar/ki) are the same
+            # watcher in either script: canonicalisation
+            # transliterates जमा/सांगा to jama/sanga but
+            # leaves झाल्यावर/कॅशबॅक in Devanagari, so a
+            # pattern expecting raw जमा झाल्यावर never
+            # matched the canonicalised text and the
+            # shopping lane queued it as consequential
+            # work.  Accept both scripts and the
+            # canonicalised spellings throughout.
             re.search(
-                r"\b(?:coupon|cashback|gstin|delivery\s+slot|"
+                r"\b(?:coupon|cashback|gstin|delivery|"
                 r"exchange|price|stock|sale|warranty|"
-                r"protection|refund|offer)\b|कॅशबॅक",
+                r"protection|refund|offer)\b|कॅशबॅक|रिफंड|"
+                r"वॉरंटी|ऑफर|स्टॉक|कूपन|डिलिव्हरी|एक्सचेंज",
                 low) and re.search(
                 r"\b(?:aaye|expire|reject|khule|band hone|"
                 r"neeche|gir|kam|ho|mile|lage|khatam)\b[^.]*"
                 r"\b(?:to|par|pehle)\b|संपायच्या\s+आधी|"
-                r"जमा\s+झाल्यावर",
+                r"\b(?:zhalyavar|zalyavar|aalyavar|alyavar|"
+                r"sampalyavar)\b|झाल्यावर|आल्यावर|संपल्यावर|"
+                r"\b(?:jama|credit|jhale|jhala|aala)\s+"
+                r"(?:tar|ki)\b|(?:झाला|झाले|आला)\s+"
+                r"(?:तर|की|tar|ki)\b",
                 low) and re.search(
-                r"\b(?:yaad\s+dilana|bata\s+dena|inform|"
-                r"sanga|alert|notify|remind)\b|सांगा",
+                r"\b(?:yaad\s+dilana|bata\s+dena|bata\s+do|"
+                r"batao|inform|sanga|sang|alert|notify|"
+                r"remind)\b|सांगा|बताओ",
                 low) and not re.search(
                 r"\b(?:order|kharid\w*|khareed\w*|checkout|"
-                r"buy|cart|use\s+karo|share\s+karo|"
-                r"tabhi)\b", low)):
+                r"buy|cart|use\s+karo|share\s+karo|transfer|"
+                r"redeem|claim|tabhi)\b", low)):
         # Round11 (crazy294): a conditional price/sale
         # watcher creates no watcher and no order; the
         # condition cannot be watched, say so inertly.

@@ -582,6 +582,21 @@ def test_move_dest_case_twin_victim_kept(home):
     # Same folder case twin already exists at preview of the
     # destination name; the victim must survive untouched.
     (home / "Downloads").mkdir(exist_ok=True)
+    twins = [p.name for p in (home / "Documents").iterdir()
+             if p.name.lower() == "report.txt"]
+    if len(twins) < 2:
+        # Case-insensitive filesystem (Windows default): the
+        # twin cannot exist, source and victim are one file,
+        # and renaming it to Report.txt is the explicitly
+        # allowed case-only rename. Its content must survive
+        # under exactly the new spelling.
+        mutate_file("rename", "Documents/report.txt",
+                    "Report.txt", home=home)
+        assert [p.name for p in
+                (home / "Documents").iterdir()] == ["Report.txt"]
+        assert (home / "Documents" / "Report.txt").read_text(
+            encoding="utf-8") == "victim"
+        return
     with pytest.raises(FileMutationError):
         mutate_file("rename", "Documents/report.txt",
                     "Report.txt", home=home)

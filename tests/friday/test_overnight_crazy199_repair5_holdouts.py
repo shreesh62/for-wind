@@ -100,7 +100,11 @@ def test_create_under_case_variant_dir_uses_existing_dir(tmp_path):
     out = p.repair(TB, PatchProposal({"FRIDAY/newmod.py": "X = 1\n"}))
     assert out.status == "promoted", out
     assert (src / "friday" / "newmod.py").exists()
-    assert not (src / "FRIDAY").exists()
+    # Exact listing, not exists(): on a case-insensitive
+    # filesystem (Windows default) src/"FRIDAY" IS the
+    # existing friday dir, so exists() is true either way.
+    names = [x.name for x in src.iterdir()]
+    assert "friday" in names and "FRIDAY" not in names
     assert p.rollback(out.snapshot_id) is True
     assert not (src / "friday" / "newmod.py").exists()
     assert (src / "friday").is_dir()

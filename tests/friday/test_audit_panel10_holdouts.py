@@ -82,9 +82,11 @@ def test_persist_inbox_failure_is_visible(tmp_path):
         ("IsADirectoryError:", "PermissionError:"))
     notices = panel._degraded_notices_view()
     assert len(notices) == 1
-    assert notices[0].startswith(
+    assert notices[0].startswith((
         "approvals/tasks inbox could not be saved "
-        "(IsADirectoryError:")
+        "(IsADirectoryError:",
+        "approvals/tasks inbox could not be saved "
+        "(PermissionError:"))
     assert notices[0].endswith(
         "decisions and tasks are held in memory only and "
         "would not survive a restart")

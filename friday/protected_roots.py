@@ -27,7 +27,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Iterable, List, Optional
 
 log = logging.getLogger("jarvis.protected_roots")
@@ -48,6 +48,17 @@ def _is_windows_shape(text: str) -> bool:
     return bool(_DRIVE_RE.match(text)) or "\\" in text
 
 
+def _shape_text(value) -> str:
+    """Path objects keep their spelling via as_posix():
+    str(WindowsPath("/b")) is "\\b", which reads as an
+    ambiguous root-relative path and was refused, while the
+    same root spelled "/b" was accepted. A PureWindowsPath
+    likewise judges by its own semantics on any host."""
+    if isinstance(value, PurePath):
+        return value.as_posix()
+    return str(value)
+
+
 def canonical_root_shape(value) -> str:
     """Validate one protected root and return its canonical
     spelling (pure logic; no filesystem access, so Windows
@@ -59,8 +70,8 @@ def canonical_root_shape(value) -> str:
     tilde, UNC/device, wildcard, ADS and trailing-dot/space
     spellings are refused: each either depends on ambient
     state or names a different object than it claims."""
-    if isinstance(value, Path):
-        value = str(value)
+    if isinstance(value, PurePath):
+        value = value.as_posix()
     if not isinstance(value, str):
         raise ValueError("protected root must be a path string")
     text = value.strip().strip("\"'")
@@ -141,8 +152,8 @@ def parse_protected_roots(value, *, strict: bool = False
         items = []
     elif isinstance(value, (list, tuple)):
         items = list(value)
-    elif isinstance(value, (str, Path)):
-        items = re.split(r"[;\n]+", str(value))
+    elif isinstance(value, (str, PurePath)):
+        items = re.split(r"[;\n]+", _shape_text(value))
     elif strict:
         raise ValueError(
             "protected roots must be a ';'-separated string")
@@ -186,8 +197,8 @@ def path_within_shape(candidate, root,
     matches), lexical '.'/'..' resolution, Windows shapes and
     win32 platforms compare case-insensitively."""
     try:
-        cand = canonical_root_shape(str(candidate))
-        base = canonical_root_shape(str(root))
+        cand = canonical_root_shape(candidate)
+        base = canonical_root_shape(root)
     except ValueError:
         return False
     windows = platform_name == "win32" or _is_windows_shape(
@@ -223,7 +234,7 @@ def default_install_root() -> Optional[Path]:
 
 
 def _resolved(shape) -> Optional[Path]:
-    text = str(shape)
+    text = _shape_text(shape)
     # Foreign-platform absolute shapes must not resolve
     # against this host's cwd (a Windows root on POSIX would
     # become a bogus folder inside the install tree and
@@ -233,8 +244,8 @@ def _resolved(shape) -> Optional[Path]:
     if text.startswith("/") and os.name == "nt":
         return None
     try:
-        return Path(shape).expanduser().resolve()
-    except (OSError, RuntimeError, ValueError):
+        return Path(text).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError, TypeError):
         return None
 
 
@@ -253,7 +264,7 @@ def collect_protected_roots(settings=None, environ=None,
     if extra:
         shapes.extend(
             p for p in extra
-            if isinstance(p, (str, Path)) and str(p))
+            if isinstance(p, (str, PurePath)) and _shape_text(p))
     if isinstance(settings, dict):
         raw = settings.get(SETTING_KEY)
         parsed = parse_protected_roots(raw)
@@ -290,15 +301,14 @@ def is_protected(path, roots, platform_name: Optional[str] = None
     any host."""
     if path is None:
         return False
-    text = str(path)
-    resolved = _resolved(text)
+    resolved = _resolved(path)
     for root in roots or ():
         root_resolved = _resolved(root)
         if resolved is not None and root_resolved is not None \
                 and (resolved == root_resolved
                      or root_resolved in resolved.parents):
             return True
-        if path_within_shape(text, str(root),
+        if path_within_shape(path, root,
                              platform_name=platform_name):
             return True
     return False
@@ -313,14 +323,13 @@ def overlaps_protected(path, roots,
     inside it just as surely as operating in the root itself."""
     if is_protected(path, roots, platform_name=platform_name):
         return True
-    text = str(path)
-    resolved = _resolved(text)
+    resolved = _resolved(path)
     for root in roots or ():
         root_resolved = _resolved(root)
         if resolved is not None and root_resolved is not None \
                 and resolved in root_resolved.parents:
             return True
-        if path_within_shape(str(root), text,
+        if path_within_shape(root, path,
                              platform_name=platform_name):
             return True
     return False

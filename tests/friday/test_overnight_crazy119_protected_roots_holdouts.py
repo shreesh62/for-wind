@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -112,6 +112,20 @@ def test_path_within_drive_mismatch():
 def test_parse_list_input():
     assert parse_protected_roots(["/a", Path("/b"), "/a"]) == \
         ["/a", "/b"]
+
+
+def test_parse_windows_path_objects_by_their_own_spelling():
+    # Simulated win32 on any host: str(PureWindowsPath("/b"))
+    # is "\\b" (root-relative, ambiguous drive), but the
+    # Path object itself spells "/b" and must parse exactly
+    # like the string form, not be silently dropped.
+    assert str(PureWindowsPath("/b")) == "\\b"
+    assert parse_protected_roots(
+        ["/a", PureWindowsPath("/b"), "/a"]) == ["/a", "/b"]
+    assert parse_protected_roots(
+        [PureWindowsPath("C:\\Work\\Repo")]) == ["C:\\Work\\Repo"]
+    assert path_within_shape(
+        PureWindowsPath("/a/b/c"), PureWindowsPath("/a/b"))
 
 
 def test_parse_too_many_roots_strict():

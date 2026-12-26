@@ -729,7 +729,8 @@ def derive_span_gate(pattern, flags=0):
     alternatives, or None when it has none / derivation
     is unsafe.  Returns (span entries, non-span remainder
     pattern or None, remainder gate literals, icase,
-    remainder-undecided).  Each span entry is (left
+    remainder-undecided, remainder branch gate or None).
+    Each span entry is (left
     literals, right literals, chain or None): a match of
     that alternative implies a left literal occurs before
     a right literal, and when a chain is present it
@@ -871,15 +872,39 @@ def derive_span_gate(pattern, flags=0):
     if not span:
         return None
     nonspan = None
+    nonspan_branches = None
     if nonspan_src:
         try:
             nonspan = _re.compile(
                 "|".join(nonspan_src), flags)
         except Exception:  # noqa: BLE001 - plain regex
             return None
+        # Branch-wise mandatory-literal gate for the
+        # remainder: the flat gate above opens on ANY
+        # remainder literal, so a long paste repeating one
+        # trigger word ("remove blah" x700) paid a full
+        # remainder scan (~22ms) even though every
+        # remainder alternative also needs a counterpart
+        # literal that is absent.  A branch can match only
+        # when every mandatory set has a literal present;
+        # when no branch qualifies the remainder provably
+        # cannot match and its scan is skipped.  Derivation
+        # failure keeps the flat gate (scan as before).
+        try:
+            branches, _bicase = _derive_gate(
+                nonspan.pattern, flags)
+        except Exception:  # noqa: BLE001 - flat gate stands
+            branches = None
+        if branches is not None:
+            if icase:
+                branches = tuple(
+                    tuple(tuple(lit.lower() for lit in s)
+                          for s in branch)
+                    for branch in branches)
+            nonspan_branches = branches
     return (tuple(span), nonspan,
             tuple(sorted(nonspan_gate)), icase,
-            remainder_undecided)
+            remainder_undecided, nonspan_branches)
 
 
 def evaluate_span_gate(derived, text):
@@ -889,8 +914,9 @@ def evaluate_span_gate(derived, text):
     undecided (an unchainable alternative's condition
     passed, or fold specials bypass the lowered check)
     and the plain regex must decide."""
-    span, nonspan, nonspan_gate, icase, \
-        remainder_undecided = derived
+    (span, nonspan, nonspan_gate, icase,
+     remainder_undecided, *rest) = derived
+    nonspan_branches = rest[0] if rest else None
     if icase and any(c in text for c in _FOLD_SPECIALS):
         return None, None
     hay = text.lower() if icase else text
@@ -922,9 +948,27 @@ def evaluate_span_gate(derived, text):
             return True, None
     if nonspan is not None and any(
             lit in hay for lit in nonspan_gate):
-        match = nonspan.search(text)
-        if match is not None:
-            return True, match
+        # Branch gate (when derived) is the sharper proof:
+        # no branch with every mandatory set present means
+        # the remainder cannot match, whatever single
+        # trigger literal opened the flat gate.
+        branches_open = True
+        if nonspan_branches is not None:
+            present = {}
+
+            def _present(lit):
+                if lit not in present:
+                    present[lit] = lit in hay
+                return present[lit]
+
+            branches_open = any(
+                all(any(_present(lit) for lit in literals)
+                    for literals in branch)
+                for branch in nonspan_branches)
+        if branches_open:
+            match = nonspan.search(text)
+            if match is not None:
+                return True, match
     if undecided:
         return None, None
     return False, None

@@ -5019,6 +5019,46 @@ class ConversationEngine:
                     # constraint by construction; a different
                     # verb ("chrome kholo lekin gaana mat
                     # bajao") stays an independent no.
+                    # A negated clause naming its own
+                    # standalone target (an app or media
+                    # object the live clause does not name,
+                    # synonyms aside) is that independent
+                    # no however it is joined: contrastive
+                    # "chrome kholo lekin gaana mat bajao,
+                    # what is 2+2" and same-verb "chrome
+                    # kholo, calculator mat kholo" beside a
+                    # sibling both smeared onto the live
+                    # goal.  Manner/mode/sub-action negations
+                    # (incognito/history/loud, volume, edit,
+                    # git push) name no such target and keep
+                    # folding; a lone operator+negation pair
+                    # keeps the whole-parse constrained task.
+                    _target_groups = (
+                        {"gaana", "gana", "song", "music",
+                         "track", "spotify", "youtube",
+                         "video", "reel", "podcast", "album"},
+                        {"chrome", "browser"},
+                        {"calculator", "calc"},
+                        {"gmail", "email", "mail"},
+                        {"gallery", "photos", "photo"},
+                    )
+                    _neg_toks = set(re.findall(r"[a-z]+", _cl))
+                    _distinct_target = any(
+                        _neg_toks & _grp
+                        and not (_prev_toks & _grp)
+                        for _grp in _target_groups) or bool(
+                        (_neg_toks & {
+                            "whatsapp", "instagram", "notepad",
+                            "terminal", "camera", "maps",
+                            "calendar", "clock", "settings",
+                            "telegram", "zoom", "teams",
+                            "word", "excel", "powerpoint",
+                            "vscode", "figma", "notion",
+                            "twitter", "facebook", "reddit",
+                            "netflix", "vlc", "firefox", "edge",
+                            "brave", "opera", "slack",
+                            "discord", "outlook"})
+                        - _prev_toks)
                     _bound = (any(
                         c and (c in _cl or _cl in c)
                         for c in _whole_cons) and bool(
@@ -5038,6 +5078,8 @@ class ConversationEngine:
                             and len(_clauses) == 2))) \
                         or (_contrast
                             and bool(_verbs & _prev_toks))
+                    if _distinct_target and len(_clauses) > 2:
+                        _bound = False
                     if not (_fragment or _bound):
                         continue
                     _op = _parts[_prev_ops[-1]]

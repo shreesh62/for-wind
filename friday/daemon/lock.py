@@ -201,11 +201,13 @@ class SingleInstanceLock:
 
     def _read_holder(self) -> dict:
         try:
-            # Read only the record: on Windows the mandatory
-            # lock byte sits just past it, and a whole-file
-            # read hits that byte and fails with a sharing
-            # violation, hiding the holder entirely.
-            with open(self.path, "rb") as fh:
+            # Read only the record, unbuffered: on Windows
+            # the mandatory lock byte sits just past it, and
+            # even a buffered read(_RECORD_BYTES) reads ahead
+            # (8192-byte buffer) into that byte and fails
+            # with a sharing violation, hiding the holder
+            # entirely (AlreadyRunning with no pid).
+            with open(self.path, "rb", buffering=0) as fh:
                 raw = fh.read(_RECORD_BYTES).decode(
                     "utf-8", "replace")
         except FileNotFoundError:
